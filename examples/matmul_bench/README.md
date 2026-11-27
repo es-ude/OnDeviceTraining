@@ -219,3 +219,63 @@ forms are now those with a transposed B (the B columns are gathered lane by
 lane) and the 99-wide attention products, whose last 3 rows and columns take
 the per-element path. Single-threaded, the kernel is now 157.6× the naive
 one, above the ≈ 144× that the sweep budget needs.
+
+## Speed change 3: cache blocking and packed panels
+
+Commit `c9d9b3f11032`, same tree as `21f1555ed949` (`perf(matmul): cache-blocked FLOAT32 GEMM with packed
+B panels`) against the previous kernel `7e41be69dd53` (speed change 2).
+`run_bench.py` with preset `examples_release`, gcc 15.2.0, Ryzen 9 9950X,
+`taskset -c 2`, `--reps 10` after 2 warm-ups, three runs. The machine was
+idle apart from the bench (load average 0.2 before, 1.0 during the runs: the
+bench's own thread). Per shape, the three runs agree to within 0.6 %. The
+geometric mean vs prev is 1.313 / 1.307 / 1.309 over the three runs, and the
+worst shape is out.dW at 1.060 / 1.067 / 1.062.
+
+A KC × NC block of op(B) (256 × 256) is packed into 8-column panels; the
+packing absorbs a transposed B, so the tile no longer gathers lanes. op(A) is
+packed one 6-row panel at a time, each value written once per lane, so the
+tile loads a broadcast A value instead of shuffling one (SSE2 has no
+broadcast load). On these packed operands the register tile is 6 × 8: its 12
+accumulators fit the 16 SSE registers, where 8 × 8 spills. A k longer than KC
+runs in K blocks that carry each element's partial sum through C, the bias
+seed only at the first block, so each element still adds its k terms in order
+0..k−1. Edge tiles run on a zero-padded local tile with the same order. The
+pack scratch comes from `reserveMemory`, sized to the call (at most 280 KiB)
+and freed before return.
+
+| shape | M×K×N | aT | bT | GMAC/s (median of 3 runs) | min–max | vs prev | vs naive | bits = naive |
+|---|---|---|---|---|---|---|---|---|
+| qkv.fwd | 6336×64×192 | N | T | 35.6547 | 35.6505–35.7185 | 1.46 | 207.05 | yes |
+| qkv.dX | 6336×192×64 | N | N | 34.3999 | 34.3811–34.4676 | 1.19 | 200.09 | yes |
+| qkv.dW | 192×6336×64 | T | N | 33.8853 | 33.8746–33.9753 | 1.15 | 266.12 | yes |
+| out.fwd | 6336×64×64 | N | T | 34.0195 | 33.9637–34.1061 | 1.41 | 197.64 | yes |
+| out.dX | 6336×64×64 | N | N | 34.0543 | 34.0264–34.1043 | 1.20 | 197.04 | yes |
+| out.dW | 64×6336×64 | T | N | 31.1013 | 31.0608–31.1014 | 1.06 | 237.06 | yes |
+| mlp1.fwd | 6336×64×256 | N | T | 36.0274 | 36.0202–36.0589 | 1.47 | 209.76 | yes |
+| mlp1.dX | 6336×256×64 | N | N | 34.6915 | 34.6193–34.6974 | 1.19 | 205.33 | yes |
+| mlp1.dW | 256×6336×64 | T | N | 33.8280 | 33.8163–33.8403 | 1.19 | 267.76 | yes |
+| mlp2.fwd | 6336×256×64 | N | T | 34.6981 | 34.6446–34.7320 | 1.38 | 199.26 | yes |
+| mlp2.dX | 6336×64×256 | N | N | 36.1673 | 36.1212–36.2190 | 1.26 | 218.17 | yes |
+| mlp2.dW | 64×6336×256 | T | N | 33.1034 | 33.0892–33.1512 | 1.23 | 262.92 | yes |
+| attn.QKt | 99×64×99 | N | T | 30.4660 | 30.4142–30.4807 | 1.62 | 175.52 | yes |
+| attn.PV | 99×99×64 | N | N | 31.3522 | 31.2889–31.3914 | 1.30 | 180.41 | yes |
+| attn.dQ | 99×99×64 | N | N | 31.3350 | 31.2725–31.4300 | 1.30 | 180.43 | yes |
+| attn.dK | 99×99×64 | T | N | 31.3679 | 31.3663–31.3836 | 1.31 | 180.22 | yes |
+| attn.dP | 99×64×99 | N | T | 30.3856 | 30.3848–30.4660 | 1.62 | 175.87 | yes |
+| attn.dV | 99×99×64 | T | N | 31.3749 | 31.3585–31.4229 | 1.31 | 180.81 | yes |
+| **geomean** | | | | 33.16 | | **1.306** | 205.82 | |
+
+Gate K5 passes: the stated gain is ≥ 1.3×, the geometric mean vs prev is
+1.306× (geomean of the per-shape median ratios; 1.307–1.313 per run), and the
+worst shape is out.dW at 1.06× (≥ 0.95). Every shape stays bit-identical to
+the naive kernel. The transposed-B forward products and the 99-wide attention
+products gain most (1.38–1.62×). The dW products (reduction over the 6336
+rows) gain least (1.06–1.23×), although K blocking was aimed at them: the
+register-tiled kernel already ran them at 27–29 GMAC/s, because its operands
+streamed contiguously. Single-threaded, the kernel is now 205.8× the naive
+one (33.2 GMAC/s).
+
+The 4-lane broadcast copy of A and the per-call scratch of up to 280 KiB are
+choices for the x86-64 host. On a core without SIMD the broadcast copy is
+four times the stores and the memory for nothing, and 280 KiB does not fit
+an MCU's RAM, so the Cortex-M build must not take them over unmeasured.

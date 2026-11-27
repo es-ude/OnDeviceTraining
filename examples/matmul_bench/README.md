@@ -33,9 +33,13 @@ taskset -c 2 ./build/examples_release/examples/matmul_bench/bench_matmul \
   flags).
 - Single-threaded. Pin it to one CPU; numbers from an unpinned or shared
   machine are for ratios only.
+- `rel err` / `maxRelError` is max |cur − ref| / max |ref| over the output:
+  the measure for a build that may fuse multiply-adds (`examples_release_v3`),
+  where bit identity is not the contract.
 
-The JSON holds, per shape, `m`, `k`, `n`, the layout flags, and the median
-seconds and GMAC/s of `reference` and `current`, plus the compiler version.
+The JSON holds, per shape, `m`, `k`, `n`, the layout flags, the median
+seconds and GMAC/s of `reference` and `current`, `bitIdentical` and
+`maxRelError`, plus the compiler version.
 
 ### Two revisions: `run_bench.py`
 
@@ -49,7 +53,8 @@ them), deletes and re-creates `build/examples_release` there, builds
 `bench_matmul` with gcc (`--cc` to change it: the dev shell exports
 `CC=clang`, so a plain `cmake --preset` there builds with clang) and runs
 it pinned with `taskset -c 2` (`--cpu -1` runs unpinned, `--preset` and
-`--reps` override the defaults). It writes both
+`--reps` override the defaults). `--prev-preset` builds `--prev` with another
+preset, so one commit can be compared under two presets. It writes both
 JSONs and `table.md`: per shape the live kernel's GMAC/s, the ratio vs the
 `--prev` kernel and the ratio vs the naive kernel of the same run, the
 geometric means over the set, and the gate line (geometric mean vs prev and
@@ -281,3 +286,42 @@ of up to 280 KiB and the 6 × 8 vector tile, is compiled only for 64-bit hosts
 `gemmFloat32Direct`, the direct strided loop of speed change 1: no heap
 scratch and no lane broadcast, with the same per-element order and so the
 same bits. MCUs stay on it until an MCU tile is measured on the target.
+
+## Speed change 4: `examples_release_v3` (AVX2, FMA)
+
+`build(presets): examples_release_v3`, measured as commit `8a1656c24da8` (the 8-lane kernel as
+probe `ffc28758bec4`): the same commit under `examples_release_v3` (`-ffp-contract=fast
+-march=x86-64-v3`, `ODT_GEMM_FP_CONTRACT=ON`) against `examples_release`, gcc 15.2.0, Ryzen 9
+9950X, one thread, `taskset -c 2`, `--reps 10`. That commit sat on a since-removed thread seam,
+unused at one thread; its GEMM code is the code of this commit. The preset's `CMAKE_C_FLAGS` change
+FLOAT32 bits across the whole framework, not only in the matmul, so it builds no unit tests.
+
+With the kernel's fixed 4-float lanes, the v3 build ran only 1.18× the default build (geomean,
+worst 1.15×): AVX2 and FMA on 128-bit vectors. Under `__AVX2__` the tile now uses 8-float lanes,
+NR = 16 and KC = 128 (6 × 16, still 12 accumulators in the 16 ymm registers). With that the v3 build
+runs at 49–75 GMAC/s (geomean 1.79× vs a default build at 33–36 GMAC/s, in a run of the same
+kernel as an uncommitted probe; worst shape out.dW 1.59×). In the run of the committed id the
+default arm itself measured 26–34 GMAC/s, below every other default run here, so its 2.07× ratio
+overstates the gain; the v3 numbers themselves matched the probe within 1 %. Either way the stated
+≥ 1.2× is met.
+
+The v3 bits are not the naive kernel's (FMA): the max relative error, max |cur − ref| / max |ref|,
+is at most 4.5e-7 on every shape, well inside the 1e-5 the build is held to. Built with
+`-march=x86-64-v3` but without FMA (`ODT_GEMM_FP_CONTRACT=OFF`), the 8-lane kernel passes the
+bit-identity unit tests on the workstation (gcc 15.2.0), so the lanes themselves keep each
+element's order.
+
+## MCU tile: measurement pending
+
+`ODT_GEMM_SCALAR_TILE=ON` makes every target but a 64-bit host run `gemmFloat32Scalar4x4` (a 4 × 4
+block of C in 16 scalar accumulators, read straight from the strided operands; no scratch, no
+vectors) instead of the direct loop. Both give the naive kernel's bits and both are pinned by host
+unit tests. The direct loop stays the default until a Cortex-M core decides.
+
+No Cortex-M number exists yet: the rig has no matmul firmware. Static code only, arm-gcc 10.3
+`-mcpu=cortex-m4 -mfloat-abi=hard -mfpu=fpv4-sp-d16 -O2`: the tile's inner loop holds the 16
+accumulators in FP registers with no stack spills and does 8 loads per 16 multiply-adds, where the
+direct loop does 2 loads per multiply-add. That suggests, but does not show, a speed-up. To
+measure it, build the same matmul firmware twice (default, and with `-DODT_GEMM_SCALAR_TILE=ON`),
+time `matmulFloat32Tensors` on the KWT attention shapes (99 × 64 × 99, 99 × 99 × 64) with DWT
+`CYCCNT` on the RP2350, and make the faster one the default.

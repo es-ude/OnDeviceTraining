@@ -105,6 +105,39 @@ static void forwardKernelSym(tensor_t **ops, size_t n, tensor_t *rawOut, tensor_
     }
 }
 
+/* BFP operands arrive unpacked and carry their own block metadata, so only the
+ * geometry comes from ctx (groupedWeight is NULL for BFP weights). rawOut is
+ * the BFP_RAW the forward opts into (opSpec_t.bfpRawOut); the OUT_WRITE
+ * epilogue re-blocks or dequantizes it. */
+static void forwardKernelBfpRaw(tensor_t **ops, size_t n, tensor_t *rawOut, tensor_t *auxOut,
+                                const void *ctx, rngStream_t *rs) {
+    (void)auxOut;
+    (void)rs; /* SR belongs to the re-block, never to the fold */
+    const conv2dConfig_t *cfg = ((const conv2dForwardCtx_t *)ctx)->cfg;
+    tensor_t *bias = (n > 2) ? ops[2] : NULL;
+    conv2dKernelBfpRaw(ops[0], ops[1], bias, cfg->kernel, cfg->groups, rawOut);
+}
+
+/* The width anchor of every ARITH_BFP op: FLOAT32-stored operands are staged
+ * per tensor at the BFP-stored weight's widths (docs/conventions/arithmetic-bfp.md
+ * section 5.4). Exits on any other weight storage. */
+static bfpQConfig_t conv2dBfpStage(const tensor_t *weightTensor, roundingMode_t mode,
+                                   const char *what) {
+    if (weightTensor->quantization->type != BFP) {
+        PRINT_ERROR("%s requires BFP-stored weights (FLOAT32-init + requantizeTensorInPlace, see "
+                    "docs/conventions/arithmetic-bfp.md); got dtype %d",
+                    what, (int)weightTensor->quantization->type);
+        exit(1);
+    }
+    const bfpQConfig_t *wQC = weightTensor->quantization->qConfig;
+    return (bfpQConfig_t){.exponents = NULL,
+                          .numGroups = 1,
+                          .groupSize = 0,
+                          .roundingMode = mode,
+                          .mantissaBits = wQC->mantissaBits,
+                          .exponentBits = wQC->exponentBits};
+}
+
 /* OP(k) of each funnel op of this layer, for layerExecOpKey. Part of the
  * value contract: append, never renumber. Conv1d's numbers, so op keys and SR
  * draws coincide at H = 1. */
@@ -152,6 +185,28 @@ void conv2dForward(layer_t *layer, tensor_t *input, tensor_t *output, const laye
             },
             output);
         break;
+    case ARITH_BFP: {
+        bfpQConfig_t stage = conv2dBfpStage(weightTensor, cfg->forwardMath.roundingMode,
+                                            "Conv2d: ARITH_BFP forward");
+        executeOp(
+            &(opSpec_t){
+                .kernel = forwardKernelBfpRaw,
+                .ctx = &fctx,
+                .inputs = biasTensor != NULL ? (tensor_t *[]){input, weightTensor, biasTensor}
+                                             : (tensor_t *[]){input, weightTensor},
+                .nInputs = biasTensor != NULL ? 3 : 2,
+                .arithmetic = cfg->forwardMath,
+                .key = layerExecOpKey(exec, RNG_TAG_FORWARD, CONV2D_OP_FORWARD, &opKey),
+                .mode = OUT_WRITE,
+                .bfpStage = {input->quantization->type == FLOAT32 ? &stage : NULL, NULL,
+                             (biasTensor != NULL && biasTensor->quantization->type == FLOAT32)
+                                 ? &stage
+                                 : NULL},
+                .bfpRawOut = BFP_RAW_FORWARD,
+            },
+            output);
+        break;
+    }
     default:
         PRINT_ERROR("Conv2d forward: arithmetic not implemented");
         exit(1);
@@ -222,6 +277,56 @@ static void propLossKernelSym(tensor_t **ops, size_t n, tensor_t *rawOut, tensor
     }
 }
 
+/* BFP gradients: the integer scatter into the FLOAT32 raw (FLOAT32 grads, or
+ * BFP grads under the fixed grid) or, for BFP grads under DYNAMIC_RESCALE, the
+ * BFP_RAW the funnel's integer engine accumulates (BFP_RAW_BACKWARD_ACC). */
+static void weightGradKernelBfp(tensor_t **ops, size_t n, tensor_t *rawOut, tensor_t *auxOut,
+                                const void *ctx, rngStream_t *rs) {
+    (void)n;
+    (void)auxOut;
+    (void)rs;
+    const conv2dConfig_t *cfg = ctx;
+    conv2dWeightGradKernelBfp(ops[0], ops[1], cfg->kernel, cfg->groups, rawOut);
+}
+
+static void weightGradKernelBfpRaw(tensor_t **ops, size_t n, tensor_t *rawOut, tensor_t *auxOut,
+                                   const void *ctx, rngStream_t *rs) {
+    (void)n;
+    (void)auxOut;
+    (void)rs;
+    const conv2dConfig_t *cfg = ctx;
+    conv2dWeightGradKernelBfpRaw(ops[0], ops[1], cfg->kernel, cfg->groups, rawOut);
+}
+
+static void biasGradKernelBfp(tensor_t **ops, size_t n, tensor_t *rawOut, tensor_t *auxOut,
+                              const void *ctx, rngStream_t *rs) {
+    (void)n;
+    (void)auxOut;
+    (void)ctx;
+    (void)rs;
+    conv2dBiasGradKernelBfp(ops[0], rawOut);
+}
+
+static void biasGradKernelBfpRaw(tensor_t **ops, size_t n, tensor_t *rawOut, tensor_t *auxOut,
+                                 const void *ctx, rngStream_t *rs) {
+    (void)n;
+    (void)auxOut;
+    (void)ctx;
+    (void)rs;
+    conv2dBiasGradKernelBfpRaw(ops[0], rawOut);
+}
+
+/* dx on the integer scatter into the BFP_RAW (groupedWeight is NULL for BFP
+ * weights). */
+static void propLossKernelBfp(tensor_t **ops, size_t n, tensor_t *rawOut, tensor_t *auxOut,
+                              const void *ctx, rngStream_t *rs) {
+    (void)n;
+    (void)auxOut;
+    (void)rs;
+    const conv2dConfig_t *cfg = ((const conv2dForwardCtx_t *)ctx)->cfg;
+    conv2dDxKernelBfpRaw(ops[0], ops[1], cfg->kernel, cfg->groups, rawOut);
+}
+
 void conv2dBackward(layer_t *layer, tensor_t *forwardInput, tensor_t *lossGrad, tensor_t *propLoss,
                     const layerExec_t *exec) {
     rngKey_t opKey;
@@ -258,6 +363,28 @@ void conv2dBackward(layer_t *layer, tensor_t *forwardInput, tensor_t *lossGrad, 
                 },
                 cfg->weights->grad);
             break;
+        case ARITH_BFP: {
+            bfpQConfig_t stage = conv2dBfpStage(weightTensor, cfg->weightGradMath.roundingMode,
+                                                "Conv2d backward: ARITH_BFP weightGrad");
+            /* BFP grad storage under DYNAMIC_RESCALE: integer end to end. */
+            bool intAcc = cfg->weights->grad->quantization->type == BFP &&
+                          cfg->weightGradAccMode == OUT_ACC_DYNAMIC_RESCALE;
+            executeOp(
+                &(opSpec_t){
+                    .kernel = intAcc ? weightGradKernelBfpRaw : weightGradKernelBfp,
+                    .ctx = cfg,
+                    .inputs = (tensor_t *[]){forwardInput, lossGrad},
+                    .nInputs = 2,
+                    .arithmetic = cfg->weightGradMath,
+                    .key = layerExecOpKey(exec, RNG_TAG_BACKWARD, CONV2D_OP_WEIGHT_GRAD, &opKey),
+                    .mode = cfg->weightGradAccMode,
+                    .bfpStage = {forwardInput->quantization->type == FLOAT32 ? &stage : NULL,
+                                 lossGrad->quantization->type == FLOAT32 ? &stage : NULL, NULL},
+                    .bfpRawOut = intAcc ? BFP_RAW_BACKWARD_ACC : BFP_RAW_NONE,
+                },
+                cfg->weights->grad);
+            break;
+        }
         default:
             PRINT_ERROR("Conv2d backward (weightGrad): arithmetic not implemented");
             exit(1);
@@ -280,6 +407,27 @@ void conv2dBackward(layer_t *layer, tensor_t *forwardInput, tensor_t *lossGrad, 
                     },
                     cfg->bias->grad);
                 break;
+            case ARITH_BFP: {
+                bfpQConfig_t stage = conv2dBfpStage(weightTensor, cfg->biasGradMath.roundingMode,
+                                                    "Conv2d backward: ARITH_BFP biasGrad");
+                bool intAcc = cfg->bias->grad->quantization->type == BFP &&
+                              cfg->biasGradAccMode == OUT_ACC_DYNAMIC_RESCALE;
+                executeOp(
+                    &(opSpec_t){
+                        .kernel = intAcc ? biasGradKernelBfpRaw : biasGradKernelBfp,
+                        .ctx = cfg,
+                        .inputs = (tensor_t *[]){lossGrad},
+                        .nInputs = 1,
+                        .arithmetic = cfg->biasGradMath,
+                        .key = layerExecOpKey(exec, RNG_TAG_BACKWARD, CONV2D_OP_BIAS_GRAD, &opKey),
+                        .mode = cfg->biasGradAccMode,
+                        .bfpStage = {lossGrad->quantization->type == FLOAT32 ? &stage : NULL, NULL,
+                                     NULL},
+                        .bfpRawOut = intAcc ? BFP_RAW_BACKWARD_ACC : BFP_RAW_NONE,
+                    },
+                    cfg->bias->grad);
+                break;
+            }
             default:
                 PRINT_ERROR("Conv2d backward (biasGrad): arithmetic not implemented");
                 exit(1);
@@ -313,6 +461,28 @@ void conv2dBackward(layer_t *layer, tensor_t *forwardInput, tensor_t *lossGrad, 
                 },
                 propLoss);
             break;
+        case ARITH_BFP: {
+            bfpQConfig_t stage = conv2dBfpStage(weightTensor, cfg->propLossMath.roundingMode,
+                                                "Conv2d backward: ARITH_BFP propLoss");
+            executeOp(
+                &(opSpec_t){
+                    .kernel = propLossKernelBfp,
+                    .ctx = &fctx,
+                    .inputs = (tensor_t *[]){lossGrad, weightTensor},
+                    .nInputs = 2,
+                    .arithmetic = cfg->propLossMath,
+                    .key = layerExecOpKey(exec, RNG_TAG_BACKWARD, CONV2D_OP_PROP_LOSS, &opKey),
+                    .mode = OUT_WRITE,
+                    /* the weight is BFP-stored, so it is borrowed, never staged */
+                    .bfpStage = {lossGrad->quantization->type == FLOAT32 ? &stage : NULL, NULL,
+                                 NULL},
+                    /* integer dx end to end: the epilogue re-blocks the BFP_RAW
+                     * into the dx wire by the op's mode (arithmetic-bfp.md section 14) */
+                    .bfpRawOut = BFP_RAW_BACKWARD_DX,
+                },
+                propLoss);
+            break;
+        }
         default:
             PRINT_ERROR("Conv2d backward (propLoss): arithmetic not implemented");
             exit(1);

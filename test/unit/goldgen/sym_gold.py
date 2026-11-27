@@ -2542,6 +2542,337 @@ def conv1d_bfp_dx_ref(loss_codes, loss_exp, loss_qc, w_codes, w_exp, w_qc,
     return out
 
 
+# ---- Conv2d BFP integer references (arithmetic-bfp.md sections 13/14): the
+# Conv1d rules per axis. conv2d_bfp_raw_ref is conv1d_bfp_raw_ref's fold on
+# the 2D walk; the dx and weight-grad refs follow the integer scatter rule
+# (E_acc per destination row group, every product aligned on its own), each
+# destination enumerating its own contributors. Dilation is 1. ----
+
+
+def _bfp_exp_at(exps, qc, idx):
+    """Unbiased exponent of the group holding flat index idx."""
+    return exps[_bfp_group_of(idx, qc["group_size"])] - (2 ** (qc["exponent_bits"] - 1) - 1)
+
+
+def _bfp_max_tap_overlap_1d(kernel_size, stride):
+    """convT1dMaxTapOverlap at dilation 1: the most taps k' that meet tap k
+    on one dx position ((k - k') a multiple of stride)."""
+    return max(sum(1 for j in range(kernel_size) if (k - j) % stride == 0)
+               for k in range(kernel_size))
+
+
+def _bfp_max_tap_reach_1d(geom):
+    """The most output positions one tap reaches (windowTapOutputRange1d)."""
+    best = 0
+    for k in range(geom["kernel_size"]):
+        n = sum(1 for t in range(geom["out_len"])
+                if 0 <= t * geom["stride"] + k - geom["pad_left"] < geom["input_length"])
+        best = max(best, n)
+    return best
+
+
+def conv2d_bfp_raw_ref(x_codes, x_exp, x_qc, w_codes, w_exp, w_qc, bias_codes, bias_exp,
+                       bias_qc, batch, in_channels, out_channels, kh, kw, in_h, in_w,
+                       stride=(1, 1), padding_type="VALID", padding=(0, 0), conv_groups=1,
+                       raw_group_size=0, track_input_groups=True):
+    """conv2dKernelBfpRaw's emulation: conv1d_bfp_raw_ref with the output row
+    (b, oc) spanning Ho*Wo positions, the input row (b, ic) H*W and the
+    weight row (Cin/g)*kH*kW taps, walked ic, kh, kw per output. N of the
+    guard = (Cin/g)*kH*kW. Returns mant, exps (unbiased, per raw target
+    group), exact (float64), g and bound like the 1D ref.
+    track_input_groups=False is a mutant knob for the generator's vacuity
+    check: segments close only on the weight's group change."""
+    in_per, out_per = in_channels // conv_groups, out_channels // conv_groups
+    geom_h, geom_w = _conv2d_geometry(in_h, in_w, kh, kw, stride, padding_type, padding)
+    out_h, out_w = geom_h["out_len"], geom_w["out_len"]
+    plane, out_plane = in_h * in_w, out_h * out_w
+    n_terms = in_per * kh * kw
+    limit = bfp_segment_limit(x_qc["mantissa_bits"], w_qc["mantissa_bits"])
+    g = bfp_fold_guard_bits(n_terms, x_qc["mantissa_bits"], w_qc["mantissa_bits"],
+                            bias_qc["mantissa_bits"] if bias_codes is not None else 0)
+    x_bias = 2 ** (x_qc["exponent_bits"] - 1) - 1
+    w_bias = 2 ** (w_qc["exponent_bits"] - 1) - 1
+    in_row_max = [[_bfp_row_group_max(x_codes, x_exp, x_bias, x_qc["group_size"],
+                                      (b * in_channels + ic) * plane, plane)
+                   for ic in range(in_channels)] for b in range(batch)]
+    w_row_max = [_bfp_row_group_max(w_codes, w_exp, w_bias, w_qc["group_size"], oc * n_terms,
+                                    n_terms) for oc in range(out_channels)]
+    bias_e = None
+    if bias_codes is not None:
+        bias_e = [_bfp_exp_at(bias_exp, bias_qc, oc) for oc in range(out_channels)]
+
+    def row_top(row):
+        b, oc = divmod(row, out_channels)
+        cg = oc // out_per
+        ins = [e for e in (in_row_max[b][cg * in_per + i] for i in range(in_per)) if e is not None]
+        e = None if not ins or w_row_max[oc] is None else max(ins) + w_row_max[oc]
+        if bias_e is not None and bias_codes[oc] != 0 and (e is None or bias_e[oc] > e):
+            e = bias_e[oc]
+        return e
+
+    n_out = batch * out_channels * out_plane
+    gsz = n_out if raw_group_size == 0 else raw_group_size
+    assert n_out > 0 and n_out % gsz == 0
+    exps = []
+    for t in range(n_out // gsz):
+        rows = range((t * gsz) // out_plane, ((t + 1) * gsz - 1) // out_plane + 1)
+        tops = [e for e in (row_top(r) for r in rows) if e is not None]
+        exps.append((max(tops) if tops else 0) + g)
+
+    mant, exact, bound = [], [], []
+    for b in range(batch):
+        for oc in range(out_channels):
+            in_lo = (oc // out_per) * in_per
+            w_base = oc * n_terms
+            for oh in range(out_h):
+                fh, fkh, vh = window_slice_1d_full(geom_h, oh)
+                for ow in range(out_w):
+                    fw, fkw, vw = window_slice_1d_full(geom_w, ow)
+                    out_idx = ((b * out_channels + oc) * out_h + oh) * out_w + ow
+                    e_acc = exps[out_idx // gsz]
+                    acc, ex, segments = 0, 0.0, 0
+                    if bias_codes is not None:
+                        acc = bfp_align_partial(bias_codes[oc], e_acc - bias_e[oc])
+                        ex = bias_codes[oc] * 2.0 ** bias_e[oc]
+                        segments = 1
+                    partial, seg_count, cur = 0, 0, None
+                    for ic_off in range(in_per):
+                        x_plane = (b * in_channels + in_lo + ic_off) * plane
+                        for i in range(vh):
+                            for j in range(vw):
+                                w_idx = w_base + (ic_off * kh + fkh + i) * kw + fkw + j
+                                x_idx = x_plane + (fh + i) * in_w + fw + j
+                                gx = _bfp_group_of(x_idx, x_qc["group_size"])
+                                gw = _bfp_group_of(w_idx, w_qc["group_size"])
+                                if cur is None:
+                                    cur = (gx, gw)
+                                elif ((track_input_groups and gx != cur[0]) or gw != cur[1]
+                                      or seg_count == limit):
+                                    e_seg = (x_exp[cur[0]] - x_bias) + (w_exp[cur[1]] - w_bias)
+                                    acc += bfp_align_partial(partial, e_acc - e_seg)
+                                    segments += 1
+                                    partial, seg_count, cur = 0, 0, (gx, gw)
+                                prod = x_codes[x_idx] * w_codes[w_idx]
+                                partial += prod
+                                seg_count += 1
+                                assert abs(partial) <= _INT32_MAX
+                                ex += prod * 2.0 ** ((x_exp[gx] - x_bias) + (w_exp[gw] - w_bias))
+                    if cur is not None:
+                        e_seg = (x_exp[cur[0]] - x_bias) + (w_exp[cur[1]] - w_bias)
+                        acc += bfp_align_partial(partial, e_acc - e_seg)
+                        segments += 1
+                    assert _INT32_MIN <= acc <= _INT32_MAX, "conv2d_bfp_raw_ref: acc left int32"
+                    mant.append(acc)
+                    exact.append(ex)
+                    bound.append(0.5 * (segments + 1) * 2.0 ** e_acc)
+    if track_input_groups:
+        for i, (v, ex, bd) in enumerate(zip(mant, exact, bound)):
+            assert abs(v * 2.0 ** exps[i // gsz] - ex) <= bd, "conv2d_bfp_raw_ref: above bound"
+    return dict(mant=mant, exps=exps, exact=exact, g=g, bound=bound, out_h=out_h, out_w=out_w)
+
+
+def conv2d_bfp_dx_ref(loss_codes, loss_exp, loss_qc, w_codes, w_exp, w_qc, batch, in_channels,
+                      out_channels, kh, kw, in_h, in_w, stride=(1, 1), padding_type="VALID",
+                      padding=(0, 0), conv_groups=1, raw_group_size=0, regrid_products=False):
+    """conv2dDxKernelBfpRaw's integer scatter, from the definition: per
+    (batch, conv group) E_acc = max over the group's loss channels of
+    (loss-row max over Ho*Wo + weight-row max over (Cin/g)*kH*kW), each over
+    nonzero codes, + g with g = bfp_fold_guard_bits(N, m_loss, m_w, 0),
+    N = Cout/g * (overlap_h * overlap_w), the most taps meeting on one dx
+    position. Each product enters as align(product, E_acc - E_product). The
+    raw: per target group E_t = max E_acc over its live dx rows (none: g);
+    each finished sum is re-gridded align(sum, E_t - E_acc). Returns mant,
+    exps (unbiased), sums, e_acc_rows ([batch*groups], None = no product), g.
+    regrid_products=True is the generator's mutant: every product aligned to
+    E_t directly, no post-pass."""
+    in_per, out_per = in_channels // conv_groups, out_channels // conv_groups
+    geom_h, geom_w = _conv2d_geometry(in_h, in_w, kh, kw, stride, padding_type, padding)
+    out_h, out_w = geom_h["out_len"], geom_w["out_len"]
+    pad_t, pad_l = geom_h["pad_left"], geom_w["pad_left"]
+    plane, out_plane, w_row = in_h * in_w, out_h * out_w, in_per * kh * kw
+    n_terms = out_per * _bfp_max_tap_overlap_1d(kh, stride[0]) * _bfp_max_tap_overlap_1d(
+        kw, stride[1])
+    g = bfp_fold_guard_bits(n_terms, loss_qc["mantissa_bits"], w_qc["mantissa_bits"], 0)
+    gy_bias = 2 ** (loss_qc["exponent_bits"] - 1) - 1
+    w_bias = 2 ** (w_qc["exponent_bits"] - 1) - 1
+    e_acc_rows = []
+    for b in range(batch):
+        for cg in range(conv_groups):
+            tops = []
+            for ocl in range(out_per):
+                oc = cg * out_per + ocl
+                ey = _bfp_row_group_max(loss_codes, loss_exp, gy_bias, loss_qc["group_size"],
+                                        (b * out_channels + oc) * out_plane, out_plane)
+                ew = _bfp_row_group_max(w_codes, w_exp, w_bias, w_qc["group_size"], oc * w_row,
+                                        w_row)
+                if ey is not None and ew is not None:
+                    tops.append(ey + ew)
+            e_acc_rows.append(max(tops) + g if tops else None)
+
+    n = batch * in_channels * plane
+    gsz = n if raw_group_size == 0 else raw_group_size
+    assert n > 0 and n % gsz == 0
+
+    def row_e(idx):
+        b, rest = divmod(idx, in_channels * plane)
+        return e_acc_rows[b * conv_groups + (rest // plane) // in_per]
+
+    exps = []
+    for t in range(n // gsz):
+        live = [e for e in (row_e(i) for i in range(t * gsz, (t + 1) * gsz)) if e is not None]
+        exps.append(max(live) if live else g)
+
+    sums, mant = [], []
+    for b in range(batch):
+        for ic in range(in_channels):
+            cg, icl = divmod(ic, in_per)
+            for ih in range(in_h):
+                for iw in range(in_w):
+                    idx = ((b * in_channels + ic) * in_h + ih) * in_w + iw
+                    e_row = row_e(idx)
+                    e_grid = exps[idx // gsz] if regrid_products else e_row
+                    acc = 0
+                    for ocl in range(out_per):
+                        oc = cg * out_per + ocl
+                        for a in range(kh):
+                            num_h = ih + pad_t - a
+                            if num_h < 0 or num_h % stride[0] or num_h // stride[0] >= out_h:
+                                continue
+                            for c in range(kw):
+                                num_w = iw + pad_l - c
+                                if num_w < 0 or num_w % stride[1] or num_w // stride[1] >= out_w:
+                                    continue
+                                gi = ((b * out_channels + oc) * out_h + num_h // stride[0]) \
+                                    * out_w + num_w // stride[1]
+                                wi = ((oc * in_per + icl) * kh + a) * kw + c
+                                p = loss_codes[gi] * w_codes[wi]
+                                if p != 0:
+                                    acc += bfp_align_partial(
+                                        p, e_grid - (_bfp_exp_at(loss_exp, loss_qc, gi) +
+                                                     _bfp_exp_at(w_exp, w_qc, wi)))
+                    assert _INT32_MIN <= acc <= _INT32_MAX, "conv2d_bfp_dx_ref: sum left int32"
+                    sums.append(acc)
+                    if regrid_products or e_row is None:
+                        mant.append(acc)
+                    else:
+                        mant.append(bfp_align_partial(acc, exps[idx // gsz] - e_row))
+    return dict(mant=mant, exps=exps, sums=sums, e_acc_rows=e_acc_rows, g=g)
+
+
+def conv2d_bfp_weight_grad_ref(x_codes, x_exp, x_qc, gy_codes, gy_exp, gy_qc, batch,
+                               in_channels, out_channels, kh, kw, in_h, in_w, stride=(1, 1),
+                               padding_type="VALID", padding=(0, 0), conv_groups=1):
+    """The integer weight-grad scatter of conv2dWeightGradKernelBfp(Raw), from
+    the definition: per output channel E_acc = max over the batch of (the
+    conv group's input rows' max over H*W + the loss row's max over Ho*Wo),
+    each over nonzero codes (nothing: 0), + g with g = bfp_fold_guard_bits(N,
+    m_x, m_gy, 0), N = batch * reach_h * reach_w (the most output positions one
+    tap reaches per axis; B*Ho*Wo when the centre tap reaches every output).
+    Each product enters as align(x*gy, E_acc - E_x - E_gy). Returns sums
+    (row-major [Cout, Cin/g, kH, kW]), e_acc (per element), g, n_terms and
+    bridge (the FLOAT32-raw kernel's float32(sum) * 2^E_acc)."""
+    in_per, out_per = in_channels // conv_groups, out_channels // conv_groups
+    geom_h, geom_w = _conv2d_geometry(in_h, in_w, kh, kw, stride, padding_type, padding)
+    out_h, out_w = geom_h["out_len"], geom_w["out_len"]
+    pad_t, pad_l = geom_h["pad_left"], geom_w["pad_left"]
+    plane, out_plane = in_h * in_w, out_h * out_w
+    n_terms = batch * _bfp_max_tap_reach_1d(geom_h) * _bfp_max_tap_reach_1d(geom_w)
+    g = bfp_fold_guard_bits(n_terms, x_qc["mantissa_bits"], gy_qc["mantissa_bits"], 0)
+    x_bias = 2 ** (x_qc["exponent_bits"] - 1) - 1
+    gy_bias = 2 ** (gy_qc["exponent_bits"] - 1) - 1
+    sums, e_acc = [], []
+    for oc in range(out_channels):
+        cg = oc // out_per
+        tops = []
+        for b in range(batch):
+            ex = _bfp_row_group_max(x_codes, x_exp, x_bias, x_qc["group_size"],
+                                    (b * in_channels + cg * in_per) * plane, in_per * plane)
+            ey = _bfp_row_group_max(gy_codes, gy_exp, gy_bias, gy_qc["group_size"],
+                                    (b * out_channels + oc) * out_plane, out_plane)
+            if ex is not None and ey is not None:
+                tops.append(ex + ey)
+        e = (max(tops) if tops else 0) + g
+        for icl in range(in_per):
+            ic = cg * in_per + icl
+            for a in range(kh):
+                for c in range(kw):
+                    acc = 0
+                    for b in range(batch):
+                        for oh in range(out_h):
+                            ih = oh * stride[0] + a - pad_t
+                            if not 0 <= ih < in_h:
+                                continue
+                            for ow in range(out_w):
+                                iw = ow * stride[1] + c - pad_l
+                                if not 0 <= iw < in_w:
+                                    continue
+                                xi = ((b * in_channels + ic) * in_h + ih) * in_w + iw
+                                gi = ((b * out_channels + oc) * out_h + oh) * out_w + ow
+                                p = x_codes[xi] * gy_codes[gi]
+                                if p != 0:
+                                    acc += bfp_align_partial(
+                                        p, e - (_bfp_exp_at(x_exp, x_qc, xi) +
+                                                _bfp_exp_at(gy_exp, gy_qc, gi)))
+                    assert _INT32_MIN <= acc <= _INT32_MAX, "conv2d_bfp_weight_grad_ref: left int32"
+                    sums.append(acc)
+                    e_acc.append(e)
+    bridge = [float(np.ldexp(np.float32(s), np.int32(e))) for s, e in zip(sums, e_acc)]
+    return dict(sums=sums, e_acc=e_acc, g=g, n_terms=n_terms, bridge=bridge)
+
+
+def conv_bfp_bias_grad_raw_ref(gy_codes, gy_exp, gy_qc, batch, out_channels, output_length):
+    """The integer bias-grad fold (biasGradKernelBfpRaw, any conv rank:
+    output_length = the flattened spatial size): conv_bfp_bias_grad_ref's
+    walk and segments, each segment's exact code sum entering an int32
+    destination as align(partial, E_acc - E_segment), E_acc per channel =
+    max over the batch of the loss row's max exponent over its nonzero codes
+    (none: 0) + g, g = the pure-sum guard bfp_fold_guard_bits(N, m, 1, 0) over
+    N = batch * output_length codes. Returns sums and e_acc per channel."""
+    bias = 2 ** (gy_qc["exponent_bits"] - 1) - 1
+    g = bfp_fold_guard_bits(batch * output_length, gy_qc["mantissa_bits"], 1, 0)
+    sums, e_acc = [], []
+    for oc in range(out_channels):
+        tops = [e for e in (_bfp_row_group_max(gy_codes, gy_exp, bias, gy_qc["group_size"],
+                                               (b * out_channels + oc) * output_length,
+                                               output_length) for b in range(batch))
+                if e is not None]
+        e = (max(tops) if tops else 0) + g
+        acc, partial, cur = 0, 0, None
+        for b in range(batch):
+            for t in range(output_length):
+                idx = (b * out_channels + oc) * output_length + t
+                grp = _bfp_group_of(idx, gy_qc["group_size"])
+                if cur is not None and grp != cur:
+                    acc += bfp_align_partial(partial, e - (gy_exp[cur] - bias))
+                    partial = 0
+                cur = grp
+                partial += gy_codes[idx]
+        if cur is not None:
+            acc += bfp_align_partial(partial, e - (gy_exp[cur] - bias))
+        assert _INT32_MIN <= acc <= _INT32_MAX
+        sums.append(acc)
+        e_acc.append(e)
+    return dict(sums=sums, e_acc=e_acc, g=g)
+
+
+def bfp_raw_from_rows_ref(sums, e_acc, raw_group_size):
+    """bfpRawEmitFromRows from its definition: per raw target group E_t = max
+    over the group's nonzero sums of e_acc + bitlen(|sum|), minus 31 (all
+    zero: 0); every nonzero sum re-gridded align(sum, E_t - e_acc). e_acc is
+    per element. Returns (mant, exps)."""
+    n = len(sums)
+    gsz = n if raw_group_size == 0 else raw_group_size
+    assert n % gsz == 0
+    mant, exps = [], []
+    for t in range(n // gsz):
+        idx = range(t * gsz, (t + 1) * gsz)
+        tops = [e_acc[i] + abs(sums[i]).bit_length() for i in idx if sums[i] != 0]
+        e_t = max(tops) - 31 if tops else 0
+        exps.append(e_t)
+        mant.extend(bfp_align_partial(sums[i], e_t - e_acc[i]) if sums[i] != 0 else 0 for i in idx)
+    return mant, exps
+
+
 # ---- BFP epic PR3 Task 4: ConvT1d backward references. weightGrad is the
 # ConvT twin of conv1d_bfp_weight_grad_ref -- output-centric with the ConvT
 # AFFINE contributor map (out_idx = in_pos*stride + k*dilation; no window

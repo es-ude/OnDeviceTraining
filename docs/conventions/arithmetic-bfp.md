@@ -1807,7 +1807,8 @@ integer MACs it follows. This section records the integer replacement for the
 FORWARD path (2026-11-04). The backward keeps D7's FLOAT32 raw, except the
 Conv1d and Linear dx (§14, `BFP_RAW_BACKWARD_DX`, 2026-11-05) and the Conv1d
 and Linear weightGrad / biasGrad into BFP grad storage (§14,
-`BFP_RAW_BACKWARD_ACC`, 2026-11-05).
+`BFP_RAW_BACKWARD_ACC`, 2026-11-05). Conv2d follows Conv1d in all of these
+(§14, "Conv2d").
 
 **The raw.** `qtype_t BFP_RAW` with `bfpRawQConfig_t {int16_t *exponents;
 numGroups; groupSize}` (`Quantization.h`): int32 mantissas in the tensor data
@@ -2243,6 +2244,33 @@ summation order and therefore the numbers.
   only after their group's last read (§15).
 - **Unchanged:** the Conv1dTransposed forward and its weightGrad keep the
   gather (§6); Linear keeps its GEMM walk (integer since 2026-11-05, below).
+
+**Conv2d (2026-11-27): the Conv1d rules per axis.** `conv2dKernelBfpRaw`
+(`Conv2dKernel.c`) and the `conv2d*Bfp*` kernels of `Conv2dGradKernel.c` are
+the Conv1d kernels of §13 and this section with each spatial axis treated as
+Conv1d treats its one; contracts, layer arms and accumulate are Conv1d's: a
+BFP-stored weight is required, FLOAT32 operands are staged per tensor at its
+widths, and the BfpRaw grad kernel runs iff the grad is BFP-stored under
+`OUT_ACC_DYNAMIC_RESCALE` (else the float bridge). Rows are planes: an input
+row is one (b, ic) of H·W, an output / loss row one (b, oc) of Ho·Wo, a weight
+row (Cin/g)·kH·kW. Per op:
+
+- **Forward (§13 fold):** N = (Cin/g)·kH·kW. The taps of one output are
+  walked ic, kh, kw; the segment state (partial, count, both current groups)
+  runs on across kh rows and channels, and a lookup-free run of kw taps never
+  crosses a kh row (the indices jump there).
+- **dx:** N = Cout/g × overlap_h × overlap_w, each axis's most taps meeting
+  on one position (K at stride 1). `E_acc` per (batch, conv group), the raw
+  post-pass and its re-grid as for Conv1d, over dx rows of H·W.
+- **weightGrad:** N = batch × reach_h × reach_w, the most output rows one kh
+  reaches times the most output columns one kw reaches. That is B·Ho·Wo
+  whenever the centre tap reaches every output (4096 at 64×64, m = 8: g = −4)
+  and smaller only on a clipped geometry; the per-axis product is Conv1d's
+  `batch × maxTaps` at H = 1, so the guard and every rounding coincide there.
+- **biasGrad:** Conv1d's rule over batch·Ho·Wo codes.
+
+H = 1, kH = 1 reproduces Conv1d bit for bit in all four ops, raws, re-blocks
+and SR draws (`testConv2dMatchesConv1dWhenHeightIsOneBfp`).
 
 **Linear dx / weightGrad / biasGrad (2026-11-05).** Linear's backward has no
 scatter to adopt: its BFP kernels already walk like FLOAT32 (one GEMM per op,

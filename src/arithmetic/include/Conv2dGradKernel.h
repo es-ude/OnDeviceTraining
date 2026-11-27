@@ -57,4 +57,44 @@ void conv2dWeightGradKernelSymInt32(tensor_t const *input, tensor_t const *lossG
  *  OUT_ACC_FIXED_SCALE epilogue rescales it onto the bias grad. */
 void conv2dBiasGradKernelSymInt32(tensor_t const *lossGrad, tensor_t *gradOut);
 
+/*! BFP dx (arithmetic-bfp.md section 14, opSpec_t.bfpRawOut =
+ *  BFP_RAW_BACKWARD_DX): conv2dDxKernelFloat32's scatter on int32
+ *  accumulators into the BFP_RAW `dx` (the twin is
+ *  convTranspose1dKernelBfpScatter in Conv1d's dx role). E_acc per (batch,
+ *  conv group) = the largest loss-row + weight-row top over the group's loss
+ *  channels + the guard over N = Cout/g * (the most taps meeting on one dx
+ *  position, per axis); each product is aligned on its own. A post-pass gives
+ *  each raw group the largest E_acc of the rows it covers and re-grids the
+ *  finished sums of lower rows once (HALF_AWAY). */
+void conv2dDxKernelBfpRaw(tensor_t const *lossGrad, tensor_t const *weight,
+                          kernel2d_t const *kernel, size_t groups, tensor_t *dx);
+
+/*! BFP dL/dW into a FLOAT32 raw `gradOut` (FLOAT32 grads, or a BFP grad under
+ *  the fixed grid): the integer scatter of conv2dWeightGradKernelBfpRaw, each
+ *  sum then float(sum) * 2^E_acc in place. */
+void conv2dWeightGradKernelBfp(tensor_t const *input, tensor_t const *lossGrad,
+                               kernel2d_t const *kernel, size_t groups, tensor_t *gradOut);
+
+/*! BFP dL/dW into the BFP_RAW `gradOut` (BFP grads under DYNAMIC_RESCALE,
+ *  BFP_RAW_BACKWARD_ACC; the twin is Conv1d's weightGradKernelBfpRaw):
+ *  conv2dWeightGradKernelFloat32's scatter on int32 accumulators, E_acc per
+ *  output channel = max over the batch of the conv group's input rows' top +
+ *  the loss row's top, plus the guard over N = batch * (most output rows one
+ *  kh reaches) * (most output columns one kw reaches) -- B*Ho*Wo when the
+ *  centre tap reaches every output. The raw exponents come from the data
+ *  (bfpRawEmitFromRows). */
+void conv2dWeightGradKernelBfpRaw(tensor_t const *input, tensor_t const *lossGrad,
+                                  kernel2d_t const *kernel, size_t groups, tensor_t *gradOut);
+
+/*! BFP dL/db into a FLOAT32 raw: per channel the exact int32 code sum of each
+ *  same-group run (batch outer, positions inner), folded in float. The
+ *  headroom check is bfpValidateSumHeadroom over batch*Ho*Wo codes. */
+void conv2dBiasGradKernelBfp(tensor_t const *lossGrad, tensor_t *gradOut);
+
+/*! BFP dL/db into the BFP_RAW `gradOut` (BFP grads under DYNAMIC_RESCALE):
+ *  conv2dBiasGradKernelBfp's runs aligned into an int32 per channel on E_acc =
+ *  the channel's top over the batch + the pure-sum guard over batch*Ho*Wo
+ *  codes, then the raw emit (rows of one sum). */
+void conv2dBiasGradKernelBfpRaw(tensor_t const *lossGrad, tensor_t *gradOut);
+
 #endif // ODT_CONV2D_GRAD_KERNEL_H

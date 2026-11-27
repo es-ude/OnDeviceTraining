@@ -2,6 +2,9 @@
 
 #include "Conv2dGradKernel.h"
 
+#include <string.h>
+
+#include "BfpKernelSupport.h"
 #include "CheckedSize.h"
 #include "Common.h"
 #include "Mul.h"
@@ -753,4 +756,603 @@ void conv2dBiasGradKernelSymInt32(tensor_t const *lossGrad, tensor_t *gradOut) {
     }
     storeCanonScale(&((symInt32QConfig_t *)gradOut->quantization->qConfig)->scale,
                     loadCanonScale(&lossQC->scale));
+}
+
+/* ---- Integer BFP backward (arithmetic-bfp.md section 14) ---------------- */
+
+/* Taps that meet tap k on one dx position, maximised over k: k' with
+ * (k - k') a multiple of the stride (dilation 1). The per-axis twin of
+ * convT1dMaxTapOverlap; the 2D count is the product of the two axes'. */
+static size_t conv2dMaxTapOverlap1d(size_t kernelSize, size_t stride) {
+    size_t best = 0;
+    for (size_t k = 0; k < kernelSize; k++) {
+        size_t n = 0;
+        for (size_t j = 0; j < kernelSize; j++) {
+            size_t gap = k > j ? k - j : j - k;
+            n += gap % stride == 0;
+        }
+        best = n > best ? n : best;
+    }
+    return best;
+}
+
+/* What the dx scatter walk reads; eAccOf is the pre-pass's table. */
+typedef struct conv2dDxBfpWalk {
+    size_t batch, groups, inChannels, inH, inW, outChannels, outH, outW, kH, kW;
+    size_t inChPerGroup, outChPerGroup;
+    int guard;
+    windowGeometry2d_t geom;
+    const bfpQConfig_t *gyQC;
+    const bfpQConfig_t *wQC;
+    int32_t gyExpBias, wExpBias;
+    const int32_t *gyArr;
+    const int32_t *wArr;
+    const int *eAccOf; /* [batch * groups] */
+    int32_t *acc;
+} conv2dDxBfpWalk_t;
+
+/* The MAC walk (BFP_WALK_NOINLINE: no VLA in this frame): conv2dDxKernelFloat32's
+ * loops, every product aligned onto its (batch, conv group)'s E_acc. */
+BFP_WALK_NOINLINE void conv2dDxKernelBfpWalk(const conv2dDxBfpWalk_t *p) {
+    size_t batch = p->batch, groups = p->groups, inChannels = p->inChannels;
+    size_t inH = p->inH, inW = p->inW, outChannels = p->outChannels;
+    size_t outH = p->outH, outW = p->outW, kH = p->kH, kW = p->kW;
+    size_t inChPerGroup = p->inChPerGroup, outChPerGroup = p->outChPerGroup;
+    windowGeometry2d_t geom = p->geom;
+    const bfpQConfig_t *gyQC = p->gyQC;
+    const bfpQConfig_t *wQC = p->wQC;
+    int32_t gyExpBias = p->gyExpBias, wExpBias = p->wExpBias;
+    int32_t const *gyArr = p->gyArr;
+    int32_t const *wArr = p->wArr;
+    int32_t *acc = p->acc;
+    size_t const strideH = geom.h.stride, strideW = geom.w.stride;
+
+    bfpGroupRange_t gyRange = {0};
+    bfpGroupRange_t wRange = {0};
+
+    for (size_t b = 0; b < batch; b++) {
+        for (size_t g = 0; g < groups; g++) {
+            size_t inLo = g * inChPerGroup;
+            size_t outLo = g * outChPerGroup;
+            int eAcc = p->eAccOf[b * groups + g];
+            if (eAcc == BFP_NO_LIVE_EXP) {
+                eAcc = p->guard; /* every product is zero: any finite grid holds them */
+            }
+
+            for (size_t ocOffset = 0; ocOffset < outChPerGroup; ocOffset++) {
+                size_t oc = outLo + ocOffset;
+                for (size_t oh = 0; oh < outH; oh++) {
+                    size_t khLo, khHi;
+                    convTValidTapRange(oh, strideH, 1, geom.h.padLeft, inH, kH, &khLo, &khHi);
+                    size_t ihFirst = oh * strideH + khLo - geom.h.padLeft;
+
+                    for (size_t ow = 0; ow < outW; ow++) {
+                        size_t gyIdx = ((b * outChannels + oc) * outH + oh) * outW + ow;
+                        int32_t gy = gyArr[gyIdx];
+                        int gyShift =
+                            eAcc -
+                            ((int)gyQC->exponents[bfpGroupAt(&gyRange, gyQC, gyIdx)] - gyExpBias);
+                        size_t kwLo, kwHi;
+                        convTValidTapRange(ow, strideW, 1, geom.w.padLeft, inW, kW, &kwLo, &kwHi);
+                        size_t iwFirst = ow * strideW + kwLo - geom.w.padLeft;
+
+                        for (size_t icOffset = 0; icOffset < inChPerGroup; icOffset++) {
+                            size_t ic = inLo + icOffset;
+                            int32_t *dxPlane = acc + (b * inChannels + ic) * inH * inW;
+                            size_t wTaps = (oc * inChPerGroup + icOffset) * kH * kW;
+                            size_t ih = ihFirst;
+                            for (size_t kh = khLo; kh < khHi; kh++, ih++) {
+                                size_t iw = iwFirst;
+                                for (size_t kw = kwLo; kw < kwHi; kw++, iw++) {
+                                    size_t wIdx = wTaps + kh * kW + kw;
+                                    int shift =
+                                        gyShift -
+                                        ((int)wQC->exponents[bfpGroupAt(&wRange, wQC, wIdx)] -
+                                         wExpBias);
+                                    dxPlane[ih * inW + iw] +=
+                                        bfpAlignPartial(mulInt32s(gy, wArr[wIdx]), shift);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/* Contract in Conv2dGradKernel.h. */
+void conv2dDxKernelBfpRaw(tensor_t const *lossGrad, tensor_t const *weight,
+                          kernel2d_t const *kernel, size_t groups, tensor_t *dx) {
+    size_t const batch = lossGrad->shape->dimensions[0];
+    size_t const outChannels = lossGrad->shape->dimensions[1];
+    size_t const outH = lossGrad->shape->dimensions[2];
+    size_t const outW = lossGrad->shape->dimensions[3];
+    size_t const inChannels = dx->shape->dimensions[1];
+    size_t const inH = dx->shape->dimensions[2];
+    size_t const inW = dx->shape->dimensions[3];
+    size_t const kH = weight->shape->dimensions[2];
+    size_t const kW = weight->shape->dimensions[3];
+
+    size_t const inChPerGroup = inChannels / groups;
+    size_t const outChPerGroup = outChannels / groups;
+    size_t const inPlane = inH * inW;
+    size_t const outPlane = outH * outW;
+    windowGeometry2d_t const geom = windowGeometry2dCalc(inH, inW, kernel);
+
+    bfpQConfig_t *gyQC = lossGrad->quantization->qConfig;
+    bfpQConfig_t *wQC = weight->quantization->qConfig;
+
+    size_t totalOut = batch * inChannels * inPlane;
+    bfpRawQConfig_t *rawQC = dx->quantization->qConfig;
+    size_t gsz = bfpRawRequireOutput(rawQC, totalOut, "conv2dDxKernelBfpRaw");
+    int16_t *rawE = rawQC->exponents;
+    int32_t *acc = (int32_t *)dx->data;
+    for (size_t i = 0; i < totalOut; i++) {
+        acc[i] = 0;
+    }
+    if (totalOut == 0) {
+        return;
+    }
+
+    int guard = bfpFoldGuardBits(outChPerGroup * conv2dMaxTapOverlap1d(kH, geom.h.stride) *
+                                     conv2dMaxTapOverlap1d(kW, geom.w.stride),
+                                 gyQC->mantissaBits, wQC->mantissaBits, 0, "conv2dDxKernelBfpRaw");
+
+    int32_t const *gyArr = (int32_t const *)lossGrad->data;
+    int32_t const *wArr = (int32_t const *)weight->data;
+    int32_t gyExpBias = bfpExponentBias(gyQC);
+    int32_t wExpBias = bfpExponentBias(wQC);
+
+    /* Pre-pass (stack tables sized by batch and channels): E_acc per (batch,
+     * conv group) = max over the group's loss channels of loss-plane max +
+     * weight-row max, plus the guard, each over the groups holding a nonzero
+     * code; BFP_NO_LIVE_EXP when every product of the group is zero. */
+    int eAccOf[batch * groups];
+    for (size_t i = 0; i < batch * groups; i++) {
+        eAccOf[i] = 0;
+    }
+    size_t wRowLen = inChPerGroup * kH * kW;
+    if (outChannels > 0 && outPlane > 0 && wRowLen > 0) {
+        int wRowMax[outChannels];
+        bfpRowCursor_t wc = {.group = 0, .groupEnd = wQC->groupSize};
+        for (size_t oc = 0; oc < outChannels; oc++) {
+            wRowMax[oc] = bfpRowMaxExponent(&wc, wQC, wExpBias, wArr, oc * wRowLen, wRowLen);
+        }
+        bfpRowCursor_t yc = {.group = 0, .groupEnd = gyQC->groupSize};
+        for (size_t b = 0; b < batch; b++) {
+            for (size_t g = 0; g < groups; g++) {
+                int eTop = BFP_NO_LIVE_EXP;
+                for (size_t ocOffset = 0; ocOffset < outChPerGroup; ocOffset++) {
+                    size_t oc = g * outChPerGroup + ocOffset;
+                    int e = bfpLiveExpSum(bfpRowMaxExponent(&yc, gyQC, gyExpBias, gyArr,
+                                                            (b * outChannels + oc) * outPlane,
+                                                            outPlane),
+                                          wRowMax[oc]);
+                    eTop = e > eTop ? e : eTop;
+                }
+                eAccOf[b * groups + g] = eTop == BFP_NO_LIVE_EXP ? BFP_NO_LIVE_EXP : eTop + guard;
+            }
+        }
+    }
+
+    conv2dDxBfpWalk_t walk = {.batch = batch,
+                              .groups = groups,
+                              .inChannels = inChannels,
+                              .inH = inH,
+                              .inW = inW,
+                              .outChannels = outChannels,
+                              .outH = outH,
+                              .outW = outW,
+                              .kH = kH,
+                              .kW = kW,
+                              .inChPerGroup = inChPerGroup,
+                              .outChPerGroup = outChPerGroup,
+                              .guard = guard,
+                              .geom = geom,
+                              .gyQC = gyQC,
+                              .wQC = wQC,
+                              .gyExpBias = gyExpBias,
+                              .wExpBias = wExpBias,
+                              .gyArr = gyArr,
+                              .wArr = wArr,
+                              .eAccOf = eAccOf,
+                              .acc = acc};
+    conv2dDxKernelBfpWalk(&walk);
+
+    /* The raw (one exponent per TARGET group): a target group may straddle dx
+     * rows of different (batch, conv group), so its exponent is the max E_acc
+     * over the rows it covers, and each finished sum on a lower row is
+     * re-gridded to it once (HALF_AWAY right shift; it only shrinks). A row
+     * without products sets nothing and is not re-gridded (its sums are 0);
+     * a group of such rows takes the zero state's 0 + g. */
+    size_t t = 0;
+    size_t tEnd = gsz;
+    int eT = BFP_NO_LIVE_EXP;
+    for (size_t b = 0; b < batch; b++) {
+        size_t cg = 0;
+        size_t cgEnd = inChPerGroup;
+        for (size_t ic = 0; ic < inChannels; ic++) {
+            if (ic >= cgEnd) {
+                cg++;
+                cgEnd += inChPerGroup;
+            }
+            int eRow = eAccOf[b * groups + cg];
+            size_t rowEnd = (b * inChannels + ic + 1) * inPlane;
+            for (;;) {
+                eT = eRow > eT ? eRow : eT;
+                if (tEnd > rowEnd) {
+                    break; /* the group goes on into the next row */
+                }
+                rawE[t++] = (int16_t)(eT == BFP_NO_LIVE_EXP ? guard : eT);
+                eT = BFP_NO_LIVE_EXP;
+                if (tEnd >= rowEnd) {
+                    tEnd += gsz;
+                    break; /* the next group starts with the next row */
+                }
+                tEnd += gsz;
+            }
+        }
+    }
+
+    t = 0;
+    tEnd = gsz;
+    for (size_t b = 0; b < batch; b++) {
+        size_t cg = 0;
+        size_t cgEnd = inChPerGroup;
+        for (size_t ic = 0; ic < inChannels; ic++) {
+            if (ic >= cgEnd) {
+                cg++;
+                cgEnd += inChPerGroup;
+            }
+            int eRow = eAccOf[b * groups + cg];
+            size_t idx = (b * inChannels + ic) * inPlane;
+            size_t rowEnd = idx + inPlane;
+            while (idx < rowEnd) {
+                if (idx >= tEnd) {
+                    t++;
+                    tEnd += gsz;
+                }
+                size_t runEnd = tEnd < rowEnd ? tEnd : rowEnd;
+                int k = eRow == BFP_NO_LIVE_EXP ? 0 : (int)rawE[t] - eRow;
+                if (k != 0) {
+                    for (size_t i = idx; i < runEnd; i++) {
+                        acc[i] = bfpAlignPartial(acc[i], k);
+                    }
+                }
+                idx = runEnd;
+            }
+        }
+    }
+}
+
+/* What the weight-grad scatter walk reads (eAccOf from its pre-pass). */
+typedef struct conv2dWgBfpWalk {
+    size_t batch, groups, inChannels, inH, inW, outChannels, outH, outW, kH, kW;
+    size_t inChPerGroup, outChPerGroup;
+    windowGeometry2d_t geom;
+    const bfpQConfig_t *xQC;
+    const bfpQConfig_t *gyQC;
+    int32_t xExpBias, gyExpBias;
+    const int32_t *xArr;
+    const int32_t *gyArr;
+    const int *eAccOf; /* [outChannels] */
+    int32_t *acc;
+} conv2dWgBfpWalk_t;
+
+/* The MAC walk (BFP_WALK_NOINLINE: no VLA in this frame):
+ * conv2dWeightGradKernelFloat32's loops, every product aligned onto its
+ * output channel's E_acc. */
+BFP_WALK_NOINLINE void conv2dWeightGradBfpWalk(const conv2dWgBfpWalk_t *p) {
+    size_t batch = p->batch, groups = p->groups, inChannels = p->inChannels;
+    size_t inH = p->inH, inW = p->inW, outChannels = p->outChannels;
+    size_t outH = p->outH, outW = p->outW, kH = p->kH, kW = p->kW;
+    size_t inChPerGroup = p->inChPerGroup, outChPerGroup = p->outChPerGroup;
+    windowGeometry2d_t geom = p->geom;
+    const bfpQConfig_t *xQC = p->xQC;
+    const bfpQConfig_t *gyQC = p->gyQC;
+    int32_t xExpBias = p->xExpBias, gyExpBias = p->gyExpBias;
+    int32_t const *xArr = p->xArr;
+    int32_t const *gyArr = p->gyArr;
+    int32_t *acc = p->acc;
+
+    bfpGroupRange_t xRange = {0};
+    bfpGroupRange_t gyRange = {0};
+
+    for (size_t b = 0; b < batch; b++) {
+        for (size_t g = 0; g < groups; g++) {
+            size_t inLo = g * inChPerGroup;
+            size_t outLo = g * outChPerGroup;
+
+            for (size_t ocOffset = 0; ocOffset < outChPerGroup; ocOffset++) {
+                size_t oc = outLo + ocOffset;
+                for (size_t oh = 0; oh < outH; oh++) {
+                    for (size_t ow = 0; ow < outW; ow++) {
+                        windowSlice2d_t slice = windowSlice2dAt(&geom, oh, ow);
+                        size_t gyIdx = ((b * outChannels + oc) * outH + oh) * outW + ow;
+                        int32_t gy = gyArr[gyIdx];
+                        int gyShift =
+                            p->eAccOf[oc] -
+                            ((int)gyQC->exponents[bfpGroupAt(&gyRange, gyQC, gyIdx)] - gyExpBias);
+
+                        for (size_t icOffset = 0; icOffset < inChPerGroup; icOffset++) {
+                            size_t ic = inLo + icOffset;
+                            size_t xPlane = (b * inChannels + ic) * inH * inW;
+                            int32_t *gwTaps = acc + (oc * inChPerGroup + icOffset) * kH * kW;
+                            for (size_t i = 0; i < slice.h.validCount; i++) {
+                                size_t ih = slice.h.firstValidInputIdx + i;
+                                size_t kh = slice.h.firstValidKernelOffset + i;
+                                for (size_t j = 0; j < slice.w.validCount; j++) {
+                                    size_t iw = slice.w.firstValidInputIdx + j;
+                                    size_t kw = slice.w.firstValidKernelOffset + j;
+                                    size_t xIdx = xPlane + ih * inW + iw;
+                                    int shift =
+                                        gyShift -
+                                        ((int)xQC->exponents[bfpGroupAt(&xRange, xQC, xIdx)] -
+                                         xExpBias);
+                                    gwTaps[kh * kW + kw] +=
+                                        bfpAlignPartial(mulInt32s(xArr[xIdx], gy), shift);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/* The most output positions one tap reaches on an axis. */
+static size_t conv2dMaxTapReach1d(const windowGeometry1d_t *geom) {
+    size_t best = 0;
+    for (size_t k = 0; k < geom->kernelSize; k++) {
+        size_t lo, hi;
+        windowTapOutputRange1d(geom, k, &lo, &hi);
+        best = hi - lo > best ? hi - lo : best;
+    }
+    return best;
+}
+
+/* The scatter both weight-grad kernels share: the int32 sums in acc (gradOut's
+ * own buffer, cleared here) and eAccOf[oc] = max over the batch of (the conv
+ * group's input planes' top + the loss plane's top), each over the groups
+ * holding a nonzero code (nothing: 0), plus the guard over N = batch * reachH *
+ * reachW. No sum can leave int32. */
+static void conv2dWeightGradBfpScatter(tensor_t const *input, tensor_t const *lossGrad,
+                                       kernel2d_t const *kernel, size_t groups, int32_t *acc,
+                                       size_t gwElems, int *eAccOf) {
+    size_t const batch = input->shape->dimensions[0];
+    size_t const inChannels = input->shape->dimensions[1];
+    size_t const inH = input->shape->dimensions[2];
+    size_t const inW = input->shape->dimensions[3];
+    size_t const outChannels = lossGrad->shape->dimensions[1];
+    size_t const outH = lossGrad->shape->dimensions[2];
+    size_t const outW = lossGrad->shape->dimensions[3];
+    size_t const inChPerGroup = inChannels / groups;
+    size_t const outChPerGroup = outChannels / groups;
+    size_t const kH = kernel->h.size;
+    size_t const kW = kernel->w.size;
+    size_t const inPlane = inH * inW;
+    size_t const outPlane = outH * outW;
+    windowGeometry2d_t const geom = windowGeometry2dCalc(inH, inW, kernel);
+
+    bfpQConfig_t *xQC = input->quantization->qConfig;
+    bfpQConfig_t *gyQC = lossGrad->quantization->qConfig;
+
+    for (size_t oc = 0; oc < outChannels; oc++) {
+        eAccOf[oc] = 0; /* a channel without products keeps 0 */
+    }
+    for (size_t i = 0; i < gwElems; i++) {
+        acc[i] = 0;
+    }
+    if (gwElems == 0) {
+        return;
+    }
+
+    size_t terms;
+    if (!checkedMulSize(batch, conv2dMaxTapReach1d(&geom.h) * conv2dMaxTapReach1d(&geom.w),
+                        &terms)) {
+        PRINT_ERROR("conv2dCalcWeightGradsBfp: the term count overflows size_t");
+        exit(1);
+    }
+    int guard = bfpFoldGuardBits(terms, xQC->mantissaBits, gyQC->mantissaBits, 0,
+                                 "conv2dCalcWeightGradsBfp");
+
+    int32_t const *xArr = (int32_t const *)input->data;
+    int32_t const *gyArr = (int32_t const *)lossGrad->data;
+    int32_t xExpBias = bfpExponentBias(xQC);
+    int32_t gyExpBias = bfpExponentBias(gyQC);
+
+    /* Pre-pass (stack tables sized by batch and channels): E_acc per output
+     * channel. */
+    if (batch > 0 && inPlane > 0 && outPlane > 0) {
+        int xMaxOf[batch * groups];
+        bfpRowCursor_t xc = {.group = 0, .groupEnd = xQC->groupSize};
+        for (size_t b = 0; b < batch; b++) {
+            for (size_t g = 0; g < groups; g++) {
+                xMaxOf[b * groups + g] = bfpRowMaxExponent(
+                    &xc, xQC, xExpBias, xArr, (b * inChannels + g * inChPerGroup) * inPlane,
+                    inChPerGroup * inPlane);
+            }
+        }
+        int eTop[outChannels];
+        bfpRowCursor_t gc = {.group = 0, .groupEnd = gyQC->groupSize};
+        for (size_t b = 0; b < batch; b++) {
+            size_t cg = 0; /* oc's conv group, by cursor (no division) */
+            size_t cgEnd = outChPerGroup;
+            for (size_t oc = 0; oc < outChannels; oc++) {
+                if (oc >= cgEnd) {
+                    cg++;
+                    cgEnd += outChPerGroup;
+                }
+                int e =
+                    bfpLiveExpSum(bfpRowMaxExponent(&gc, gyQC, gyExpBias, gyArr,
+                                                    (b * outChannels + oc) * outPlane, outPlane),
+                                  xMaxOf[b * groups + cg]);
+                eTop[oc] = (b == 0 || e > eTop[oc]) ? e : eTop[oc];
+            }
+        }
+        for (size_t oc = 0; oc < outChannels; oc++) {
+            eAccOf[oc] = bfpLiveTopOrZero(eTop[oc]) + guard;
+        }
+    }
+
+    conv2dWgBfpWalk_t walk = {.batch = batch,
+                              .groups = groups,
+                              .inChannels = inChannels,
+                              .inH = inH,
+                              .inW = inW,
+                              .outChannels = outChannels,
+                              .outH = outH,
+                              .outW = outW,
+                              .kH = kH,
+                              .kW = kW,
+                              .inChPerGroup = inChPerGroup,
+                              .outChPerGroup = outChPerGroup,
+                              .geom = geom,
+                              .xQC = xQC,
+                              .gyQC = gyQC,
+                              .xExpBias = xExpBias,
+                              .gyExpBias = gyExpBias,
+                              .xArr = xArr,
+                              .gyArr = gyArr,
+                              .eAccOf = eAccOf,
+                              .acc = acc};
+    conv2dWeightGradBfpWalk(&walk);
+}
+
+/* Contract in Conv2dGradKernel.h: the sums become float(acc) * 2^E_acc in place. */
+void conv2dWeightGradKernelBfp(tensor_t const *input, tensor_t const *lossGrad,
+                               kernel2d_t const *kernel, size_t groups, tensor_t *gradOut) {
+    size_t const outChannels = lossGrad->shape->dimensions[1];
+    int eAccOf[outChannels > 0 ? outChannels : 1];
+    size_t const gwElems = calcNumberOfElementsByTensor(gradOut);
+    int32_t *acc = (int32_t *)gradOut->data;
+    conv2dWeightGradBfpScatter(input, lossGrad, kernel, groups, acc, gwElems, eAccOf);
+    if (gwElems == 0) {
+        return;
+    }
+    size_t const rowLen = gwElems / outChannels;
+    for (size_t oc = 0; oc < outChannels; oc++) {
+        for (size_t j = 0; j < rowLen; j++) {
+            float v = ldexpf((float)acc[oc * rowLen + j], eAccOf[oc]);
+            memcpy(&acc[oc * rowLen + j], &v, sizeof(v));
+        }
+    }
+}
+
+/* Contract in Conv2dGradKernel.h: rows = output channels of (Cin/g)*kH*kW sums. */
+void conv2dWeightGradKernelBfpRaw(tensor_t const *input, tensor_t const *lossGrad,
+                                  kernel2d_t const *kernel, size_t groups, tensor_t *gradOut) {
+    size_t const outChannels = lossGrad->shape->dimensions[1];
+    int eAccOf[outChannels > 0 ? outChannels : 1];
+    size_t const gwElems = calcNumberOfElementsByTensor(gradOut);
+    int32_t *acc = (int32_t *)gradOut->data;
+    conv2dWeightGradBfpScatter(input, lossGrad, kernel, groups, acc, gwElems, eAccOf);
+    bfpRawEmitFromRows(acc, gwElems, eAccOf, gwElems > 0 ? gwElems / outChannels : 0,
+                       gradOut->quantization->qConfig, "conv2dCalcWeightGradsBfp");
+}
+
+/* Contract in Conv2dGradKernel.h. Per channel b outer, positions inner: an
+ * int32 partial per same-group run, folded by a power-of-two scale on each
+ * group change and at the tail. */
+void conv2dBiasGradKernelBfp(tensor_t const *lossGrad, tensor_t *gradOut) {
+    size_t const batch = lossGrad->shape->dimensions[0];
+    size_t const outChannels = lossGrad->shape->dimensions[1];
+    size_t const outPlane = lossGrad->shape->dimensions[2] * lossGrad->shape->dimensions[3];
+
+    bfpQConfig_t *gyQC = lossGrad->quantization->qConfig;
+    bfpValidateSumHeadroom(gyQC, batch * outPlane, "conv2dCalcBiasGradsBfp");
+
+    int32_t expBias = bfpExponentBias(gyQC);
+    bfpGroupRange_t gyRange = {0};
+    int32_t const *gyArr = (int32_t const *)lossGrad->data;
+    float *out = (float *)gradOut->data;
+
+    for (size_t oc = 0; oc < outChannels; oc++) {
+        float acc = 0.0f;
+        int32_t partial = 0;
+        size_t currentGroup = 0;
+        for (size_t b = 0; b < batch; b++) {
+            for (size_t pos = 0; pos < outPlane; pos++) {
+                size_t idx = (b * outChannels + oc) * outPlane + pos;
+                size_t g = bfpGroupAt(&gyRange, gyQC, idx);
+                if (b == 0 && pos == 0) {
+                    currentGroup = g;
+                } else if (g != currentGroup) {
+                    acc += ldexpf((float)partial, (int)gyQC->exponents[currentGroup] - expBias);
+                    partial = 0;
+                    currentGroup = g;
+                }
+                partial += gyArr[idx];
+            }
+        }
+        if (batch > 0 && outPlane > 0) {
+            acc += ldexpf((float)partial, (int)gyQC->exponents[currentGroup] - expBias);
+        }
+        out[oc] = acc;
+    }
+}
+
+/* Contract in Conv2dGradKernel.h. */
+void conv2dBiasGradKernelBfpRaw(tensor_t const *lossGrad, tensor_t *gradOut) {
+    size_t const batch = lossGrad->shape->dimensions[0];
+    size_t const outChannels = lossGrad->shape->dimensions[1];
+    size_t const outPlane = lossGrad->shape->dimensions[2] * lossGrad->shape->dimensions[3];
+
+    bfpQConfig_t *gyQC = lossGrad->quantization->qConfig;
+    bfpValidateSumHeadroom(gyQC, batch * outPlane, "conv2dCalcBiasGradsBfp");
+
+    int32_t expBias = bfpExponentBias(gyQC);
+    int32_t const *gyArr = (int32_t const *)lossGrad->data;
+    int32_t *acc = (int32_t *)gradOut->data;
+
+    int eAccOf[outChannels > 0 ? outChannels : 1];
+    for (size_t oc = 0; oc < outChannels; oc++) {
+        eAccOf[oc] = 0;
+    }
+    if (batch > 0 && outPlane > 0) {
+        int guard =
+            bfpSumFoldGuardBits(batch * outPlane, gyQC->mantissaBits, "conv2dCalcBiasGradsBfp");
+        bfpRowCursor_t gc = {.group = 0, .groupEnd = gyQC->groupSize};
+        for (size_t b = 0; b < batch; b++) {
+            for (size_t oc = 0; oc < outChannels; oc++) {
+                int e = bfpRowMaxExponent(&gc, gyQC, expBias, gyArr,
+                                          (b * outChannels + oc) * outPlane, outPlane);
+                eAccOf[oc] = (b == 0 || e > eAccOf[oc]) ? e : eAccOf[oc];
+            }
+        }
+        for (size_t oc = 0; oc < outChannels; oc++) {
+            eAccOf[oc] = bfpLiveTopOrZero(eAccOf[oc]) + guard;
+        }
+    }
+
+    bfpGroupRange_t gyRange = {0};
+    for (size_t oc = 0; oc < outChannels; oc++) {
+        int32_t sum = 0;
+        int32_t partial = 0;
+        size_t currentGroup = 0;
+        for (size_t b = 0; b < batch; b++) {
+            for (size_t pos = 0; pos < outPlane; pos++) {
+                size_t idx = (b * outChannels + oc) * outPlane + pos;
+                size_t g = bfpGroupAt(&gyRange, gyQC, idx);
+                if (b == 0 && pos == 0) {
+                    currentGroup = g;
+                } else if (g != currentGroup) {
+                    sum += bfpAlignPartial(
+                        partial, eAccOf[oc] - ((int)gyQC->exponents[currentGroup] - expBias));
+                    partial = 0;
+                    currentGroup = g;
+                }
+                partial += gyArr[idx];
+            }
+        }
+        if (batch > 0 && outPlane > 0) {
+            sum += bfpAlignPartial(partial,
+                                   eAccOf[oc] - ((int)gyQC->exponents[currentGroup] - expBias));
+        }
+        acc[oc] = sum;
+    }
+    bfpRawEmitFromRows(acc, outChannels, eAccOf, 1, gradOut->quantization->qConfig,
+                       "conv2dCalcBiasGradsBfp");
 }

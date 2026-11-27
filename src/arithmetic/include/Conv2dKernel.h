@@ -48,4 +48,16 @@ void conv2dKernelSymInt32Grouped(tensor_t const *input, tensor_t const *weight,
                                  tensor_t *output, const symGroupedWeight_t *groupedWeight,
                                  rngStream_t *rs);
 
+/*! BFP integer forward (arithmetic-bfp.md section 13, opSpec_t.bfpRawOut =
+ *  BFP_RAW_FORWARD); the twin and its contract are conv1dKernelBfpRaw's:
+ *  operands in the funnel's unpacked BFP scratch form, `output` a BFP_RAW
+ *  (int32 mantissas, one unbiased exponent per raw target group). Per output
+ *  one int32 partial per segment, a segment closing on EITHER operand's group
+ *  change and at the int32 run limit, aligned onto E_acc = the largest row top
+ *  over the raw group + the guard over N = (Cin/g)*kH*kW products and the
+ *  bias. Segments run on across the kh rows and input channels of one output,
+ *  so H = 1, kH = 1 closes them where Conv1d does. Never rounds by SR. */
+void conv2dKernelBfpRaw(tensor_t const *input, tensor_t const *weight, tensor_t const *bias,
+                        kernel2d_t const *kernel, size_t groups, tensor_t *output);
+
 #endif // ODT_CONV2D_KERNEL_H

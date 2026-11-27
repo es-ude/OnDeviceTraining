@@ -4,10 +4,12 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "BfpAccumulateRef.h"
 #include "BorrowedLayer.h"
 #include "Conv1d.h"
 #include "Conv2d.h"
 #include "Conv2dApi.h"
+#include "Conv2dGradKernel.h"
 #include "DeathTest.h"
 #include "Kernel.h"
 #include "Layer.h"
@@ -20,7 +22,9 @@
 #include "StorageApi.h"
 #include "Tensor.h"
 #include "TensorApi.h"
+#include "TensorConversion.h"
 #include "TestScale.h"
+#include "expected_bfp_conv2d.h"
 #include "expected_conv2d_kernel.h"
 #include "expected_conv2d_sym.h"
 #include "unity.h"
@@ -486,6 +490,375 @@ void testConv2dGroupedSymStoredWeightRunsForwardAndDx(void) {
     }
 }
 
+/* ---- BFP ------------------------------------------------------------------ */
+
+/* e = 8 BFP template of m-bit mantissas: per tensor at groupSize 0, else n / groupSize groups. */
+static quantization_t *bfpQm(size_t n, size_t groupSize, roundingMode_t mode, uint8_t m) {
+    return groupSize == 0 ? quantizationInitBfp(m, 8, mode)
+                          : quantizationInitBfpGrouped(m, 8, mode, n / groupSize, groupSize);
+}
+
+static quantization_t *bfpQ(size_t n, size_t groupSize, roundingMode_t mode) {
+    return bfpQm(n, groupSize, mode, 8);
+}
+
+/* A BFP-stored tensor rounded HALF_AWAY from floats. */
+static tensor_t *makeBfpFromFloats(size_t const *dims, size_t rank, size_t groupSize,
+                                   float const *data) {
+    tensor_t *t = makeFloatTensor(dims, rank, data);
+    quantization_t *q = bfpQ(calcNumberOfElementsByTensor(t), groupSize, HALF_AWAY);
+    requantizeTensorInPlace(t, q);
+    freeQuantization(q);
+    return t;
+}
+
+/* A BFP-stored tensor from gold codes (packed to the storage width) and stored exponents. */
+static tensor_t *makeBfpFromCodes(size_t const *dims, size_t rank, const bfpConv2dOperand_t *o) {
+    size_t n = 1;
+    for (size_t i = 0; i < rank; i++) {
+        n *= dims[i];
+    }
+    tensor_t *t = makeQTensor(dims, rank, bfpQ(n, o->groupSize, HALF_AWAY), NULL);
+    byteConversion((uint8_t *)o->codes, 32, t->data, BFP2D_M, n);
+    memcpy(((bfpQConfig_t *)t->quantization->qConfig)->exponents, o->exps, o->numGroups);
+    return t;
+}
+
+/* An m-bit BFP grad on the zero state (codes 0, every stored exponent at the bias). */
+static tensor_t *makeBfpGradM(tensor_t *param, size_t groupSize, roundingMode_t mode, uint8_t m) {
+    tensor_t *g = initTensor(getShapeLike(param->shape),
+                             bfpQm(calcNumberOfElementsByTensor(param), groupSize, mode, m), NULL);
+    bfpQConfig_t *qc = g->quantization->qConfig;
+    memset(g->data, 0, calcNumberOfBytesForData(g->quantization, calcNumberOfElementsByTensor(g)));
+    memset(qc->exponents, 127, qc->numGroups);
+    return g;
+}
+
+static tensor_t *makeBfpGrad(tensor_t *param, size_t groupSize, roundingMode_t mode) {
+    return makeBfpGradM(param, groupSize, mode, 8);
+}
+
+/* Same FLOAT32 values, or for BFP the same packed codes and stored exponents. */
+static void assertSameFloatOrBfp(const char *what, tensor_t *a, tensor_t *b) {
+    size_t n = calcNumberOfElementsByTensor(a);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(a->quantization->type, b->quantization->type, what);
+    TEST_ASSERT_EQUAL_MEMORY_MESSAGE(a->data, b->data, calcNumberOfBytesForData(a->quantization, n),
+                                     what);
+    if (a->quantization->type == BFP) {
+        const bfpQConfig_t *qa = a->quantization->qConfig;
+        const bfpQConfig_t *qb = b->quantization->qConfig;
+        TEST_ASSERT_EQUAL_size_t_MESSAGE(qa->numGroups, qb->numGroups, what);
+        TEST_ASSERT_EQUAL_UINT8_ARRAY_MESSAGE(qa->exponents, qb->exponents, qa->numGroups, what);
+    }
+}
+
+static layer_t *g_bfpFloatWeightLayer;
+static tensor_t *g_bfpX;
+static tensor_t *g_bfpY;
+static void forwardBfpWithFloat32Weights(void) {
+    conv2dForward(g_bfpFloatWeightLayer, g_bfpX, g_bfpY, NULL);
+}
+
+/* The BFP-stored weight is the width anchor of every ARITH_BFP op; a FLOAT32
+ * weight is refused before any staging. */
+void testConv2dForwardBfpRejectsFloat32Weights(void) {
+    const size_t xDims[4] = {BFP2D_B, BFP2D_CIN, BFP2D_H, BFP2D_W};
+    const size_t wDims[4] = {BFP2D_COUT, BFP2D_CIN, BFP2D_KH, BFP2D_KW};
+    const size_t yDims[4] = {BFP2D_B, BFP2D_COUT, BFP2D_OH, BFP2D_OW};
+    float wData[BFP2D_W_N];
+    fillPattern(wData, BFP2D_W_N, 21u);
+    kernel2d_t *k = reserveMemory(sizeof(kernel2d_t));
+    *k = (kernel2d_t){
+        .h = {.size = BFP2D_KH, .paddingType = EXPLICIT, .stride = 1, .dilation = 1, .padding = 1},
+        .w = {.size = BFP2D_KW, .paddingType = EXPLICIT, .stride = 2, .dilation = 1, .padding = 1}};
+    quantization_t *q = quantizationInitBfp(8, 8, HALF_AWAY);
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, q);
+    g_bfpFloatWeightLayer = buildBorrowedConv2dLayer(
+        parameterInit(makeFloatTensor(wDims, 4, wData), NULL), NULL, k, 1, &lq);
+    g_bfpX = makeBfpFromCodes(xDims, 4, &bfpConv2dGolds[BFP2D_PT_IDX].x);
+    g_bfpY = makeFloatTensor(yDims, 4, NULL);
+
+    ASSERT_EXITS_WITH_OUTPUT(1, "Conv2d: ARITH_BFP forward requires BFP-stored weights",
+                             forwardBfpWithFloat32Weights());
+    freeQuantization(q);
+}
+
+/* The kernel's view of a BFP-stored operand: unpacked int32 codes under its
+ * own config (what the funnel hands an ARITH_BFP kernel). */
+static tensor_t *bfpScratchOf(tensor_t *stored) {
+    size_t n = calcNumberOfElementsByTensor(stored);
+    bfpQConfig_t *qc = stored->quantization->qConfig;
+    int32_t *codes = reserveMemory(n * sizeof(int32_t));
+    unpackSignExtend(stored->data, qc->mantissaBits, 0, codes, n);
+    tensor_t *t = reserveMemory(sizeof(tensor_t));
+    setTensorValues(t, (uint8_t *)codes, stored->shape, stored->quantization, NULL);
+    return t;
+}
+
+/* Random positive 8-bit codes in [64, 127] and stored exponents spread over 4
+ * binades: every product has one sign and sits near the top, so the sums
+ * reach the guard's 2^30 with live low bits. */
+static tensor_t *makeRandomBfp(size_t const *dims, size_t groupSize, uint32_t *s) {
+    size_t n = dims[0] * dims[1] * dims[2] * dims[3];
+    tensor_t *t = makeQTensor(dims, 4, bfpQ(n, groupSize, HALF_AWAY), NULL);
+    int32_t *codes = reserveMemory(n * sizeof(int32_t));
+    for (size_t i = 0; i < n; i++) {
+        *s = *s * 1664525u + 1013904223u;
+        codes[i] = 64 + (int32_t)((*s >> 8) % 64u);
+    }
+    byteConversion((uint8_t *)codes, 32, t->data, 8, n);
+    freeReservedMemory(codes);
+    bfpQConfig_t *qc = t->quantization->qConfig;
+    for (size_t g = 0; g < qc->numGroups; g++) {
+        *s = *s * 1664525u + 1013904223u;
+        qc->exponents[g] = (uint8_t)(127 - 2 + (int)((*s >> 8) % 5u));
+    }
+    return t;
+}
+
+/* The integer path, not the float bridge: on 16-bit grads the bridge's float
+ * cast of a sum above 2^24 pre-rounds it before the grad's own rounding. Such
+ * a double rounding moves a code about once per 500 lossy sums; the seed is
+ * one where it does within these two calls of 576 sums near 2^27, so the
+ * bridge fails here. Reference: the kernel's raw (pinned against the gold by
+ * testConv2dWeightGradBfpRawMatchesGold) through the integer reference
+ * accumulate. */
+static void runWgIntegerAccumulate(void) {
+    enum { C = 8, S = 16, N = C * C * 9, GS = 9, GM = 16 };
+    const size_t xDims[4] = {1, C, S, S}, wDims[4] = {C, C, 3, 3};
+    kernel_t axis = {.size = 3, .paddingType = SAME, .stride = 1, .dilation = 1};
+    kernel2d_t *k = reserveMemory(sizeof(kernel2d_t));
+    *k = (kernel2d_t){.h = axis, .w = axis};
+    uint32_t s = 1u;
+    tensor_t *wT = makeRandomBfp(wDims, 0, &s);
+    parameter_t *w = parameterInit(wT, makeBfpGradM(wT, GS, HALF_AWAY, GM));
+    quantization_t *q = quantizationInitBfp(8, 8, HALF_AWAY);
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, q);
+    lq.weightGradAccMode = OUT_ACC_DYNAMIC_RESCALE;
+    layer_t *layer = buildBorrowedConv2dLayer(w, NULL, k, 1, &lq);
+
+    static int32_t ref[N], got[N], rawMant[N];
+    int16_t rawE[N / GS];
+    uint8_t refE[N / GS];
+    memset(ref, 0, sizeof ref);
+    memset(refE, 127, sizeof refE);
+    for (int call = 0; call < 2; call++) {
+        tensor_t *x = makeRandomBfp(xDims, 16, &s);
+        tensor_t *gy = makeRandomBfp(xDims, 16, &s);
+        conv2dBackward(layer, x, gy, NULL, NULL);
+
+        bfpRawQConfig_t rawQC = {.exponents = rawE, .numGroups = N / GS, .groupSize = GS};
+        quantization_t rawQ;
+        initBfpRawQuantization(&rawQC, &rawQ);
+        tensor_t raw;
+        setTensorValues(&raw, (uint8_t *)rawMant, wT->shape, &rawQ, NULL);
+        conv2dWeightGradKernelBfpRaw(bfpScratchOf(x), bfpScratchOf(gy), k, 1, &raw);
+        bfpAccRefAccumulate(ref, refE, rawMant, rawE, N, GS, GM, 8, HALF_AWAY, NULL);
+        freeTensor(gy);
+        freeTensor(x);
+    }
+    unpackSignExtend(w->grad->data, GM, 0, got, N);
+    TEST_ASSERT_EQUAL_INT32_ARRAY(ref, got, N);
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(refE, ((bfpQConfig_t *)w->grad->quantization->qConfig)->exponents,
+                                  N / GS);
+    freeQuantization(q);
+}
+
+/* Two backward calls (the blocked operands, then the per-tensor ones) into BFP
+ * grads under DYNAMIC_RESCALE: each call's grads leave the kernel as the
+ * integer BFP_RAW of the gold (weight grad on groups of 9, bias per tensor)
+ * and the integer engine adds them to the stored grads. After every call the
+ * grads equal the reference chain over the gold raws. */
+void testConv2dWeightGradBfpIntoBfpGradAccumulatesTwoCallsInIntegers(void) {
+    enum { GM = 16 };
+    const size_t xDims[4] = {BFP2D_B, BFP2D_CIN, BFP2D_H, BFP2D_W};
+    const size_t wDims[4] = {BFP2D_COUT, BFP2D_CIN, BFP2D_KH, BFP2D_KW};
+    const size_t yDims[4] = {BFP2D_B, BFP2D_COUT, BFP2D_OH, BFP2D_OW};
+    const size_t bDims[1] = {BFP2D_COUT};
+    const bfpConv2dGold_t *w0 = &bfpConv2dGolds[BFP2D_BL_IDX];
+    tensor_t *wT = makeBfpFromCodes(wDims, 4, &w0->w);
+    tensor_t *bT = makeBfpFromCodes(bDims, 1, &w0->b);
+    parameter_t *w = parameterInit(wT, makeBfpGradM(wT, BFP2D_DW_RAW_GS, HALF_AWAY, GM));
+    parameter_t *b = parameterInit(bT, makeBfpGradM(bT, 0, HALF_AWAY, GM));
+    kernel2d_t *k = reserveMemory(sizeof(kernel2d_t));
+    *k = (kernel2d_t){.h = {.size = BFP2D_KH,
+                            .paddingType = EXPLICIT,
+                            .stride = BFP2D_STRIDE_H,
+                            .dilation = 1,
+                            .padding = BFP2D_PAD_H},
+                      .w = {.size = BFP2D_KW,
+                            .paddingType = EXPLICIT,
+                            .stride = BFP2D_STRIDE_W,
+                            .dilation = 1,
+                            .padding = BFP2D_PAD_W}};
+    quantization_t *q = quantizationInitBfp(8, 8, HALF_AWAY);
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, q);
+    lq.weightGradAccMode = OUT_ACC_DYNAMIC_RESCALE;
+    lq.biasGradAccMode = OUT_ACC_DYNAMIC_RESCALE;
+    layer_t *layer = buildBorrowedConv2dLayer(w, b, k, 1, &lq);
+
+    int32_t wRef[BFP2D_W_N] = {0}, bRef[BFP2D_COUT] = {0};
+    uint8_t wRefE[BFP2D_DW_RAW_GROUPS], bRefE[1] = {127};
+    memset(wRefE, 127, sizeof wRefE);
+    int32_t got[BFP2D_W_N];
+    const size_t calls[2] = {BFP2D_BL_IDX, BFP2D_PT_IDX};
+    for (size_t c = 0; c < 2; c++) {
+        const bfpConv2dGold_t *g = &bfpConv2dGolds[calls[c]];
+        tensor_t *x = makeBfpFromCodes(xDims, 4, &g->x);
+        tensor_t *gy = makeBfpFromCodes(yDims, 4, &g->gy);
+        conv2dBackward(layer, x, gy, NULL, NULL);
+
+        bfpAccRefAccumulate(wRef, wRefE, g->dwMant, g->dwExps, BFP2D_W_N, BFP2D_DW_RAW_GS, GM, 8,
+                            HALF_AWAY, NULL);
+        bfpAccRefAccumulate(bRef, bRefE, g->dbMant, g->dbExps, BFP2D_COUT, 0, GM, 8, HALF_AWAY,
+                            NULL);
+        unpackSignExtend(w->grad->data, GM, 0, got, BFP2D_W_N);
+        TEST_ASSERT_EQUAL_INT32_ARRAY_MESSAGE(wRef, got, BFP2D_W_N, g->name);
+        TEST_ASSERT_EQUAL_UINT8_ARRAY_MESSAGE(
+            wRefE, ((bfpQConfig_t *)w->grad->quantization->qConfig)->exponents, BFP2D_DW_RAW_GROUPS,
+            g->name);
+        unpackSignExtend(b->grad->data, GM, 0, got, BFP2D_COUT);
+        TEST_ASSERT_EQUAL_INT32_ARRAY_MESSAGE(bRef, got, BFP2D_COUT, g->name);
+        TEST_ASSERT_EQUAL_UINT8_MESSAGE(
+            bRefE[0], ((bfpQConfig_t *)b->grad->quantization->qConfig)->exponents[0], g->name);
+        freeTensor(gy);
+        freeTensor(x);
+    }
+    freeQuantization(q);
+    runWgIntegerAccumulate();
+}
+
+/* The length axis of one H = 1 case; the loss rows of batch 1 sit
+ * log2(lossGap) binades above batch 0's. */
+typedef struct h1BfpGeom {
+    size_t length, kernelSize, outLength;
+    paddingType_t padding;
+    size_t paddingAmount;
+    float lossGap;
+} h1BfpGeom_t;
+
+/* The SAME k3 stride-2 geometry of testConv2dMatchesConv1dWhenHeightIsOneFloat32. */
+static const h1BfpGeom_t kH1Same = {9, 3, 5, SAME, 0, 1024.0f};
+/* k2 stride 2 EXPLICIT pad 1 on L = 14: each tap reaches 7 of the 8 outputs, so
+ * the weight-grad guard counts 2 * 7 = 14 terms (g = -13 at m = 8) where
+ * batch * outLength = 16 would give g = -12; the batch-0 products sit about 14
+ * binades down, where that bit decides their rounding (seen on the FLOAT32
+ * bridge). */
+static const h1BfpGeom_t kH1Clipped = {14, 2, 8, EXPLICIT, 1, 16384.0f};
+
+/* An H = 1 geometry under ARITH_BFP for all four ops, one op key for both
+ * layers. BFP wires and grads take the integer raws end to end (re-block and
+ * accumulate by `mode`); FLOAT32 wires and grads take the {1,0} raw and the
+ * weight/bias float bridges. */
+static void runH1BfpCase(const h1BfpGeom_t *geo, size_t groupSize, bool bfpWires,
+                         roundingMode_t mode) {
+    enum { B = 2, CIN = 4, COUT = 6, G = 2, MAX_L = 16, MAX_K = 3, MAX_LOUT = 9 };
+    const size_t L = geo->length, K = geo->kernelSize, LOUT = geo->outLength;
+    size_t biasGs = groupSize == 0 ? 0 : 2;
+    float xData[B * CIN * MAX_L], wData[COUT * (CIN / G) * MAX_K], bData[COUT];
+    float dyData[B * COUT * MAX_LOUT];
+    fillPattern(xData, B * CIN * L, 31u);
+    fillPattern(wData, COUT * (CIN / G) * K, 32u);
+    fillPattern(bData, COUT, 33u);
+    fillPattern(dyData, B * COUT * LOUT, 34u);
+    for (size_t i = B * COUT * LOUT / 2; i < B * COUT * LOUT; i++) {
+        dyData[i] *= geo->lossGap;
+    }
+
+    quantization_t *q = quantizationInitBfp(8, 8, mode);
+    kernel_t k1;
+    if (geo->padding == EXPLICIT) {
+        initKernelExplicit(&k1, K, geo->paddingAmount, 1, 2);
+    } else {
+        initKernel(&k1, K, geo->padding, 1, 2);
+    }
+    tensor_t *wT1 = makeBfpFromFloats((size_t[]){COUT, CIN / G, K}, 3, groupSize, wData);
+    tensor_t *bT1 = makeBfpFromFloats((size_t[]){COUT}, 1, biasGs, bData);
+    tensor_t *wT2 = makeBfpFromFloats((size_t[]){COUT, CIN / G, 1, K}, 4, groupSize, wData);
+    tensor_t *bT2 = makeBfpFromFloats((size_t[]){COUT}, 1, biasGs, bData);
+    parameter_t *w1, *b1, *w2, *b2;
+    if (bfpWires) {
+        w1 = parameterInit(wT1, makeBfpGrad(wT1, groupSize, mode));
+        b1 = parameterInit(bT1, makeBfpGrad(bT1, biasGs, mode));
+        w2 = parameterInit(wT2, makeBfpGrad(wT2, groupSize, mode));
+        b2 = parameterInit(bT2, makeBfpGrad(bT2, biasGs, mode));
+    } else {
+        w1 = parameterInit(wT1, gradInitFloat(wT1, NULL));
+        b1 = parameterInit(bT1, gradInitFloat(bT1, NULL));
+        w2 = parameterInit(wT2, gradInitFloat(wT2, NULL));
+        b2 = parameterInit(bT2, gradInitFloat(bT2, NULL));
+    }
+    layer_t *conv1 = buildBorrowedConv1dLayerGrouped(w1, b1, &k1, G, q);
+    if (bfpWires) {
+        conv1->config->conv1d->biasGradAccMode = OUT_ACC_DYNAMIC_RESCALE;
+    }
+
+    kernel2d_t k2 = {.h = {.size = 1, .paddingType = VALID, .stride = 1, .dilation = 1},
+                     .w = {.size = K,
+                           .paddingType = geo->padding,
+                           .stride = 2,
+                           .dilation = 1,
+                           .padding = geo->paddingAmount}};
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, q);
+    lq.weightGradAccMode = conv1->config->conv1d->weightGradAccMode;
+    lq.biasGradAccMode = conv1->config->conv1d->biasGradAccMode;
+    layer_t *conv2 = buildBorrowedConv2dLayer(w2, b2, &k2, G, &lq);
+
+    tensor_t *x1 = makeBfpFromFloats((size_t[]){B, CIN, L}, 3, groupSize, xData);
+    tensor_t *dy1 = makeBfpFromFloats((size_t[]){B, COUT, LOUT}, 3, groupSize, dyData);
+    tensor_t *x2 = makeBfpFromFloats((size_t[]){B, CIN, 1, L}, 4, groupSize, xData);
+    tensor_t *dy2 = makeBfpFromFloats((size_t[]){B, COUT, 1, LOUT}, 4, groupSize, dyData);
+    size_t const yDims1[3] = {B, COUT, LOUT}, yDims2[4] = {B, COUT, 1, LOUT};
+    size_t const xDims1[3] = {B, CIN, L}, xDims2[4] = {B, CIN, 1, L};
+    tensor_t *y1, *y2, *dx1, *dx2;
+    if (bfpWires) {
+        y1 = makeQTensor(yDims1, 3, bfpQ(B * COUT * LOUT, groupSize, mode), NULL);
+        y2 = makeQTensor(yDims2, 4, bfpQ(B * COUT * LOUT, groupSize, mode), NULL);
+        dx1 = makeQTensor(xDims1, 3, bfpQ(B * CIN * L, groupSize, mode), NULL);
+        dx2 = makeQTensor(xDims2, 4, bfpQ(B * CIN * L, groupSize, mode), NULL);
+    } else {
+        y1 = makeFloatTensor(yDims1, 3, NULL);
+        y2 = makeFloatTensor(yDims2, 4, NULL);
+        dx1 = makeFloatTensor(xDims1, 3, NULL);
+        dx2 = makeFloatTensor(xDims2, 4, NULL);
+    }
+
+    const layerExec_t exec = {.key = rngKeyFromSeed(0xB2D1u)};
+    for (int step = 0; step < 2; step++) { /* the second step accumulates onto the first */
+        conv1dForward(conv1, x1, y1, &exec);
+        conv1dBackward(conv1, x1, dy1, dx1, &exec);
+        conv2dForward(conv2, x2, y2, &exec);
+        conv2dBackward(conv2, x2, dy2, dx2, &exec);
+    }
+
+    assertSameFloatOrBfp("y", y1, y2);
+    assertSameFloatOrBfp("dW", w1->grad, w2->grad);
+    assertSameFloatOrBfp("db", b1->grad, b2->grad);
+    assertSameFloatOrBfp("dx", dx1, dx2);
+    freeQuantization(q);
+}
+
+/* H = 1, kH = 1 under ARITH_BFP: outputs, grads, exponents and every SR draw
+ * coincide with Conv1d's, per tensor and blocked (groupSize 4: blocks straddle
+ * rows, channels and the batch), on FLOAT32 and on BFP wires and grads, on a
+ * SAME geometry and on a clipped one whose taps miss an output. */
+void testConv2dMatchesConv1dWhenHeightIsOneBfp(void) {
+    const roundingMode_t modes[] = {HALF_AWAY, SR_HALF_AWAY};
+    const h1BfpGeom_t *geoms[] = {&kH1Same, &kH1Clipped};
+    for (size_t gi = 0; gi < 2; gi++) {
+        for (size_t m = 0; m < 2; m++) {
+            for (int bfpWires = 0; bfpWires < 2; bfpWires++) {
+                runH1BfpCase(geoms[gi], 0, bfpWires, modes[m]);
+                runH1BfpCase(geoms[gi], 4, bfpWires, modes[m]);
+            }
+        }
+    }
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testConv2dLayerForwardBackwardFloat32MatchesKernelGolds);
@@ -497,5 +870,8 @@ int main(void) {
     RUN_TEST(testConv2dBackwardRejectsAPropLossOffTheInputShape);
     RUN_TEST(testConv2dMatchesConv1dWhenHeightIsOneSymInt32);
     RUN_TEST(testConv2dGroupedSymStoredWeightRunsForwardAndDx);
+    RUN_TEST(testConv2dForwardBfpRejectsFloat32Weights);
+    RUN_TEST(testConv2dWeightGradBfpIntoBfpGradAccumulatesTwoCallsInIntegers);
+    RUN_TEST(testConv2dMatchesConv1dWhenHeightIsOneBfp);
     return UNITY_END();
 }

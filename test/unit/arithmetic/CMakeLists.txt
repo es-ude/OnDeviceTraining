@@ -464,6 +464,19 @@ add_custom_command(
 add_custom_target(generate_expected_conv2d_sym
         DEPENDS ${GEN_CONV2D_SYM_HEADER})
 
+set(GEN_BFP_CONV2D_HEADER ${CMAKE_CURRENT_BINARY_DIR}/expected_bfp_conv2d.h)
+add_custom_command(
+        OUTPUT ${GEN_BFP_CONV2D_HEADER}
+        COMMAND uv run ${CMAKE_CURRENT_SOURCE_DIR}/generate_expected_bfp_conv2d.py
+                --out ${GEN_BFP_CONV2D_HEADER}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/generate_expected_bfp_conv2d.py
+                ${CMAKE_CURRENT_SOURCE_DIR}/../goldgen/sym_gold.py
+        COMMENT "Generating expected_bfp_conv2d.h"
+        VERBATIM
+)
+add_custom_target(generate_expected_bfp_conv2d
+        DEPENDS ${GEN_BFP_CONV2D_HEADER})
+
 add_elastic_ai_unit_test(
         LIB_UNDER_TEST
         Conv2dKernel
@@ -482,5 +495,6 @@ add_elastic_ai_unit_test(
         QuantizationApi
         StorageApi
 )
-add_dependencies(UnitTestConv2dKernel generate_expected_conv2d_kernel generate_expected_conv2d_sym)
+add_dependencies(UnitTestConv2dKernel generate_expected_conv2d_kernel generate_expected_conv2d_sym
+        generate_expected_bfp_conv2d)
 target_include_directories(UnitTestConv2dKernel PRIVATE ${CMAKE_CURRENT_BINARY_DIR})

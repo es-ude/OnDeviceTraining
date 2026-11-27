@@ -1,49 +1,59 @@
 #define SOURCE_FILE "GEMM_FLOAT32"
 
 #include "GemmFloat32.h"
+#include "StorageApi.h"
 
 #include <string.h>
 
 /* Four floats operated on lane by lane: each lane rounds exactly like the scalar `+=` and `*`, so
  * a vector accumulator keeps the per-element bits. GNU vector extension (gcc and clang; the
  * framework already needs a GNU-compatible compiler); a target without SIMD lowers it to scalar
- * code. Plain C left gcc vectorising the k loop instead of the tile's columns. */
+ * code. Plain C left gcc vectorising the k loop instead of the tile's columns. gemmLanesU_t is the
+ * unaligned, aliasing view for loads and stores; memcpy kept the accumulators on the stack. */
 typedef float gemmLanes_t __attribute__((vector_size(4 * sizeof(float))));
-#define GEMM_FLOAT32_VECTORS (GEMM_FLOAT32_NR / 4)
-_Static_assert(GEMM_FLOAT32_NR % 4 == 0, "GEMM_FLOAT32_NR must be a multiple of the 4 lanes");
+typedef float gemmLanesU_t
+    __attribute__((vector_size(4 * sizeof(float)), aligned(sizeof(float)), may_alias));
+#define GEMM_FLOAT32_LANES 4
+#define GEMM_FLOAT32_VECTORS (GEMM_FLOAT32_NR / GEMM_FLOAT32_LANES)
+_Static_assert(GEMM_FLOAT32_NR % GEMM_FLOAT32_LANES == 0, "NR must be a multiple of the lanes");
+_Static_assert(GEMM_FLOAT32_NC % GEMM_FLOAT32_NR == 0, "a column block must be whole panels");
 
-/* One MR x NR block of C, its accumulators kept in locals across the whole k loop. Each
- * accumulator starts from its seed and takes its k terms in order 0..k-1, the same order as
- * gemmEdge, so tile and edge elements carry the naive kernel's bits. Called with a literal
- * bColumnStep of 1 for a row-major B, so a B row segment is one contiguous load. */
-static inline void gemmTile(const float *a, size_t aRowStep, size_t aDepthStep, const float *b,
-                            size_t bDepthStep, size_t bColumnStep, float *c, size_t ldc, size_t k,
-                            const float *seed) {
+static size_t minSize(size_t x, size_t y) {
+    return x < y ? x : y;
+}
+
+static size_t roundUp(size_t value, size_t multiple) {
+    return (value + multiple - 1) / multiple * multiple;
+}
+
+/* One MR x NR block of C over kc depths of packed panels: per depth, aPanel holds MR A values each
+ * already broadcast to the lanes and bPanel holds NR B values. Each accumulator starts from init
+ * (row i at init + i * initRowStep, so a row step of 0 broadcasts a seed row; NULL starts from 0)
+ * and takes the kc terms in depth order, so a K block continues each element's sequential sum
+ * where the previous block left it in C. */
+static inline void gemmTile(const float *aPanel, const float *bPanel, size_t kc, const float *init,
+                            size_t initRowStep, float *c, size_t ldc) {
     gemmLanes_t acc[GEMM_FLOAT32_MR][GEMM_FLOAT32_VECTORS];
     for (size_t i = 0; i < GEMM_FLOAT32_MR; i++) {
         for (size_t v = 0; v < GEMM_FLOAT32_VECTORS; v++) {
-            if (seed != NULL) {
-                memcpy(&acc[i][v], seed + 4 * v, sizeof(gemmLanes_t));
+            if (init != NULL) {
+                acc[i][v] =
+                    *(const gemmLanesU_t *)(init + i * initRowStep + GEMM_FLOAT32_LANES * v);
             } else {
                 acc[i][v] = (gemmLanes_t){0.0f, 0.0f, 0.0f, 0.0f};
             }
         }
     }
-    for (size_t depth = 0; depth < k; depth++) {
-        const float *bRow = b + depth * bDepthStep;
+#pragma GCC unroll 4
+    for (size_t depth = 0; depth < kc; depth++) {
+        const float *aDepth = aPanel + depth * GEMM_FLOAT32_MR * GEMM_FLOAT32_LANES;
+        const float *bDepth = bPanel + depth * GEMM_FLOAT32_NR;
         gemmLanes_t bLanes[GEMM_FLOAT32_VECTORS];
         for (size_t v = 0; v < GEMM_FLOAT32_VECTORS; v++) {
-            if (bColumnStep == 1) {
-                memcpy(&bLanes[v], bRow + 4 * v, sizeof(gemmLanes_t));
-            } else {
-                const float *bColumns = bRow + 4 * v * bColumnStep;
-                bLanes[v] = (gemmLanes_t){bColumns[0], bColumns[bColumnStep],
-                                          bColumns[2 * bColumnStep], bColumns[3 * bColumnStep]};
-            }
+            bLanes[v] = *(const gemmLanesU_t *)(bDepth + GEMM_FLOAT32_LANES * v);
         }
         for (size_t i = 0; i < GEMM_FLOAT32_MR; i++) {
-            float aValue = a[i * aRowStep + depth * aDepthStep];
-            gemmLanes_t aLanes = {aValue, aValue, aValue, aValue};
+            gemmLanes_t aLanes = *(const gemmLanesU_t *)(aDepth + GEMM_FLOAT32_LANES * i);
             for (size_t v = 0; v < GEMM_FLOAT32_VECTORS; v++) {
                 acc[i][v] += aLanes * bLanes[v];
             }
@@ -51,54 +61,112 @@ static inline void gemmTile(const float *a, size_t aRowStep, size_t aDepthStep, 
     }
     for (size_t i = 0; i < GEMM_FLOAT32_MR; i++) {
         for (size_t v = 0; v < GEMM_FLOAT32_VECTORS; v++) {
-            memcpy(c + i * ldc + 4 * v, &acc[i][v], sizeof(gemmLanes_t));
+            *(gemmLanesU_t *)(c + i * ldc + GEMM_FLOAT32_LANES * v) = acc[i][v];
         }
     }
 }
 
-/* The rows [rowBegin, rowEnd) x columns [columnBegin, columnEnd) one element at a time. */
-static void gemmEdge(const float *a, size_t aRowStep, size_t aDepthStep, const float *b,
-                     size_t bDepthStep, size_t bColumnStep, float *c, size_t ldc, size_t rowBegin,
-                     size_t rowEnd, size_t columnBegin, size_t columnEnd, size_t k,
-                     const float *biasSeed) {
-    for (size_t row = rowBegin; row < rowEnd; row++) {
-        const float *aRow = a + row * aRowStep;
-        for (size_t column = columnBegin; column < columnEnd; column++) {
-            const float *bColumn = b + column * bColumnStep;
-            float acc = biasSeed != NULL ? biasSeed[column] : 0.0f;
-            for (size_t depth = 0; depth < k; depth++) {
-                acc += aRow[depth * aDepthStep] * bColumn[depth * bDepthStep];
+/* A tile cut by the edge of C: it runs on a full local tile whose rows and columns past the edge
+ * start at 0 and are dropped, so the elements inside see the same terms in the same order. */
+static void gemmPartialTile(const float *aPanel, const float *bPanel, size_t kc, const float *init,
+                            size_t initRowStep, float *c, size_t ldc, size_t rows, size_t columns) {
+    float tile[GEMM_FLOAT32_MR * GEMM_FLOAT32_NR] = {0};
+    if (init != NULL) {
+        for (size_t i = 0; i < rows; i++) {
+            memcpy(tile + i * GEMM_FLOAT32_NR, init + i * initRowStep, columns * sizeof(float));
+        }
+    }
+    gemmTile(aPanel, bPanel, kc, tile, GEMM_FLOAT32_NR, tile, GEMM_FLOAT32_NR);
+    for (size_t i = 0; i < rows; i++) {
+        memcpy(c + i * ldc, tile + i * GEMM_FLOAT32_NR, columns * sizeof(float));
+    }
+}
+
+/* op(B)[k0 .. k0+kc) x [n0 .. n0+nc) as NR-column panels, each kc depths of NR floats; columns
+ * past nc are 0. Packing reads a transposed B down its stored rows, so the tile never gathers. */
+static void packB(gemmOperand_t b, size_t k0, size_t kc, size_t n0, size_t nc, float *packed) {
+    for (size_t p = 0; p < nc; p += GEMM_FLOAT32_NR) {
+        size_t width = minSize(GEMM_FLOAT32_NR, nc - p);
+        float *panel = packed + p * kc;
+        if (b.transposed) {
+            for (size_t j = 0; j < GEMM_FLOAT32_NR; j++) {
+                const float *stored = b.data + (n0 + p + j) * b.ld + k0;
+                for (size_t depth = 0; depth < kc; depth++) {
+                    panel[depth * GEMM_FLOAT32_NR + j] = j < width ? stored[depth] : 0.0f;
+                }
             }
-            c[row * ldc + column] = acc;
+        } else {
+            for (size_t depth = 0; depth < kc; depth++) {
+                float *dst = panel + depth * GEMM_FLOAT32_NR;
+                memcpy(dst, b.data + (k0 + depth) * b.ld + n0 + p, width * sizeof(float));
+                memset(dst + width, 0, (GEMM_FLOAT32_NR - width) * sizeof(float));
+            }
+        }
+    }
+}
+
+/* op(A)[row0 .. row0+rows) x [k0 .. k0+kc) as one MR-row panel: kc depths of MR values, each
+ * written once per lane, so the tile loads a broadcast A value instead of shuffling one (a shuffle
+ * competes with the multiplies on x86). Rows past `rows` are 0. One panel at a time stays in L1
+ * while it meets every B panel; packing a block of rows first measured slower. */
+static void packAPanel(gemmOperand_t a, size_t row0, size_t rows, size_t k0, size_t kc,
+                       float *panel) {
+    size_t rowStep = a.transposed ? 1 : a.ld;
+    size_t depthStep = a.transposed ? a.ld : 1;
+    const float *base = a.data + row0 * rowStep + k0 * depthStep;
+    if (rows < GEMM_FLOAT32_MR) {
+        memset(panel, 0, kc * GEMM_FLOAT32_MR * GEMM_FLOAT32_LANES * sizeof(float));
+    }
+    for (size_t depth = 0; depth < kc; depth++) {
+        const float *src = base + depth * depthStep;
+        float *dst = panel + depth * GEMM_FLOAT32_MR * GEMM_FLOAT32_LANES;
+        for (size_t i = 0; i < rows; i++) {
+            float value = src[i * rowStep];
+            *(gemmLanesU_t *)(dst + GEMM_FLOAT32_LANES * i) =
+                (gemmLanes_t){value, value, value, value};
         }
     }
 }
 
 void gemmFloat32(gemmOperand_t a, gemmOperand_t b, float *c, size_t ldc, size_t m, size_t n,
                  size_t k, const float *biasSeed) {
-    size_t aRowStep = a.transposed ? 1 : a.ld;
-    size_t aDepthStep = a.transposed ? a.ld : 1;
-    size_t bDepthStep = b.transposed ? 1 : b.ld;
-    size_t bColumnStep = b.transposed ? b.ld : 1;
-    size_t mFull = m - m % GEMM_FLOAT32_MR;
-    size_t nFull = n - n % GEMM_FLOAT32_NR;
+    /* Sized to this call (at most one KC x NC block of B and one A panel): a fixed block-sized
+     * buffer costs a small call (an attention product) more zeroing than its multiplies. */
+    size_t kcMax = minSize(GEMM_FLOAT32_KC, k);
+    size_t bFloats = kcMax * roundUp(minSize(GEMM_FLOAT32_NC, n), GEMM_FLOAT32_NR);
+    size_t aFloats = kcMax * GEMM_FLOAT32_MR * GEMM_FLOAT32_LANES;
+    float *packedB = reserveMemory((bFloats + aFloats) * sizeof(float));
+    float *aPanel = packedB + bFloats;
 
-    for (size_t row = 0; row < mFull; row += GEMM_FLOAT32_MR) {
-        const float *aTile = a.data + row * aRowStep;
-        for (size_t column = 0; column < nFull; column += GEMM_FLOAT32_NR) {
-            const float *seed = biasSeed != NULL ? biasSeed + column : NULL;
-            float *cTile = c + row * ldc + column;
-            if (b.transposed) {
-                gemmTile(aTile, aRowStep, aDepthStep, b.data + column * b.ld, 1, b.ld, cTile, ldc,
-                         k, seed);
-            } else {
-                gemmTile(aTile, aRowStep, aDepthStep, b.data + column, b.ld, 1, cTile, ldc, k,
-                         seed);
+    for (size_t n0 = 0; n0 < n; n0 += GEMM_FLOAT32_NC) {
+        size_t nc = minSize(GEMM_FLOAT32_NC, n - n0);
+        /* K blocks run in order outside the row loop and each continues the sums in C, so every
+         * element still adds its k terms in order 0..k-1. At k = 0 one empty block writes seeds. */
+        for (size_t k0 = 0; k0 < k || k0 == 0; k0 += GEMM_FLOAT32_KC) {
+            size_t kc = minSize(GEMM_FLOAT32_KC, k - k0);
+            packB(b, k0, kc, n0, nc, packedB);
+            for (size_t row = 0; row < m; row += GEMM_FLOAT32_MR) {
+                size_t rows = minSize(GEMM_FLOAT32_MR, m - row);
+                packAPanel(a, row, rows, k0, kc, aPanel);
+                for (size_t jr = 0; jr < nc; jr += GEMM_FLOAT32_NR) {
+                    size_t columns = minSize(GEMM_FLOAT32_NR, nc - jr);
+                    const float *bPanel = packedB + jr * kc;
+                    float *cTile = c + row * ldc + n0 + jr;
+                    const float *init = cTile;
+                    size_t initRowStep = ldc;
+                    if (k0 == 0) {
+                        init = biasSeed != NULL ? biasSeed + n0 + jr : NULL;
+                        initRowStep = 0;
+                    }
+                    if (rows == GEMM_FLOAT32_MR && columns == GEMM_FLOAT32_NR) {
+                        gemmTile(aPanel, bPanel, kc, init, initRowStep, cTile, ldc);
+                    } else {
+                        gemmPartialTile(aPanel, bPanel, kc, init, initRowStep, cTile, ldc, rows,
+                                        columns);
+                    }
+                }
             }
         }
     }
-    gemmEdge(a.data, aRowStep, aDepthStep, b.data, bDepthStep, bColumnStep, c, ldc, 0, mFull, nFull,
-             n, k, biasSeed);
-    gemmEdge(a.data, aRowStep, aDepthStep, b.data, bDepthStep, bColumnStep, c, ldc, mFull, m, 0, n,
-             k, biasSeed);
+    freeReservedMemory(packedB);
 }

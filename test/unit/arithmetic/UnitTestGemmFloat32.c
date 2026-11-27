@@ -219,6 +219,22 @@ void testGemmFloat32EdgeTilesMatchReference() {
     }
 }
 
+/* k on both sides of a K-block boundary and over several blocks, n past one column block, with an
+ * edge row and an edge column: every element's partial sum must carry through C from one K block
+ * to the next, the bias seed only at the first. */
+void testGemmFloat32AcrossKBlocksMatchesReference() {
+    const size_t ks[] = {GEMM_FLOAT32_KC - 1, GEMM_FLOAT32_KC, GEMM_FLOAT32_KC + 1,
+                         3 * GEMM_FLOAT32_KC + 5};
+    const size_t m = 3 * GEMM_FLOAT32_MR + 1;
+    const size_t n = GEMM_FLOAT32_NC + GEMM_FLOAT32_NR + 3;
+    lcgState = 1357u;
+    for (size_t s = 0; s < sizeof(ks) / sizeof(ks[0]); s++) {
+        for (int combo = 0; combo < 4; combo++) {
+            assertGemmMatchesReference(m, n, ks[s], combo & 1, (combo >> 1) & 1, true);
+        }
+    }
+}
+
 #define DW_BATCH 37
 #define DW_IN 19
 #define DW_OUT 11
@@ -276,6 +292,7 @@ int main() {
     RUN_TEST(testGemmFloat32AllTransposeCombosWithPaddedLdMatchReference);
     RUN_TEST(testGemmFloat32KeepsTheNaiveSummationOrder);
     RUN_TEST(testGemmFloat32EdgeTilesMatchReference);
+    RUN_TEST(testGemmFloat32AcrossKBlocksMatchesReference);
     RUN_TEST(testMatmulFloat32TensorsRoutesTransposedViewsThroughGemm);
     return UNITY_END();
 }

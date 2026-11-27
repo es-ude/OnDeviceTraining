@@ -161,8 +161,9 @@ void testGemmFloat32AllTransposeCombosWithPaddedLdMatchReference() {
     }
 }
 
-#define ORDER_M 3
-#define ORDER_N 4
+/* One full register tile plus an edge row and column, so both paths are order-pinned. */
+#define ORDER_M (GEMM_FLOAT32_MR + 1)
+#define ORDER_N (GEMM_FLOAT32_NR + 1)
 #define ORDER_K 8192
 
 /* Products are exact integers below 2^12, so fusing a product into the add cannot move a bit;
@@ -171,7 +172,7 @@ void testGemmFloat32AllTransposeCombosWithPaddedLdMatchReference() {
 void testGemmFloat32KeepsTheNaiveSummationOrder() {
     static float a[ORDER_M * ORDER_K];
     static float b[ORDER_K * ORDER_N];
-    float bias[ORDER_N] = {3.0f, -1.0f, 0.0f, 5.0f};
+    float bias[ORDER_N];
     float expected[ORDER_M * ORDER_N];
     float c[ORDER_M * ORDER_N];
     lcgState = 777u;
@@ -180,6 +181,9 @@ void testGemmFloat32KeepsTheNaiveSummationOrder() {
     }
     for (size_t i = 0; i < ORDER_K * ORDER_N; i++) {
         b[i] = (float)nextInt(33, 63);
+    }
+    for (size_t i = 0; i < ORDER_N; i++) {
+        bias[i] = (float)nextInt(0, 9) - 4.0f;
     }
 
     referenceProduct(a, b, bias, expected, ORDER_M, ORDER_N, ORDER_K);
@@ -201,23 +205,42 @@ void testGemmFloat32KeepsTheNaiveSummationOrder() {
     TEST_ASSERT_TRUE_MESSAGE(reversedDiffers, "operands too tame: a reversed sum keeps the bits");
 }
 
+/* Every split of m and n into full register tiles plus an edge row and/or column remainder. */
+void testGemmFloat32EdgeTilesMatchReference() {
+    lcgState = 2468u;
+    for (size_t m = 1; m <= 2 * GEMM_FLOAT32_MR + 1; m++) {
+        for (size_t n = 1; n <= 2 * GEMM_FLOAT32_NR + 1; n++) {
+            for (int combo = 0; combo < 4; combo++) {
+                for (int withBias = 0; withBias < 2; withBias++) {
+                    assertGemmMatchesReference(m, n, 7, combo & 1, (combo >> 1) & 1, withBias);
+                }
+            }
+        }
+    }
+}
+
 #define DW_BATCH 37
 #define DW_IN 19
 #define DW_OUT 11
 
-/* Linear's weight grad dW = Xᵀ · dY passes X [batch, in] as a {1,0} view. */
+static void fillFractions(float *data, size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        data[i] = nextFraction();
+    }
+}
+
+/* Linear passes X [batch, in] as a {1,0} view for dW = Xᵀ · dY and W [out, in] as one for the
+ * forward X · Wᵀ; a single sample arrives as a rank-1 row. */
 void testMatmulFloat32TensorsRoutesTransposedViewsThroughGemm() {
     float x[DW_BATCH * DW_IN];
     float dY[DW_BATCH * DW_OUT];
-    float expected[DW_IN * DW_OUT];
-    float actual[DW_IN * DW_OUT];
+    float w[DW_OUT * DW_IN];
+    float expected[DW_BATCH * DW_OUT];
+    float actual[DW_BATCH * DW_OUT];
     lcgState = 4242u;
-    for (size_t i = 0; i < DW_BATCH * DW_IN; i++) {
-        x[i] = nextFraction();
-    }
-    for (size_t i = 0; i < DW_BATCH * DW_OUT; i++) {
-        dY[i] = nextFraction();
-    }
+    fillFractions(x, DW_BATCH * DW_IN);
+    fillFractions(dY, DW_BATCH * DW_OUT);
+    fillFractions(w, DW_OUT * DW_IN);
 
     floatMatrix_t xT, dYMat, expectedMat, actualMat;
     floatMatrixInit(&xT, x, DW_BATCH, DW_IN);
@@ -225,16 +248,34 @@ void testMatmulFloat32TensorsRoutesTransposedViewsThroughGemm() {
     floatMatrixInit(&dYMat, dY, DW_BATCH, DW_OUT);
     floatMatrixInit(&expectedMat, expected, DW_IN, DW_OUT);
     floatMatrixInit(&actualMat, actual, DW_IN, DW_OUT);
-
     matmulFloat32Reference(&xT.tensor, &dYMat.tensor, &expectedMat.tensor, NULL);
     matmulFloat32Tensors(&xT.tensor, &dYMat.tensor, &actualMat.tensor);
-    TEST_ASSERT_EQUAL_MEMORY(expected, actual, sizeof(actual));
+    TEST_ASSERT_EQUAL_MEMORY(expected, actual, DW_IN * DW_OUT * sizeof(float));
+
+    floatMatrix_t xMat, wT;
+    floatMatrixInit(&xMat, x, DW_BATCH, DW_IN);
+    floatMatrixInit(&wT, w, DW_OUT, DW_IN);
+    transposeTensor(&wT.tensor, 0, 1);
+    floatMatrixInit(&expectedMat, expected, DW_BATCH, DW_OUT);
+    floatMatrixInit(&actualMat, actual, DW_BATCH, DW_OUT);
+    matmulFloat32Reference(&xMat.tensor, &wT.tensor, &expectedMat.tensor, NULL);
+    matmulFloat32Tensors(&xMat.tensor, &wT.tensor, &actualMat.tensor);
+    TEST_ASSERT_EQUAL_MEMORY(expected, actual, DW_BATCH * DW_OUT * sizeof(float));
+
+    floatVector_t sample, expectedVec, actualVec;
+    floatVectorInit(&sample, x, DW_IN);
+    floatVectorInit(&expectedVec, expected, DW_OUT);
+    floatVectorInit(&actualVec, actual, DW_OUT);
+    matmulFloat32Reference(&sample.tensor, &wT.tensor, &expectedVec.tensor, NULL);
+    matmulFloat32Tensors(&sample.tensor, &wT.tensor, &actualVec.tensor);
+    TEST_ASSERT_EQUAL_MEMORY(expected, actual, DW_OUT * sizeof(float));
 }
 
 int main() {
     UNITY_BEGIN();
     RUN_TEST(testGemmFloat32AllTransposeCombosWithPaddedLdMatchReference);
     RUN_TEST(testGemmFloat32KeepsTheNaiveSummationOrder);
+    RUN_TEST(testGemmFloat32EdgeTilesMatchReference);
     RUN_TEST(testMatmulFloat32TensorsRoutesTransposedViewsThroughGemm);
     return UNITY_END();
 }

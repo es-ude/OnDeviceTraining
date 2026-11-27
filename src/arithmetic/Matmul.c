@@ -130,7 +130,9 @@ static uint8_t matmulIntCore(tensor_t *aTensor, tensor_t *bTensor, tensor_t *out
 }
 
 /* A rank-1 operand is a row of A or a column of B; a rank-2 one is plain or a {1,0} view. In both
- * orientations dimensions[1] is the stored row length. */
+ * orientations dimensions[1] is the stored row length. The data of every FLOAT32 operand and output
+ * must be 4-byte aligned (calloc and reserveMemory buffers are): gemmFloat32 accesses it through
+ * float pointers. */
 static gemmOperand_t gemmOperandOf(tensor_t *tensor) {
     shape_t *shape = tensor->shape;
     if (shape->numberOfDimensions < 2) {

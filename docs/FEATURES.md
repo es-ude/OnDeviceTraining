@@ -878,10 +878,13 @@ checkpointing, limitations, literature).
 - **Tensor rematerialization (#4)** —
   `src/userApi/training_loop/remat/`: a static wire plan (`RematPlan`; a training wire is
   FLOAT32, SYM_INT32, BFP, packed SYM (2..16 bits) or ASYM (1..16 bits), the last two
-  per-tensor and stored at their packed width, so an 8-bit activation or gradient costs 1 B
-  per element; a merge never mixes the SYM class with BFP; the out-of-funnel layers read the
-  packed codes under `ARITH_SYM_INT32`, which Dropout's factory derives from a packed template
-  and the Relu family takes from `layerQuant_t`; an MSE head writes no packed output;
+  per-tensor and stored at their packed width, so an 8-bit activation or gradient wire holds
+  1 B per element. That is wire storage only: each funnel op (`ExecuteOp`) stages every packed
+  operand into a 4 B/element int32 or float stack buffer for the op's duration, so peak RAM also
+  holds the largest op's staged operands until that staging is chunked; a merge never mixes the
+  SYM class with BFP; the out-of-funnel layers read the packed codes under `ARITH_SYM_INT32`,
+  which the Dropout, Relu and ReLU6 factories derive from a packed template; an MSE head writes
+  no packed output;
   `REMAT_PLAN_STORE_ALL`/`REMAT_PLAN_LIVENESS`, or `REMAT_PLAN_SEQUENCE`: a caller's
   own TRAIN step list, length-checked before anything is reserved, copied into the
   plan, its ranges derived by one scan of the steps, and validated by the plan

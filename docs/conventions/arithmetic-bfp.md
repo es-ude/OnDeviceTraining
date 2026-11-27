@@ -2535,7 +2535,7 @@ align live logits many binades lower onto `2^0` (the test fixture: logits
 group of 6, which cannot hold an all-zero group next to live codes: HAR is
 unaffected (identity below).
 
-**ADD, the residual merge (2026-11-27).** `addBfpRawKernel` (`AddLayer.c`)
+**ADD, the residual merge.** `addBfpRawKernel` (`AddLayer.c`)
 emits a `BFP_RAW` on the target's geometry from two BFP-stored inputs
 (`BFP_RAW_FORWARD`; the remat wire table refuses an `ARITH_BFP` ADD with a
 non-BFP input at init, so the forward stages nothing):
@@ -2546,11 +2546,14 @@ non-BFP input at init, so the forward stages nothing):
   `mMax` the wider mantissa width.
 - **Entry:** each code enters as `bfpAlignPartial(code, E_t − E_i)`: an exact
   left shift, or a HALF_AWAY right shift for a code more than `30 − mMax`
-  binades below `E_top`. Every `|code| <= 2^(m−1)` lands below `2^29`, so each
+  binades below `E_top`. Every `|code| <= 2^(m−1)` lands at `<= 2^29`, so each
   term is `< 2^30` and the sum `< 2^31`. The input groups may differ from the
   target's; each code looks up its own group.
 - **Rounding:** the fold rounds only codes far below the group top; the
-  re-block rounds once onto the output grid by the op's mode (§13).
+  re-block rounds once onto the output grid by the op's mode (§13). A raw
+  written into a FLOAT32 target has one tensor-wide group (`{1,0}`), so codes
+  more than `30 − mMax` binades below the tensor's top round or flush; this
+  matters only at an arm boundary, where a BFP ADD exports to FLOAT32.
 - **dx WRITE:** dy is copied onto a `BFP_RAW` on the dx geometry with the
   Quantization layer's BFP -> BFP rule (`bfpRawEmitFromGroupExponents`,
   `BFP_RAW_BACKWARD_DX`), because `executeOpIdentityKernel` cannot read

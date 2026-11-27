@@ -739,6 +739,7 @@ add_custom_target(generate_expected_dag DEPENDS ${GEN_DAG_HEADER})
 add_executable(UnitTestDagTraining UnitTestDagTraining.c)
 target_link_libraries(UnitTestDagTraining PRIVATE
         unity
+        QuantLayerApi
         ModelGraphApi
         Model
         OpTable

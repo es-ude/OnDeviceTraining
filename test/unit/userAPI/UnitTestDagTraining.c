@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "AddApi.h"
@@ -26,6 +27,7 @@
 #include "ModelGraphApi.h"
 #include "Optimizer.h"
 #include "OptimizerApi.h"
+#include "QuantLayerApi.h"
 #include "QuantizationApi.h"
 #include "RNG.h"
 #include "ReluApi.h"
@@ -175,6 +177,9 @@ static void dagGraphFree(dagGraph_t *f) {
         case FLATTEN:
             freeFlattenLayer(layer);
             break;
+        case QUANTIZATION:
+            freeQuantLayer(layer);
+            break;
         default:
             TEST_FAIL_MESSAGE("dagGraphFree: a layer type the harness does not build");
         }
@@ -294,10 +299,10 @@ void testResidualBlockMatchesPyTorchOnEveryAdmittedPlan(void) {
     }
 }
 
-/* A Linear on SYM_INT32 wires q with SYM_INT32 weights (8 bit) and bias (16 bit), its grads
- * FLOAT32: FLOAT32 init plus requantizeTensorInPlace, the documented path to SYM-native params. */
-static layer_t *symLinear(size_t in, size_t out, const float *w, const float *b, size_t node,
-                          quantization_t *q) {
+/* A Linear on wires q (every math slot from q) with params requantized onto wq / bq and FLOAT32
+ * grads: FLOAT32 init plus requantizeTensorInPlace, the documented path to quantized params. */
+static layer_t *quantLinear(size_t in, size_t out, const float *w, const float *b, size_t node,
+                            quantization_t *q, quantization_t *wq, quantization_t *bq) {
     TEST_ASSERT_TRUE(in * out <= GOLD_MAX_WEIGHTS);
     layerQuant_t lq;
     layerQuantInitUniform(&lq, q);
@@ -316,52 +321,126 @@ static layer_t *symLinear(size_t in, size_t out, const float *w, const float *b,
     memcpy(wCopy, w, in * out * sizeof(float));
     memcpy(bCopy, b, out * sizeof(float));
     layerLoadWeights(layer, wCopy, bCopy);
-    quantization_t *wq = quantizationInitSymInt32WithBits(HALF_AWAY, 8);
-    quantization_t *bq = quantizationInitSymInt32WithBits(HALF_AWAY, 16);
     requantizeTensorInPlace(layer->config->linear->weights->param, wq);
     requantizeTensorInPlace(layer->config->linear->bias->param, bq);
-    freeQuantization(wq);
-    freeQuantization(bq);
     return layer;
 }
 
-/* Model R on SYM_INT32 8-bit wires: the fan-out of b1 is a SYM_INT32 accumulate, which no plan
- * may round differently, so every admitted plan yields the reference grads bit for bit. */
-void testSymResidualIsBitIdenticalOnEveryAdmittedPlan(void) {
-    quantization_t *q = quantizationInitSymInt32WithBits(HALF_AWAY, 8);
+/* Model R with dagRunInit's params on the wires q, params on wq / bq. `input`, when set, is the
+ * first node and quantizes the model input (the BFP forward reads no FLOAT32 wire). */
+static void buildQuantResidual(dagGraph_t *f, layer_t *input, quantization_t *q, quantization_t *wq,
+                               quantization_t *bq) {
     layerQuant_t lq;
     layerQuantInitUniform(&lq, q);
+    dagGraphBegin(f);
+    uint16_t h0 = input != NULL ? graphNode(&f->g, input, GRAPH_INPUT) : GRAPH_INPUT;
+    uint16_t h1 =
+        graphNode(&f->g, quantLinear(4, 4, dagRunInit, dagRunInit + 16, 0, q, wq, bq), h0);
+    uint16_t h2 = graphNode(&f->g, reluLayerInit(&lq), h1);
+    uint16_t h3 =
+        graphNode(&f->g, quantLinear(4, 4, dagRunInit + 20, dagRunInit + 36, 2, q, wq, bq), h2);
+    uint16_t h4 = graphMerge(&f->g, addLayerInit(&lq), h1, h3);
+    (void)graphNode(&f->g, quantLinear(4, 2, dagRunInit + 40, dagRunInit + 48, 4, q, wq, bq), h4);
+    f->m = graphFinish(&f->g);
+}
+
+/* Model R's FLOAT32 grads on (x, y), the reference a quantized twin must stay near; the same
+ * FLOAT32 R is pinned to PyTorch by testTrainingRunOnResidualModelMatchesPyTorch. */
+static void floatResidualGrads(tensor_t *x, tensor_t *y, float *out) {
     dagGraph_t f;
-    dagGraphBegin(&f);
-    uint16_t h1 = graphNode(&f.g, symLinear(4, 4, dagRunInit, dagRunInit + 16, 0, q), GRAPH_INPUT);
-    uint16_t h2 = graphNode(&f.g, reluLayerInit(&lq), h1);
-    uint16_t h3 = graphNode(&f.g, symLinear(4, 4, dagRunInit + 20, dagRunInit + 36, 2, q), h2);
-    uint16_t h4 = graphMerge(&f.g, addLayerInit(&lq), h1, h3);
-    (void)graphNode(&f.g, symLinear(4, 2, dagRunInit + 40, dagRunInit + 48, 4, q), h4);
+    uint16_t h4 =
+        buildResidualTrunk(&f, dagRunInit, dagRunInit + 16, dagRunInit + 20, dagRunInit + 36);
+    (void)graphNode(&f.g, goldLinear(4, 2, TRAINABLE_DEFAULT, dagRunInit + 40, dagRunInit + 48, 4),
+                    h4);
     f.m = graphFinish(&f.g);
+    zeroGrads(&f.m);
+    trainingStats_t *st =
+        calculateGradsSequential(&f.m, defaultLossConfig(MSE), REDUCTION_MEAN, x, y, NULL);
+    freeTrainingStats(st);
+    TEST_ASSERT_EQUAL_size_t(RES_GRADS, snapshotGrads(&f.m, 1.0f, out, RES_GRADS));
+    dagGraphFree(&f);
+}
+
+/* Per parameter tensor of R (w0, b0, w2, b2, w4, b4), every quantized grad within tol times the
+ * tensor's FLOAT32 absmax. */
+static void assertNearFloatGrads(const float *ref, const float *got, float tol) {
+    static const size_t sizes[6] = {16, 4, 16, 4, 8, 2};
+    size_t k = 0;
+    for (size_t p = 0; p < 6; p++) {
+        float amax = 0.0f;
+        for (size_t i = 0; i < sizes[p]; i++) {
+            amax = fmaxf(amax, fabsf(ref[k + i]));
+        }
+        TEST_ASSERT_TRUE_MESSAGE(amax > 0.0f, "a FLOAT32 reference grad tensor is all zero");
+        for (size_t i = 0; i < sizes[p]; i++) {
+            float ratio = fabsf(got[k + i] - ref[k + i]) / amax;
+            char msg[64];
+            snprintf(msg, sizeof(msg), "param tensor %zu, element %zu", p, i);
+            TEST_ASSERT_TRUE_MESSAGE(ratio <= tol, msg);
+        }
+        k += sizes[p];
+    }
+}
+
+/* Model R on quantized wires (q, params wq / bq), first training sample: every admitted remat
+ * plan must give the reference grads bit for bit, and those must stay within tol of the
+ * FLOAT32 R. */
+static void runQuantResidualParity(layer_t *input, quantization_t *q, quantization_t *wq,
+                                   quantization_t *bq, float tol) {
     tensor_t *x = buildFloatTensor((size_t[]){4}, 1, dagRunX);
     tensor_t *y = buildFloatTensor((size_t[]){2}, 1, dagRunY);
     batchView_t xv;
     batchView_t yv;
+    tensor_t *xb = batchViewOf(&xv, x);
+    tensor_t *yb = batchViewOf(&yv, y);
+    float floatRef[RES_GRADS];
+    floatResidualGrads(xb, yb, floatRef);
 
+    dagGraph_t f;
+    buildQuantResidual(&f, input, q, wq, bq);
     parityRun_t r;
-    runParity(&f.m, defaultLossConfig(MSE), batchViewOf(&xv, x), batchViewOf(&yv, y), 2, &r);
-
+    runParity(&f.m, defaultLossConfig(MSE), xb, yb, 2, &r);
     freeTensor(y);
     freeTensor(x);
     dagGraphFree(&f);
-    freeQuantization(q);
 
     TEST_ASSERT_EQUAL_size_t(RES_GRADS, r.count);
-    size_t nonzero = 0;
-    for (size_t i = 0; i < r.count; i++) {
-        TEST_ASSERT_TRUE(isfinite(r.ref[i]));
-        nonzero += r.ref[i] != 0.0f;
-    }
-    TEST_ASSERT_TRUE_MESSAGE(nonzero > RES_GRADS / 2, "the SYM grads are mostly zero");
     for (size_t c = 0; c < 4; c++) {
         TEST_ASSERT_EQUAL_INT_MESSAGE(0, r.cellDiff[c], kCells[c].name);
     }
+    assertNearFloatGrads(floatRef, r.ref, tol);
+}
+
+/* The grads pass about a dozen 8-bit roundings between the input and a parameter grad (input,
+ * three weights, h1..h4 and the output forward; dy, the ADD's dx and its accumulate, and two
+ * Linear dx backward), each off by at most half a step, 2^-8 of its tensor's absmax, so 12 * 2^-8
+ * ~ 5 % of a tensor's largest grad bounds the drift to first order; 0.08 leaves room for the
+ * products of two rounded factors (measured: SYM 0.8 %, BFP 3.4 %). */
+#define QUANT_R_GRAD_TOL 0.08f
+
+/* Model R on SYM_INT32 8-bit wires, weights 8 bit, bias 16 bit: the fan-out of b1 is a SYM_INT32
+ * accumulate, which no plan may round differently. */
+void testSymResidualIsBitIdenticalOnEveryAdmittedPlan(void) {
+    quantization_t *q = quantizationInitSymInt32WithBits(HALF_AWAY, 8);
+    quantization_t *wq = quantizationInitSymInt32WithBits(HALF_AWAY, 8);
+    quantization_t *bq = quantizationInitSymInt32WithBits(HALF_AWAY, 16);
+    runQuantResidualParity(NULL, q, wq, bq, QUANT_R_GRAD_TOL);
+    freeQuantization(q);
+    freeQuantization(wq);
+    freeQuantization(bq);
+}
+
+/* The BFP twin, 8-bit mantissas per tensor (bias 16): a Quantization node puts the input on the
+ * BFP grid, the ADD's dx WRITE, its ACC and the SUM over a BFP PART run the integer kernels. */
+void testBfpResidualIsBitIdenticalOnEveryAdmittedPlan(void) {
+    quantization_t *q = quantizationInitBfp(8, 8, HALF_AWAY);
+    quantization_t *wq = quantizationInitBfp(8, 8, HALF_AWAY);
+    quantization_t *bq = quantizationInitBfp(16, 8, HALF_AWAY);
+    layer_t *input = quantLayerInit(&(layerQuant_t){.outputQ = q, .propLossQ = dagFloatQ()});
+    runQuantResidualParity(input, q, wq, bq, QUANT_R_GRAD_TOL);
+    freeQuantization(q);
+    freeQuantization(wq);
+    freeQuantization(bq);
 }
 
 /* The Softmax sink couples with CE: the ADD output's gradient is the seed p - y, and the
@@ -1048,6 +1127,7 @@ int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testResidualBlockMatchesPyTorchOnEveryAdmittedPlan);
     RUN_TEST(testSymResidualIsBitIdenticalOnEveryAdmittedPlan);
+    RUN_TEST(testBfpResidualIsBitIdenticalOnEveryAdmittedPlan);
     RUN_TEST(testResidualIntoSoftmaxMatchesPyTorchUnderCrossEntropy);
     RUN_TEST(testAddOfOneBufferWithItselfDoublesItsGradient);
     RUN_TEST(testSkipFromTheModelInputGetsNoGradient);

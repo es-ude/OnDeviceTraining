@@ -49,11 +49,14 @@ static tensor_t *makeBiasTensor(size_t channels, float const *data) {
 static kernel2d_t goldKernel(const conv2dGold_t *f) {
     kernel_t h = {.size = f->w[2],
                   .paddingType = f->padding,
-                  .stride = f->stride,
+                  .stride = f->strideH,
                   .dilation = 1,
-                  .padding = f->pad};
-    kernel_t w = h;
-    w.size = f->w[3];
+                  .padding = f->padH};
+    kernel_t w = {.size = f->w[3],
+                  .paddingType = f->padding,
+                  .stride = f->strideW,
+                  .dilation = 1,
+                  .padding = f->padW};
     return (kernel2d_t){.h = h, .w = w};
 }
 

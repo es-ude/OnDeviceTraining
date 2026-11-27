@@ -38,24 +38,27 @@ class Fixture:
     x_shape: tuple
     w_shape: tuple
     groups: int
-    stride: int
+    stride: tuple  # (strideH, strideW)
     padding: str  # "VALID" | "SAME" | "EXPLICIT"
-    pad: int
+    pad: tuple  # (padH, padW), EXPLICIT only
     has_bias: bool
     seed: int
 
 
 FIXTURES = [
-    Fixture("F_DENSE_SAME", (2, 3, 7, 5), (4, 3, 3, 3), 1, 1, "SAME", 0, True, 11),
-    Fixture("F_MBV2_S2", (1, 3, 8, 6), (5, 3, 3, 3), 1, 2, "EXPLICIT", 1, True, 12),
+    Fixture("F_DENSE_SAME", (2, 3, 7, 5), (4, 3, 3, 3), 1, (1, 1), "SAME", (0, 0), True, 11),
+    Fixture("F_MBV2_S2", (1, 3, 8, 6), (5, 3, 3, 3), 1, (2, 2), "EXPLICIT", (1, 1), True, 12),
     # Same x / w / b as F_MBV2_S2 (same seed): only the padding rule differs.
-    Fixture("F_SAME_S2", (1, 3, 8, 6), (5, 3, 3, 3), 1, 2, "SAME", 0, True, 12),
-    Fixture("F_DW", (1, 4, 6, 5), (4, 1, 3, 3), 4, 2, "EXPLICIT", 1, True, 13),
-    Fixture("F_PW", (2, 6, 5, 3), (4, 6, 1, 1), 1, 1, "VALID", 0, False, 14),
-    Fixture("F_K5", (1, 2, 7, 6), (3, 2, 5, 5), 1, 1, "EXPLICIT", 2, True, 15),
-    Fixture("F_K7", (1, 2, 9, 8), (2, 2, 7, 7), 1, 2, "SAME", 0, True, 16),
-    Fixture("F_VALID_REM", (1, 2, 6, 8), (3, 2, 3, 3), 1, 2, "VALID", 0, True, 17),
-    Fixture("F_GROUPS2", (1, 4, 5, 6), (6, 2, 3, 3), 2, 1, "SAME", 0, True, 18),
+    Fixture("F_SAME_S2", (1, 3, 8, 6), (5, 3, 3, 3), 1, (2, 2), "SAME", (0, 0), True, 12),
+    Fixture("F_DW", (1, 4, 6, 5), (4, 1, 3, 3), 4, (2, 2), "EXPLICIT", (1, 1), True, 13),
+    Fixture("F_PW", (2, 6, 5, 3), (4, 6, 1, 1), 1, (1, 1), "VALID", (0, 0), False, 14),
+    Fixture("F_K5", (1, 2, 7, 6), (3, 2, 5, 5), 1, (1, 1), "EXPLICIT", (2, 2), True, 15),
+    Fixture("F_K7", (1, 2, 9, 8), (2, 2, 7, 7), 1, (2, 2), "SAME", (0, 0), True, 16),
+    Fixture("F_VALID_REM", (1, 2, 6, 8), (3, 2, 3, 3), 1, (2, 2), "VALID", (0, 0), True, 17),
+    Fixture("F_GROUPS2", (1, 4, 5, 6), (6, 2, 3, 3), 2, (1, 1), "SAME", (0, 0), True, 18),
+    # Non-square kernel and a different stride per axis: kH/kW or strideH/strideW
+    # mix-ups stay invisible on every square fixture above.
+    Fixture("F_RECT", (1, 2, 7, 9), (3, 2, 3, 5), 1, (1, 2), "SAME", (0, 0), True, 19),
 ]
 
 
@@ -68,10 +71,11 @@ def same_pads(length: int, k: int, s: int) -> tuple:
 def pad_input(x: torch.Tensor, f: Fixture) -> torch.Tensor:
     kh, kw = f.w_shape[2], f.w_shape[3]
     if f.padding == "SAME":
-        top, bottom = same_pads(f.x_shape[2], kh, f.stride)
-        left, right = same_pads(f.x_shape[3], kw, f.stride)
+        top, bottom = same_pads(f.x_shape[2], kh, f.stride[0])
+        left, right = same_pads(f.x_shape[3], kw, f.stride[1])
     elif f.padding == "EXPLICIT":
-        top = bottom = left = right = f.pad
+        top = bottom = f.pad[0]
+        left = right = f.pad[1]
     else:
         top = bottom = left = right = 0
     # F.pad lists the last dimension first: (wLeft, wRight, hTop, hBottom).
@@ -105,8 +109,12 @@ def reference(f: Fixture):
         assert torch.allclose(b.grad, db)
 
     # Self-check: the float32 torch path agrees with the float64 reference.
-    y32 = conv(x32, w32, b32, f)
-    assert torch.allclose(y32.double(), y.detach(), rtol=1e-4, atol=1e-5), f.name
+    xs = x32.clone().requires_grad_(True)
+    ws = w32.clone().requires_grad_(True)
+    y32 = conv(xs, ws, b32, f)
+    y32.backward(dy32)
+    for name, lo, hi in (("y", y32, y), ("dx", xs.grad, x.grad), ("dW", ws.grad, w.grad)):
+        assert torch.allclose(lo.double(), hi.detach(), rtol=1e-4, atol=1e-5), (f.name, name)
 
     return {
         "x": x32, "w": w32, "b": b32, "dy": dy32,
@@ -137,7 +145,7 @@ def main() -> int:
         "typedef struct conv2dGold {\n"
         "    const char *name;\n"
         "    size_t x[4], w[4], y[4];\n"
-        "    size_t groups, stride, pad;\n"
+        "    size_t groups, strideH, strideW, padH, padW;\n"
         "    paddingType_t padding;\n"
         "    const float *xData, *wData, *bData, *dyData;\n"
         "    const float *yRef, *dxRef, *dwRef, *dbRef;\n"
@@ -153,7 +161,8 @@ def main() -> int:
         dims = lambda s: "{" + ", ".join(str(d) for d in s) + "}"
         rows.append(
             f"    {{\"{f.name}\", {dims(f.x_shape)}, {dims(f.w_shape)}, "
-            f"{dims(tuple(r['y'].shape))}, {f.groups}, {f.stride}, {f.pad}, {f.padding}, "
+            f"{dims(tuple(r['y'].shape))}, {f.groups}, {f.stride[0]}, {f.stride[1]}, "
+            f"{f.pad[0]}, {f.pad[1]}, {f.padding}, "
             f"{f.name}_x, {f.name}_w, {f.name + '_b' if f.has_bias else 'NULL'}, "
             f"{f.name}_dy, {f.name}_y, {f.name}_dx, {f.name}_dw, {f.name}_db}},\n"
         )

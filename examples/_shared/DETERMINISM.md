@@ -163,6 +163,13 @@ here draws its own.
 
 A file of 320 epochs over the 36,923 data-A training samples is 378 MB, so
 10 seeds take 3.8 GB of disk; TC-ResNet8 arms read its first 81 epochs.
+The sweep's streams are `masks_seed<S>.npy` for seeds 0-9 in data A's directory
+(`examples/kws_mfcc/data/12class_paper/`), generated from commit `a3fca53a` on
+the workstation: n = 36,923, F = 40, T = 98, 378,091,648 B each and
+3,780,916,480 B (3.6 GiB) in total, 0.6-0.7 s per seed and 7 s wall for all
+ten. Each file was checked for dtype `<i4`, shape (320, 36923, 8), byte size
+and epochs 0 and 319 against `mask_rows`, and C's `specAugOpen` with
+`specAugLoadEpoch(319)` read the same rows as Python from seed 0's file.
 `python/tests/test_spec_augment.py` checks the vectorised writer against the
 scalar `keyed_rng.py` draws, C's applier against Python's bit for bit, and runs
 the C self-checks of `verify_spec_augment.c` (a mask follows its sample id; a

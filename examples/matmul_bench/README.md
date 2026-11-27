@@ -170,3 +170,52 @@ to the naive kernel. The large dW forms (A transposed, reduction over the 6336
 rows) are the slow ones, at 0.75–1.1 GMAC/s: with an i-j-k loop, both of their
 operands are read with a stride across rows. Against the ≈ 144× that is needed,
 this change brings 17.4×.
+
+## Speed change 2: register-tiled micro-kernel
+
+Commit `747bfb021843` (`perf(matmul): register-tiled FLOAT32 micro-kernel`)
+against the previous kernel `ffe030fdb6af` (speed change 1). `run_bench.py`
+with preset `examples_release`, gcc 15.2.0, Ryzen 9 9950X, `taskset -c 2`,
+`--reps 10` after 2 warm-ups, three runs. The machine was idle (load average
+0.05–1.00, the bench's own thread included). Per shape, the three runs agree
+to within 2 %. The geometric mean vs prev is 9.04 / 9.67 / 8.98 over the
+three runs (the spread is in the previous kernel's timings).
+
+An 8×8 block of C is accumulated in 4-lane GNU vector-extension values over
+the whole k loop; each element still starts from its seed and adds its k
+terms in order 0..k−1. Rows and columns past the last full tile take the
+per-element path. The tile was picked with a scratch sweep of MR×NR on the
+same machine (4×4 … 16×4; 8×8 was best at 9.2–9.3× over speed change 1,
+4×8 about 6 % behind). The same tile written as plain C (a `float` array
+accumulator) also passes the gate but reaches only 2.6–3.4× for most tiles
+(5.7× at 3×16): gcc vectorises the k loop instead of the tile's columns.
+
+| shape | M×K×N | aT | bT | GMAC/s (median of 3 runs) | min–max | vs prev | vs naive | bits = naive |
+|---|---|---|---|---|---|---|---|---|
+| qkv.fwd | 6336×64×192 | N | T | 24.3858 | 24.3632–24.4622 | 5.55 | 142.06 | yes |
+| qkv.dX | 6336×192×64 | N | N | 28.9182 | 28.8865–28.9294 | 9.35 | 168.41 | yes |
+| qkv.dW | 192×6336×64 | T | N | 29.3934 | 29.3772–29.4404 | 27.17 | 231.85 | yes |
+| out.fwd | 6336×64×64 | N | T | 24.1217 | 24.0903–24.1375 | 5.54 | 140.37 | yes |
+| out.dX | 6336×64×64 | N | N | 28.3392 | 28.3346–28.3533 | 6.53 | 164.15 | yes |
+| out.dW | 64×6336×64 | T | N | 29.2135 | 29.1725–29.2353 | 26.36 | 222.68 | yes |
+| mlp1.fwd | 6336×64×256 | N | T | 24.4239 | 24.4228–24.4675 | 5.57 | 142.51 | yes |
+| mlp1.dX | 6336×256×64 | N | N | 29.1706 | 29.1225–29.1957 | 10.46 | 172.82 | yes |
+| mlp1.dW | 256×6336×64 | T | N | 28.4007 | 28.2946–28.6581 | 37.78 | 224.83 | yes |
+| mlp2.fwd | 6336×256×64 | N | T | 25.0812 | 25.0152–25.0932 | 7.69 | 143.99 | yes |
+| mlp2.dX | 6336×64×256 | N | N | 28.7436 | 28.7261–28.7787 | 9.07 | 173.49 | yes |
+| mlp2.dW | 64×6336×256 | T | N | 27.0336 | 26.7180–27.1131 | 32.20 | 214.22 | yes |
+| attn.QKt | 99×64×99 | N | T | 18.7593 | 18.4197–18.7815 | 4.38 | 108.40 | yes |
+| attn.PV | 99×99×64 | N | N | 24.0248 | 23.9972–24.0340 | 5.93 | 138.23 | yes |
+| attn.dQ | 99×99×64 | N | N | 24.0248 | 23.9835–24.0248 | 5.93 | 138.06 | yes |
+| attn.dK | 99×99×64 | T | N | 23.9972 | 23.9652–24.0018 | 5.93 | 138.06 | yes |
+| attn.dP | 99×64×99 | N | T | 18.7509 | 18.4062–18.7534 | 4.36 | 108.16 | yes |
+| attn.dV | 99×99×64 | T | N | 23.9876 | 23.9697–24.0018 | 5.92 | 138.08 | yes |
+| **geomean** | | | | 25.38 | | **9.02** | 157.60 | |
+
+Gate K5 passes: the stated gain is ≥ 2×, the geometric mean vs prev is 9.02×
+(geomean of the per-shape medians), and the worst shape is attn.dP at 4.36×
+(≥ 0.95). Every shape stays bit-identical to the naive kernel. The slowest
+forms are now those with a transposed B (the B columns are gathered lane by
+lane) and the 99-wide attention products, whose last 3 rows and columns take
+the per-element path. Single-threaded, the kernel is now 157.6× the naive
+one, above the ≈ 144× that the sweep budget needs.

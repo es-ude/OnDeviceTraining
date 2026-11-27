@@ -528,3 +528,27 @@ add_elastic_ai_unit_test(
 add_dependencies(UnitTestConv2dKernel generate_expected_conv2d_kernel generate_expected_conv2d_sym
         generate_expected_bfp_conv2d)
 target_include_directories(UnitTestConv2dKernel PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+
+set(GEN_ATTENTION_HEADER ${CMAKE_CURRENT_BINARY_DIR}/expected_attention.h)
+add_custom_command(
+        OUTPUT ${GEN_ATTENTION_HEADER}
+        COMMAND uv run ${CMAKE_CURRENT_SOURCE_DIR}/generate_expected_attention.py
+                --out ${GEN_ATTENTION_HEADER}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/generate_expected_attention.py
+        COMMENT "Generating expected_attention.h via PyTorch"
+        VERBATIM
+)
+add_custom_target(generate_expected_attention
+        DEPENDS ${GEN_ATTENTION_HEADER})
+
+add_elastic_ai_unit_test(
+        LIB_UNDER_TEST
+        AttentionKernel
+        MORE_LIBS
+        GemmFloat32
+        StorageApi
+        Common
+        m
+)
+add_dependencies(UnitTestAttentionKernel generate_expected_attention)
+target_include_directories(UnitTestAttentionKernel PRIVATE ${CMAKE_CURRENT_BINARY_DIR})

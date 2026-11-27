@@ -262,7 +262,7 @@
         "Add", "Arithmetic", "ArithmeticType", "Comparison", "Distributions",
         "Div", "Kernel", "Matmul", "Mul", "MinMax", "PointwiseFused",
         "Reduce", "Rounding", "Square", "Sub", "SlidingWindow1d", "AdaptiveWindow1d",
-        "Conv1dKernel", "ConvTranspose1dKernel", "ExecuteOp",
+        "Conv1dKernel", "ConvTranspose1dKernel", "ExecuteOp", "AttentionKernel",
         "Conv1d", "Conv1dTransposed", "MaxPool1d", "AvgPool1d",
         "AdaptiveAvgPool1d", "Dropout", "LayerNorm", "GroupNorm", "Layer",
         "Linear", "QuantizationLayer", "Relu", "Softmax", "Flatten",

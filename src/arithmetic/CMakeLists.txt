@@ -25,6 +25,13 @@ target_link_libraries(ArithmeticType PRIVATE
         Rounding
 )
 
+add_library(AttentionKernel AttentionKernel.c)
+target_include_directories(AttentionKernel PUBLIC include)
+target_link_libraries(AttentionKernel PRIVATE
+        GemmFloat32
+        m
+)
+
 add_library(Axpby Axpby.c)
 target_include_directories(Axpby PUBLIC include)
 target_link_libraries(Axpby PRIVATE

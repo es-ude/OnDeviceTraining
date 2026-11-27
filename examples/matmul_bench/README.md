@@ -275,7 +275,9 @@ register-tiled kernel already ran them at 27–29 GMAC/s, because its operands
 streamed contiguously. Single-threaded, the kernel is now 205.8× the naive
 one (33.2 GMAC/s).
 
-The 4-lane broadcast copy of A and the per-call scratch of up to 280 KiB are
-choices for the x86-64 host. On a core without SIMD the broadcast copy is
-four times the stores and the memory for nothing, and 280 KiB does not fit
-an MCU's RAM, so the Cortex-M build must not take them over unmeasured.
+The blocked path, with its 4-lane broadcast copy of A, its per-call scratch
+of up to 280 KiB and the 6 × 8 vector tile, is compiled only for 64-bit hosts
+(x86-64, arm64). Every other target (Cortex-M, RISC-V and the rest) runs
+`gemmFloat32Direct`, the direct strided loop of speed change 1: no heap
+scratch and no lane broadcast, with the same per-element order and so the
+same bits. MCUs stay on it until an MCU tile is measured on the target.

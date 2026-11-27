@@ -104,8 +104,11 @@ static void referenceProduct(float *a, float *b, float *bias, float *out, size_t
                            bias != NULL ? &biasVec.tensor : NULL);
 }
 
-static void assertGemmMatchesReference(size_t m, size_t n, size_t k, bool aTransposed,
-                                       bool bTransposed, bool withBias) {
+typedef void (*gemmKernel_t)(gemmOperand_t, gemmOperand_t, float *, size_t, size_t, size_t, size_t,
+                             const float *);
+
+static void assertKernelMatchesReference(gemmKernel_t kernel, size_t m, size_t n, size_t k,
+                                         bool aTransposed, bool bTransposed, bool withBias) {
     float *a = reserveMemory(m * k * sizeof(float));
     float *b = reserveMemory(k * n * sizeof(float));
     float *bias = reserveMemory(n * sizeof(float));
@@ -131,7 +134,7 @@ static void assertGemmMatchesReference(size_t m, size_t n, size_t k, bool aTrans
     gemmOperand_t aOp = paddedOperand(a, m, k, aTransposed, &aStorage);
     gemmOperand_t bOp = paddedOperand(b, k, n, bTransposed, &bStorage);
     referenceProduct(a, b, withBias ? bias : NULL, expected, m, n, k);
-    gemmFloat32(aOp, bOp, c, ldc, m, n, k, withBias ? bias : NULL);
+    kernel(aOp, bOp, c, ldc, m, n, k, withBias ? bias : NULL);
 
     for (size_t r = 0; r < m; r++) {
         TEST_ASSERT_EQUAL_MEMORY(&expected[r * n], &c[r * ldc], n * sizeof(float));
@@ -146,6 +149,11 @@ static void assertGemmMatchesReference(size_t m, size_t n, size_t k, bool aTrans
     freeReservedMemory(bias);
     freeReservedMemory(expected);
     freeReservedMemory(c);
+}
+
+static void assertGemmMatchesReference(size_t m, size_t n, size_t k, bool aTransposed,
+                                       bool bTransposed, bool withBias) {
+    assertKernelMatchesReference(gemmFloat32, m, n, k, aTransposed, bTransposed, withBias);
 }
 
 void testGemmFloat32AllTransposeCombosWithPaddedLdMatchReference() {
@@ -235,6 +243,20 @@ void testGemmFloat32AcrossKBlocksMatchesReference() {
     }
 }
 
+/* The loop every target other than a 64-bit host runs; called directly so CI pins it as well. */
+void testGemmFloat32DirectMatchesReference() {
+    const size_t sizes[][3] = {{1, 1, 1}, {5, 7, 3}, {99, 99, 64}, {13, 192, 64}};
+    lcgState = 9753u;
+    for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); s++) {
+        for (int combo = 0; combo < 4; combo++) {
+            for (int withBias = 0; withBias < 2; withBias++) {
+                assertKernelMatchesReference(gemmFloat32Direct, sizes[s][0], sizes[s][1],
+                                             sizes[s][2], combo & 1, (combo >> 1) & 1, withBias);
+            }
+        }
+    }
+}
+
 #define DW_BATCH 37
 #define DW_IN 19
 #define DW_OUT 11
@@ -293,6 +315,7 @@ int main() {
     RUN_TEST(testGemmFloat32KeepsTheNaiveSummationOrder);
     RUN_TEST(testGemmFloat32EdgeTilesMatchReference);
     RUN_TEST(testGemmFloat32AcrossKBlocksMatchesReference);
+    RUN_TEST(testGemmFloat32DirectMatchesReference);
     RUN_TEST(testMatmulFloat32TensorsRoutesTransposedViewsThroughGemm);
     return UNITY_END();
 }

@@ -13,11 +13,11 @@ typedef struct gemmOperand {
     bool transposed;
 } gemmOperand_t;
 
-/* The register tile of gemmFloat32: an MR x NR block of C is accumulated in locals over a K
- * block. On packed operands 6 x 8 measured fastest with gcc on x86-64 (SSE2): its 12 accumulators,
- * 2 B vectors and a product fit the 16 vector registers (8 x 8 spills). It was not tuned for MCU
- * cores. Tiles cut by the edge of C run on a zero-padded local tile with the same summation order.
- * NR is a multiple of 4 lanes. */
+/* The register tile of gemmFloat32 on 64-bit hosts (other targets run gemmFloat32Direct): an MR
+ * x NR block of C is accumulated in locals over a K block. On packed operands 6 x 8 measured
+ * fastest with gcc on x86-64 (SSE2): its 12 accumulators, 2 B vectors and a product fit the 16
+ * vector registers (8 x 8 spills). It was not tuned for MCU cores. Tiles cut by the edge of C run
+ * on a zero-padded local tile with the same summation order. NR is a multiple of 4 lanes. */
 #define GEMM_FLOAT32_MR 6
 #define GEMM_FLOAT32_NR 8
 
@@ -36,5 +36,11 @@ typedef struct gemmOperand {
  * or B. */
 void gemmFloat32(gemmOperand_t a, gemmOperand_t b, float *c, size_t ldc, size_t m, size_t n,
                  size_t k, const float *biasSeed);
+
+/* The same product, one element at a time with no scratch: what gemmFloat32 runs on every target
+ * other than a 64-bit host. Same per-element order, so the same bits; exported so host tests pin
+ * the MCU path too. */
+void gemmFloat32Direct(gemmOperand_t a, gemmOperand_t b, float *c, size_t ldc, size_t m, size_t n,
+                       size_t k, const float *biasSeed);
 
 #endif // ODT_GEMM_FLOAT32_H

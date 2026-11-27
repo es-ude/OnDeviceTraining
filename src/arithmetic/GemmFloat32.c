@@ -5,6 +5,30 @@
 
 #include <string.h>
 
+void gemmFloat32Direct(gemmOperand_t a, gemmOperand_t b, float *c, size_t ldc, size_t m, size_t n,
+                       size_t k, const float *biasSeed) {
+    size_t aRowStep = a.transposed ? 1 : a.ld;
+    size_t aDepthStep = a.transposed ? a.ld : 1;
+    size_t bDepthStep = b.transposed ? 1 : b.ld;
+    size_t bColumnStep = b.transposed ? b.ld : 1;
+
+    for (size_t row = 0; row < m; row++) {
+        const float *aRow = a.data + row * aRowStep;
+        for (size_t column = 0; column < n; column++) {
+            const float *bColumn = b.data + column * bColumnStep;
+            float acc = biasSeed != NULL ? biasSeed[column] : 0.0f;
+            for (size_t depth = 0; depth < k; depth++) {
+                acc += aRow[depth * aDepthStep] * bColumn[depth * bDepthStep];
+            }
+            c[row * ldc + column] = acc;
+        }
+    }
+}
+
+/* Packed panels, the lane broadcast and the vector tile are tuned and measured on 64-bit hosts
+ * only; MCUs (no SIMD, small RAM) keep the direct loop until their own tile is measured. */
+#if defined(__x86_64__) || defined(__aarch64__)
+
 /* Four floats operated on lane by lane: each lane rounds exactly like the scalar `+=` and `*`, so
  * a vector accumulator keeps the per-element bits. GNU vector extension (gcc and clang; the
  * framework already needs a GNU-compatible compiler); a target without SIMD lowers it to scalar
@@ -89,10 +113,13 @@ static void packB(gemmOperand_t b, size_t k0, size_t kc, size_t n0, size_t nc, f
         size_t width = minSize(GEMM_FLOAT32_NR, nc - p);
         float *panel = packed + p * kc;
         if (b.transposed) {
-            for (size_t j = 0; j < GEMM_FLOAT32_NR; j++) {
+            if (width < GEMM_FLOAT32_NR) {
+                memset(panel, 0, kc * GEMM_FLOAT32_NR * sizeof(float));
+            }
+            for (size_t j = 0; j < width; j++) {
                 const float *stored = b.data + (n0 + p + j) * b.ld + k0;
                 for (size_t depth = 0; depth < kc; depth++) {
-                    panel[depth * GEMM_FLOAT32_NR + j] = j < width ? stored[depth] : 0.0f;
+                    panel[depth * GEMM_FLOAT32_NR + j] = stored[depth];
                 }
             }
         } else {
@@ -135,8 +162,13 @@ void gemmFloat32(gemmOperand_t a, gemmOperand_t b, float *c, size_t ldc, size_t 
     size_t kcMax = minSize(GEMM_FLOAT32_KC, k);
     size_t bFloats = kcMax * roundUp(minSize(GEMM_FLOAT32_NC, n), GEMM_FLOAT32_NR);
     size_t aFloats = kcMax * GEMM_FLOAT32_MR * GEMM_FLOAT32_LANES;
-    float *packedB = reserveMemory((bFloats + aFloats) * sizeof(float));
-    float *aPanel = packedB + bFloats;
+    /* k = 0 needs no scratch (reserveMemory(0) may return NULL); nothing is packed then. */
+    float *packedB = NULL;
+    float *aPanel = NULL;
+    if (bFloats + aFloats > 0) {
+        packedB = reserveMemory((bFloats + aFloats) * sizeof(float));
+        aPanel = packedB + bFloats;
+    }
 
     for (size_t n0 = 0; n0 < n; n0 += GEMM_FLOAT32_NC) {
         size_t nc = minSize(GEMM_FLOAT32_NC, n - n0);
@@ -170,3 +202,12 @@ void gemmFloat32(gemmOperand_t a, gemmOperand_t b, float *c, size_t ldc, size_t 
     }
     freeReservedMemory(packedB);
 }
+
+#else
+
+void gemmFloat32(gemmOperand_t a, gemmOperand_t b, float *c, size_t ldc, size_t m, size_t n,
+                 size_t k, const float *biasSeed) {
+    gemmFloat32Direct(a, b, c, ldc, m, n, k, biasSeed);
+}
+
+#endif

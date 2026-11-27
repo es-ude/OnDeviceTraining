@@ -51,6 +51,8 @@ add_elastic_ai_unit_test(
         odt_test_scale
         DyadicScale
         RematScheduler
+        Conv2dApi
+        GlobalPool2dApi
         CalculateGradsSequential
         TrainingLoopApi
         DataLoader

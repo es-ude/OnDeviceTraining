@@ -417,8 +417,8 @@ decisions and those with nothing in force yet are left out.
   compare the full key, including dtype, rank, byte count and `numGroups`
   against `expCapacity`, and only then write a header. `rematWireBind`'s
   inherited GRAD derivation takes the live source's config without
-  re-checking its dtype, rank or bytes: the table bind checked them, and they
-  stay fixed during the call.
+  re-checking its dtype or bytes, and the shape of the ACT it is the gradient
+  of: the table bind checked them, and they stay fixed during the call.
 - **remat D55** ARENA init order: the offsets table in its own heap block,
   the placement into it (the smallest layout of five fixed placement orders,
   first-fit-decreasing first, the earlier order on equal bytes; their scratch,
@@ -460,6 +460,16 @@ decisions and those with nothing in force yet are left out.
   own bytes. Every funnel op converts a packed operand into int32 stack
   scratch for the duration of the op, so the wire bytes are not the whole
   transient footprint.
+- **remat D63** Inherited gradient configs. Two gradient wires take their
+  config from another wire's live header instead of a layer's `propLossQ`:
+  the loss seed from ACT n (the model output it is the gradient of, unless a
+  BFP-declaring CrossEntropy head), and the GRAD or PART a Flatten writes
+  from the Flatten's dy, the gradient of its output. A Flatten copies its dy's
+  bytes, so its dx holds dy's dtype and grid; taking its input activation's
+  config instead would make a quantized backbone in front of a FLOAT32 head
+  exit at its first backward. The shape is always that of the ACT the wire is
+  the gradient of (a GlobalAvgPool2d output [N, C, 1, 1] behind a Flatten
+  [N, C]).
 
 **Row contract** (in full above).
 - **remat R1** A row writes a header's `data` pointer only through

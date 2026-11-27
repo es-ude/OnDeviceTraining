@@ -16,10 +16,12 @@
 #include "Conv1dApi.h"
 #include "Conv1dTransposed.h"
 #include "Conv2d.h"
+#include "Conv2dApi.h"
 #include "DagFixtures.h"
 #include "DeathTest.h"
 #include "Deserialize.h"
 #include "FlattenApi.h"
+#include "GlobalPool2dApi.h"
 #include "GroupNorm.h"
 #include "Layer.h"
 #include "LayerConfigAccess.h"
@@ -603,10 +605,10 @@ void testHarTableNumbersWiresInProductionOrder(void) {
         TEST_ASSERT_EQUAL_UINT16(gradIndex[k], t->wires[id].index);
         TEST_ASSERT_EQUAL_UINT16(id, t->gradIdOf[gradIndex[k]]);
     }
-    /* The seed inherits ACT 12; Flatten (layer 9) passes its dx through, so
-     * GRAD 9 inherits ACT 9; every other GRAD has a type-derived template. */
+    /* The seed inherits ACT 12; Flatten (layer 9) copies its dy (GRAD 10, wire 14) into its dx,
+     * so GRAD 9 inherits wire 14; every other GRAD has a type-derived template. */
     TEST_ASSERT_EQUAL_UINT16(12, t->wires[13].inheritFrom);
-    TEST_ASSERT_EQUAL_UINT16(9, t->wires[15].inheritFrom);
+    TEST_ASSERT_EQUAL_UINT16(14, t->wires[15].inheritFrom);
     TEST_ASSERT_EQUAL_UINT16(REMAT_NONE, t->wires[14].inheritFrom);
     TEST_ASSERT_EQUAL_UINT16(REMAT_NONE, t->wires[16].inheritFrom);
     /* Under CE the seed is buffer 11's gradient; no GRAD 0 (the input needs none). */
@@ -1085,9 +1087,10 @@ void testTableInitExitsOnAReluOutputNarrowerThanItsInput(void) {
 }
 
 /* The declared-width contract (see the Relu test above), backward half of the setup check:
- * Flatten's dx inherits ACT 2 (@8) while the loss it copies verbatim is GRAD 3, Quant's
- * propLossQ (@16). Every other pair is equal-width or not SYM_INT32 on both sides. */
-void testTableInitExitsOnAFlattenDxNarrowerThanTheLossItCopies(void) {
+ * the Relu's dx is its propLossQ (@8) while the loss it copies verbatim is GRAD 3, Quant's
+ * propLossQ (@16). Every other pair is equal-width or not SYM_INT32 on both sides. A Flatten
+ * never meets this: its dx carries its dy's config. */
+void testTableInitExitsOnAReluDxNarrowerThanTheLossItCopies(void) {
     symInt32QConfig_t wideQc;
     initSymInt32QConfigWithQMaxBits(HALF_AWAY, &wideQc, 16);
     quantization_t wideQ = {.type = SYM_INT32, .qConfig = &wideQc};
@@ -1095,13 +1098,13 @@ void testTableInitExitsOnAFlattenDxNarrowerThanTheLossItCopies(void) {
     initSymInt32QConfigWithQMaxBits(HALF_AWAY, &narrowQc, 8);
     quantization_t narrowQ = {.type = SYM_INT32, .qConfig = &narrowQc};
     layer_t *model[4] = {makeLinear(2, 4, false, 0), makeQuant(&narrowQ, &g_floatQ),
-                         flattenLayerInit(), makeQuant(&g_floatQ, &wideQ)};
+                         makeRelu(&narrowQ), makeQuant(&g_floatQ, &wideQ)};
     inputLike_t in;
     tensor_t *x = makeInput(&in, (size_t[]){1, 2}, 2, &g_floatQ);
     rematWireTable_t *t = NULL;
     ASSERT_EXITS_WITH_OUTPUT(
         1,
-        "layer 2 (Flatten) backward: its destination wire is declared "
+        "layer 2 (Relu) backward: its destination wire is declared "
         "SYM_INT32 qMaxBits 8, narrower than its source wire's 16",
         rematWireTableInit(&t, &MODEL_CHAIN(model, 4), defaultLossConfig(MSE), x));
     freeModel(model, 4);
@@ -1726,9 +1729,9 @@ void testFlattenActTakesTheTemplateOfItsWiredInput(void) {
 }
 
 /* n0 = Linear(b0); n1 = Flatten(b1); n2 = ADD(b2, b1). The merge opens GRAD 2 = 5 and GRAD 1 = 6,
- * so the Flatten is b1's later, non-accumulating contributor: it writes PART 1 = 7, which passes
- * its dx through and so inherits ACT 1's template like a GRAD it would open. */
-void testAPartAFlattenWritesInheritsItsInputsTemplate(void) {
+ * so the Flatten is b1's later, non-accumulating contributor: it writes PART 1 = 7, which carries
+ * its dy's config like a GRAD it would open -- GRAD 2's template, not ACT 1's. */
+void testAPartAFlattenWritesInheritsItsDyTemplate(void) {
     dagFixture_t f;
     dagBegin(&f);
     uint16_t b1 = graphNode(&f.g, dagLinear(0, 1.0f, 1.0f, false), GRAPH_INPUT);
@@ -1744,9 +1747,9 @@ void testAPartAFlattenWritesInheritsItsInputsTemplate(void) {
     TEST_ASSERT_EQUAL_UINT16(1, t->wires[6].index);
     TEST_ASSERT_EQUAL_UINT8(REMAT_WIRE_PART, t->wires[7].kind);
     TEST_ASSERT_EQUAL_UINT16(1, t->wires[7].index);
-    TEST_ASSERT_EQUAL_UINT16(1, t->wires[7].inheritFrom);
+    TEST_ASSERT_EQUAL_UINT16(5, t->wires[7].inheritFrom);
     rematWireTableBind(t, &f.m, MSE, REMAT_MODE_TRAIN, x);
-    TEST_ASSERT_TRUE(t->bindScratch[7].tmpl == t->bindScratch[1].tmpl);
+    TEST_ASSERT_TRUE(t->bindScratch[7].tmpl == t->bindScratch[5].tmpl);
     rematWireTableUnbind(t);
     rematWireTableFree(t);
     freeLinearLayer(f.layers[0]);
@@ -2003,11 +2006,10 @@ void testTableInitAdmitsPackedSymAndAsymWires(void) {
     freeQuantization(asym8);
 }
 
-/* Linear(2 -> 4, outputQ act) -> Flatten -> Linear(4 -> 2, FLOAT32 output, dx headDx) under MSE,
- * FLOAT32 math and params: the MbV2 head shape (pool -> Flatten -> head). Flatten's dx (GRAD 1,
- * wire 6) inherits ACT 1, so with ASYM activations it is an ASYM GRAD derived at bind. One remat
- * call; *grads gets the 22 param grads. */
-static void flattenHeadGrads(quantization_t *act, quantization_t *headDx, float *grads) {
+/* Linear(2 -> 4, outputQ act) -> Flatten -> Linear(4 -> 2) under MSE, FLOAT32 math and params,
+ * the head a FLOAT32 profile. Flatten's dx (GRAD 1, wire 6) inherits its dy, the head's FLOAT32
+ * dx (GRAD 2, wire 5), whatever act is. One remat call; *grads gets the 22 param grads. */
+static void flattenHeadGrads(quantization_t *act, float *grads) {
     layerQuant_t lq;
     layerQuantInitUniform(&lq, dagFloatQ());
     lq.outputQ = act;
@@ -2018,7 +2020,6 @@ static void flattenHeadGrads(quantization_t *act, quantization_t *headDx, float 
         &(linearInit_t){.inFeatures = 2, .outFeatures = 4, .weightInit.key = &k0}, &lq);
     model[1] = flattenLayerInit();
     lq.outputQ = dagFloatQ();
-    lq.propLossQ = headDx;
     model[2] = linearLayerInit(
         &(linearInit_t){.inFeatures = 4, .outFeatures = 2, .weightInit.key = &k2}, &lq);
     const model_t m = MODEL_CHAIN(model, 3);
@@ -2028,8 +2029,8 @@ static void flattenHeadGrads(quantization_t *act, quantization_t *headDx, float 
     rematScheduler_t s;
     rematHeapInit(&s, &m, defaultLossConfig(MSE), x, &g_liveness);
     TEST_ASSERT_EQUAL_size_t(7, s.wires->numWires);
-    TEST_ASSERT_EQUAL_UINT16(1, s.wires->wires[6].inheritFrom);
-    TEST_ASSERT_EQUAL_UINT8(act->type, s.wires->wires[6].dtype);
+    TEST_ASSERT_EQUAL_UINT16(5, s.wires->wires[6].inheritFrom);
+    TEST_ASSERT_EQUAL_UINT8(FLOAT32, s.wires->wires[6].dtype);
     trainingStats_t *st =
         calculateGradsSequential(&m, defaultLossConfig(MSE), REDUCTION_MEAN, x,
                                  dagInput(&ys, 1.0f, 0.0f), &(trainingCall_t){.remat = &s});
@@ -2049,21 +2050,21 @@ static void flattenHeadGrads(quantization_t *act, quantization_t *headDx, float 
     freeModel(model, 3);
 }
 
-/* Each grad passes at most three ASYM 8 roundings (ACT 1 into the head's weight grad and into
- * the output, the head's dx into the first weight grad), each at most half a step, (max - min)
- * / 510 <= absmax / 255, so 3 / 255 ~ 1.2 % of a tensor's largest grad bounds the drift to first
- * order; 0.03 leaves room for products of rounded factors. */
+/* Each grad passes at most two ASYM 8 roundings (ACT 1 into the head's weight grad and into the
+ * output), each at most half a step, (max - min) / 510 <= absmax / 255, so 2 / 255 ~ 0.8 % of a
+ * tensor's largest grad bounds the drift to first order; 0.03 leaves room for products of
+ * rounded factors. */
 #define FLATTEN_HEAD_GRAD_TOL 0.03f
 
-/* The head behind a Flatten trains on ASYM activations when the head's dx wire is declared like
- * the activation Flatten passes it to: the inherited ASYM GRAD gets a fresh grid at bind and the
- * byte copy keeps its zero point. The grads stay within tolerance of the FLOAT32 twin. */
-void testFlattenPassesAnAsymGradientToTheLayerBelow(void) {
+/* A FLOAT32 head trains behind a Flatten of ASYM activations with no wire declared to match:
+ * Flatten's dx takes its dy's FLOAT32 config, not its input activation's ASYM one. The grads stay
+ * within tolerance of the FLOAT32 twin. */
+void testFlattenOfAsymActivationsTrainsAFloat32Head(void) {
     quantization_t *asym8 = quantizationInitAsym(8, HALF_AWAY);
     float packed[22];
     float twin[22];
-    flattenHeadGrads(asym8, asym8, packed);
-    flattenHeadGrads(dagFloatQ(), dagFloatQ(), twin);
+    flattenHeadGrads(asym8, packed);
+    flattenHeadGrads(dagFloatQ(), twin);
     static const size_t sizes[4] = {8, 4, 8, 2};
     size_t k = 0;
     for (size_t p = 0; p < 4; p++) {
@@ -2080,6 +2081,204 @@ void testFlattenPassesAnAsymGradientToTheLayerBelow(void) {
         k += sizes[p];
     }
     freeQuantization(asym8);
+}
+
+/* Linear(2 -> 4, SYM_INT32 8 output) -> Flatten under MSE: the Flatten's dy is the seed (wire 3),
+ * itself derived from ACT 2 at its bind, so the Flatten's dx (GRAD 1, wire 4) inherits the seed's
+ * SYM_INT32 config. The Linear's weight grads after one call, with or without in-place dx. */
+static void flattenLastGrads(bool inPlaceDx, float *grads) {
+    quantization_t *sym8 = quantizationInitSymInt32WithBits(HALF_AWAY, 8);
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, dagFloatQ());
+    lq.outputQ = sym8;
+    const rngKey_t k0 = rngFold(rngKeyFromSeed(1u), RNG_TAG_INIT, 0u);
+    layer_t *model[2] = {
+        linearLayerInit(&(linearInit_t){.inFeatures = 2, .outFeatures = 4, .weightInit.key = &k0},
+                        &lq),
+        flattenLayerInit()};
+    const model_t m = MODEL_CHAIN(model, 2);
+    dagTensor_t xs;
+    tensor_t *x = dagInput(&xs, 0.75f, -0.5f);
+    rematScheduler_t s;
+    rematHeapInit(&s, &m, defaultLossConfig(MSE), x,
+                  &(rematPlanSpec_t){.policy = REMAT_PLAN_LIVENESS, .inPlaceDx = inPlaceDx});
+    TEST_ASSERT_EQUAL_size_t(5, s.wires->numWires);
+    TEST_ASSERT_EQUAL_UINT16(3, s.wires->wires[4].inheritFrom);
+    TEST_ASSERT_EQUAL_UINT8(SYM_INT32, s.wires->wires[4].dtype);
+    float ys4[4] = {1.0f, 0.0f, -0.5f, 0.25f};
+    inputLike_t yl;
+    tensor_t *y = makeResidentInput(&yl, (size_t[]){1, 4}, 2);
+    memcpy(yl.data, ys4, sizeof ys4);
+    trainingStats_t *st = calculateGradsSequential(&m, defaultLossConfig(MSE), REDUCTION_MEAN, x, y,
+                                                   &(trainingCall_t){.remat = &s});
+    TEST_ASSERT_TRUE(isfinite(st->loss));
+    freeTrainingStats(st);
+    rematSchedulerDeinit(&s);
+    memcpy(grads, model[0]->config->linear->weights->grad->data, 8 * sizeof(float));
+    freeModel(model, 2);
+    freeQuantization(sym8);
+}
+
+void testAFlattenAtTheModelOutputTakesTheSeedsConfig(void) {
+    float plain[8];
+    float inPlace[8];
+    flattenLastGrads(false, plain);
+    flattenLastGrads(true, inPlace);
+    TEST_ASSERT_EQUAL_MEMORY(plain, inPlace, sizeof plain);
+    float amax = 0.0f;
+    for (size_t i = 0; i < 8; i++) {
+        amax = fmaxf(amax, fabsf(plain[i]));
+    }
+    TEST_ASSERT_TRUE_MESSAGE(amax > 0.0f, "the Linear's weight grad is all zero");
+}
+
+/* x [1, 2, 4, 4] -> Conv2d(2 -> 3, k3, EXPLICIT pad 1) -> Relu -> GlobalAvgPool2d -> Flatten ->
+ * Linear(3 -> 2) under MSE: the MbV2 head shape. The backbone writes act activations and grad
+ * gradients (FLOAT32 math, the Relu on codes when act is packed); the head is a FLOAT32 profile, so
+ * Flatten's dy is FLOAT32 whatever the backbone's wires. */
+#define TRAP_N 5
+#define TRAP_GRADS 65 /* conv 54 + 3, head 6 + 2 */
+
+typedef struct trapModel {
+    layer_t *layers[TRAP_N];
+    inputLike_t in;
+    tensor_t *x;
+} trapModel_t;
+
+static void buildFlattenTrap(trapModel_t *f, quantization_t *act, quantization_t *grad) {
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, dagFloatQ());
+    lq.outputQ = act;
+    lq.propLossQ = grad;
+    const rngKey_t k0 = rngFold(rngKeyFromSeed(3u), RNG_TAG_INIT, 0u);
+    const rngKey_t k4 = rngFold(rngKeyFromSeed(3u), RNG_TAG_INIT, 4u);
+    f->layers[0] = conv2dLayerInit(&(conv2dInit_t){.inChannels = 2,
+                                                   .outChannels = 3,
+                                                   .kernelSize = 3,
+                                                   .padding = EXPLICIT,
+                                                   .paddingAmount = 1,
+                                                   .weightInit.key = &k0},
+                                   &lq);
+    const arithmetic_t reluMath = act->type == FLOAT32 ? (arithmetic_t){ARITH_FLOAT32, HALF_AWAY}
+                                                       : (arithmetic_t){ARITH_SYM_INT32, HALF_AWAY};
+    f->layers[1] = reluLayerInit(&(layerQuant_t){
+        .forwardMath = reluMath, .propLossMath = reluMath, .outputQ = act, .propLossQ = grad});
+    f->layers[2] = globalAvgPool2dLayerInit(&lq);
+    f->layers[3] = flattenLayerInit();
+    layerQuantInitUniform(&lq, dagFloatQ());
+    f->layers[4] = linearLayerInit(
+        &(linearInit_t){.inFeatures = 3, .outFeatures = 2, .weightInit.key = &k4}, &lq);
+    f->x = makeResidentInput(&f->in, (size_t[]){1, 2, 4, 4}, 4);
+    uint32_t state = 0x2d7au;
+    for (size_t i = 0; i < 32; i++) {
+        f->in.data[i] = (float)(nextRandom(&state) % 2001u) / 1000.0f - 1.0f;
+    }
+}
+
+static void freeFlattenTrap(trapModel_t *f) {
+    freeConv2dLayer(f->layers[0]);
+    freeReluLayer(f->layers[1]);
+    freeGlobalAvgPool2dLayer(f->layers[2]);
+    freeFlattenLayer(f->layers[3]);
+    freeLinearLayer(f->layers[4]);
+}
+
+/* The trap's 65 param grads after one call on scheduler s (NULL: the driver's own). */
+static void flattenTrapGrads(trapModel_t *f, rematScheduler_t *s, float *grads) {
+    const model_t m = MODEL_CHAIN(f->layers, TRAP_N);
+    size_t k = 0;
+    for (size_t j = 0; j < TRAP_N; j += 4) {
+        parameter_t *ps[2];
+        TEST_ASSERT_TRUE(layerParameters(f->layers[j], &ps[0], &ps[1]));
+        for (size_t p = 0; p < 2; p++) {
+            memset(ps[p]->grad->data, 0, calcNumberOfElementsByTensor(ps[p]->grad) * 4u);
+        }
+    }
+    dagTensor_t ys;
+    trainingStats_t *st =
+        calculateGradsSequential(&m, defaultLossConfig(MSE), REDUCTION_MEAN, f->x,
+                                 dagInput(&ys, 0.5f, -0.25f), &(trainingCall_t){.remat = s});
+    TEST_ASSERT_TRUE(isfinite(st->loss));
+    freeTrainingStats(st);
+    for (size_t j = 0; j < TRAP_N; j += 4) {
+        parameter_t *ps[2];
+        (void)layerParameters(f->layers[j], &ps[0], &ps[1]);
+        for (size_t p = 0; p < 2; p++) {
+            size_t count = calcNumberOfElementsByTensor(ps[p]->grad);
+            memcpy(grads + k, ps[p]->grad->data, count * sizeof(float));
+            k += count;
+        }
+    }
+    TEST_ASSERT_EQUAL_size_t(TRAP_GRADS, k);
+}
+
+/* Every grad passes at most four 8-bit storage roundings (the conv output, the pool output, the
+ * pool's dx, the Relu copying codes adds none), each at most half a step, absmax / 255 of its
+ * tensor (SYM 8: absmax / 127 / 2; ASYM 8: (max - min) / 510), so 4 / 255 ~ 1.6 % of a tensor's
+ * largest grad bounds the drift to first order; 0.05 leaves room for products of rounded factors
+ * (measured: at most 0.41 %). */
+#define FLATTEN_TRAP_GRAD_TOL 0.05f
+
+static const rematPlanSpec_t g_trapCells[4] = {
+    {.policy = REMAT_PLAN_STORE_ALL},
+    {.policy = REMAT_PLAN_LIVENESS},
+    {.policy = REMAT_PLAN_LIVENESS, .inPlaceDx = true},
+    {.policy = REMAT_PLAN_STORE_ALL, .inPlaceDx = true},
+};
+
+/* A quantized backbone behind a FLOAT32 head: Flatten's dx carries its dy's FLOAT32 config, so the
+ * first backward runs, every admitted plan (HEAP and ARENA, with and without in-place dx) gives the
+ * driver's grads bit for bit, and they stay within tolerance of the FLOAT32 twin. */
+static void assertFlattenTrapTrains(quantization_t *act, quantization_t *grad) {
+    float twin[TRAP_GRADS];
+    trapModel_t ft;
+    buildFlattenTrap(&ft, dagFloatQ(), dagFloatQ());
+    flattenTrapGrads(&ft, NULL, twin);
+    freeFlattenTrap(&ft);
+
+    trapModel_t f;
+    buildFlattenTrap(&f, act, grad);
+    float ref[TRAP_GRADS];
+    flattenTrapGrads(&f, NULL, ref);
+    const model_t m = MODEL_CHAIN(f.layers, TRAP_N);
+    for (size_t c = 0; c < 8; c++) {
+        rematScheduler_t s;
+        if (c < 4) {
+            rematHeapInit(&s, &m, defaultLossConfig(MSE), f.x, &g_trapCells[c]);
+        } else {
+            rematArenaInit(&s, &m, defaultLossConfig(MSE), f.x, &g_trapCells[c - 4]);
+        }
+        float got[TRAP_GRADS];
+        flattenTrapGrads(&f, &s, got);
+        rematSchedulerDeinit(&s);
+        TEST_ASSERT_EQUAL_MEMORY(ref, got, sizeof ref);
+    }
+    freeFlattenTrap(&f);
+
+    static const size_t sizes[4] = {54, 3, 6, 2};
+    size_t k = 0;
+    for (size_t p = 0; p < 4; p++) {
+        float amax = 0.0f;
+        for (size_t i = 0; i < sizes[p]; i++) {
+            amax = fmaxf(amax, fabsf(twin[k + i]));
+        }
+        TEST_ASSERT_TRUE_MESSAGE(amax > 0.0f, "a FLOAT32 reference grad tensor is all zero");
+        for (size_t i = 0; i < sizes[p]; i++) {
+            TEST_ASSERT_TRUE_MESSAGE(fabsf(ref[k + i] - twin[k + i]) <=
+                                         FLATTEN_TRAP_GRAD_TOL * amax,
+                                     "a quantized-backbone grad drifted from the FLOAT32 twin");
+        }
+        k += sizes[p];
+    }
+}
+
+void testQuantBackboneTrainsThroughFlattenIntoAFloat32Head(void) {
+    quantization_t *sym8 = quantizationInitSym(8, HALF_AWAY);
+    quantization_t *asym8 = quantizationInitAsym(8, HALF_AWAY);
+    assertFlattenTrapTrains(sym8, sym8);
+    assertFlattenTrapTrains(asym8, sym8);
+    freeQuantization(asym8);
+    freeQuantization(sym8);
 }
 
 /* A grouped SYM wire has no per-tensor grid the code-domain layers or the merges read. */
@@ -6264,7 +6463,7 @@ int main(void) {
     RUN_TEST(testTableTotalBytesForPackedWiresMatchLiteral);
     RUN_TEST(testTableInitExitsOnAZeroByteWire);
     RUN_TEST(testTableInitExitsOnAReluOutputNarrowerThanItsInput);
-    RUN_TEST(testTableInitExitsOnAFlattenDxNarrowerThanTheLossItCopies);
+    RUN_TEST(testTableInitExitsOnAReluDxNarrowerThanTheLossItCopies);
     RUN_TEST(testAWidthNarrowedAfterSetupIsTrustedAsTheCallersResponsibility);
     RUN_TEST(testTableInitAcceptsAPackedBorrowedInputAndSizesItExactly);
     RUN_TEST(testTableInitExitsOnAnUnknownInputQtype);
@@ -6293,7 +6492,7 @@ int main(void) {
     RUN_TEST(testAddOfTheSameBufferWritesThenAccumulates);
     RUN_TEST(testSkipFromTheInputGetsNoDx);
     RUN_TEST(testFlattenActTakesTheTemplateOfItsWiredInput);
-    RUN_TEST(testAPartAFlattenWritesInheritsItsInputsTemplate);
+    RUN_TEST(testAPartAFlattenWritesInheritsItsDyTemplate);
     RUN_TEST(testTableInitAdmitsASymInt32WireIntoAnAdd);
     RUN_TEST(testEvalOnlyTableInitAdmitsASymInt32WireIntoAnAdd);
     RUN_TEST(testTableInitAdmitsASymInt32Part);
@@ -6306,7 +6505,9 @@ int main(void) {
     RUN_TEST(testTableInitRefusesAGroupedSymWire);
     RUN_TEST(testTableInitRefusesAnAsymWireMeetingBfpInAMerge);
     RUN_TEST(testInPlaceChainSkipsAWidthMismatch);
-    RUN_TEST(testFlattenPassesAnAsymGradientToTheLayerBelow);
+    RUN_TEST(testFlattenOfAsymActivationsTrainsAFloat32Head);
+    RUN_TEST(testQuantBackboneTrainsThroughFlattenIntoAFloat32Head);
+    RUN_TEST(testAFlattenAtTheModelOutputTakesTheSeedsConfig);
     RUN_TEST(testTableInitRefusesBfpAddWithAFloat32Input);
     RUN_TEST(testUnbindClearsTheBorrowedInputOnly);
 #ifdef ODT_TEST_ASAN

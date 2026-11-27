@@ -135,7 +135,9 @@ static void setWireFacts(rematWireFact_t *f, const quantization_t *tmpl, uint8_t
 }
 
 /* A gradient wire (GRAD or PART) takes the shape of the ACT it is the gradient of, and either
- * inherits that ACT's template or takes its writer's backwardWireQ. */
+ * inherits a numbered wire's template (the seed ACT n's, a Flatten dx its dy's) or takes its
+ * writer's backwardWireQ. An inherited source's facts are derived first: the seed first, every
+ * dy before the dx of the node that reads it. */
 static void setGradWireFacts(rematWireFact_t *facts, size_t id, layer_t *writer) {
     rematWireFact_t *f = &facts[id];
     const rematWireFact_t *act = &facts[f->index];
@@ -703,7 +705,7 @@ static void writeGradHeaders(rematWireTable_t *t, const rematWireFact_t *facts) 
     for (size_t id = t->modelSize + 1u; id < t->numWires; id++) {
         rematWire_t *w = &t->wires[id];
         if (w->inheritFrom != REMAT_NONE) {
-            continue; /* derived from the LIVE ACT header when its range opens (rematWireBind) */
+            continue; /* derived from its source's LIVE header at its range open (rematWireBind) */
         }
         copyGradShape(w->hdr->shape, t->wires[w->index].hdr->shape);
         writeWireConfig(t, (uint16_t)id, facts[id].tmpl, facts[id].elements);
@@ -888,16 +890,18 @@ void rematWireTableUnbind(rematWireTable_t *t) {
     t->inPlace = NULL;
 }
 
-/* Inherited GRAD headers are derived when the range opens, after the forward
- * that produced their source, so a producer that wrote a config field of its
- * output is seen. The source's dtype, rank and payload size were checked at
- * this call's table bind and stay fixed during the call. */
+/* Inherited GRAD headers are derived when the range opens, after the step
+ * that produced their source (the seed's ACT n, a Flatten's dy), so a producer
+ * that wrote a config field of its output is seen. The config comes from the
+ * source, the shape from the ACT the wire is the gradient of: a Flatten's dy
+ * has its output's rank. The table bind keyed the dtype and payload size these
+ * give, and they stay fixed during the call. */
 static void deriveInheritedHeader(rematWireTable_t *t, uint16_t id) {
     rematWire_t *w = &t->wires[id];
     const tensor_t *src = t->wires[w->inheritFrom].hdr;
-    size_t elements = calcNumberOfElementsByShape(src->shape);
-    writeWireConfig(t, id, src->quantization, elements);
-    copyGradShape(w->hdr->shape, src->shape);
+    const shape_t *shape = t->wires[w->index].hdr->shape;
+    writeWireConfig(t, id, src->quantization, calcNumberOfElementsByShape((shape_t *)shape));
+    copyGradShape(w->hdr->shape, shape);
 }
 
 #ifdef ODT_REMAT_VERIFY

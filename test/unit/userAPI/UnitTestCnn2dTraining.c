@@ -13,6 +13,7 @@
 #include "CalculateGradsSequential.h"
 #include "Conv2dApi.h"
 #include "DataLoaderApi.h"
+#include "DeathTest.h"
 #include "FlattenApi.h"
 #include "GlobalPool2dApi.h"
 #include "InferenceApi.h"
@@ -477,7 +478,10 @@ void testCnn2dFloat32TrainingMatchesPyTorchOnEveryAdmittedPlan(void) {
 /* The quantized arms run on ARENA/LIVENESS, the MCU configuration. Gates (a ballpark, see
  * docs/CONVENTIONS.md): the step-1 loss within 5 % of PyTorch's, the step-1 grads of every conv
  * weight at cosine >= 0.95 to PyTorch's, and the eval loss after 20 steps below 0.8 times the
- * arm's own step-1 loss (PyTorch reaches cnnEvalLossAfter20). Measured (gcc 15.2, key root
+ * arm's own step-1 loss (it trains) and below 1.15 times PyTorch's cnnEvalLossAfter20 (it trains
+ * as far as float). 1.15: over key roots 1..10 the worst arm ends at 0.2943, +5.4 % on PyTorch's
+ * 0.2792; a HALF_AWAY write-back, whose 8-bit dead zone stalls small updates, ends at +22..42 %
+ * and passes only the first. Measured (gcc 15.2, key root
  * T2D_RNG_SEED; PyTorch: step-1 loss 1.420211, eval loss after 20 steps 0.279164):
  *   arm              step-1 loss   min cosine   eval after 20
  *   SYM_INT32 @8     +0.10 %       0.9970       0.2767
@@ -499,6 +503,7 @@ static void assertArmTracksPyTorch(const char *name, const armRun_t *r) {
     }
     float after = r->evalLoss[T2D_MAX_EPOCHS - 1];
     TEST_ASSERT_TRUE_MESSAGE(after < 0.8f * r->trainLoss[0], name);
+    TEST_ASSERT_TRUE_MESSAGE(after < 1.15f * cnnEvalLossAfter20, name);
     printf("T2D %s: step-1 loss %.6f (torch %.6f), min conv cosine %.4f, eval loss after 20 %.6f "
            "(torch %.6f); arena %zu B, plan peak %zu B, activations peak %zu B, peak stack %zu B\n",
            name, (double)r->trainLoss[0], (double)cnnTrainLoss[0], cosMin, (double)after,
@@ -545,9 +550,9 @@ void testCnn2dSymInt32TrainsAndTracksPyTorch(void) {
 
 /* BFP mantissa 8, exponent 8: the wires in groups of 16 (every [8, 4, 4] wire and the input),
  * the 8-element pool output and head dx per tensor, the weights one group per output channel
- * (216 and 72 weights split into no groups of 16), the biases per tensor at mantissa 16. The
- * samples are requantized onto the input grid: a BFP forward reads no FLOAT32 wire. */
-void testCnn2dBfpTrainsAndTracksPyTorch(void) {
+ * (216 and 72 weights split into no groups of 16), the biases per tensor at mantissa 16. With
+ * bfpInput the samples are requantized onto the input grid first; otherwise they stay FLOAT32. */
+static void runBfpArm(bool bfpInput, size_t epochs, armRun_t *r) {
     quantization_t *wire = quantizationInitBfpGrouped(8, 8, HALF_AWAY, 8, 16);
     quantization_t *small = quantizationInitBfp(8, 8, HALF_AWAY);
     quantization_t *input = quantizationInitBfpGrouped(8, 8, HALF_AWAY, 12, 16);
@@ -560,14 +565,30 @@ void testCnn2dBfpTrainsAndTracksPyTorch(void) {
                       quantizationInitBfpGrouped(8, 8, HALF_AWAY, 8, 9),
                       quantizationInitBfpGrouped(8, 8, HALF_AWAY, 8, 8)},
                .bq = quantizationInitBfp(16, 8, HALF_AWAY),
-               .inputQ = input};
-    static armRun_t r;
-    runArm(&a, &kCells[3], T2D_MAX_EPOCHS, &r);
+               .inputQ = bfpInput ? input : NULL};
+    runArm(&a, &kCells[3], epochs, r);
     freeArmParams(&a);
     freeQuantization(input);
     freeQuantization(small);
     freeQuantization(wire);
+}
+
+void testCnn2dBfpTrainsAndTracksPyTorch(void) {
+    static armRun_t r;
+    runBfpArm(true, T2D_MAX_EPOCHS, &r);
     assertArmTracksPyTorch("BFP", &r);
+}
+
+static void trainBfpOnFloat32Samples(void) {
+    static armRun_t r;
+    runBfpArm(false, 1, &r);
+}
+
+/* A BFP first conv takes no FLOAT32 input: the model input must be on a BFP grid already
+ * (requantized samples or a leading Quantization layer). */
+void testCnn2dBfpFirstConvRefusesAFloat32Input(void) {
+    ASSERT_EXITS_WITH_OUTPUT(1, "FLOAT32-stored operand 0 in an integer BFP forward",
+                             trainBfpOnFloat32Samples());
 }
 
 /* SYM8w + ASYM8a: every activation wire ASYM 8 per tensor, every dx wire packed SYM 8, every op
@@ -639,7 +660,7 @@ static size_t activationWireBytes(const arm_t *a) {
  *   SYM_INT32 @8: 6 * 128 * 4 + 2 * 8 * 4 + 2 * 3 * 4 = 3072 + 64 + 24 = 3160 B
  *   packed SYM 8: 6 * 128 * 1 + 2 * 8 * 1 + 2 * 3 * 4 =  768 + 16 + 24 =  808 B
  * The 24 FLOAT32 head bytes are common; the arm's own wires shrink 3136 -> 784, a quarter. */
-void testCnn2dPackedSym8PeakIsAQuarterOfTheSymInt32Peak(void) {
+void testCnn2dPackedSym8TotalIsAQuarterOfTheSymInt32Total(void) {
     quantization_t *int32Wire = quantizationInitSymInt32WithBits(HALF_AWAY, 8);
     quantization_t *packedWire = quantizationInitSym(8, HALF_AWAY);
     arm_t a;
@@ -662,8 +683,9 @@ int main(void) {
     RUN_TEST(testCnn2dFloat32TrainingMatchesPyTorchOnEveryAdmittedPlan);
     RUN_TEST(testCnn2dSymInt32TrainsAndTracksPyTorch);
     RUN_TEST(testCnn2dBfpTrainsAndTracksPyTorch);
+    RUN_TEST(testCnn2dBfpFirstConvRefusesAFloat32Input);
     RUN_TEST(testCnn2dAsymActivationsTrainsAndTracksPyTorch);
     RUN_TEST(testCnn2dPackedSym8WiresTrackTheSymInt32Arm);
-    RUN_TEST(testCnn2dPackedSym8PeakIsAQuarterOfTheSymInt32Peak);
+    RUN_TEST(testCnn2dPackedSym8TotalIsAQuarterOfTheSymInt32Total);
     return UNITY_END();
 }

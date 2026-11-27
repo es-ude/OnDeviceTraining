@@ -975,6 +975,7 @@ target_link_libraries(UnitTestCnn2dTraining PRIVATE
         SgdApi
         RNG
         Common
+        odt_test_death
         odt_test_layer_builders
 )
 add_dependencies(UnitTestCnn2dTraining generate_expected_cnn2d)

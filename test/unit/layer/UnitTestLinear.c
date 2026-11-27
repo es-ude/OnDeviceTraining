@@ -5143,6 +5143,55 @@ void testLinearRank3AtMicroBatch4ThroughTrainingRun(void) {
     }
 }
 
+/* KWT's init: weights N(0, std) truncated at +/-2 std, bias exactly 0 (no draw). The
+ * explicit std 0.05 bounds the weights at 0.1, inside the default scheme's 1/sqrt(64)
+ * = 0.125, and over 2048 draws the largest lands above 0.08 (1.6 std). */
+void testLinearInitTruncNormalZeroesTheBias(void) {
+    const size_t inFeatures = 64, outFeatures = 32;
+    quantization_t *q = quantizationInitFloat();
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, q);
+
+    const rngKey_t initKey = rngFold(rngKeyFromSeed(11u), RNG_TAG_INIT, 0u);
+    layer_t *layer = linearLayerInit(
+        &(linearInit_t){
+            .inFeatures = inFeatures,
+            .outFeatures = outFeatures,
+            .bias = BIAS_TRUE,
+            .weightInit = {INIT_TRUNC_NORMAL, .std = 0.05f, .key = &initKey},
+        },
+        &lq);
+
+    linearConfig_t *cfg = layer->config->linear;
+    float weightMaxAbs = linearMaxAbsFloat(cfg->weights->param);
+    float bias[32];
+    memcpy(bias, cfg->bias->param->data, sizeof bias);
+    freeLinearLayer(layer);
+    freeQuantization(q);
+
+    const float zeros[32] = {0};
+    TEST_ASSERT_EQUAL_FLOAT_ARRAY_MESSAGE(zeros, bias, outFeatures, "trunc-normal bias must be 0");
+    TEST_ASSERT_TRUE_MESSAGE(weightMaxAbs <= 0.1f, "a weight left +/-2 std");
+    TEST_ASSERT_TRUE_MESSAGE(weightMaxAbs > 0.08f, "weights are not drawn at std 0.05");
+}
+
+/* A negative std would never accept a draw (|x| <= 2 std never holds): the factory stops
+ * before allocating. */
+void testLinearLayerInitRejectsANegativeTruncNormalStd(void) {
+    quantization_t *q = quantizationInitFloat();
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, q);
+    const rngKey_t initKey = rngFold(rngKeyFromSeed(1u), RNG_TAG_INIT, 0u);
+    ASSERT_EXITS_WITH_OUTPUT(
+        1, "linearLayerInit: invalid weightInit.std (got -0.02",
+        (void)linearLayerInit(
+            &(linearInit_t){.inFeatures = 3,
+                            .outFeatures = 2,
+                            .weightInit = {INIT_TRUNC_NORMAL, .std = -0.02f, .key = &initKey}},
+            &lq));
+    freeQuantization(q);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testConvertInt32ToSymInt32UserTensorStaysCloneable);
@@ -5185,6 +5234,8 @@ int main(void) {
     RUN_TEST(testLinearLayerInitOwningBfpWeightGradStorageKnob);
     RUN_TEST(testLinearLayerInitDefaultWeightsWithinPyTorchBound);
     RUN_TEST(testLinearLayerInitXavierUniformOverrideUsesGlorotBound);
+    RUN_TEST(testLinearInitTruncNormalZeroesTheBias);
+    RUN_TEST(testLinearLayerInitRejectsANegativeTruncNormalStd);
     RUN_TEST(testLinearInitDrawsWeightAndBiasFromTheParamStreamsOfItsKey);
     RUN_TEST(testLinearOwningFactoryInitialisesLikeTheBorrowingOne);
     RUN_TEST(testLinearInitIsAFunctionOfItsKeyAlone);

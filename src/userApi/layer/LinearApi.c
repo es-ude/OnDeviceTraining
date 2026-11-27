@@ -45,11 +45,11 @@ static parameter_t *allocateLinearWeights(size_t inFeatures, size_t outFeatures,
 
 static parameter_t *allocateLinearBias(size_t outFeatures, size_t fanIn, quantization_t *storageQ,
                                        quantization_t *gradQ, bool trainable,
-                                       const rngKey_t *initKey) {
+                                       weightInit_t weightInit) {
     /* PyTorch draws the bias bound from the weight's fan_in. */
     shape_t *shape = buildOwnedShape((size_t[]){outFeatures}, 1);
     tensor_t *paramTensor = initTensor(shape, getQLike(storageQ), NULL);
-    initBiasTensor(paramTensor, fanIn, initKey);
+    initBiasForScheme(paramTensor, weightInit, fanIn);
 
     tensor_t *gradTensor = trainable ? gradInit(paramTensor, gradQ, NULL) : NULL;
     return parameterInit(paramTensor, gradTensor);
@@ -142,7 +142,7 @@ static layer_t *linearLayerBuild(linearInit_t *init, layerQuant_t *lq, bool owni
     cfg->weights = allocateLinearWeights(init->inFeatures, init->outFeatures, init->weightInit,
                                          lq->weightStorage, weightGradQ, trainable);
     cfg->bias = hasBias ? allocateLinearBias(init->outFeatures, init->inFeatures, lq->biasStorage,
-                                             biasGradQ, trainable, init->weightInit.key)
+                                             biasGradQ, trainable, init->weightInit)
                         : NULL;
     freeQuantization(floatGradQ);
 

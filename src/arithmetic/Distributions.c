@@ -27,6 +27,15 @@ float randomUniformCtx(rngStream_t *rs, float min, float max) {
     return min + r * (max - min);
 }
 
+float truncatedNormalCtx(rngStream_t *rs, float std) {
+    const float bound = 2.0f * std;
+    float x;
+    do {
+        x = randomNormalCtx(rs, 0.0f, std);
+    } while (fabsf(x) > bound);
+    return x;
+}
+
 float kaimingNormal(float gain, size_t fanMode, rngStream_t *rs) {
     float std = gain / sqrtf((float)fanMode);
     return randomNormalCtx(rs, 0.0f, std);

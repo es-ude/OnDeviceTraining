@@ -13,7 +13,8 @@ typedef enum {
     XAVIER_UNIFORM,
     XAVIER_NORMAL,
     KAIMING_UNIFORM,
-    KAIMING_NORMAL
+    KAIMING_NORMAL,
+    TRUNC_NORMAL
 } distributionType_t;
 
 /*! An initialization recipe for initDistribution() (TensorApi.h). Read the union
@@ -27,6 +28,9 @@ typedef struct {
         struct {
             float mean, stddev;
         } normal;
+        struct {
+            float stddev;
+        } truncNormal;
         struct {
             float gain;
             size_t fanIn, fanOut;
@@ -47,5 +51,11 @@ float kaimingNormal(float gain, size_t fanMode, rngStream_t *rs);
 float kaimingUniform(float gain, size_t fanMode, rngStream_t *rs);
 float xavierNormal(float gain, size_t fanIn, size_t fanOut, rngStream_t *rs);
 float xavierUniform(float gain, size_t fanIn, size_t fanOut, rngStream_t *rs);
+
+/* N(0, std) cut at |x| <= 2 std (TF/Keras TruncatedNormal; the bound is relative to std,
+ * unlike torch's absolute trunc_normal_ bounds). Rejection: a draw outside is redrawn from
+ * the same stream, ~1.05 normals per value and no inverse CDF, so the cut is exact.
+ * std must be >= 0 (a negative std never accepts a draw). */
+float truncatedNormalCtx(rngStream_t *rs, float std);
 
 #endif // ODT_DISTRIBUTIONS_H

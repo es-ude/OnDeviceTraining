@@ -26,8 +26,8 @@ tensor_t *initTensor(shape_t *shape, quantization_t *quantization, sparsity_t *s
 /*! Fills a FLOAT32 tensor with values drawn from `distribution`; the
  * union member matching `distribution->type` supplies the parameters.
  *
- * \param rs: The stream every random kind (UNIFORM, NORMAL and the XAVIER_* and
- *            KAIMING_* kinds) draws from, element by element; NULL stops the program
+ * \param rs: The stream every random kind (UNIFORM, NORMAL, TRUNC_NORMAL and the XAVIER_*
+ *            and KAIMING_* kinds) draws from, element by element; NULL stops the program
  *            for those kinds on a non-empty tensor. ZEROS and ONES draw nothing and
  *            take NULL.
  */

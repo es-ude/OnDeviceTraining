@@ -250,6 +250,40 @@ void testNormalInitHelpersDrawFromTheirStream(void) {
     }
 }
 
+/* KWT's init: N(0, std) truncated at +/-2 std (TF/Keras TruncatedNormal; torch's
+ * trunc_normal_ bounds are absolute, its default +/-2 would be +/-100 std here).
+ * 100k draws from a fixed stream; no draw may leave the bound. */
+void testTruncatedNormalNeverLeavesTwoSigma(void) {
+    rngStream_t rs = rngOpen(rngKeyFromSeed(42u));
+    float maxAbs = 0.0f;
+    for (size_t i = 0; i < 100000; i++) {
+        float x = fabsf(truncatedNormalCtx(&rs, 0.02f));
+        maxAbs = x > maxAbs ? x : maxAbs;
+    }
+    TEST_ASSERT_TRUE_MESSAGE(maxAbs <= 0.04f, "a draw left +/-2 std");
+}
+
+/* Truncating N(0, s) at +/-2s leaves variance s^2 * (1 - 4 phi(2) / (2 Phi(2) - 1))
+ * = s^2 * 0.77374, so the std is s * 0.8796. The relative standard error of a sample
+ * std over n = 100k draws is below 1/sqrt(2n) = 0.22 %, so 1 % is over 4 standard
+ * errors. Clipping to +/-2s instead of redrawing piles 4.55 % of the mass on the
+ * bound: std s * 0.959, 9 % off. */
+void testTruncatedNormalMatchesTheTruncatedMoments(void) {
+    const size_t n = 100000;
+    const float s = 0.02f;
+    rngStream_t rs = rngOpen(rngKeyFromSeed(7u));
+    double sum = 0.0, sumSq = 0.0;
+    for (size_t i = 0; i < n; i++) {
+        double x = (double)truncatedNormalCtx(&rs, s);
+        sum += x;
+        sumSq += x * x;
+    }
+    double mean = sum / (double)n;
+    double std = sqrt(sumSq / (double)n - mean * mean);
+    const float want = s * 0.8796f;
+    TEST_ASSERT_FLOAT_WITHIN(0.01f * want, want, (float)std);
+}
+
 void setUp(void) {}
 
 void tearDown(void) {}
@@ -267,6 +301,8 @@ int main(void) {
     RUN_TEST(testRandomUniformCtxScalesTheStreamsUnitFloats);
     RUN_TEST(testUniformInitHelpersDrawFromTheirStream);
     RUN_TEST(testNormalInitHelpersDrawFromTheirStream);
+    RUN_TEST(testTruncatedNormalNeverLeavesTwoSigma);
+    RUN_TEST(testTruncatedNormalMatchesTheTruncatedMoments);
 
     return UNITY_END();
 }

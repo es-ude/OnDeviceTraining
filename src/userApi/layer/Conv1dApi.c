@@ -58,12 +58,12 @@ static parameter_t *allocateConv1dWeights(size_t outChannels, size_t inChannels,
 
 static parameter_t *allocateConv1dBias(size_t outChannels, size_t fanIn, quantization_t *storageQ,
                                        quantization_t *gradQ, bool trainable,
-                                       const rngKey_t *initKey) {
+                                       weightInit_t weightInit) {
     /* Bias tensor: shape [outChannels]. PyTorch draws bias from
      * uniform(+/- 1/sqrt(fan_in)) using the WEIGHT's fan_in. */
     shape_t *shape = buildOwnedShape((size_t[]){outChannels}, 1);
     tensor_t *paramTensor = initTensor(shape, getQLike(storageQ), NULL);
-    initBiasTensor(paramTensor, fanIn, initKey);
+    initBiasForScheme(paramTensor, weightInit, fanIn);
 
     tensor_t *gradTensor = trainable ? gradInit(paramTensor, gradQ, NULL) : NULL;
     return parameterInit(paramTensor, gradTensor);
@@ -160,7 +160,7 @@ static layer_t *buildConv1dLayerSkeleton(conv1dInit_t *init, layerQuant_t *lq, b
         allocateConv1dWeights(init->outChannels, init->inChannels, groups, init->kernelSize,
                               init->weightInit, lq->weightStorage, weightGradQ, trainable);
     cfg->bias = hasBias ? allocateConv1dBias(init->outChannels, fanIn, lq->biasStorage, biasGradQ,
-                                             trainable, init->weightInit.key)
+                                             trainable, init->weightInit)
                         : NULL;
     freeQuantization(floatGradQ);
     cfg->groups = groups;

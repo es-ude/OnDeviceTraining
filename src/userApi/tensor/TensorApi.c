@@ -161,6 +161,12 @@ void initDistribution(tensor_t *tensor, const distribution_t *distribution, rngS
                                     distribution->params.kaiming.fanMode, rs);
         }
         break;
+    case TRUNC_NORMAL:
+        requireStream(rs, n);
+        for (size_t i = 0; i < n; ++i) {
+            vals[i] = truncatedNormalCtx(rs, distribution->params.truncNormal.stddev);
+        }
+        break;
     default:
         PRINT_ERROR("Unknown distribution type!");
         exit(1);

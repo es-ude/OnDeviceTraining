@@ -503,6 +503,48 @@ void testConv1dGroupedXavierFanOutCountsAllOutputChannels(void) {
     freeQuantization(q);
 }
 
+/* Sample std of a FLOAT32 tensor, accumulated in double. */
+static double sampleStdFloat(tensor_t *t) {
+    const float *vals = (const float *)t->data;
+    size_t n = calcNumberOfElementsByTensor(t);
+    double sum = 0.0, sumSq = 0.0;
+    for (size_t i = 0; i < n; i++) {
+        sum += vals[i];
+        sumSq += (double)vals[i] * vals[i];
+    }
+    double mean = sum / (double)n;
+    return sqrt(sumSq / (double)n - mean * mean);
+}
+
+static double truncNormalConv1dWeightStd(size_t inChannels, size_t outChannels, uint32_t seed) {
+    quantization_t *q = quantizationInitFloat();
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, q);
+    const rngKey_t initKey = rngFold(rngKeyFromSeed(seed), RNG_TAG_INIT, 0u);
+    layer_t *layer =
+        conv1dLayerInit(&(conv1dInit_t){.inChannels = inChannels,
+                                        .outChannels = outChannels,
+                                        .kernelSize = 10,
+                                        .weightInit = {INIT_TRUNC_NORMAL, .key = &initKey}},
+                        &lq);
+    double std = sampleStdFloat(layer->config->conv1d->weights->param);
+    freeConv1dLayer(layer);
+    freeQuantization(q);
+    return std;
+}
+
+/* Trunc-normal's std is a fixed number (std 0 -> 0.02), not a fan-in rule: fan-in 40
+ * and 400 both give 0.02 * 0.8796 (the std of N(0, 0.02) cut at +/-2 std). The default
+ * scheme would give 1/sqrt(3 fan_in): 0.091 vs 0.029. 20000 weights each put the sample
+ * std's relative standard error under 0.5 %, so 3 % is over 6 of them. */
+void testConv1dInitTruncNormalUsesStdNotFanIn(void) {
+    const float want = 0.02f * 0.8796f;
+    const float fanIn40 = (float)truncNormalConv1dWeightStd(4, 500, 3u);
+    const float fanIn400 = (float)truncNormalConv1dWeightStd(40, 50, 4u);
+    TEST_ASSERT_FLOAT_WITHIN(0.03f * want, want, fanIn40);
+    TEST_ASSERT_FLOAT_WITHIN(0.03f * want, want, fanIn400);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testConv1dLayerInitBorrowingBuildsLayerWithCorrectShape);
@@ -516,6 +558,7 @@ int main(void) {
     RUN_TEST(testConv1dLayerInitOwningWeightGradStorageKnobOverridesFloatDefault);
     RUN_TEST(testConv1dLayerInitDefaultWeightsWithinPyTorchBound);
     RUN_TEST(testConv1dLayerInitKaimingUniformOverrideUsesHeBound);
+    RUN_TEST(testConv1dInitTruncNormalUsesStdNotFanIn);
     RUN_TEST(testConv1dLayerInitRejectsInvalidWeightGradAccMode);
     RUN_TEST(testConv1dLayerInitRejectsAnUnknownInitScheme);
     RUN_TEST(testConv1dGroupedXavierFanOutCountsAllOutputChannels);

@@ -294,15 +294,16 @@ static void randomInitWithoutAStream(const distribution_t *kind) {
 
 /* Each random kind stops before its first draw, with initDistribution's own message. */
 void testInitDistributionRandomKindWithoutAStreamExits(void) {
-    const distribution_t kinds[6] = {
+    const distribution_t kinds[7] = {
         {.type = UNIFORM, .params.uniform = {0.0f, 1.0f}},
         {.type = XAVIER_UNIFORM, .params.xavier = {.gain = 1.0f, .fanIn = 2, .fanOut = 3}},
         {.type = KAIMING_UNIFORM, .params.kaiming = {.gain = 1.0f, .fanMode = 2}},
         {.type = NORMAL, .params.normal = {0.0f, 1.0f}},
         {.type = XAVIER_NORMAL, .params.xavier = {.gain = 1.0f, .fanIn = 2, .fanOut = 3}},
         {.type = KAIMING_NORMAL, .params.kaiming = {.gain = 1.0f, .fanMode = 2}},
+        {.type = TRUNC_NORMAL, .params.truncNormal = {.stddev = 1.0f}},
     };
-    for (size_t k = 0; k < 6; k++) {
+    for (size_t k = 0; k < 7; k++) {
         ASSERT_EXITS_WITH_OUTPUT(1, "initDistribution: random distribution without a stream",
                                  randomInitWithoutAStream(&kinds[k]));
     }

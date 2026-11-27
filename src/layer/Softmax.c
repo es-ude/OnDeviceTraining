@@ -12,6 +12,7 @@
 #include "ExecuteOp.h"
 #include "LayerExec.h"
 #include "Softmax.h"
+#include "SoftmaxRowFloat32.h"
 #include "TensorConversion.h"
 #include "TensorRows.h"
 
@@ -53,32 +54,6 @@ void softmaxValidateConfig(const softmaxConfig_t *cfg, const char *who) {
     }
 }
 
-/* Shared by the forward kernel and both non-BFP backward arms, which recompute s from the
- * logits. Max by strict `>` (first wins on ties), expf, float sum in index order, divide;
- * softmaxValuesBfp is the ARITH_BFP twin of this contract. */
-static void softmaxValuesFloat(const float *x, float *s, size_t n) {
-    // 1. find max
-    float max = x[0];
-    for (size_t i = 1; i < n; i++) {
-        if (x[i] > max) {
-            max = x[i];
-        }
-    }
-
-    // 2. exp and sum
-    float sum = 0.f;
-    for (size_t i = 0; i < n; i++) {
-        float e = expf(x[i] - max);
-        s[i] = e;
-        sum += e;
-    }
-
-    // 3. normalize
-    for (size_t i = 0; i < n; i++) {
-        s[i] /= sum;
-    }
-}
-
 /* Float compute for both ARITH_FLOAT32 and ARITH_SYM_INT32 forwardMath: the funnel's prologue and
  * epilogue convert a SYM wire. */
 static void softmaxForwardKernel(tensor_t **ops, size_t n, tensor_t *rawOut, tensor_t *auxOut,
@@ -98,7 +73,7 @@ static void softmaxForwardKernel(tensor_t **ops, size_t n, tensor_t *rawOut, ten
     float *y = (float *)rawOut->data;
 
     for (size_t r = 0; r < rows; r++) {
-        softmaxValuesFloat(x + r * rowLen, y + r * rowLen, rowLen);
+        softmaxRowFloat32(x + r * rowLen, y + r * rowLen, rowLen);
     }
 }
 
@@ -456,7 +431,7 @@ static void softmaxVjpRows(const float *x, const float *dLds, float *dLdx, size_
     float s[rowLen];
     for (size_t r = 0; r < rows; r++) {
         const size_t off = r * rowLen;
-        softmaxValuesFloat(x + off, s, rowLen);
+        softmaxRowFloat32(x + off, s, rowLen);
 
         float dot = 0.0f;
         for (size_t i = 0; i < rowLen; i++) {

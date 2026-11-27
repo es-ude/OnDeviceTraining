@@ -83,7 +83,7 @@ def emit_float_scalar(name: str, v: float) -> str:
 
 
 def softmax_values(x: torch.Tensor) -> torch.Tensor:
-    """Mirror softmaxValuesFloat EXACTLY on ONE row: max by strict > first-
+    """Mirror softmaxRowFloat32 (SoftmaxRowFloat32.h) EXACTLY on ONE row: max by strict > first-
     wins, exp, sum in index order, divide."""
     m = x[0].clone()
     for i in range(1, x.numel()):

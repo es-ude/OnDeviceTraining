@@ -43,8 +43,10 @@ static float dQkvBuf2[MAX_T * 3 * MAX_D];
 static void assertClose(const char *fixture, const char *what, const float *ref, const float *got,
                         size_t n) {
     for (size_t i = 0; i < n; i++) {
+        /* Sums of k <= 99 terms: the float32 error bound is ~k*eps (1.2e-5) of sum|terms|, the
+         * typical error ~sqrt(k)*eps; the measured worst (A_KWT dQkv) is 2 % of this tolerance. */
         float tol = 1e-5f + 1e-4f * fabsf(ref[i]);
-        if (fabsf(ref[i] - got[i]) > tol) {
+        if (!(fabsf(ref[i] - got[i]) <= tol)) { /* also fails a NaN */
             char msg[128];
             snprintf(msg, sizeof msg, "%s %s[%zu]: ref %.9g got %.9g", fixture, what, i,
                      (double)ref[i], (double)got[i]);
@@ -66,6 +68,7 @@ void testAttentionBackwardFloat32MatchesTorchOnEveryFixture(void) {
     for (size_t f = 0; f < NUM_FIXTURES; f++) {
         const attentionFixture_t *fx = &fixtures[f];
         attentionForwardFloat32(fx->qkv, fx->T, fx->D, fx->H, fx->scale, probsBuf, contextBuf);
+        memset(dQkvBuf, 0xFF, sizeof dQkvBuf); /* NaN: an unwritten element fails */
         attentionBackwardFloat32(fx->qkv, probsBuf, fx->dContext, fx->T, fx->D, fx->H, fx->scale,
                                  dScoresBuf, dQkvBuf);
         assertClose(fx->name, "dQkv", fx->dQkv, dQkvBuf, fx->T * 3 * fx->D);
@@ -83,8 +86,10 @@ void testAttentionRecomputedProbsAreBitIdenticalToStored(void) {
         attentionProbsFloat32(fx->qkv, fx->T, fx->D, fx->H, fx->scale, probsBuf2);
         TEST_ASSERT_EQUAL_MEMORY_MESSAGE(probsBuf, probsBuf2, nProbs * sizeof(float), fx->name);
 
+        memset(dQkvBuf, 0xFF, sizeof dQkvBuf);
         attentionBackwardFloat32(fx->qkv, probsBuf, fx->dContext, fx->T, fx->D, fx->H, fx->scale,
                                  dScoresBuf, dQkvBuf);
+        memset(dQkvBuf2, 0xFF, sizeof dQkvBuf2);
         attentionBackwardFloat32(fx->qkv, probsBuf2, fx->dContext, fx->T, fx->D, fx->H, fx->scale,
                                  dScoresBuf, dQkvBuf2);
         TEST_ASSERT_EQUAL_MEMORY_MESSAGE(dQkvBuf, dQkvBuf2, nQkv * sizeof(float), fx->name);

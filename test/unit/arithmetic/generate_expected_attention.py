@@ -70,8 +70,8 @@ def build(name: str, T: int, D: int, h: int, seed: int) -> str:
         sdpa = sdpa.transpose(0, 1).reshape(T, D)
         assert torch.allclose(sdpa, ctx.detach(), rtol=1e-12, atol=1e-12), name
 
-    # Vacuity: the head column order matters, so a kernel that pairs head h's Q with another
-    # head's K/V, or writes a head's context into another head's columns, cannot pass.
+    # Vacuity: the head column order matters, so a kernel that pairs head h's Q or V with another
+    # head's, or writes a head's context into another head's columns, cannot pass.
     if h > 1:
         with torch.no_grad():
             swapped = []
@@ -81,8 +81,13 @@ def build(name: str, T: int, D: int, h: int, seed: int) -> str:
             qkvSwappedQ[:, :D] = qkv.detach()[:, swapped]
             _, ctxMixed = attention_explicit(qkvSwappedQ, D, h, scale)
             movedMixed = (ctxMixed - ctx.detach()).abs().max().item()
+            qkvSwappedV = qkv.detach().clone()
+            qkvSwappedV[:, 2 * D:] = qkv.detach()[:, [2 * D + c for c in swapped]]
+            _, ctxMixedV = attention_explicit(qkvSwappedV, D, h, scale)
+            movedMixedV = (ctxMixedV - ctx.detach()).abs().max().item()
             movedOut = (ctx.detach()[:, swapped] - ctx.detach()).abs().max().item()
             assert movedMixed > 1e-2, f"{name}: Q head order does not move the output"
+            assert movedMixedV > 1e-2, f"{name}: V head order does not move the output"
             assert movedOut > 1e-2, f"{name}: context head columns are interchangeable"
 
     out = f"#define {name}_T {T}\n#define {name}_D {D}\n#define {name}_H {h}\n"

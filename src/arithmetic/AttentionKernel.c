@@ -5,27 +5,7 @@
 
 #include "AttentionKernel.h"
 #include "GemmFloat32.h"
-
-/* The Softmax layer's float row rule (Softmax.c softmaxValuesFloat), statement for statement, so
- * attention's probabilities follow the framework's softmax: max by strict `>`, expf of the
- * max-subtracted value, float sum in index order, divide. Safe in place. */
-static void softmaxRowFloat32(float *s, size_t n) {
-    float max = s[0];
-    for (size_t i = 1; i < n; i++) {
-        if (s[i] > max) {
-            max = s[i];
-        }
-    }
-    float sum = 0.f;
-    for (size_t i = 0; i < n; i++) {
-        float e = expf(s[i] - max);
-        s[i] = e;
-        sum += e;
-    }
-    for (size_t i = 0; i < n; i++) {
-        s[i] /= sum;
-    }
-}
+#include "SoftmaxRowFloat32.h"
 
 static gemmOperand_t operand(const float *data, size_t ld, bool transposed) {
     gemmOperand_t op = {data, ld, transposed};
@@ -46,7 +26,7 @@ void attentionProbsFloat32(const float *qkv, size_t T, size_t D, size_t numHeads
             for (size_t c = 0; c < T; c++) {
                 row[c] *= scale;
             }
-            softmaxRowFloat32(row, T);
+            softmaxRowFloat32(row, row, T);
         }
     }
 }

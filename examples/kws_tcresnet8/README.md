@@ -49,6 +49,7 @@ The C program reads T and the class count from the `.npy` files, so one binary s
 | `TCR_OUT` | `examples/kws_tcresnet8/logs` | where `c.json` / `pytorch.json` go (schema: `examples/_shared/log_schema.py`) |
 | `TCR_SAME_START` | unset | C only: load the twin's exported initial state; used by `same_start.py` |
 | `TCR_SAME_START_STEPS` | 100 | C only, with `TCR_SAME_START`: steps to train (1 to 100); writes the losses, the state after the last step and the first 200 validation probabilities |
+| `TCR_SPECAUG` | unset | a directory holding `masks_seed<TCR_SEED>.npy`: SpecAugment on the training samples (below). A missing file, or one of another split size or with fewer epochs than the run, stops the program before training |
 | `TCR_INPUT_LEN`, `TCR_NUM_CLASSES` | unset | C only: T and the class count for `DUMP_PROBLEM` / `DRY_PLAN` without data (below). A run that loads data exits if one is set and differs: `ERROR: TCR_INPUT_LEN=99 does not match the data (98)` |
 | `TCR_DUMP_STATE` | unset | C only, paper run: after training, write the state (parameters, SGD momentum, BN running statistics) to `<dir>/state/` and the eval probabilities of the first 200 validation samples to `<dir>/val_probs.npy`, the same-start check's layout, so two runs compare byte by byte |
 | `REMAT_STORAGE`, `REMAT_PLAN`, `REMAT_BUDGET_B`, `DRY_PLAN`, `DUMP_PROBLEM` | unset | C only: the training call's memory scheme (`examples/_shared/remat_select.h`); not with `TCR_SAME_START` |
@@ -95,7 +96,8 @@ half up), and training runs 3 step sizes:
 
 Any accuracy from this example is quoted with these:
 
-- No background-noise mixing or time-shift augmentation.
+- No background-noise mixing or time-shift augmentation. The SpecAugment arm (below) is not in
+  the paper either; it is the KWT recipe's augmentation, run here as an extra arm.
 - No early stopping: final-epoch accuracy. The paper reports the best-validation checkpoint,
   averaged over 15 runs; here it is mean ± std over 10 seeds.
 - Silence is synthetic low-amplitude noise; Google's version crops the background-noise files.
@@ -159,6 +161,52 @@ Both pass. On A full, ReLU ties already flip inside step 1 on both sides, so d(t
 there too (param 1.7e-3, momentum 8.4e-3). The tightest margin is A full's running mean at half
 its floored bound.
 
+## SpecAugment arm
+
+With `TCR_SPECAUG=<dir>`, both sides mask every training sample with the shared mask stream of
+`examples/_shared/spec_augment.py` (format, draws and the two deviations from the KWT reference:
+`examples/_shared/DETERMINISM.md`, "SpecAugment masks"). Per sample and epoch: 2 time masks of
+0–24 frames and 2 frequency masks of 0–6 MFCC coefficients, set to +0.0. The row is picked by
+sample id, so it follows the sample through the keyed shuffle. The input layout is the
+reference's: the stream's time axis is the frames (TC-ResNet8's length), its frequency axis the
+40 coefficients (the channels). Validation and test samples are never masked.
+
+- C: `getTrainSample` returns a masked copy from a ring of 100 slots (one macro batch); the epoch
+  callback loads the next epoch's rows. The rows (1.2 MB) and the ring (1.6 MB on data A) count
+  as training heap, so a memory run with the knob reports them.
+- Twin: the loader carries each sample's id, and `apply_masks` masks the batch before the step.
+- The files are 320 epochs long (the KWT run's length); a TC-ResNet8 run reads its first 81. They
+  exist for data A only, seeds 0–9.
+
+**The fill is not neutral on this data.** The reference masks after its feature normalizer, so
++0.0 is the mean there. `prepare_data.py` does not normalize: on data A, MFCC coefficient 0 has
+mean −161.6 and std 106.5 (first 3,000 training samples), coefficient 1 mean 16.2, std 42.9. A
+time mask therefore sets coefficient 0 about 1.5 std above its mean instead of to it. The arm keeps
+this as it is (both sides alike); a normalized input would be a separate change of the data setup.
+
+`uv run examples/kws_tcresnet8/same_start.py --data A --width full --seed 0 --specaug
+examples/kws_mfcc/data/12class_paper` runs the same-start check with masks on both sides (epoch 0's
+rows; the eval rows stay unmasked); its results go to `logs/same_start_A_full_specaug/`.
+
+Measured (seed 0, A full, `examples` preset, gcc 15.2 on Linux x86-64):
+
+| check | unmasked | masked |
+|---|---|---|
+| 1. step-1 loss, relative | 0 (2.7250314) | 0 (2.8282332) |
+| 2. param: d(C) / bound | 1.24e-5 / 1.46e-5 | 5.43e-3 / 1.24e-5 (FAIL) |
+| 2. momentum: d(C) / bound | 1.24e-5 / 1.83e-5 | 6.38e-3 / 4.16e-5 (FAIL) |
+| 2. running mean: d(C) / bound | 2.95e-6 / 1.0e-5 | 6.66e-6 / 1.0e-5 |
+| 2. running var: d(C) / bound | 2.40e-6 / 1.0e-5 | 1.30e-5 / 1.0e-5 (FAIL) |
+| 3. eval argmax agreement | 200/200 | 200/200 |
+| curve: first step above 1e-4 (information) | 4 | 3 |
+
+With masks both sides see the same inputs (the step-1 losses are bit-equal, and C ignoring the
+knob gives 3.7e-2), but C's state after one update misses the rule. The error sits in the BN
+shift gradients of the stem and the first two blocks and in block 3's first BN (up to 5.4e-3),
+while block 3's last two BNs and the head match to 2e-6, so it enters on the way back through
+block 3, not at the input. It is not the single float32 accumulator of the shift gradient: summing
+the float64 twin's dy in C's order in float32 gives errors of 1e-6 only. Open question.
+
 ## Builds
 
 The `examples` preset has no optimisation (-O0) and is far too slow for training runs (A, full
@@ -185,14 +233,17 @@ uv run examples/kws_tcresnet8/compare.py
 ```
 
 The sweep is data {A, B} × width {full, half} × seeds 0–9 for three arms — C at micro-batch 100,
-PyTorch at 100, C at 4 (120 runs) — plus 8 one-epoch memory runs (each configuration at
+PyTorch at 100, C at 4 (120 runs) — plus the SpecAugment arm (C at micro-batch 100 on A / full with
+`TCR_SPECAUG` = data A's directory, 10 runs) and 8 one-epoch memory runs (each configuration at
 micro-batch 100 and 4, `ODT_MEM_PROFILE` build; the heap peak is reached in the first step).
-Runs are named `<data>_<width>_<side>_m<micro-batch>_s<seed>` and `<data>_<width>_mem_m<micro-batch>`
-(the names `--only` matches). A run with a complete log is skipped, so a stopped sweep resumes.
+Runs are named `<data>_<width>_<side>_m<micro-batch>_s<seed>`, `A_full_specaug_s<seed>` and
+`<data>_<width>_mem_m<micro-batch>` (the names `--only` matches). A run with a complete log is
+skipped, so a stopped sweep resumes.
 
 Results land in `logs/sweep/<data>_<width>/<side>_m<mb>/seed<k>/{c,pytorch}.json` (console
-output next to it), memory runs in `logs/sweep/<data>_<width>/mem_m<mb>/`, timing runs in
-`logs/timing/`, and the plot in `plots/sweep/loss_curves.png`.
+output next to it), the SpecAugment arm in `logs/sweep/A_full/c_m100_specaug/seed<k>/`, memory
+runs in `logs/sweep/<data>_<width>/mem_m<mb>/`, timing runs in `logs/timing/`, and the plot in
+`plots/sweep/loss_curves.png`. `compare.py` does not read the SpecAugment arm.
 
 `compare.py` prints, per configuration, mean ± std of the test accuracy for the three arms and the
 hypothesis test: the C and PyTorch means at micro-batch 100 must differ by less than one pooled

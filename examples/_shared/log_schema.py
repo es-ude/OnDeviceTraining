@@ -40,6 +40,7 @@ class TrainConfig(TypedDict):
     max_batch_size: NotRequired[int]  # cap of the batch scheduler; `batch` stays the INITIAL batch
     reshuffle: NotRequired[int]  # 0/1: per-epoch reshuffle of the train loader (#381); HAR default 1
     toolchain: NotRequired[str]  # the C compiler's __VERSION__ (provenance; docs/conventions/toolchain-parity.md)
+    spec_augment: NotRequired[int]  # 0/1: training samples masked by a SpecAugment stream (examples/_shared/spec_augment.py); absent = 0
 
     # BFP sweep (epic #410 PR7; see examples/har_classifier/README.md). All NotRequired at the type
     # level; MANDATORY for impl == "c-bfp" (pinned by test_run_matrix_configs.py).

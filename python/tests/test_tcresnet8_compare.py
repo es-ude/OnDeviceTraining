@@ -115,3 +115,22 @@ def test_a_configuration_without_a_verdict_because_of_divergence_fails_the_repor
     all_pass, _ = accuracy_report(tmp_path)
     assert not all_pass
     assert "B/half: no verdict" in capsys.readouterr().out
+
+
+def test_specaug_arm_masks_only_its_own_runs(tmp_path, monkeypatch):
+    # One C m100 run per seed on A / full with data A's mask streams; every other run must drop an
+    # exported TCR_SPECAUG, and the arm keeps its own log directory so the c_m100 readers stay
+    # unmasked.
+    from examples.kws_tcresnet8.run_sweep import DATA, SEEDS, Run, sweep_grid
+
+    monkeypatch.setenv("TCR_SPECAUG", "/somewhere")
+    grid = sweep_grid()
+    arm = [r for r in grid if r.spec_aug]
+    assert sorted(r.name for r in arm) == sorted(f"A_full_specaug_s{s}" for s in SEEDS)
+    for r in arm:
+        assert (r.data, r.width, r.side, r.micro_batch) == ("A", "full", "c", 100)
+        assert r.env(tmp_path)["TCR_SPECAUG"] == str(DATA["A"])
+        plain = Run("A", "full", "c", 100, r.seed)
+        assert r.out_dir(tmp_path) != plain.out_dir(tmp_path)
+    assert all("TCR_SPECAUG" not in r.env(tmp_path) for r in grid if not r.spec_aug)
+    assert len({r.name for r in grid}) == len(grid)

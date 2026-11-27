@@ -2,7 +2,9 @@
 
 The grid is data {A, B} x width {full, half} x seeds 0-9 for three arms: C and the PyTorch twin
 at micro-batch 100 (BN statistics over the whole batch, as in PyTorch), and C at micro-batch 4
-(the Pico-sized memory setting). On top come 8 one-epoch memory runs (4 configurations x
+(the Pico-sized memory setting). The SpecAugment arm adds C at micro-batch 100 on A / full with
+data A's mask streams (TCR_SPECAUG = the data directory, masks_seed<seed>.npy), one run per seed,
+named A_full_specaug_s<seed>. On top come 8 one-epoch memory runs (4 configurations x
 micro-batch {100, 4}) on the ODT_MEM_PROFILE build; the heap peak is reached in the first
 training step, so one epoch measures it.
 
@@ -79,18 +81,22 @@ class Run:
     seed: int
     memory: bool = False
     epochs: int | None = None  # None: the paper's count
+    spec_aug: bool = False  # training samples masked by the data directory's mask stream
 
     @property
     def name(self) -> str:
         if self.memory:
             return f"{self.data}_{self.width}_mem_m{self.micro_batch}"
+        if self.spec_aug:
+            return f"{self.data}_{self.width}_specaug_s{self.seed}"
         return f"{self.data}_{self.width}_{self.side}_m{self.micro_batch}_s{self.seed}"
 
     def out_dir(self, root: Path) -> Path:
         cfg = root / f"{self.data}_{self.width}"
         if self.memory:
             return cfg / f"mem_m{self.micro_batch}"
-        return cfg / f"{self.side}_m{self.micro_batch}" / f"seed{self.seed}"
+        arm = f"{self.side}_m{self.micro_batch}" + ("_specaug" if self.spec_aug else "")
+        return cfg / arm / f"seed{self.seed}"
 
     def log_path(self, root: Path) -> Path:
         return self.out_dir(root) / ("c.json" if self.side == "c" else "pytorch.json")
@@ -111,6 +117,9 @@ class Run:
         env["OMP_NUM_THREADS"] = "1"
         env.pop("TCR_SAME_START", None)
         env.pop("TCR_EPOCHS", None)
+        env.pop("TCR_SPECAUG", None)
+        if self.spec_aug:
+            env["TCR_SPECAUG"] = str(DATA[self.data])
         if self.epochs is not None:
             env["TCR_EPOCHS"] = str(self.epochs)
         return env
@@ -123,6 +132,7 @@ class Run:
 
 def sweep_grid() -> list[Run]:
     runs = [Run(d, w, side, m, s) for d, w in CONFIGS for side, m in ARMS for s in SEEDS]
+    runs += [Run("A", "full", "c", 100, s, spec_aug=True) for s in SEEDS]
     runs += [Run(d, w, "c", m, 0, memory=True, epochs=1)
              for d, w in CONFIGS for m in MEM_MICRO_BATCHES]
     return runs

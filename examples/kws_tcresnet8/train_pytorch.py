@@ -3,8 +3,8 @@
 Written from the paper and hyperconnect/TC-ResNet (audio_nets/tc_resnet.py), not from train_c.c;
 only the run interface follows the C program. Input: MFCC [40, T] from
 examples/kws_mfcc/prepare_data.py. Knobs (the C program's): KWS_DATA_DIR (required),
-TCR_WIDTH full|half, TCR_SEED, TCR_MICROBATCH, TCR_EPOCHS, TCR_OUT. Output: TCR_OUT/pytorch.json
-in the schema of c.json.
+TCR_WIDTH full|half, TCR_SEED, TCR_MICROBATCH, TCR_EPOCHS, TCR_OUT, TCR_SPECAUG. Output:
+TCR_OUT/pytorch.json in the schema of c.json.
 
 `--export-init DIR` writes the initial weights and BN buffers in C node order (the files the C
 program's TCR_SAME_START mode loads) and exits; same_start.py drives the same-start check.
@@ -28,6 +28,7 @@ sys.path.insert(0, str(REPO_ROOT))
 from examples._shared.keyed_sampler import KeyedShuffleSampler  # noqa: E402
 from examples._shared.log_schema import RunLog, dump_log  # noqa: E402
 from examples._shared.seeds import SEED  # noqa: E402
+from examples._shared.spec_augment import ROW, apply_masks  # noqa: E402
 
 IN_CHANNELS = 40
 FULL_STEM = 16
@@ -183,10 +184,39 @@ def load_split(data_dir: Path, split: str) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 def train_loader(x: torch.Tensor, y: torch.Tensor, seed: int) -> torch.utils.data.DataLoader:
-    """Batches in the C trainer's keyed order (reshuffled per epoch), last partial batch dropped."""
-    ds = torch.utils.data.TensorDataset(x, y)
+    """Batches (x, y, sample ids) in the C trainer's keyed order (reshuffled per epoch), last
+    partial batch dropped. The ids select each sample's SpecAugment row."""
+    ds = torch.utils.data.TensorDataset(x, y, torch.arange(len(x)))
     return torch.utils.data.DataLoader(ds, batch_size=BATCH, drop_last=True,
                                        sampler=KeyedShuffleSampler(len(ds), seed, reshuffle=True))
+
+
+def spec_aug_path(spec_aug_dir: Path, seed: int) -> Path:
+    """The seed's mask stream in a TCR_SPECAUG directory; train_c.c opens the same name."""
+    return spec_aug_dir / f"masks_seed{seed}.npy"
+
+
+def open_spec_aug(path: Path, min_epochs: int, n: int) -> np.ndarray:
+    """The memory-mapped [epochs, n, 8] stream, checked as the C side's specAugOpen checks it: a
+    stream of another training split or of a shorter run would mask the wrong samples
+    silently."""
+    if not path.exists():
+        raise SystemExit(f"ERROR: TCR_SPECAUG: cannot open {path}")
+    masks = np.load(path, mmap_mode="r")
+    if masks.dtype != np.dtype("<i4") or masks.ndim != 3 or masks.shape[2] != ROW:
+        raise SystemExit(f"ERROR: TCR_SPECAUG: {path} is not an '<i4' [epochs, n, {ROW}] mask stream")
+    if masks.shape[0] < min_epochs or masks.shape[1] != n:
+        raise SystemExit(f"ERROR: TCR_SPECAUG: {path} holds {masks.shape[0]} epochs of "
+                         f"{masks.shape[1]} samples; the run needs >= {min_epochs} epochs of {n}")
+    return masks
+
+
+def mask_batch(xb: torch.Tensor, ids: torch.Tensor, rows: np.ndarray | None) -> torch.Tensor:
+    """A training batch with every sample's row of the epoch applied (rows: [n, 8], one epoch of
+    the stream); rows None leaves the batch as it is. Evaluation inputs never pass here."""
+    if rows is None:
+        return xb
+    return torch.stack([apply_masks(x, rows[int(i)]) for x, i in zip(xb, ids)])
 
 
 def same_start_model(width: str, classes: int, seed: int,
@@ -199,15 +229,18 @@ def same_start_model(width: str, classes: int, seed: int,
 
 
 def same_start_train(model: TcResNet8, optimizer: torch.optim.Optimizer, x: torch.Tensor,
-                     y: torch.Tensor, seed: int, steps: int) -> np.ndarray:
+                     y: torch.Tensor, seed: int, steps: int,
+                     mask_rows: np.ndarray | None = None) -> np.ndarray:
     """The first `steps` steps of epoch 0 at micro-batch = batch, in the C trainer's keyed order;
-    returns each step's loss. The batches are cast to the model's dtype."""
+    returns each step's loss. mask_rows: epoch 0 of a SpecAugment stream, or None. The batches
+    are masked in float32, then cast to the model's dtype."""
     dtype = next(model.parameters()).dtype
     model.train()
     losses = []
-    for xb, yb in train_loader(x, y, seed):
+    for xb, yb, ids in train_loader(x, y, seed):
         if len(losses) == steps:
             break
+        xb = mask_batch(xb, ids, mask_rows)
         losses.append(train_step(model, optimizer, xb.to(dtype), yb, BATCH))
     if len(losses) < steps:
         raise SystemExit(f"ERROR: epoch 0 holds only {len(losses)} of the {steps} same-start steps")
@@ -266,6 +299,7 @@ def read_config() -> dict:
         "micro_batch": micro,
         "epochs_override": _env_int("TCR_EPOCHS", 0, 1, 100_000),
         "out_dir": Path(os.environ.get("TCR_OUT", "") or "examples/kws_tcresnet8/logs"),
+        "spec_aug_dir": Path(os.environ["TCR_SPECAUG"]) if os.environ.get("TCR_SPECAUG") else None,
     }
 
 
@@ -294,6 +328,9 @@ def main() -> None:
 
     step_size = paper_step_size_epochs(len(train_x))
     epochs = cfg["epochs_override"] or 3 * step_size
+    masks = None
+    if cfg["spec_aug_dir"] is not None:
+        masks = open_spec_aug(spec_aug_path(cfg["spec_aug_dir"], cfg["seed"]), epochs, len(train_x))
     optimizer = make_optimizer(model)
     scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=step_size, gamma=LR_GAMMA)
     loader = train_loader(train_x, train_y, cfg["seed"])
@@ -309,7 +346,9 @@ def main() -> None:
         t0 = time.time()
         lr = optimizer.param_groups[0]["lr"]
         model.train()
-        losses = [train_step(model, optimizer, xb, yb, cfg["micro_batch"]) for xb, yb in loader]
+        rows = None if masks is None else np.asarray(masks[epoch])
+        losses = [train_step(model, optimizer, mask_batch(xb, ids, rows), yb, cfg["micro_batch"])
+                  for xb, yb, ids in loader]
         train_loss = float(np.mean(losses))
         val_loss, val_acc = evaluate(model, val_x, val_y)
         records.append({
@@ -333,6 +372,7 @@ def main() -> None:
             "seed": cfg["seed"], "lr_schedule": "step", "gamma": LR_GAMMA, "step_size": step_size,
             "optimizer": "sgd", "weight_decay": WEIGHT_DECAY, "reshuffle": 1,
             "width": cfg["width"], "micro_batch": cfg["micro_batch"], "num_params": num_params,
+            "spec_augment": int(masks is not None),
         },
         "epochs": records,  # type: ignore[typeddict-item]
         "final": {"test_loss": test_loss, "test_acc": test_acc, "test_auc": None,

@@ -133,3 +133,15 @@ def test_relative_paths_resolve_against_the_invocation_directory(tmp_path, monke
     args = parse_args(["--data", "B", "--width", "half", "--out", "check", "--c-binary", "bin/c"])
     assert args.out == tmp_path.resolve() / "check"
     assert args.c_binary == tmp_path.resolve() / "bin" / "c"
+
+
+def test_specaug_dir_resolves_and_gets_its_own_default_out(tmp_path, monkeypatch):
+    # The C child opens the masks from the repo root; a masked run must not overwrite the
+    # unmasked run's results.
+    from examples.kws_tcresnet8.same_start import parse_args
+
+    monkeypatch.chdir(tmp_path)
+    args = parse_args(["--data", "A", "--width", "full", "--specaug", "masks"])
+    assert args.specaug == tmp_path.resolve() / "masks"
+    assert args.out.name == "same_start_A_full_specaug"
+    assert parse_args(["--data", "A", "--width", "full"]).out.name == "same_start_A_full"

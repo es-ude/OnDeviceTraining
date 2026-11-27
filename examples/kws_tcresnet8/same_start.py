@@ -15,7 +15,11 @@ micro-batch = batch = 100. Passes (exit 0) only when all three checks hold:
 The 100-step loss curve is printed and saved for information only: float32 rounding at near-zero
 ReLU inputs and in BN's batch sums makes any two float32 implementations part within a few steps.
 
-    uv run examples/kws_tcresnet8/same_start.py --data A --width full
+`--specaug DIR` runs the same check with SpecAugment on both sides (TCR_SPECAUG=DIR): both mask
+every training sample with its epoch-0 row of DIR/masks_seed<seed>.npy, and the eval rows stay
+unmasked. The files exist for seeds 0-9 only, so pick --seed among them.
+
+    uv run examples/kws_tcresnet8/same_start.py --data A --width full [--specaug DIR --seed 0]
 """
 from __future__ import annotations
 
@@ -34,7 +38,8 @@ REPO_ROOT = HERE.parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 from examples._shared.seeds import SEED  # noqa: E402
 from examples.kws_tcresnet8.train_pytorch import (  # noqa: E402
-    eval_probs, export_init, load_split, same_start_model, same_start_train, training_state)
+    eval_probs, export_init, load_split, open_spec_aug, paper_step_size_epochs, same_start_model,
+    same_start_train, spec_aug_path, training_state)
 
 KINDS = ("param", "momentum", "running_mean", "running_var")
 STEP1_REL_TOL = 1e-4
@@ -90,10 +95,14 @@ def same_start_verdict(step1_c: float, step1_t32: float, state_c: dict, state_t3
 
 
 def run_c(binary: Path, data_dir: Path, width: str, seed: int, init_dir: Path, steps: int,
-          out: Path) -> None:
+          out: Path, spec_aug_dir: Path | None) -> None:
     env = dict(os.environ, KWS_DATA_DIR=str(data_dir), TCR_WIDTH=width, TCR_SEED=str(seed),
                TCR_MICROBATCH="100", TCR_OUT=str(out), TCR_SAME_START=str(init_dir),
                TCR_SAME_START_STEPS=str(steps))
+    # an exported TCR_SPECAUG must not mask the unmasked check
+    env.pop("TCR_SPECAUG", None)
+    if spec_aug_dir is not None:
+        env["TCR_SPECAUG"] = str(spec_aug_dir)
     subprocess.run([str(binary)], env=env, check=True, cwd=REPO_ROOT)
 
 
@@ -128,10 +137,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--width", choices=("full", "half"), required=True)
     parser.add_argument("--seed", type=int, default=SEED)
     parser.add_argument("--c-binary", type=Path, default=C_BINARY)
-    parser.add_argument("--out", type=Path, help="default: examples/kws_tcresnet8/logs/same_start_<data>_<width>")
+    parser.add_argument("--specaug", type=Path, metavar="DIR",
+                        help="SpecAugment on both sides from DIR/masks_seed<seed>.npy")
+    parser.add_argument("--out", type=Path,
+                        help="default: examples/kws_tcresnet8/logs/same_start_<data>_<width>[_specaug]")
     args = parser.parse_args(argv)
-    args.out = (args.out or HERE / "logs" / f"same_start_{args.data}_{args.width}").resolve()
+    suffix = "_specaug" if args.specaug is not None else ""
+    args.out = (args.out or HERE / "logs" / f"same_start_{args.data}_{args.width}{suffix}").resolve()
     args.c_binary = args.c_binary.resolve()
+    if args.specaug is not None:
+        args.specaug = args.specaug.resolve()
     return args
 
 
@@ -147,18 +162,26 @@ def main() -> int:
     val_x, _ = load_split(data_dir, "val")
     val_x = val_x[:EVAL_ROWS]
     classes = int(y.max()) + 1
+    rows = None
+    if args.specaug is not None:
+        # the C program opens the stream for its whole run, so the twin checks the same length
+        masks = open_spec_aug(spec_aug_path(args.specaug, args.seed),
+                              3 * paper_step_size_epochs(len(x)), len(x))
+        rows = np.asarray(masks[0])
 
     model, opt = same_start_model(args.width, classes, args.seed)
     export_init(model, init_dir)
-    curve_py = same_start_train(model, opt, x, y, args.seed, CURVE_STEPS)
+    curve_py = same_start_train(model, opt, x, y, args.seed, CURVE_STEPS, rows)
     twin = {}
     for name, dtype in (("t32", torch.float32), ("t64", torch.float64)):
         model, opt = same_start_model(args.width, classes, args.seed, dtype)
-        loss = same_start_train(model, opt, x, y, args.seed, 1)[0]
+        loss = same_start_train(model, opt, x, y, args.seed, 1, rows)[0]
         twin[name] = (loss, training_state(model, opt), eval_probs(model, val_x))
 
-    run_c(args.c_binary, data_dir, args.width, args.seed, init_dir, 1, out / "one_step")
-    run_c(args.c_binary, data_dir, args.width, args.seed, init_dir, CURVE_STEPS, out / "curve")
+    run_c(args.c_binary, data_dir, args.width, args.seed, init_dir, 1, out / "one_step",
+          args.specaug)
+    run_c(args.c_binary, data_dir, args.width, args.seed, init_dir, CURVE_STEPS, out / "curve",
+          args.specaug)
     c_loss = float(np.load(out / "one_step" / "step_losses.npy")[0])
     c_state = load_c_state(out / "one_step" / "state", twin["t32"][1])
     c_probs = np.load(out / "one_step" / "val_probs.npy").astype(np.float64)
@@ -179,7 +202,8 @@ def main() -> int:
                         "first_departure_step": first_departure, "max_rel": float(rel.max()),
                         "argmax_step": int(rel.argmax()) + 1,
                         "pytorch": curve_py.tolist(), "c": curve_c.tolist()}
-    summary = {"data": args.data, "width": args.width, "seed": args.seed, **verdict}
+    summary = {"data": args.data, "width": args.width, "seed": args.seed,
+               "specaug": args.specaug is not None, **verdict}
     (out / "same_start.json").write_text(json.dumps(summary, indent=2))
     print("PASS" if verdict["pass"] else "FAIL")
     return 0 if verdict["pass"] else 1

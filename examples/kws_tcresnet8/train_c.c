@@ -46,6 +46,7 @@
 #include "TrainingLoopApi.h"
 #include "npy_writer.h"
 #include "remat_select.h"
+#include "spec_augment.h"
 
 /* TC-ResNet8 (Choi et al. 2019) trained with the paper's recipe. The input is MFCC [40, T]
  * (coefficients as channels, frames as length); T and the class count come from the data, or
@@ -89,6 +90,7 @@ typedef struct runConfig {
     size_t numClasses;        /* TCR_NUM_CLASSES; 0 = unset */
     bool planWithoutData;     /* DUMP_PROBLEM or DRY_PLAN with both of the above */
     const char *dumpStateDir; /* TCR_DUMP_STATE; NULL = no dump */
+    const char *specAugDir;   /* NULL = no SpecAugment; else holds masks_seed<seed>.npy */
 } runConfig_t;
 
 #define EXAMPLE_NAME "kws_tcresnet8"
@@ -184,6 +186,7 @@ static runConfig_t readConfig(const rematSelection_t *sel) {
                         "own state)\n");
         exit(1);
     }
+    cfg.specAugDir = envString("TCR_SPECAUG");
     return cfg;
 }
 
@@ -295,8 +298,18 @@ static void loadDatasets(const char *dir) {
     }
 }
 
+/* With TCR_SPECAUG, training samples (and only they) are masked copies in a ring of one macro
+ * batch; g_specAug holds the epoch that trains now. */
+static bool g_specAugOn;
+static specAugStream_t g_specAug;
+static specAugRing_t g_specAugRing;
+
 static sample_t *getTrainSample(size_t id) {
-    return npyGetSample(&g_train, id);
+    sample_t *s = npyGetSample(&g_train, id);
+    if (g_specAugOn) {
+        s->item = specAugRingMask(&g_specAugRing, &g_specAug, id, s->item);
+    }
+    return s;
 }
 static sample_t *getValSample(size_t id) {
     return npyGetSample(&g_val, id);
@@ -555,8 +568,15 @@ static double secondsSince(const struct timespec *t0) {
     return (double)(t1.tv_sec - t0->tv_sec) + (double)(t1.tv_nsec - t0->tv_nsec) * 1e-9;
 }
 
+static size_t g_runEpochs;
+
 static void epochCallback(epochInfo_t info, epochStats_t evalStats) {
     const double wallS = secondsSince(&g_epochT0);
+    /* trainingRun calls back after the epoch's evaluation and before the next epoch's first
+     * sample, the one point to switch the masks to the next epoch's rows. */
+    if (g_specAugOn && info.epoch + 1 < g_runEpochs) {
+        specAugLoadEpoch(&g_specAug, info.epoch + 1);
+    }
     fprintf(g_log,
             "%s    {\"epoch\": %zu, \"step_losses\": [], \"train_loss\": %.6f, "
             "\"val_loss\": %.6f, \"val_acc\": %.6f, \"wall_s\": %.4f, \"lr\": %.9g, "
@@ -825,7 +845,7 @@ static int runPaperTraining(const tcrModel_t *r, const runConfig_t *cfg, trainin
                             size_t datasetBytes, const rematSelection_t *sel,
                             rematScheduler_t *remat) {
     const size_t stepSize = paperStepSizeEpochs(getTrainSize());
-    const size_t epochs = cfg->epochsOverride > 0 ? cfg->epochsOverride : 3 * stepSize;
+    const size_t epochs = g_runEpochs;
 
     dataLoader_t *trainLoader = dataLoaderInit(getTrainSample, getTrainSize, BATCH, NULL, NULL,
                                                /*shuffle*/ true, /*dropLast*/ true);
@@ -862,9 +882,9 @@ static int runPaperTraining(const tcrModel_t *r, const runConfig_t *cfg, trainin
             (double)WEIGHT_DECAY, cfg->halfWidth ? "half" : "full", cfg->microBatch, r->numParams);
     rematSelectPrintConfigKeys(g_log, sel);
     fprintf(g_log,
-            ", \"toolchain\": \"%s\"},\n"
+            ", \"spec_augment\": %d, \"toolchain\": \"%s\"},\n"
             "  \"epochs\": [\n",
-            __VERSION__);
+            g_specAugOn ? 1 : 0, __VERSION__);
     fflush(g_log);
 
     const trainingRunOptions_t options = {.lrScheduler = &lrSched,
@@ -948,6 +968,21 @@ int main(void) {
 #ifdef ODT_MEM_PROFILE
             printf("MEMORY after load: live %zu, peak %zu\n", datasetBytes, memProfilePeakBytes());
 #endif
+        }
+        g_runEpochs =
+            cfg.epochsOverride > 0 ? cfg.epochsOverride : 3 * paperStepSizeEpochs(getTrainSize());
+        if (cfg.specAugDir != NULL) {
+            /* The stream must cover every epoch the run trains (the same-start trains epoch 0 of
+             * that run); its epoch rows and the ring count as training memory. */
+            char path[600];
+            snprintf(path, sizeof(path), "%s/masks_seed%u.npy", cfg.specAugDir, cfg.seed);
+            specAugOpen(&g_specAug, path, g_runEpochs, getTrainSize());
+            specAugRingInit(&g_specAugRing, BATCH, IN_CHANNELS, g_inputLen);
+            g_specAugOn = true;
+            if (!quiet) {
+                printf("TCR_SPECAUG: %s, %zu of its %zu epochs\n", path, g_runEpochs,
+                       g_specAug.epochs);
+            }
         }
     }
 

@@ -51,6 +51,10 @@ void linearForwardSymInt32Grouped(tensor_t *w, tensor_t *b, tensor_t *input, ten
  * bfpQConfig_t); `b` may be NULL; `output` is the funnel's BFP_RAW raw (arithmetic-bfp.md §13).
  * Reached through linearForward under ARITH_BFP. */
 void linearForwardBfpRaw(tensor_t *w, tensor_t *b, tensor_t *input, tensor_t *output);
+/* Linear acts on the last axis; every leading axis is a row. [rows, in] -> [rows, out] at rank
+ * 2 (a transposed input view is fine), [N, T, in] -> [N, T, out] at rank > 2, where the input
+ * must be in identity axis order and all four math slots ARITH_FLOAT32 until the SYM and BFP
+ * kernels learn rank > 2. Backward sums dW and db over all rows (N*T at rank 3). */
 void linearForward(layer_t *linearLayer, tensor_t *input, tensor_t *output,
                    const layerExec_t *exec);
 
@@ -60,8 +64,8 @@ void linearBackward(layer_t *linearLayer, tensor_t *forwardInput, tensor_t *loss
 /* Raw-emit kernels: each overwrites the passed tensor; the executeOp epilogue owns
  * accumulation and width restoration. The SYM_INT32 ones stamp the output's scale and
  * qMaxBits with the static width of the emitted codes, up to 32 (Matmul.h has the
- * requant-before-clone rule). The loss must be [batch, features] with features equal to the
- * bias length, as linearBackward's wire gate establishes. */
+ * requant-before-clone rule). The loss must be [rows, features] with features equal to the
+ * bias length, as linearBackward's wire gate and rank-2 row view establish. */
 void linearCalcWeightGradsFloat32(tensor_t *forwardInput, tensor_t *loss, tensor_t *weightGrads);
 void linearCalcBiasGradsFloat32(tensor_t *loss, tensor_t *biasGrad);
 void linearCalcPropLossFloat32(tensor_t *loss, tensor_t *weights, tensor_t *propLoss);
@@ -96,6 +100,8 @@ void linearCalcPropLossBfp(tensor_t *loss, tensor_t *weights, tensor_t *propLoss
 void linearCalcWeightGradsBfpRaw(tensor_t *loss, tensor_t *forwardInput, tensor_t *weightGrads);
 void linearCalcBiasGradsBfpRaw(tensor_t *loss, tensor_t *biasGrad);
 
+/* Rank >= 2 in, the same rank out (identity order); enforces the rank > 2 limits of
+ * linearForward. outputShape's arrays must hold the input's rank. */
 void linearCalcOutputShape(layer_t *linearLayer, shape_t *inputShape, shape_t *outputShape);
 
 #endif // ENV5_RUNTIME_LINEAR_H

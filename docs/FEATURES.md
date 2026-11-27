@@ -42,7 +42,7 @@ only) and grouped grad/optimizer-state templates (SYM/ASYM/BFP) are unsupported.
 
 | Layer | Trainable | FLOAT32 arith | SYM_INT32 arith | BFP arith | Quant params | Quant grads | (De)serialize |
 |---|:--:|:--:|:--:|:--:|:--:|:--:|:--:|
-| `LINEAR` | ✓ | ✓ | ✓ native (all 4 ops) | ✓ native (all 4 ops) | ~ requantize path (#270) | ✓ SYM/ASYM/BFP | ✓ |
+| `LINEAR` | ✓ | ✓ (last axis, rank ≥ 2) | ✓ native (all 4 ops, rank 2) | ✓ native (all 4 ops, rank 2) | ~ requantize path (#270) | ✓ SYM/ASYM/BFP | ✓ |
 | `CONV1D` | ✓ | ✓ | ✓ native (all 4 ops) | ✓ native (all 4 ops) | ~ requantize path (#270) | ✓ SYM/ASYM/BFP | ✓ |
 | `CONV1D_TRANSPOSED` | ✓ | ✓ | ✓ native (all 4 ops) | ✓ native (all 4 ops) | ~ requantize path (#270) | ✓ SYM/ASYM/BFP | ✓ |
 | `CONV2D` | ✓ | ✓ | ✓ native (all 4 ops) | ✓ native (all 4 ops) | ~ requantize path (#270) | ~ SYM/ASYM/BFP (BFP pinned; SYM/ASYM: the shared funnel ACC, untested on Conv2d) | ✓ |

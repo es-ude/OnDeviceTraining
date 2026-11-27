@@ -168,6 +168,18 @@ add_dependencies(UnitTestConv1d generate_expected_bfp_conv1d)
 target_include_directories(UnitTestConv1d PRIVATE ${CMAKE_CURRENT_BINARY_DIR}
         ${CMAKE_CURRENT_BINARY_DIR}/../arithmetic)
 
+set(GEN_LINEAR_RANK3_HEADER ${CMAKE_CURRENT_BINARY_DIR}/expected_linear_rank3.h)
+add_custom_command(
+        OUTPUT ${GEN_LINEAR_RANK3_HEADER}
+        COMMAND uv run ${CMAKE_CURRENT_SOURCE_DIR}/generate_expected_linear_rank3.py
+                --out ${GEN_LINEAR_RANK3_HEADER}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/generate_expected_linear_rank3.py
+        COMMENT "Generating expected_linear_rank3.h via PyTorch"
+        VERBATIM
+)
+add_custom_target(generate_expected_linear_rank3
+        DEPENDS ${GEN_LINEAR_RANK3_HEADER})
+
 add_elastic_ai_unit_test(
         LIB_UNDER_TEST
         Conv2d
@@ -227,12 +239,19 @@ add_elastic_ai_unit_test(
         Sgd
         Optimizer
         SymAccumGuard
+        TrainingLoopApi
+        CalculateGradsSequential
+        DataLoaderApi
+        LayerNormApi
+        FlattenApi
+        SoftmaxApi
         odt_test_death
         odt_test_layer_builders
         odt_test_bfp_raw_fixture
         odt_test_bfp_scatter_ref
 )
 add_dependencies(UnitTestLinear generate_expected_linear_grouped_asym)
+add_dependencies(UnitTestLinear generate_expected_linear_rank3)
 add_dependencies(UnitTestLinear generate_expected_bfp_layer_forward)
 target_include_directories(UnitTestLinear PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 

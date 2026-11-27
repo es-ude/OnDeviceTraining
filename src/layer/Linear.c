@@ -30,6 +30,36 @@ void linearValidateConfig(const linearConfig_t *cfg, const char *who) {
     }
 }
 
+/* Leading axes are rows. A rank > 2 wire reaches the kernels as the [rows, features] matrix its
+ * identity-order storage already is, sharing data and quantization; the caller must have
+ * established identity order (the dense-wire gates, or linearCalcOutputShape for the input). A
+ * rank-2 wire passes through untouched, so a transposed rank-2 input stays order-aware. */
+typedef struct {
+    tensor_t tensor;
+    shape_t shape;
+    size_t dims[2];
+    size_t order[2];
+} linearRowsView_t;
+
+static tensor_t *linearRowsOf(tensor_t *t, linearRowsView_t *view) {
+    size_t rank = t->shape->numberOfDimensions;
+    if (rank == 2) {
+        return t;
+    }
+    size_t rows = 1;
+    for (size_t d = 0; d + 1 < rank; d++) {
+        rows *= t->shape->dimensions[d];
+    }
+    view->dims[0] = rows;
+    view->dims[1] = t->shape->dimensions[rank - 1];
+    setOrderOfDimsForNewTensor(2, view->order);
+    view->shape = (shape_t){
+        .numberOfDimensions = 2, .dimensions = view->dims, .orderOfDimensions = view->order};
+    view->tensor = *t;
+    view->tensor.shape = &view->shape;
+    return &view->tensor;
+}
+
 void linearForwardFloat(tensor_t *w, tensor_t *b, tensor_t *input, tensor_t *output) {
     transposeTensor(w, 0, 1);
     matmulFloat32TensorsWithBias(input, w, output, b);
@@ -124,11 +154,16 @@ static void linearForwardOps(layer_t *linearLayer, tensor_t *input, tensor_t *ou
     tensor_t *weights = getParamFromParameter(linearConfig->weights);
     tensor_t *bias = linearConfig->bias != NULL ? getParamFromParameter(linearConfig->bias) : NULL;
 
-    size_t outDims[2];
-    size_t outOrder[2];
+    size_t rank = input->shape->numberOfDimensions;
+    size_t outDims[rank > 2 ? rank : 2];
+    size_t outOrder[rank > 2 ? rank : 2];
     shape_t outExpected = {.dimensions = outDims, .orderOfDimensions = outOrder};
     linearCalcOutputShape(linearLayer, input->shape, &outExpected);
     layerRequireDenseWire(output, &outExpected, "Linear forward", "output");
+    linearRowsView_t inRows;
+    linearRowsView_t outRows;
+    input = linearRowsOf(input, &inRows);
+    output = linearRowsOf(output, &outRows);
 
     /* BFP-stored weights anchor FLOAT32 operand staging widths. */
     const bfpQConfig_t *bfpAnchor = NULL;
@@ -514,21 +549,32 @@ static void linearBackwardOps(layer_t *linearLayer, tensor_t *forwardInput, tens
     linearConfig_t *cfg = linearLayer->config->linear;
     tensor_t *weights = getParamFromParameter(cfg->weights);
 
-    size_t lossDims[2];
-    size_t lossOrder[2];
+    size_t rank = forwardInput->shape->numberOfDimensions;
+    size_t lossDims[rank > 2 ? rank : 2];
+    size_t lossOrder[rank > 2 ? rank : 2];
     shape_t lossExpected = {.dimensions = lossDims, .orderOfDimensions = lossOrder};
     linearCalcOutputShape(linearLayer, forwardInput->shape, &lossExpected);
     /* Dense, not logical: Matmul (weight-grad, dx) would honour a transposed
      * loss view, but the bias-grad kernels sum it by raw flat index. */
     layerRequireDenseWire(loss, &lossExpected, "Linear backward", "loss");
+    linearRowsView_t propLossRows;
     if (propLoss != NULL) {
-        size_t inDims[2] = {getDimensionsByIndex(forwardInput, 0),
-                            getDimensionsByIndex(forwardInput, 1)};
-        size_t inOrder[2] = {0, 1};
+        size_t inDims[rank];
+        size_t inOrder[rank];
+        for (size_t d = 0; d < rank; d++) {
+            inDims[d] = getDimensionsByIndex(forwardInput, d);
+        }
+        setOrderOfDimsForNewTensor(rank, inOrder);
         shape_t inExpected = {
-            .numberOfDimensions = 2, .dimensions = inDims, .orderOfDimensions = inOrder};
+            .numberOfDimensions = rank, .dimensions = inDims, .orderOfDimensions = inOrder};
         layerRequireDenseWire(propLoss, &inExpected, "Linear backward", "propLoss");
+        propLoss = linearRowsOf(propLoss, &propLossRows);
     }
+    /* N*T token rows then sum into dW and db like N*T samples: the raw per-row grads. */
+    linearRowsView_t inRows;
+    linearRowsView_t lossRows;
+    forwardInput = linearRowsOf(forwardInput, &inRows);
+    loss = linearRowsOf(loss, &lossRows);
 
     /* BFP-stored weights anchor FLOAT32 operand staging widths; only ops that run need them. */
     bool runsGrads = !cfg->frozen;
@@ -605,32 +651,55 @@ void linearBackward(layer_t *linearLayer, tensor_t *forwardInput, tensor_t *loss
     linearBackwardOps(linearLayer, forwardInput, loss, propLoss, exec);
 }
 
+static bool linearAllMathFloat32(const linearConfig_t *cfg) {
+    return cfg->forwardMath.type == ARITH_FLOAT32 && cfg->weightGradMath.type == ARITH_FLOAT32 &&
+           cfg->biasGradMath.type == ARITH_FLOAT32 && cfg->propLossMath.type == ARITH_FLOAT32;
+}
+
+/* Every forward, backward and buffer setup passes through here, so the rank > 2 limits are
+ * checked once for all of them. */
 void linearCalcOutputShape(layer_t *linearLayer, shape_t *inputShape, shape_t *outputShape) {
-    if (inputShape->numberOfDimensions != 2) {
-        PRINT_ERROR("Linear layer expects 2D input, got %zuD", inputShape->numberOfDimensions);
+    size_t rank = inputShape->numberOfDimensions;
+    if (rank < 2) {
+        PRINT_ERROR("Linear layer expects an input of rank >= 2, got rank %zu", rank);
         exit(1);
     }
 
-    /* Logical, not physical: Matmul reads the input order-aware, and the
+    linearConfig_t *cfg = linearLayer->config->linear;
+    if (rank > 2) {
+        /* The SYM and BFP kernels take rank-2 operands only. */
+        if (!linearAllMathFloat32(cfg)) {
+            PRINT_ERROR("Linear: rank > 2 needs ARITH_FLOAT32");
+            exit(1);
+        }
+        /* No strides: only identity order makes the storage the [rows, features] matrix. */
+        for (size_t d = 0; d < rank; d++) {
+            if (inputShape->orderOfDimensions[d] != d) {
+                PRINT_ERROR("Linear: a rank > 2 input must be in identity axis order (axis %zu "
+                            "holds %zu)",
+                            d, inputShape->orderOfDimensions[d]);
+                exit(1);
+            }
+        }
+    }
+
+    /* Logical, not physical: Matmul reads a rank-2 input order-aware, and the
      * backward propLoss gate takes the input's logical dims too. */
     tensor_t inputView = {.shape = inputShape};
-    size_t batchSize = getDimensionsByIndex(&inputView, 0);
-
-    linearConfig_t *cfg = linearLayer->config->linear;
     shape_t *weightShape = cfg->weights->param->shape;
     size_t outFeatures = weightShape->dimensions[0];
     size_t inFeatures = weightShape->dimensions[1];
-    size_t gotFeatures = getDimensionsByIndex(&inputView, 1);
+    size_t gotFeatures = getDimensionsByIndex(&inputView, rank - 1);
     if (gotFeatures != inFeatures) {
-        PRINT_ERROR("Linear: input must have %zu features (logical dim 1), got %zu", inFeatures,
-                    gotFeatures);
+        PRINT_ERROR("Linear: input must have %zu features (logical dim %zu), got %zu", inFeatures,
+                    rank - 1, gotFeatures);
         exit(1);
     }
 
-    outputShape->dimensions[0] = batchSize;
-    outputShape->dimensions[1] = outFeatures;
-
-    outputShape->numberOfDimensions = inputShape->numberOfDimensions;
-
-    setOrderOfDimsForNewTensor(inputShape->numberOfDimensions, outputShape->orderOfDimensions);
+    for (size_t d = 0; d + 1 < rank; d++) {
+        outputShape->dimensions[d] = getDimensionsByIndex(&inputView, d);
+    }
+    outputShape->dimensions[rank - 1] = outFeatures;
+    outputShape->numberOfDimensions = rank;
+    setOrderOfDimsForNewTensor(rank, outputShape->orderOfDimensions);
 }

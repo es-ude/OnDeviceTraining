@@ -8,12 +8,17 @@
 #include "BfpRawFixture.h"
 #include "BfpScatterRef.h"
 #include "BorrowedLayer.h"
+#include "CalculateGradsSequential.h"
 #include "DTypes.h"
+#include "DataLoaderApi.h"
+#include "Dataset.h"
 #include "DeathTest.h"
+#include "FlattenApi.h"
 #include "InferenceApi.h"
 #include "Layer.h"
 #include "LayerCommon.h"
 #include "LayerExec.h"
+#include "LayerNormApi.h"
 #include "LayerQuant.h"
 #include "LayerWeightsApi.h"
 #include "Linear.h"
@@ -24,14 +29,17 @@
 #include "RNG.h"
 #include "Rounding.h"
 #include "SgdApi.h"
+#include "SoftmaxApi.h"
 #include "StorageApi.h"
 #include "SymAccumGuard.h"
 #include "Tensor.h"
 #include "TensorApi.h"
 #include "TensorConversion.h"
 #include "TestScale.h"
+#include "TrainingLoopApi.h"
 #include "expected_bfp_layer_forward.h"
 #include "expected_linear_grouped_asym.h"
+#include "expected_linear_rank3.h"
 #include "unity.h"
 
 /* The init recipe carries the layer's init key, appended last so that a
@@ -3353,15 +3361,12 @@ void testLinearBackwardBfpPropLossNativeMatchesFloatReference(void) {
     TEST_ASSERT_EQUAL_FLOAT(-4.f * 2.f + 3.f * -0.75f, captured[2]);
 }
 
-/* #152 PR3a (ruling R1): Linear takes [batch, features] only and fails fast on
- * any other rank, like the Conv1d and pool rank guards. The guard used to print
- * and carry on: a rank-1 input wrote outputShape->dimensions[1] past the
- * one-slot array that inference() sizes by the INPUT rank, and a rank-3 input
- * left dimensions[2] at its calloc 0, a silent 0-element output. Once the loop
- * owns the batch axis, a natural-shape sample that missed batchViewOf reaches a
- * Linear first layer exactly this way. The two direct calls give the output
- * shape room for every write, so an unguarded call returns normally (child
- * exit code 0: a clean RED) instead of writing past a caller array. */
+/* Linear needs a rank >= 2 input (leading axes are rows) and fails fast on rank 1: unguarded,
+ * a rank-1 input writes outputShape->dimensions[1] past the one-slot array that inference()
+ * sizes by the INPUT rank. Once the loop owns the batch axis, a natural-shape sample that
+ * missed batchViewOf reaches a Linear first layer exactly this way. The direct call gives the
+ * output shape room for every write, so an unguarded call returns normally (child exit code 0:
+ * a clean RED) instead of writing past a caller array. */
 void testLinearCalcOutputShapeRejectsRank1Input(void) {
     layer_t *layer = buildFloatLinearWithTrainable(TRAINABLE_DEFAULT); /* 3 -> 2 */
     size_t inDims[1] = {3};
@@ -3371,21 +3376,6 @@ void testLinearCalcOutputShapeRejectsRank1Input(void) {
     size_t outOrder[2] = {0};
     shape_t outShape = {
         .numberOfDimensions = 1, .dimensions = outDims, .orderOfDimensions = outOrder};
-
-    ASSERT_EXITS_WITH_FAILURE(linearCalcOutputShape(layer, &inShape, &outShape));
-
-    freeLinearLayer(layer);
-}
-
-void testLinearCalcOutputShapeRejectsRank3Input(void) {
-    layer_t *layer = buildFloatLinearWithTrainable(TRAINABLE_DEFAULT); /* 3 -> 2 */
-    size_t inDims[3] = {1, 1, 3};
-    size_t inOrder[3] = {0, 1, 2};
-    shape_t inShape = {.numberOfDimensions = 3, .dimensions = inDims, .orderOfDimensions = inOrder};
-    size_t outDims[3] = {0};
-    size_t outOrder[3] = {0};
-    shape_t outShape = {
-        .numberOfDimensions = 3, .dimensions = outDims, .orderOfDimensions = outOrder};
 
     ASSERT_EXITS_WITH_FAILURE(linearCalcOutputShape(layer, &inShape, &outShape));
 
@@ -4864,6 +4854,295 @@ void testLinearBackwardSymInt32GradMathFloatWiresMatchesFloat(void) {
     charLinAssert("linear db", db, 1.0f / 512.0f);
 }
 
+/* ---- Linear on the last axis of a rank-3 [N, T, in] input (expected_linear_rank3.h) ---- */
+
+enum { R3_N = 2, R3_T = 5, R3_IN = 4, R3_OUT = 3 };
+
+typedef struct {
+    layer_t *layer;
+    tensor_t *weightGrad;
+    tensor_t *biasGrad;
+} rank3Linear_t;
+
+/* Linear(4 -> 3) with the gold W and b and zeroed FLOAT32 grads; `q` must outlive it. */
+static rank3Linear_t buildRank3GoldLinear(quantization_t *q) {
+    tensor_t *w = makeFloatTensor((size_t[]){R3_OUT, R3_IN}, 2, linR3W);
+    tensor_t *b = makeFloatTensor((size_t[]){R3_OUT}, 1, linR3B);
+    tensor_t *wGrad = gradInitFloat(w, NULL);
+    tensor_t *bGrad = gradInitFloat(b, NULL);
+    layer_t *layer = buildBorrowedLinearLayer(parameterInit(w, wGrad), parameterInit(b, bGrad), q);
+    return (rank3Linear_t){.layer = layer, .weightGrad = wGrad, .biasGrad = bGrad};
+}
+
+typedef struct {
+    float y[R3_N * R3_T * R3_OUT];
+    float dx[R3_N * R3_T * R3_IN];
+    float dw[R3_OUT * R3_IN];
+    float db[R3_OUT];
+} rank3Result_t;
+
+/* One forward and one backward of the gold fixture with the activations shaped `rowDims`
+ * (rank 3 [N, T, *] or the flattened rank 2 [N*T, *]). */
+static rank3Result_t runRank3GoldLinear(const size_t *leadDims, size_t numLead) {
+    quantization_t *q = quantizationInitFloat();
+    rank3Linear_t lin = buildRank3GoldLinear(q);
+    size_t inDims[3];
+    size_t outDims[3];
+    memcpy(inDims, leadDims, numLead * sizeof(size_t));
+    memcpy(outDims, leadDims, numLead * sizeof(size_t));
+    inDims[numLead] = R3_IN;
+    outDims[numLead] = R3_OUT;
+    tensor_t *x = makeFloatTensor(inDims, numLead + 1, linR3X);
+    tensor_t *y = makeFloatTensor(outDims, numLead + 1, NULL);
+    tensor_t *dy = makeFloatTensor(outDims, numLead + 1, linR3Dy);
+    tensor_t *dx = makeFloatTensor(inDims, numLead + 1, NULL);
+
+    linearForward(lin.layer, x, y, NULL);
+    linearBackward(lin.layer, x, dy, dx, NULL);
+
+    rank3Result_t r;
+    memcpy(r.y, y->data, sizeof r.y);
+    memcpy(r.dx, dx->data, sizeof r.dx);
+    memcpy(r.dw, lin.weightGrad->data, sizeof r.dw);
+    memcpy(r.db, lin.biasGrad->data, sizeof r.db);
+
+    freeTensor(dx);
+    freeTensor(dy);
+    freeTensor(y);
+    freeTensor(x);
+    freeLinearLayer(lin.layer);
+    freeQuantization(q);
+    return r;
+}
+
+static const size_t kRank3Lead[2] = {R3_N, R3_T};
+
+void testLinearRank3ForwardMatchesTorch(void) {
+    rank3Result_t r = runRank3GoldLinear(kRank3Lead, 2);
+
+    for (size_t i = 0; i < R3_N * R3_T * R3_OUT; i++) {
+        TEST_ASSERT_FLOAT_WITHIN(1e-5f, linR3Y[i], r.y[i]);
+    }
+}
+
+/* KWT's projections see N*T token rows per call: dW and db are the raw sums over all of
+ * them, not over the N samples (the optimizer applies the batch scale later). */
+void testLinearRank3WeightAndBiasGradSumOverAllTokens(void) {
+    rank3Result_t r = runRank3GoldLinear(kRank3Lead, 2);
+
+    for (size_t i = 0; i < R3_OUT * R3_IN; i++) {
+        TEST_ASSERT_FLOAT_WITHIN(1e-5f, linR3Dw[i], r.dw[i]);
+    }
+    for (size_t i = 0; i < R3_OUT; i++) {
+        TEST_ASSERT_FLOAT_WITHIN(1e-5f, linR3Db[i], r.db[i]);
+    }
+}
+
+void testLinearRank3DxMatchesTorch(void) {
+    rank3Result_t r = runRank3GoldLinear(kRank3Lead, 2);
+
+    for (size_t i = 0; i < R3_N * R3_T * R3_IN; i++) {
+        TEST_ASSERT_FLOAT_WITHIN(1e-5f, linR3Dx[i], r.dx[i]);
+    }
+}
+
+/* Rank 3 is the flattened [N*T, in] matrix in disguise: the same kernel, so the same bits. */
+void testLinearRank3EqualsRank2OnTheFlattenedView(void) {
+    rank3Result_t r3 = runRank3GoldLinear(kRank3Lead, 2);
+    rank3Result_t r2 = runRank3GoldLinear((size_t[]){R3_N * R3_T}, 1);
+
+    TEST_ASSERT_EQUAL_MEMORY(r2.y, r3.y, sizeof r3.y);
+    TEST_ASSERT_EQUAL_MEMORY(r2.dx, r3.dx, sizeof r3.dx);
+    TEST_ASSERT_EQUAL_MEMORY(r2.dw, r3.dw, sizeof r3.dw);
+    TEST_ASSERT_EQUAL_MEMORY(r2.db, r3.db, sizeof r3.db);
+}
+
+/* The SYM and BFP kernels take rank-2 operands only; the shape entry names the limit. */
+void testLinearCalcOutputShapeRank3NeedsFloat32Arithmetic(void) {
+    quantization_t *symQ = quantizationInitSymInt32(HALF_AWAY);
+    tensor_t *w = buildFloatTensor2d(2, 3, (float[]){-1.f, 2.f, -3.f, 4.f, 5.f, -6.f});
+    layer_t *layer = buildBorrowedLinearLayer(parameterInit(w, NULL), NULL, symQ);
+    size_t inDims[3] = {2, 2, 3};
+    size_t inOrder[3] = {0, 1, 2};
+    shape_t inShape = {.numberOfDimensions = 3, .dimensions = inDims, .orderOfDimensions = inOrder};
+    size_t outDims[3] = {0};
+    size_t outOrder[3] = {0};
+    shape_t outShape = {
+        .numberOfDimensions = 3, .dimensions = outDims, .orderOfDimensions = outOrder};
+
+    ASSERT_EXITS_WITH_OUTPUT(1, "Linear: rank > 2 needs ARITH_FLOAT32",
+                             linearCalcOutputShape(layer, &inShape, &outShape));
+
+    freeLinearLayer(layer);
+    freeQuantization(symQ);
+}
+
+/* Tensors have no strides: the [rows, in] view of a rank-3 input exists only in identity axis
+ * order. [3, 2, 3] viewed as {1, 0, 2} has the valid logical dims [2, 3, 3], so an ungated call
+ * returns normally and silently mixes tokens of different samples. */
+void testLinearCalcOutputShapeRejectsPermutedRank3Input(void) {
+    layer_t *layer = buildFloatLinearWithTrainable(TRAINABLE_DEFAULT); /* 3 -> 2 */
+    size_t inDims[3] = {3, 2, 3};
+    size_t inOrder[3] = {1, 0, 2};
+    shape_t inShape = {.numberOfDimensions = 3, .dimensions = inDims, .orderOfDimensions = inOrder};
+    size_t outDims[3] = {0};
+    size_t outOrder[3] = {0};
+    shape_t outShape = {
+        .numberOfDimensions = 3, .dimensions = outDims, .orderOfDimensions = outOrder};
+
+    ASSERT_EXITS_WITH_OUTPUT(1, "Linear: a rank > 2 input must be in identity axis order",
+                             linearCalcOutputShape(layer, &inShape, &outShape));
+
+    freeLinearLayer(layer);
+}
+
+/* KWT normalises each token's D features after every projection: LayerNorm([D]) on
+ * [N, T, D] must treat every token row on its own, never the whole [T, D] sample. */
+void testLayerNormRank3NormalisesTheLastAxisOnly(void) {
+    quantization_t *q = quantizationInitFloat();
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, q);
+    layer_t *ln = layerNormLayerInit(
+        &(layerNormInit_t){.normalizedShape = (size_t[]){R3_OUT}, .numNormDims = 1}, &lq);
+    float gamma[R3_OUT];
+    float beta[R3_OUT];
+    memcpy(gamma, lnR3Gamma, sizeof gamma);
+    memcpy(beta, lnR3Beta, sizeof beta);
+    layerLoadWeights(ln, gamma, beta);
+    tensor_t *x = makeFloatTensor((size_t[]){R3_N, R3_T, R3_OUT}, 3, lnR3X);
+    tensor_t *y = makeFloatTensor((size_t[]){R3_N, R3_T, R3_OUT}, 3, NULL);
+
+    layerFunctions[LAYERNORM].forward(ln, x, y, NULL);
+
+    float got[R3_N * R3_T * R3_OUT];
+    memcpy(got, y->data, sizeof got);
+    freeTensor(y);
+    freeTensor(x);
+    freeLayerNormLayer(ln);
+    freeQuantization(q);
+
+    for (size_t i = 0; i < R3_N * R3_T * R3_OUT; i++) {
+        TEST_ASSERT_FLOAT_WITHIN(1e-5f, lnR3Y[i], got[i]);
+    }
+}
+
+/* ---- one micro-batched training step through a token model ---- */
+
+enum { TR_SAMPLES = 4, TR_T = 5, TR_IN = 4, TR_HID = 3, TR_CLASSES = 3, TR_MODEL = 5 };
+
+static tensor_t *tokItems[TR_SAMPLES];
+static tensor_t *tokLabels[TR_SAMPLES];
+
+static sample_t *getTokenSample(size_t id) {
+    sample_t *s = reserveMemory(sizeof(sample_t));
+    s->item = tokItems[id];
+    s->label = tokLabels[id];
+    return s;
+}
+
+static size_t getTokenDatasetSize(void) {
+    return TR_SAMPLES;
+}
+
+/* [N, 5, 4] -> Linear(4 -> 3) -> LayerNorm([3]) -> Flatten -> Linear(15 -> 3) -> Softmax,
+ * mean cross-entropy, one SGD step (lr 0.5) over 4 samples stacked into one micro-batch of
+ * 4: the [4, 5, 4] call through trainingRun matches torch. */
+void testLinearRank3AtMicroBatch4ThroughTrainingRun(void) {
+    for (size_t s = 0; s < TR_SAMPLES; s++) {
+        tokItems[s] = makeFloatTensor((size_t[]){TR_T, TR_IN}, 2, trItems + s * TR_T * TR_IN);
+        tokLabels[s] = makeFloatTensor((size_t[]){TR_CLASSES}, 1, trLabels + s * TR_CLASSES);
+    }
+    quantization_t *q = quantizationInitFloat();
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, q);
+    const rngKey_t initKey0 = rngFold(rngKeyFromSeed(7u), RNG_TAG_INIT, 0u);
+    const rngKey_t initKey3 = rngFold(rngKeyFromSeed(7u), RNG_TAG_INIT, 3u);
+    layer_t *model[TR_MODEL];
+    model[0] = linearLayerInit(&(linearInit_t){.inFeatures = TR_IN,
+                                               .outFeatures = TR_HID,
+                                               .bias = BIAS_TRUE,
+                                               .weightInit.key = &initKey0},
+                               &lq);
+    model[1] = layerNormLayerInit(
+        &(layerNormInit_t){.normalizedShape = (size_t[]){TR_HID}, .numNormDims = 1}, &lq);
+    model[2] = flattenLayerInit();
+    model[3] = linearLayerInit(&(linearInit_t){.inFeatures = TR_T * TR_HID,
+                                               .outFeatures = TR_CLASSES,
+                                               .bias = BIAS_TRUE,
+                                               .weightInit.key = &initKey3},
+                               &lq);
+    model[4] = softmaxLayerInit(&lq);
+    float w1[TR_HID * TR_IN], b1[TR_HID], w2[TR_CLASSES * TR_T * TR_HID], b2[TR_CLASSES];
+    memcpy(w1, trW1, sizeof w1);
+    memcpy(b1, trB1, sizeof b1);
+    memcpy(w2, trW2, sizeof w2);
+    memcpy(b2, trB2, sizeof b2);
+    layerLoadWeights(model[0], w1, b1);
+    layerLoadWeights(model[3], w2, b2);
+
+    quantization_t *momentumQ = quantizationInitFloat();
+    optimizer_t *sgd =
+        sgdMCreateOptim(0.5f, 0.0f, 0.0f, &MODEL_CHAIN(model, TR_MODEL), momentumQ,
+                        (arithmetic_t){.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY});
+    dataLoader_t *trainDl =
+        dataLoaderInit(getTokenSample, getTokenDatasetSize, TR_SAMPLES, NULL, NULL, false, true);
+    dataLoader_t *evalDl =
+        dataLoaderInit(getTokenSample, getTokenDatasetSize, 1, NULL, NULL, false, true);
+
+    trainingRun(&MODEL_CHAIN(model, TR_MODEL), defaultLossConfig(CROSS_ENTROPY), trainDl, evalDl,
+                sgd, 1, calculateGradsSequential, inferenceWithLoss,
+                &(trainingRunOptions_t){.microBatchSize = TR_SAMPLES});
+
+    float got[TR_HID * TR_IN + 3 * TR_HID + TR_CLASSES * TR_T * TR_HID + TR_CLASSES];
+    const parameter_t *params[6] = {
+        model[0]->config->linear->weights,  model[0]->config->linear->bias,
+        model[1]->config->layerNorm->gamma, model[1]->config->layerNorm->beta,
+        model[3]->config->linear->weights,  model[3]->config->linear->bias};
+    size_t k = 0;
+    for (size_t p = 0; p < 6; p++) {
+        size_t count = calcNumberOfElementsByTensor(params[p]->param);
+        memcpy(got + k, params[p]->param->data, count * sizeof(float));
+        k += count;
+    }
+    float want[sizeof got / sizeof got[0]];
+    size_t w = 0;
+    const float *const goldAfter[6] = {trW1After,   trB1After, trGammaAfter,
+                                       trBetaAfter, trW2After, trB2After};
+    const size_t goldCount[6] = {TR_HID * TR_IN, TR_HID, TR_HID, TR_HID, TR_CLASSES * TR_T * TR_HID,
+                                 TR_CLASSES};
+    for (size_t p = 0; p < 6; p++) {
+        memcpy(want + w, goldAfter[p], goldCount[p] * sizeof(float));
+        w += goldCount[p];
+    }
+
+    freeDataLoader(evalDl);
+    freeDataLoader(trainDl);
+    freeOptim(sgd);
+    freeQuantization(momentumQ);
+    /* freeOptim freed every parameter: tear the layers down shell-only. */
+    freeSoftmaxLayer(model[4]);
+    for (size_t i = 0; i < 4; i += 3) {
+        freeReservedMemory(model[i]->config->linear);
+        freeReservedMemory(model[i]->config);
+        freeReservedMemory(model[i]);
+    }
+    freeFlattenLayer(model[2]);
+    freeReservedMemory(model[1]->config->layerNorm->normalizedShape);
+    freeReservedMemory(model[1]->config->layerNorm);
+    freeReservedMemory(model[1]->config);
+    freeReservedMemory(model[1]);
+    freeQuantization(q);
+    for (size_t s = 0; s < TR_SAMPLES; s++) {
+        freeTensor(tokLabels[s]);
+        freeTensor(tokItems[s]);
+    }
+
+    TEST_ASSERT_EQUAL_size_t(w, k);
+    for (size_t i = 0; i < k; i++) {
+        TEST_ASSERT_FLOAT_WITHIN(1e-5f, want[i], got[i]);
+    }
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testConvertInt32ToSymInt32UserTensorStaysCloneable);
@@ -4941,7 +5220,14 @@ int main(void) {
     RUN_TEST(testLinearBackwardBfpBiasGradGroupedLossFoldsPerGroup);
     RUN_TEST(testLinearBackwardBfpPropLossNativeMatchesFloatReference);
     RUN_TEST(testLinearCalcOutputShapeRejectsRank1Input);
-    RUN_TEST(testLinearCalcOutputShapeRejectsRank3Input);
+    RUN_TEST(testLinearRank3ForwardMatchesTorch);
+    RUN_TEST(testLinearRank3WeightAndBiasGradSumOverAllTokens);
+    RUN_TEST(testLinearRank3DxMatchesTorch);
+    RUN_TEST(testLinearRank3EqualsRank2OnTheFlattenedView);
+    RUN_TEST(testLinearCalcOutputShapeRank3NeedsFloat32Arithmetic);
+    RUN_TEST(testLinearCalcOutputShapeRejectsPermutedRank3Input);
+    RUN_TEST(testLayerNormRank3NormalisesTheLastAxisOnly);
+    RUN_TEST(testLinearRank3AtMicroBatch4ThroughTrainingRun);
     RUN_TEST(testLinearCalcOutputShapeRejectsWrongInputFeatures);
     RUN_TEST(testInferenceOneLinearModelRejectsRank1Sample);
     RUN_TEST(testLinearForwardRejectsWrongOutputShapeUnderEachArithmetic);

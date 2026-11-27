@@ -176,7 +176,8 @@ typedef inferenceStats_t *(*inferenceWithLossFn_t)(const model_t *model, tensor_
 /*! Per-epoch facts handed to the epoch callback. batchSize, parameterUpdates
  * and learningRate are captured BEFORE the epoch trains — they are the values
  * the epoch actually trained with, because the schedulers only step after the
- * callback returns. */
+ * callback returns. Under lrStepPerOptimizerStep the LR changes inside the
+ * epoch, and learningRate is the LR of its first update. */
 typedef struct epochInfo {
     size_t epoch;
     float trainLoss;
@@ -186,14 +187,16 @@ typedef struct epochInfo {
 } epochInfo_t;
 
 /*! Invoked once per training epoch, after evaluation and after options->rng
- * counts the epoch, before the schedulers step. */
+ * counts the epoch, before the epoch-boundary scheduler steps (under
+ * lrStepPerOptimizerStep the LR scheduler has already stepped per update). */
 typedef void (*epochCallbackFn_t)(epochInfo_t info, epochStats_t evalStats);
 
 /*! Optional inputs of trainingRun(). NULL, or a zero-initialised struct, means
  * "no schedulers, no callback, per-sample training" — exactly the pre-port
  * default behaviour. */
 typedef struct trainingRunOptions {
-    lrScheduler_t *lrScheduler; /* NULLable; stepped once per epoch after the callback */
+    lrScheduler_t *lrScheduler; /* NULLable; stepped once per epoch after the callback, or per
+                                    optimizer step under lrStepPerOptimizerStep */
     bsScheduler_t *bsScheduler; /* NULLable; stepped once per epoch after lrScheduler */
     epochCallbackFn_t callback; /* NULLable */
     bool stopOnNonFiniteLoss;   /* end the run after the first epoch whose train or eval loss is
@@ -227,6 +230,10 @@ typedef struct trainingRunOptions {
                                     loaders' shuffle keys, every training epoch's step and
                                     update keys and each epoch's evaluation key come from it,
                                     and the epoch counter advances after each evaluation. */
+    /* Step lrScheduler right after every optimizer step (one per macro batch, however many
+     * micro-batches it holds) instead of once per epoch; the epoch-boundary step is skipped.
+     * No effect without lrScheduler. */
+    bool lrStepPerOptimizerStep;
 } trainingRunOptions_t;
 
 void freeTrainingStats(trainingStats_t *trainingStats);
@@ -263,7 +270,7 @@ evaluationEpochWithReport(const model_t *model, lossFuncType_t funcType, dataLoa
  * layer under CROSS_ENTROPY) and evaluation feasibility before training. A
  * shuffle = true eval loader is shuffled once, under trainingRngShuffleEvalKey.
  * Each epoch shuffles, trains, evaluates, advances the RNG epoch, calls back,
- * then steps LR and batch schedulers. */
+ * then steps LR (unless it steps per optimizer step) and batch schedulers. */
 trainingRunResult_t trainingRun(const model_t *model, lossConfig_t lossConfig,
                                 dataLoader_t *trainDataLoader, dataLoader_t *evalDataLoader,
                                 optimizer_t *optimizer, size_t numberOfEpochs,

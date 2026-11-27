@@ -343,7 +343,7 @@ void testTrainingEpochDefaultStepsThroughOptimizerStep(void) {
 
     odtHookSet(recordingHook, &g_ctxToken);
     float epochLoss = trainingEpochDefault(&MODEL_CHAIN(model, 2), ceMeanLoss(), dl, optim,
-                                           calculateGradsSequential, REDUCTION_MEAN, 1, NULL);
+                                           calculateGradsSequential, REDUCTION_MEAN, 1, NULL, NULL);
     odtHookSet(NULL, NULL);
 
     size_t count = g_logCount;
@@ -404,7 +404,7 @@ void testTrainingEpochDefaultFiresOneQuadPerMicroBatchChunk(void) {
 
     odtHookSet(recordingHook, &g_ctxToken);
     float epochLoss = trainingEpochDefault(&MODEL_CHAIN(model, 2), ceMeanLoss(), dl, optim,
-                                           calculateGradsSequential, REDUCTION_MEAN, 2, NULL);
+                                           calculateGradsSequential, REDUCTION_MEAN, 2, NULL, NULL);
     odtHookSet(NULL, NULL);
 
     size_t count = g_logCount;

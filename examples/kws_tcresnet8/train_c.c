@@ -801,7 +801,7 @@ static int runSameStart(const tcrModel_t *r, const runConfig_t *cfg, trainingRng
     optimizer_t *sgd = createPaperOptimizer(&r->model);
     const trainingCall_t call = {.rng = rng};
     (void)trainingEpochDefault(&r->model, LOSS, &window, sgd, recordStepLoss, REDUCTION_MEAN,
-                               cfg->microBatch, &call);
+                               cfg->microBatch, &call, NULL);
 
     ensureDir(cfg->outDir);
     writeNpy(cfg->outDir, "step_losses.npy", g_stepLoss, (const size_t[]){g_stepsRecorded}, 1);

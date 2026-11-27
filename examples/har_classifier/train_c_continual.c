@@ -281,7 +281,7 @@ static void trainEpochs(layer_t **model, optimizer_t *sgd, dataLoader_t *loader,
                                                          .backwardReduction = REDUCTION_MEAN,
                                                          .classWeights = NULL},
                                           loader, sgd, calculateGradsSequential, REDUCTION_MEAN, 1,
-                                          &(trainingCall_t){.rng = rng});
+                                          &(trainingCall_t){.rng = rng}, NULL);
         fprintf(stdout, "[domain %d %s] epoch %d/%d train_loss=%.4f\n", domain, phase, e + 1,
                 epochs, (double)loss);
         fflush(stdout);

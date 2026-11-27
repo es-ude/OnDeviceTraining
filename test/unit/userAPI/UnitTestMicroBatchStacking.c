@@ -58,10 +58,11 @@ _Static_assert(_Generic(&trainingBatchDefault,
 
 _Static_assert(_Generic(&trainingEpochDefault,
                    float (*)(const model_t *, lossConfig_t, dataLoader_t *, optimizer_t *,
-                             calculateGradsFn_t, reduction_t, size_t, const trainingCall_t *): 1,
+                             calculateGradsFn_t, reduction_t, size_t, const trainingCall_t *,
+                             lrScheduler_t *): 1,
                    default: 0),
-               "trainingEpochDefault must take size_t microBatchSize (#152), then a trailing "
-               "const trainingCall_t *call (#4)");
+               "trainingEpochDefault must take size_t microBatchSize (#152), then "
+               "const trainingCall_t *call (#4), then a trailing lrScheduler_t *perStepLr");
 
 _Static_assert(_Generic(((trainingRunOptions_t){0}).microBatchSize, size_t: 1, default: 0),
                "trainingRunOptions_t must carry a size_t microBatchSize (#152)");
@@ -1614,7 +1615,7 @@ static float runClassifierEpoch(uint16_t batchSize, size_t microBatchSize,
                                       NULL, NULL, false, true);
     float loss =
         trainingEpochDefault(&MODEL_CHAIN(model, CLS_SIZE), defaultLossConfig(CROSS_ENTROPY), dl,
-                             sgd, calculateGradsFn, REDUCTION_MEAN, microBatchSize, NULL);
+                             sgd, calculateGradsFn, REDUCTION_MEAN, microBatchSize, NULL, NULL);
     snapshotParams(model, CLS_SIZE, params, CLS_PARAMS);
     freeDataLoader(dl);
     freeOptim(sgd);
@@ -1633,7 +1634,7 @@ static void runEpochOnLoaderOrDie(dataLoader_t *dl, size_t microBatchSize) {
     quantization_t *momentumQ = quantizationInitFloat();
     optimizer_t *sgd = buildSgd(model, momentumQ);
     trainingEpochDefault(&MODEL_CHAIN(model, CLS_SIZE), defaultLossConfig(CROSS_ENTROPY), dl, sgd,
-                         calculateGradsSequential, REDUCTION_MEAN, microBatchSize, NULL);
+                         calculateGradsSequential, REDUCTION_MEAN, microBatchSize, NULL, NULL);
 }
 
 void testTrainingEpochDefaultBackstopsAnIndivisibleReplayBatch(void) {
@@ -2018,7 +2019,7 @@ void testTrainingEpochDefaultHandsTheCallToItsBatches(void) {
     initHeapForRows(&s, model, CLS_SIZE, defaultLossConfig(CROSS_ENTROPY), clsItems[0], 1);
     trainingEpochDefault(&MODEL_CHAIN(model, CLS_SIZE), defaultLossConfig(CROSS_ENTROPY), dl, sgd,
                          calculateGradsSequential, REDUCTION_MEAN, 1,
-                         &(trainingCall_t){.remat = &s});
+                         &(trainingCall_t){.remat = &s}, NULL);
     rematReport_t r;
     rematSchedulerReport(&s, &r);
     rematSchedulerDeinit(&s);

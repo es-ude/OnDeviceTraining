@@ -45,11 +45,22 @@ static float linearWarmupLrComputeLr(const lrScheduler_t *sched) {
     return lrSchedulerFunctions[localMain.type].computeLr(&localMain);
 }
 
+static float warmupCosineLrComputeLr(const lrScheduler_t *sched) {
+    double j = (double)sched->lastEpoch;
+    double warmupSteps = (double)sched->params.warmupCosineLr.warmupSteps;
+    double warm =
+        (sched->lastEpoch < sched->params.warmupCosineLr.warmupSteps) ? j / warmupSteps : 1.0;
+    double cosine = (cos(M_PI * j / (double)sched->params.warmupCosineLr.totalSteps) + 1.0) / 2.0;
+    /* torch LambdaLR order: the factor first, then baseLr * factor. */
+    return (float)((double)sched->baseLr * (warm * cosine));
+}
+
 lrSchedulerFunctions_t lrSchedulerFunctions[] = {
     [STEP_LR] = {.computeLr = stepLrComputeLr},
     [EXPONENTIAL_LR] = {.computeLr = exponentialLrComputeLr},
     [COSINE_ANNEALING_LR] = {.computeLr = cosineAnnealingLrComputeLr},
     [LINEAR_WARMUP_LR] = {.computeLr = linearWarmupLrComputeLr},
+    [WARMUP_COSINE_LR] = {.computeLr = warmupCosineLrComputeLr},
 };
 
 static void initCommon(lrScheduler_t *sched, optimizer_t *optimizer, lrSchedulerType_t type) {
@@ -128,6 +139,20 @@ void linearWarmupLrInit(lrScheduler_t *sched, optimizer_t *optimizer, size_t war
      * documented on this function) is unaffected. */
     float initLr = (float)((double)sched->baseLr * (double)startFactor);
     optimizerFunctions[optimizer->type].setLr(optimizer, initLr);
+}
+
+void warmupCosineLrInit(lrScheduler_t *sched, optimizer_t *optimizer, size_t warmupSteps,
+                        size_t totalSteps) {
+    if (warmupSteps < 1 || warmupSteps > totalSteps) {
+        PRINT_ERROR("warmupCosineLrInit: requires 1 <= warmupSteps (%zu) <= totalSteps (%zu)",
+                    warmupSteps, totalSteps);
+        exit(1);
+    }
+    initCommon(sched, optimizer, WARMUP_COSINE_LR);
+    sched->params.warmupCosineLr.warmupSteps = warmupSteps;
+    sched->params.warmupCosineLr.totalSteps = totalSteps;
+    /* initCommon captured baseLr first; lr(0) = 0 is the first update's LR. */
+    optimizerFunctions[optimizer->type].setLr(optimizer, warmupCosineLrComputeLr(sched));
 }
 
 void lrSchedulerStep(lrScheduler_t *sched) {

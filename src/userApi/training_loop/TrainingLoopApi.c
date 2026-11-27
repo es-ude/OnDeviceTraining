@@ -640,6 +640,9 @@ trainingRunResult_t trainingRun(const model_t *model, lossConfig_t lossConfig,
     lrScheduler_t *lrScheduler = (options != NULL) ? options->lrScheduler : NULL;
     bsScheduler_t *bsScheduler = (options != NULL) ? options->bsScheduler : NULL;
     epochCallbackFn_t callback = (options != NULL) ? options->callback : NULL;
+    /* Handed to the epoch loop, which steps it after every optimizer step. */
+    lrScheduler_t *perStepLr =
+        (options != NULL && options->lrStepPerOptimizerStep) ? lrScheduler : NULL;
     bool stopOnNonFiniteLoss = (options != NULL) ? options->stopOnNonFiniteLoss : false;
     /* 0 means 1: zero-initialised options keep per-sample training. */
     size_t microBatchSize =
@@ -791,7 +794,7 @@ trainingRunResult_t trainingRun(const model_t *model, lossConfig_t lossConfig,
 
         float trainLoss =
             trainingEpochDefault(model, lossConfig, trainDataLoader, optimizer, calculateGradsFn,
-                                 forwardReduction, microBatchSize, &trainCall);
+                                 forwardReduction, microBatchSize, &trainCall, perStepLr);
         rngKey_t evalKey;
         trainingCall_t epochEvalCall = evalCall;
         if (rng != NULL) {
@@ -821,7 +824,7 @@ trainingRunResult_t trainingRun(const model_t *model, lossConfig_t lossConfig,
             result.stoppedOnNonFiniteLoss = true;
             break;
         }
-        if (lrScheduler != NULL) {
+        if (lrScheduler != NULL && perStepLr == NULL) {
             lrSchedulerStep(lrScheduler);
         }
         if (bsScheduler != NULL) {

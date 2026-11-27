@@ -6,6 +6,7 @@
 #include "Common.h"
 #include "DataLoaderApi.h"
 #include "LossFunction.h"
+#include "LrScheduler.h"
 #include "Optimizer.h"
 #include "OptimizerApi.h"
 #include "Tensor.h"
@@ -15,7 +16,7 @@
 float trainingEpochDefault(const model_t *model, lossConfig_t lossConfig, dataLoader_t *dataLoader,
                            optimizer_t *optimizer, calculateGradsFn_t calculateGradsFn,
                            reduction_t forwardReduction, size_t microBatchSize,
-                           const trainingCall_t *call) {
+                           const trainingCall_t *call, lrScheduler_t *perStepLr) {
     size_t m = (microBatchSize == 0) ? 1 : microBatchSize;
     size_t datasetSize = dataLoader->getDatasetSize();
     size_t numberOfBatches = datasetSize / dataLoader->batchSize;
@@ -71,6 +72,9 @@ float trainingEpochDefault(const model_t *model, lossConfig_t lossConfig, dataLo
         }
 
         optimizerStep(optimizer, updateKey);
+        if (perStepLr != NULL) {
+            lrSchedulerStep(perStepLr);
+        }
         if (rng != NULL) {
             trainingRngAdvance(rng);
         }

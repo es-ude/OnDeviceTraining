@@ -294,6 +294,39 @@ void testInitRejectsNullOptimizer(void) {
     ASSERT_EXITS_WITH_FAILURE(stepLrInit(&sched, NULL, 5, 0.5f));
 }
 
+void testWarmupCosineMatchesClosedFormAtKeySteps(void) {
+    /* The KWT recipe: warm-up 720, total 23040, stepped once per optimizer
+     * step. Key steps: start (lr 0), mid and end of warm-up, mid cosine, the
+     * last update and one past it. */
+    static const size_t keySteps[] = {0, 1, 360, 720, 11880, 23039, 23040};
+    TEST_ASSERT_EQUAL_size_t(sizeof keySteps / sizeof keySteps[0],
+                             lr_gold_warmup_cosine_b0001_w720_t23040_len);
+    optimizer_t optim = makeSgdOptimizer(0.001f);
+    lrScheduler_t sched;
+    warmupCosineLrInit(&sched, &optim, 720, 23040);
+    size_t j = 0;
+    for (size_t k = 0; k < lr_gold_warmup_cosine_b0001_w720_t23040_len; k++) {
+        while (j < keySteps[k]) {
+            lrSchedulerStep(&sched);
+            j++;
+        }
+        assertLrBitsEqual(lr_gold_warmup_cosine_b0001_w720_t23040[k],
+                          optimizerFunctions[SGD_M].getLr(&optim), j);
+    }
+}
+
+void testWarmupCosineInitRejectsWarmupLongerThanTotal(void) {
+    optimizer_t optim = makeSgdOptimizer(0.001f);
+    lrScheduler_t sched;
+    ASSERT_EXITS_WITH_FAILURE(warmupCosineLrInit(&sched, &optim, 11, 10));
+}
+
+void testWarmupCosineInitRejectsZeroWarmup(void) {
+    optimizer_t optim = makeSgdOptimizer(0.001f);
+    lrScheduler_t sched;
+    ASSERT_EXITS_WITH_FAILURE(warmupCosineLrInit(&sched, &optim, 0, 10));
+}
+
 int main() {
     UNITY_BEGIN();
     RUN_TEST(testStepLrMatchesTorchGold);
@@ -322,5 +355,8 @@ int main() {
     RUN_TEST(testStepLrInitRejectsNonFiniteGamma);
     RUN_TEST(testCosineAnnealingLrInitRejectsNonFiniteEtaMin);
     RUN_TEST(testInitRejectsNullOptimizer);
+    RUN_TEST(testWarmupCosineMatchesClosedFormAtKeySteps);
+    RUN_TEST(testWarmupCosineInitRejectsWarmupLongerThanTotal);
+    RUN_TEST(testWarmupCosineInitRejectsZeroWarmup);
     return UNITY_END();
 }

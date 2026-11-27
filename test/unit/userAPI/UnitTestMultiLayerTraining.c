@@ -1808,7 +1808,7 @@ void testBfpGradStorageTrainsUnderReductionMean(void) {
     for (size_t epoch = 0; epoch < 8; epoch++) {
         float epochLoss = trainingEpochDefault(&MODEL_CHAIN(f.model, 2), defaultLossConfig(MSE), dl,
                                                f.sgd, calculateGradsSequential, REDUCTION_MEAN, 1,
-                                               &(trainingCall_t){.rng = &rng});
+                                               &(trainingCall_t){.rng = &rng}, NULL);
         if (epoch == 0) {
             firstEpochLoss = epochLoss;
         }
@@ -1911,7 +1911,7 @@ static size_t trainTwoUpdates(bool throughTheEpochLoop, uint64_t seed, dataLoade
         if (throughTheEpochLoop) {
             trainingEpochDefault(&MODEL_CHAIN(f.model, 2), defaultLossConfig(MSE), dl, f.sgd,
                                  calculateGradsSequential, REDUCTION_MEAN, 1,
-                                 &(trainingCall_t){.rng = &rng});
+                                 &(trainingCall_t){.rng = &rng}, NULL);
         } else {
             trainOneUpdateFromTheHelpers(&f, &rng);
         }
@@ -2004,7 +2004,7 @@ static size_t scaledGradsFromTheEpoch(uint64_t seed, dataLoader_t *dl,
     optimizerFunctions[SGD_M].step = gradRecordingStep;
     trainingEpochDefault(&MODEL_CHAIN(f.model, 2), defaultLossConfig(MSE), dl, f.sgd,
                          calculateGradsSequential, REDUCTION_MEAN, 1,
-                         &(trainingCall_t){.rng = &rng});
+                         &(trainingCall_t){.rng = &rng}, NULL);
     optimizerFunctions[SGD_M].step = g_savedScaleStep;
     freeBfpNativeFixture(&f);
     memcpy(out, g_epochScaledGrads, g_epochScaledGradBytes);
@@ -2229,7 +2229,7 @@ void testBfpConvGradStorageTrainsUnderDefaultEpoch(void) {
     for (size_t epoch = 0; epoch < 10; epoch++) {
         float epochLoss =
             trainingEpochDefault(&MODEL_CHAIN(model, BFP_CONV_MODEL_SIZE), defaultLossConfig(MSE),
-                                 dl, sgd, calculateGradsSequential, REDUCTION_MEAN, 1, NULL);
+                                 dl, sgd, calculateGradsSequential, REDUCTION_MEAN, 1, NULL, NULL);
         if (epoch == 0) {
             firstEpochLoss = epochLoss;
         }

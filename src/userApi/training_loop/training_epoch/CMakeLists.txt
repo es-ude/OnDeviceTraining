@@ -10,6 +10,7 @@ target_link_libraries(TrainingEpochDefault PRIVATE
         Layer
         Optimizer
         OptimizerApi
+        LrScheduler
         LossFunction
         InferenceApi
         DataLoader

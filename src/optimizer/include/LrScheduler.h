@@ -13,20 +13,26 @@
  * never compounding on the possibly-mutated current value.
  *
  * Stepping is boundary-agnostic: trainingRun steps once per epoch (after
- * the epoch callback); hand-rolled loops may call lrSchedulerStep() at any
- * boundary (per-batch included). `lastEpoch` counts step() calls, exactly
- * like PyTorch's last_epoch. After init (lastEpoch == 0) the LR equals
- * baseLr for STEP_LR, EXPONENTIAL_LR, and COSINE_ANNEALING_LR, matching
- * PyTorch after construction. LINEAR_WARMUP_LR is the one exception:
- * mirroring torch's LinearLR, its init writes baseLr*startFactor through
- * setLr immediately, so the LR right after linearWarmupLrInit is
- * baseLr*startFactor, not baseLr — see linearWarmupLrInit's doc comment.
+ * the epoch callback), or once per optimizer step with
+ * trainingRunOptions_t.lrStepPerOptimizerStep; hand-rolled loops may call
+ * lrSchedulerStep() at any boundary. `lastEpoch` counts step() calls,
+ * exactly like PyTorch's last_epoch. After init (lastEpoch == 0) the LR
+ * equals baseLr for STEP_LR, EXPONENTIAL_LR, and COSINE_ANNEALING_LR,
+ * matching PyTorch after construction. LINEAR_WARMUP_LR and
+ * WARMUP_COSINE_LR write their lastEpoch-0 value through setLr at init
+ * instead: baseLr*startFactor and 0 — see their init doc comments.
  *
  * Schedule scalars are computed in double (pow/cos) and cast to float only
  * when written through setLr — mirroring PyTorch's float64 scheduler math
  * feeding float32 kernels. */
 
-typedef enum { STEP_LR, EXPONENTIAL_LR, COSINE_ANNEALING_LR, LINEAR_WARMUP_LR } lrSchedulerType_t;
+typedef enum {
+    STEP_LR,
+    EXPONENTIAL_LR,
+    COSINE_ANNEALING_LR,
+    LINEAR_WARMUP_LR,
+    WARMUP_COSINE_LR
+} lrSchedulerType_t;
 
 typedef struct lrScheduler {
     lrSchedulerType_t type;
@@ -56,6 +62,10 @@ typedef struct lrScheduler {
              * name isn't complete yet at this point in its own definition. */
             struct lrScheduler *main;
         } linearWarmupLr;
+        struct {
+            size_t warmupSteps;
+            size_t totalSteps;
+        } warmupCosineLr;
     } params;
 } lrScheduler_t;
 
@@ -89,6 +99,15 @@ void cosineAnnealingLrInit(lrScheduler_t *sched, optimizer_t *optimizer, size_t 
  *  checked. Initialization immediately writes the warmup LR. */
 void linearWarmupLrInit(lrScheduler_t *sched, optimizer_t *optimizer, size_t warmupEpochs,
                         float startFactor, lrScheduler_t *mainSched);
+
+/*! lr = baseLr * (min(1, lastEpoch / warmupSteps) * (cos(pi * lastEpoch / totalSteps) + 1) / 2)
+ *  (torch LambdaLR with that factor; the Keyword Transformer recipe). Meant to be stepped once
+ *  per optimizer step (trainingRunOptions_t.lrStepPerOptimizerStep): update j then runs at
+ *  lr(j), so update 0 runs at LR 0. Init writes lr(0) = 0 through setLr. Requires
+ *  1 <= warmupSteps <= totalSteps. Not clamped: past totalSteps the cosine climbs again, so
+ *  size totalSteps to the run's optimizer-step count. */
+void warmupCosineLrInit(lrScheduler_t *sched, optimizer_t *optimizer, size_t warmupSteps,
+                        size_t totalSteps);
 
 /*! lastEpoch++ -> computeLr -> setLr through the optimizer vtable. */
 void lrSchedulerStep(lrScheduler_t *sched);

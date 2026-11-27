@@ -399,6 +399,17 @@ Notes on the qualified cells:
   semantics, where the pristine LR is locked in by whichever scheduler
   attaches to the optimizer first, regardless of construction order between
   `LinearLR` and `main`.
+- **Warm-up x cosine LR, stepped per optimizer step**: `WARMUP_COSINE_LR`
+  (`warmupCosineLrInit(sched, optim, warmupSteps, totalSteps)`, `1 <= warmupSteps
+  <= totalSteps`) — `lr(j) = baseLr * min(1, j/warmupSteps) * (cos(pi*j/totalSteps)
+  + 1)/2` with `j = lastEpoch`, torch `LambdaLR` parity (goldgen-verified at the
+  start, end of warm-up and last step). Init writes `lr(0) = 0`; no clamp past
+  `totalSteps`. `trainingRunOptions_t.lrStepPerOptimizerStep` steps the
+  `lrScheduler` right after every `optimizerStep` (one per macro batch, whatever
+  the micro-batch size) and skips the epoch-boundary step, so update `j` runs at
+  `lr(j)` and update 0 runs at LR 0 (the Keyword Transformer recipe).
+  `trainingEpochDefault` takes the scheduler as a trailing NULLable `perStepLr`.
+  Parameter groups follow through `setLr` (group LR = scheduled LR x multiplier).
 - **Batch-size schedulers** (batch-size scheduler port):
   `bsScheduler_t` (caller-owned, zero-alloc; `src/optimizer/BsScheduler.[ch]`)
   with `STEP_BS` and `EXPONENTIAL_BS`, the batch analogue of `STEP_LR` /

@@ -574,7 +574,7 @@ void testTrainingEpochDefault_DoesOptimizerStepPerBatch() {
     float epochLoss =
         trainingEpochDefault(&MODEL_CHAIN(model, sizeModel),
                              (lossConfig_t){.funcType = MSE, .backwardReduction = REDUCTION_SUM},
-                             dl, sgd, calculateGradsSequential, REDUCTION_SUM, 1, NULL);
+                             dl, sgd, calculateGradsSequential, REDUCTION_SUM, 1, NULL, NULL);
 
     /* CAPTURE assertion values BEFORE any free. */
     bool capturedChanged = false;
@@ -640,7 +640,7 @@ void testTrainingEpochDefault_MinibatchStepsOncePerMinibatch() {
     float epochLoss =
         trainingEpochDefault(&MODEL_CHAIN(model, sizeModel),
                              (lossConfig_t){.funcType = MSE, .backwardReduction = REDUCTION_SUM},
-                             dl, sgd, calculateGradsSequential, REDUCTION_SUM, 1, NULL);
+                             dl, sgd, calculateGradsSequential, REDUCTION_SUM, 1, NULL, NULL);
 
     /* CAPTURE. */
     bool capturedChanged = false;
@@ -1025,7 +1025,7 @@ void testTrainingEpochDefault_MeanScalesGradByOneOverNF() {
     lossConfig_t cfg = defaultLossConfig(MSE);
 
     trainingEpochDefault(&MODEL_CHAIN(model, 1), cfg, dl, sgd, calculateGradsSequential,
-                         REDUCTION_MEAN, 1, NULL);
+                         REDUCTION_MEAN, 1, NULL, NULL);
 
     /* CAPTURE before any free. */
     float capturedW00 = ((float *)wParam->data)[0];
@@ -1393,7 +1393,7 @@ void testTrainingEpochDefault_SumBackwardSkipsOptimizerScaling() {
     cfg.backwardReduction = REDUCTION_SUM;
 
     float epochLoss = trainingEpochDefault(&MODEL_CHAIN(model, 1), cfg, dl, sgd,
-                                           calculateGradsSequential, REDUCTION_SUM, 1, NULL);
+                                           calculateGradsSequential, REDUCTION_SUM, 1, NULL, NULL);
 
     bool capturedChanged = false;
     {
@@ -1452,7 +1452,7 @@ void testTrainingEpochDefault_MeanForwardSumBackward_MixedCombination() {
 
     /* forwardReduction = MEAN: stats->loss is per-sample mean, comparable. */
     float epochLoss = trainingEpochDefault(&MODEL_CHAIN(model, 1), cfg, dl, sgd,
-                                           calculateGradsSequential, REDUCTION_MEAN, 1, NULL);
+                                           calculateGradsSequential, REDUCTION_MEAN, 1, NULL, NULL);
 
     bool capturedChanged = false;
     {
@@ -2105,7 +2105,7 @@ void testTrainingEpochDefaultRejectsBatchLargerThanDataset(void) {
 
     ASSERT_EXITS_WITH_FAILURE(trainingEpochDefault(
         &MODEL_CHAIN(model, 1), (lossConfig_t){.funcType = MSE, .backwardReduction = REDUCTION_SUM},
-        trainDl, sgd, calculateGradsSequential, REDUCTION_SUM, 1, NULL));
+        trainDl, sgd, calculateGradsSequential, REDUCTION_SUM, 1, NULL, NULL));
 
     freeOptim(sgd);
     freeQuantization(momentumQ);
@@ -2651,7 +2651,7 @@ void testTrainingEpochDefaultWithoutAnRngFetchesWithoutAKey(void) {
     dataLoaderShuffle(f.trainDl, &shuffleKey);
     recordFetchKeys(&f);
     (void)trainingEpochDefault(&MODEL_CHAIN(f.model, 1), defaultLossConfig(MSE), f.trainDl, f.sgd,
-                               calculateGradsSequential, REDUCTION_MEAN, 1, NULL);
+                               calculateGradsSequential, REDUCTION_MEAN, 1, NULL, NULL);
     freeShuffleRunFixture(&f);
 
     TEST_ASSERT_EQUAL_size_t(4, g_trainFetches);
@@ -3164,7 +3164,7 @@ void testTrainingEpochDefaultMeanScaleSeesLabelBatchAxis(void) {
     g_probeGrad = wGrad;
 
     trainingEpochDefault(&MODEL_CHAIN(model, 1), defaultLossConfig(MSE), dl, sgd, probeGrads,
-                         REDUCTION_MEAN, 1, NULL);
+                         REDUCTION_MEAN, 1, NULL, NULL);
     g_probeGrad = NULL;
 
     float capturedW = ((float *)wParam->data)[0];
@@ -3177,6 +3177,108 @@ void testTrainingEpochDefaultMeanScaleSeesLabelBatchAxis(void) {
     freeTensor(probeDatasetItem);
 
     TEST_ASSERT_FLOAT_WITHIN(1e-6f, -1.0f / 6.0f, capturedW);
+}
+
+/* ---- per-optimizer-step LR stepping (trainingRunOptions_t.lrStepPerOptimizerStep) ---- */
+
+/* torch LambdaLR golds for WARMUP_COSINE_LR, base 0.5, warm-up 2, total 4:
+ * lr(0..4), from generate_expected_lr_scheduler.py (fixture
+ * warmup_cosine_b05_w2_t4). */
+static const float kWarmupCosineB05W2T4[] = {0.0f, 0.2133883535861969f, 0.25f, 0.0732233077287674f,
+                                             0.0f};
+
+static float g_weightTrace[8];
+static size_t g_weightTraceCount;
+static tensor_t *g_traceParam;
+
+/* Records the weight each update starts from, then adds a raw grad of 1 to
+ * it, so update j moves the weight by exactly -lr(j). */
+static trainingStats_t *traceWeightUnitGrad(const model_t *model, lossConfig_t lossConfig,
+                                            reduction_t forwardReduction, tensor_t *input,
+                                            tensor_t *label, const trainingCall_t *call) {
+    (void)model;
+    (void)lossConfig;
+    (void)forwardReduction;
+    (void)input;
+    (void)label;
+    (void)call;
+    if (g_weightTraceCount < 8) {
+        g_weightTrace[g_weightTraceCount++] = ((float *)g_traceParam->data)[0];
+    }
+    ((float *)g_probeGrad->data)[0] += 1.0f;
+    trainingStats_t *stats = reserveMemory(sizeof(trainingStats_t));
+    stats->output = buildFloatTensor2D(1, 1, (float[]){0.f}, 1);
+    stats->loss = 0.25f;
+    return stats;
+}
+
+static size_t getThreeProbeSamplesSize(void) {
+    return 3;
+}
+
+/* A 1x1 Linear (w = b = 0) trained by traceWeightUnitGrad for `epochs` epochs
+ * of 3 single-sample batches under WARMUP_COSINE_LR (base 0.5, warm-up 2,
+ * total 4), stepped per optimizer step. Returns the final weight. */
+static float runPerStepWarmupCosine(size_t epochs, lrScheduler_t *sched) {
+    probeDatasetItem = buildFloatTensor1D(1, (float[]){1.f});
+    probeDatasetLabel = buildFloatTensor1D(1, (float[]){0.f});
+    tensor_t *wParam = buildFloatTensor2D(1, 1, (float[]){0.f}, 1);
+    tensor_t *wGrad = gradInitFloat(wParam, NULL);
+    parameter_t *w = parameterInit(wParam, wGrad);
+    tensor_t *bParam = buildFloatTensor2D(1, 1, (float[]){0.f}, 1);
+    parameter_t *b = parameterInit(bParam, gradInitFloat(bParam, NULL));
+    quantization_t testQ;
+    initFloat32Quantization(&testQ);
+    layer_t *linear = buildBorrowedLinearLayer(w, b, &testQ);
+    layer_t *model[] = {linear};
+    quantization_t *momentumQ = quantizationInitFloat();
+    optimizer_t *sgd =
+        sgdMCreateOptim(0.5f, 0.f, 0.f, &MODEL_CHAIN(model, 1), momentumQ,
+                        (arithmetic_t){.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY});
+    dataLoader_t *trainDl =
+        dataLoaderInit(getProbeSample, getThreeProbeSamplesSize, 1, NULL, NULL, false, true);
+    dataLoader_t *evalDl =
+        dataLoaderInit(getProbeSample, getThreeProbeSamplesSize, 1, NULL, NULL, false, true);
+    g_weightTraceCount = 0;
+    g_traceParam = wParam;
+    g_probeGrad = wGrad;
+
+    warmupCosineLrInit(sched, sgd, 2, 4);
+    (void)trainingRun(
+        &MODEL_CHAIN(model, 1), (lossConfig_t){.funcType = MSE, .backwardReduction = REDUCTION_SUM},
+        trainDl, evalDl, sgd, epochs, traceWeightUnitGrad, inferenceWithLoss,
+        &(trainingRunOptions_t){.lrScheduler = sched, .lrStepPerOptimizerStep = true});
+    float finalW = ((float *)wParam->data)[0];
+
+    g_probeGrad = NULL;
+    g_traceParam = NULL;
+    freeOptim(sgd); /* frees w and b */
+    freeQuantization(momentumQ);
+    freeDataLoader(evalDl);
+    freeDataLoader(trainDl);
+    freeLinearLayerShellOnly(linear);
+    freeTensor(probeDatasetLabel);
+    freeTensor(probeDatasetItem);
+    return finalW;
+}
+
+void testWarmupCosineUpdateZeroRunsAtLrZero(void) {
+    lrScheduler_t sched;
+    float finalW = runPerStepWarmupCosine(1, &sched);
+
+    TEST_ASSERT_EQUAL_size_t(3, g_weightTraceCount);
+    /* Update j runs at lr(j): update 0 does not move the weight at all. */
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, g_weightTrace[1] - g_weightTrace[0]);
+    TEST_ASSERT_EQUAL_FLOAT(-kWarmupCosineB05W2T4[1], g_weightTrace[2] - g_weightTrace[1]);
+    TEST_ASSERT_EQUAL_FLOAT(-kWarmupCosineB05W2T4[2], finalW - g_weightTrace[2]);
+}
+
+void testPerStepFlagSkipsTheEpochStep(void) {
+    lrScheduler_t sched;
+    (void)runPerStepWarmupCosine(2, &sched);
+    /* One step per optimizer update (2 epochs x 3 batches), none at the epoch
+     * boundaries. */
+    TEST_ASSERT_EQUAL_size_t(6, sched.lastEpoch);
 }
 
 void setUp() {}
@@ -4191,7 +4293,7 @@ void testTrainingEpochDoesNotHandItsOwnKeyDown(void) {
 
     (void)trainingEpochDefault(&MODEL_CHAIN(f.model, 1), defaultLossConfig(MSE), f.trainDl, f.sgd,
                                keyRecordingGrads, REDUCTION_MEAN, 1,
-                               &(trainingCall_t){.key = &stray});
+                               &(trainingCall_t){.key = &stray}, NULL);
 
     freeKeyedFixture(&f);
     TEST_ASSERT_EQUAL_size_t(4, g_gradKeyCount);
@@ -4225,7 +4327,7 @@ static void epochWithRecordedSteps(const trainingCall_t *call) {
     g_updateKeyCount = 0;
 
     (void)trainingEpochDefault(&MODEL_CHAIN(f.model, 1), defaultLossConfig(MSE), f.trainDl, f.sgd,
-                               keyRecordingGrads, REDUCTION_MEAN, 1, call);
+                               keyRecordingGrads, REDUCTION_MEAN, 1, call, NULL);
 
     optimizerFunctions[SGD_M].step = g_savedSgdStep;
     freeKeyedFixture(&f);
@@ -4366,7 +4468,7 @@ static void runMeanScaleEpoch(size_t batch, bool bfpGrads) {
     msSteps = 0;
     trainingCall_t call = {.rng = &rng};
     trainingEpochDefault(&MODEL_CHAIN(model, 1), defaultLossConfig(MSE), dl, sgd,
-                         calculateGradsSequential, REDUCTION_MEAN, 1, &call);
+                         calculateGradsSequential, REDUCTION_MEAN, 1, &call, NULL);
     optimizerFunctions[SGD_M] = msSavedSgdM;
 
     freeOptim(sgd);
@@ -4444,6 +4546,8 @@ int main(void) {
     RUN_TEST(testEvaluationEpoch_SumPath_ReturnsRawTotal);
     RUN_TEST(testTrainingRun_HardcodesForwardReductionMean);
     RUN_TEST(testTrainingRunStepsSchedulerOncePerEpoch);
+    RUN_TEST(testWarmupCosineUpdateZeroRunsAtLrZero);
+    RUN_TEST(testPerStepFlagSkipsTheEpochStep);
     RUN_TEST(testTrainingRunNullSchedulerKeepsLrConstant);
     RUN_TEST(testTrainingRunRejectsSchedulerWiredToDifferentOptimizer);
     RUN_TEST(testTrainingRunCallbackObservesTheEpochsOwnLr);

@@ -2767,7 +2767,8 @@ def conv2d_bfp_weight_grad_ref(x_codes, x_exp, x_qc, gy_codes, gy_exp, gy_qc, ba
     conv group's input rows' max over H*W + the loss row's max over Ho*Wo),
     each over nonzero codes (nothing: 0), + g with g = bfp_fold_guard_bits(N,
     m_x, m_gy, 0), N = batch * reach_h * reach_w (the most output positions one
-    tap reaches per axis; B*Ho*Wo when the centre tap reaches every output).
+    tap reaches per axis; equal to B*Ho*Wo when some tap reaches every output
+    on each axis -- an even kernel has no centre tap).
     Each product enters as align(x*gy, E_acc - E_x - E_gy). Returns sums
     (row-major [Cout, Cin/g, kH, kW]), e_acc (per element), g, n_terms and
     bridge (the FLOAT32-raw kernel's float32(sum) * 2^E_acc)."""

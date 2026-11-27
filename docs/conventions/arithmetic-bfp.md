@@ -2263,9 +2263,10 @@ row (Cin/g)·kH·kW. Per op:
   on one position (K at stride 1). `E_acc` per (batch, conv group), the raw
   post-pass and its re-grid as for Conv1d, over dx rows of H·W.
 - **weightGrad:** N = batch × reach_h × reach_w, the most output rows one kh
-  reaches times the most output columns one kw reaches. That is B·Ho·Wo
-  whenever the centre tap reaches every output (4096 at 64×64, m = 8: g = −4)
-  and smaller only on a clipped geometry; the per-axis product is Conv1d's
+  reaches times the most output columns one kw reaches. It equals B·Ho·Wo
+  when some tap reaches every output on each axis (an even kernel has no
+  centre tap; 4096 at 64×64 k3 SAME, m = 8: g = −4) and is smaller
+  otherwise; the per-axis product is Conv1d's
   `batch × maxTaps` at H = 1, so the guard and every rounding coincide there.
 - **biasGrad:** Conv1d's rule over batch·Ho·Wo codes.
 

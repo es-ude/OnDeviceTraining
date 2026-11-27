@@ -670,7 +670,8 @@ static void runWgIntegerAccumulate(void) {
  * grads under DYNAMIC_RESCALE: each call's grads leave the kernel as the
  * integer BFP_RAW of the gold (weight grad on groups of 9, bias per tensor)
  * and the integer engine adds them to the stored grads. After every call the
- * grads equal the reference chain over the gold raws. */
+ * grads equal the reference chain over the gold raws. The seed-picked second
+ * part (runWgIntegerAccumulate) catches a fall-back to the float bridge. */
 void testConv2dWeightGradBfpIntoBfpGradAccumulatesTwoCallsInIntegers(void) {
     enum { GM = 16 };
     const size_t xDims[4] = {BFP2D_B, BFP2D_CIN, BFP2D_H, BFP2D_W};

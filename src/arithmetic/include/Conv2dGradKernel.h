@@ -80,8 +80,9 @@ void conv2dWeightGradKernelBfp(tensor_t const *input, tensor_t const *lossGrad,
  *  conv2dWeightGradKernelFloat32's scatter on int32 accumulators, E_acc per
  *  output channel = max over the batch of the conv group's input rows' top +
  *  the loss row's top, plus the guard over N = batch * (most output rows one
- *  kh reaches) * (most output columns one kw reaches) -- B*Ho*Wo when the
- *  centre tap reaches every output. The raw exponents come from the data
+ *  kh reaches) * (most output columns one kw reaches) -- equal to B*Ho*Wo
+ *  when some tap reaches every output on each axis (an even kernel has no
+ *  centre tap). The raw exponents come from the data
  *  (bfpRawEmitFromRows). */
 void conv2dWeightGradKernelBfpRaw(tensor_t const *input, tensor_t const *lossGrad,
                                   kernel2d_t const *kernel, size_t groups, tensor_t *gradOut);

@@ -1152,11 +1152,11 @@ static void conv2dWeightGradBfpScatter(tensor_t const *input, tensor_t const *lo
     size_t terms;
     if (!checkedMulSize(batch, conv2dMaxTapReach1d(&geom.h) * conv2dMaxTapReach1d(&geom.w),
                         &terms)) {
-        PRINT_ERROR("conv2dCalcWeightGradsBfp: the term count overflows size_t");
+        PRINT_ERROR("conv2dWeightGradKernelBfp(Raw): the term count overflows size_t");
         exit(1);
     }
     int guard = bfpFoldGuardBits(terms, xQC->mantissaBits, gyQC->mantissaBits, 0,
-                                 "conv2dCalcWeightGradsBfp");
+                                 "conv2dWeightGradKernelBfp(Raw)");
 
     int32_t const *xArr = (int32_t const *)input->data;
     int32_t const *gyArr = (int32_t const *)lossGrad->data;
@@ -1250,7 +1250,7 @@ void conv2dWeightGradKernelBfpRaw(tensor_t const *input, tensor_t const *lossGra
     int32_t *acc = (int32_t *)gradOut->data;
     conv2dWeightGradBfpScatter(input, lossGrad, kernel, groups, acc, gwElems, eAccOf);
     bfpRawEmitFromRows(acc, gwElems, eAccOf, gwElems > 0 ? gwElems / outChannels : 0,
-                       gradOut->quantization->qConfig, "conv2dCalcWeightGradsBfp");
+                       gradOut->quantization->qConfig, "conv2dWeightGradKernelBfpRaw");
 }
 
 /* Contract in Conv2dGradKernel.h. Per channel b outer, positions inner: an
@@ -1262,7 +1262,7 @@ void conv2dBiasGradKernelBfp(tensor_t const *lossGrad, tensor_t *gradOut) {
     size_t const outPlane = lossGrad->shape->dimensions[2] * lossGrad->shape->dimensions[3];
 
     bfpQConfig_t *gyQC = lossGrad->quantization->qConfig;
-    bfpValidateSumHeadroom(gyQC, batch * outPlane, "conv2dCalcBiasGradsBfp");
+    bfpValidateSumHeadroom(gyQC, batch * outPlane, "conv2dBiasGradKernelBfp");
 
     int32_t expBias = bfpExponentBias(gyQC);
     bfpGroupRange_t gyRange = {0};
@@ -1301,7 +1301,7 @@ void conv2dBiasGradKernelBfpRaw(tensor_t const *lossGrad, tensor_t *gradOut) {
     size_t const outPlane = lossGrad->shape->dimensions[2] * lossGrad->shape->dimensions[3];
 
     bfpQConfig_t *gyQC = lossGrad->quantization->qConfig;
-    bfpValidateSumHeadroom(gyQC, batch * outPlane, "conv2dCalcBiasGradsBfp");
+    bfpValidateSumHeadroom(gyQC, batch * outPlane, "conv2dBiasGradKernelBfpRaw");
 
     int32_t expBias = bfpExponentBias(gyQC);
     int32_t const *gyArr = (int32_t const *)lossGrad->data;
@@ -1313,7 +1313,7 @@ void conv2dBiasGradKernelBfpRaw(tensor_t const *lossGrad, tensor_t *gradOut) {
     }
     if (batch > 0 && outPlane > 0) {
         int guard =
-            bfpSumFoldGuardBits(batch * outPlane, gyQC->mantissaBits, "conv2dCalcBiasGradsBfp");
+            bfpSumFoldGuardBits(batch * outPlane, gyQC->mantissaBits, "conv2dBiasGradKernelBfpRaw");
         bfpRowCursor_t gc = {.group = 0, .groupEnd = gyQC->groupSize};
         for (size_t b = 0; b < batch; b++) {
             for (size_t oc = 0; oc < outChannels; oc++) {
@@ -1354,5 +1354,5 @@ void conv2dBiasGradKernelBfpRaw(tensor_t const *lossGrad, tensor_t *gradOut) {
         acc[oc] = sum;
     }
     bfpRawEmitFromRows(acc, outChannels, eAccOf, 1, gradOut->quantization->qConfig,
-                       "conv2dCalcBiasGradsBfp");
+                       "conv2dBiasGradKernelBfpRaw");
 }

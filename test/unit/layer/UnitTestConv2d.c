@@ -309,11 +309,20 @@ static void assertSameTensor(const char *what, tensor_t *a, tensor_t *b) {
     TEST_ASSERT_EQUAL_UINT8_MESSAGE(qa->qMaxBits, qb->qMaxBits, what);
 }
 
-typedef enum { H1_WEIGHT_PER_TENSOR, H1_WEIGHT_GROUPED } h1Weight_t;
+/* GROUPED: groupSize 3, which splits each (Cin/g)*K = 6 row (the segment
+ * walk); CHANNEL: groupSize 6, one group per output channel (the aligned fold
+ * loops in forward and dx). */
+typedef enum { H1_WEIGHT_PER_TENSOR, H1_WEIGHT_GROUPED, H1_WEIGHT_CHANNEL } h1Weight_t;
 
 static quantization_t *h1WeightQ(h1Weight_t kind, size_t elems) {
-    return kind == H1_WEIGHT_GROUPED ? quantizationInitSymGrouped(8, HALF_AWAY, elems / 3, 3)
-                                     : quantizationInitSymInt32WithBits(HALF_AWAY, 8);
+    switch (kind) {
+    case H1_WEIGHT_GROUPED:
+        return quantizationInitSymGrouped(8, HALF_AWAY, elems / 3, 3);
+    case H1_WEIGHT_CHANNEL:
+        return quantizationInitSymGrouped(8, HALF_AWAY, elems / 6, 6);
+    default:
+        return quantizationInitSymInt32WithBits(HALF_AWAY, 8);
+    }
 }
 
 static quantization_t *h1InputQ(bool asymInput) {
@@ -396,9 +405,9 @@ static void runH1SymCase(h1Weight_t weightKind, bool asymInput, bool floatWires,
 }
 
 /* H = 1, kH = 1 under SYM_INT32: outputs, grads, scales, widths and every SR
- * draw coincide with Conv1d's, for per-tensor and grouped (groupSize 3, the
- * segment walk) weights and for an ASYM 8-bit input wire, on raw-exact and on
- * requantizing wires. */
+ * draw coincide with Conv1d's, for per-tensor and grouped weights (groupSize 3,
+ * the segment walk; groupSize 6, the channel-aligned loops) and for an ASYM
+ * 8-bit input wire, on raw-exact and on requantizing wires. */
 void testConv2dMatchesConv1dWhenHeightIsOneSymInt32(void) {
     const roundingMode_t modes[] = {HALF_AWAY, SR_HALF_AWAY};
     for (size_t m = 0; m < 2; m++) {
@@ -407,6 +416,7 @@ void testConv2dMatchesConv1dWhenHeightIsOneSymInt32(void) {
             runH1SymCase(H1_WEIGHT_GROUPED, false, floatWires, modes[m]);
             runH1SymCase(H1_WEIGHT_PER_TENSOR, true, floatWires, modes[m]);
             runH1SymCase(H1_WEIGHT_GROUPED, true, floatWires, modes[m]);
+            runH1SymCase(H1_WEIGHT_CHANNEL, false, floatWires, modes[m]);
         }
     }
 }
@@ -464,16 +474,19 @@ void testConv2dGroupedSymStoredWeightRunsForwardAndDx(void) {
     conv2dForward(layer, x, y, NULL);
     conv2dBackward(layer, x, gy, dx, NULL);
 
+    /* the SYM_INT32 -> FLOAT32 cell is one (float)code * scale per element:
+     * the same float product here, so the bits must match */
     for (size_t i = 0; i < elems4(f->y); i++) {
-        TEST_ASSERT_EQUAL_FLOAT((float)g->y[i] * g->yScale, ((float *)y->data)[i]);
+        float expected = (float)g->y[i] * g->yScale;
+        TEST_ASSERT_EQUAL_MEMORY(&expected, &((float *)y->data)[i], sizeof(float));
     }
     for (size_t i = 0; i < elems4(f->x); i++) {
-        TEST_ASSERT_EQUAL_FLOAT((float)g->dx[i] * g->dxScale, ((float *)dx->data)[i]);
+        float expected = (float)g->dx[i] * g->dxScale;
+        TEST_ASSERT_EQUAL_MEMORY(&expected, &((float *)dx->data)[i], sizeof(float));
     }
 }
 
 int main(void) {
-
     UNITY_BEGIN();
     RUN_TEST(testConv2dLayerForwardBackwardFloat32MatchesKernelGolds);
     RUN_TEST(testConv2dMatchesConv1dWhenHeightIsOneFloat32);

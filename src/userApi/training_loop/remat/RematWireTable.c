@@ -16,6 +16,7 @@
 #include "Quantization.h"
 #include "RematPlan.h"
 #include "RematPlanPolicy.h"
+#include "Softmax.h"
 #include "StorageApi.h"
 #include "SymGroupFold.h"
 #include "Tensor.h"
@@ -136,7 +137,8 @@ static void setWireFacts(rematWireFact_t *f, const quantization_t *tmpl, uint8_t
 }
 
 /* A gradient wire (GRAD or PART) takes the shape of the ACT it is the gradient of, and either
- * inherits a numbered wire's template (the seed ACT n's, a Flatten dx its dy's) or takes its
+ * inherits a numbered wire's template (the seed ACT n's; the dx of a dxCopiesDy layer -- Relu,
+ * ReLU6, Dropout, Flatten -- its dy's) or takes its
  * writer's backwardWireQ. An inherited source's facts are derived first: the seed first, every
  * dy before the dx of the node that reads it. */
 static void setGradWireFacts(rematWireFact_t *facts, size_t id, layer_t *writer) {
@@ -345,6 +347,36 @@ static void requireTransparentCopyWidths(const rematWireFact_t *facts, const mod
         (void)rematNodeInputs(t, j, ids);
         requireTransparentCopyWidth(m->layers[j], j, "forward", facts[ids[0]].tmpl,
                                     facts[j + 1u].tmpl);
+    }
+}
+
+/* A Softmax that runs its backward on ARITH_FLOAT32 reads its input, dy and dx as floats (its
+ * FLOAT32 arm stays outside the funnel), so all three must be FLOAT32. Under CrossEntropy the
+ * Softmax backward never runs. After gradIdOf and dxWire are filled. */
+static void requireFloat32SoftmaxBackwards(const rematWireFact_t *facts, const model_t *m,
+                                           const rematWireTable_t *t, const char *caller) {
+    for (size_t j = 0; j < m->numLayers; j++) {
+        const layer_t *layer = m->layers[j];
+        if (layer->type != SOFTMAX || !t->runsBackward[j] ||
+            layer->config->softmax->propLossMath.type != ARITH_FLOAT32) {
+            continue;
+        }
+        uint16_t ids[MODEL_MAX_ARITY];
+        (void)rematNodeInputs(t, j, ids);
+        const uint16_t wires[3] = {ids[0], t->gradIdOf[j + 1u], t->dxWire[j * MODEL_MAX_ARITY]};
+        for (size_t w = 0; w < 3; w++) {
+            if (wires[w] == REMAT_NONE) {
+                continue;
+            }
+            const rematWireFact_t *f = &facts[wires[w]];
+            if (f->dtype != FLOAT32) {
+                PRINT_ERROR("%s: layer %zu (Softmax) runs its backward on ARITH_FLOAT32, which "
+                            "reads FLOAT32 wires; wire %s %u has dtype %u",
+                            caller, j, rematWireKindName(f->kind), (unsigned)f->index,
+                            (unsigned)f->dtype);
+                exit(1);
+            }
+        }
     }
 }
 
@@ -654,6 +686,7 @@ static void tableInit(rematWireTable_t **out, const model_t *m, lossFuncType_t l
         memcpy(t->inputIds, m->inputIds, numEdges * sizeof(uint16_t));
     }
     requireTransparentCopyWidths(facts, m, t);
+    requireFloat32SoftmaxBackwards(facts, m, t, caller);
     t->inputRank = inputRank;
     size_t inputKeyBytes = mulSize(inputRank, sizeof(size_t), NULL, "input key bytes");
     memcpy(t->inputDims, inputLike->shape->dimensions, inputKeyBytes);
@@ -936,11 +969,11 @@ void rematWireTableUnbind(rematWireTable_t *t) {
 }
 
 /* Inherited GRAD headers are derived when the range opens, after the step
- * that produced their source (the seed's ACT n, a Flatten's dy), so a producer
- * that wrote a config field of its output is seen. The config comes from the
- * source, the shape from the ACT the wire is the gradient of: a Flatten's dy
- * has its output's rank. The table bind keyed the dtype and payload size these
- * give, and they stay fixed during the call. */
+ * that produced their source (the seed's ACT n; the dy of a Relu, ReLU6,
+ * Dropout or Flatten), so a producer that wrote a config field of its output
+ * is seen. The config comes from the source, the shape from the ACT the wire
+ * is the gradient of: a Flatten's dy has its output's rank. The table bind keyed the dtype and
+ * payload size these give, and they stay fixed during the call. */
 static void deriveInheritedHeader(rematWireTable_t *t, uint16_t id) {
     rematWire_t *w = &t->wires[id];
     const tensor_t *src = t->wires[w->inheritFrom].hdr;
@@ -994,7 +1027,8 @@ static void requireNotAMember(const rematWireTable_t *t, uint16_t w, const char 
 }
 
 /* A root's bind binds its chain: every member takes the root's bytes and a
- * bind generation of its own, and an inherited member (Flatten's dx) derives
+ * bind generation of its own, and an inherited member (a Relu, ReLU6, Dropout
+ * or Flatten dx) derives
  * its header here, through the path of every inherited wire, since it is
  * never bound on its own. Members follow their root in id order. The caller
  * counts the shared bytes once, for the root, and poisons them under

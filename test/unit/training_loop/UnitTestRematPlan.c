@@ -484,7 +484,7 @@ void testTableBindChecksTheCrossEntropyHeadOfTheLiveModel(void) {
  * Softmax's dx (the combined gradient replaces its backward), so it takes
  * the Softmax's declared dx wire -- propLossQ, type-derived -- not ACT n's:
  * the float head's FLOAT32 p feeds a BFP loss-grad wire. Under MSE the seed
- * still inherits ACT n. */
+ * still inherits ACT n (shown on a FLOAT32 head, since an MSE Softmax backward reads its dx). */
 void testCrossEntropySeedTakesTheSoftmaxDxWire(void) {
     layer_t *model[2] = {makeLinear(2, 3, false, 0),
                          makeHead(ARITH_FLOAT32, ARITH_FLOAT32, false, true)};
@@ -500,11 +500,17 @@ void testCrossEntropySeedTakesTheSoftmaxDxWire(void) {
     TEST_ASSERT_EQUAL_size_t(3, t->wires[3].bytes);
     rematWireTableFree(t);
 
-    rematWireTable_t *m = initTable(model, 2, MSE, makeInput(&in, (size_t[]){1, 2}, 2, &g_floatQ));
+    freeModel(model, 2);
+
+    /* Under MSE the Softmax backward runs on ARITH_FLOAT32, so its dx must be FLOAT32 too. */
+    layer_t *mseModel[2] = {makeLinear(2, 3, false, 0),
+                            makeHead(ARITH_FLOAT32, ARITH_FLOAT32, false, false)};
+    rematWireTable_t *m =
+        initTable(mseModel, 2, MSE, makeInput(&in, (size_t[]){1, 2}, 2, &g_floatQ));
     TEST_ASSERT_EQUAL_UINT16(2, m->wires[3].inheritFrom);
     TEST_ASSERT_EQUAL_UINT8(FLOAT32, m->wires[3].dtype);
     rematWireTableFree(m);
-    freeModel(model, 2);
+    freeModel(mseModel, 2);
 }
 /* The bfp head (integer Softmax, integer p - y) also seeds onto its propLossQ. */
 void testCrossEntropySeedOfTheBfpHeadTakesItsPropLossQ(void) {
@@ -2464,6 +2470,27 @@ void testInPlaceChainTakesDyConfigOverADeclaredPackedDx(void) {
     TEST_ASSERT_TRUE_MESSAGE(nonzero, "every grad is zero: the comparison would be vacuous");
     freeQuantization(sym8);
     freeQuantization(sym32);
+}
+
+static void initSoftmaxWithPackedDx(void) {
+    quantization_t *sym8 = quantizationInitSym(8, HALF_AWAY);
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, &g_floatQ);
+    lq.propLossQ = sym8;
+    layer_t *model[2] = {makeLinear(2, 4, false, 0), softmaxLayerInit(&lq)};
+    inputLike_t in;
+    rematWireTable_t *t = NULL;
+    rematWireTableInit(&t, &MODEL_CHAIN(model, 2), defaultLossConfig(MSE),
+                       makeInput(&in, (size_t[]){1, 2}, 2, &g_floatQ));
+}
+
+/* Under MSE the Softmax runs its backward; on ARITH_FLOAT32 it reads floats, so a packed dx is
+ * refused at init, naming the wire. */
+void testTableInitRefusesAFloat32SoftmaxBackwardOnAPackedWire(void) {
+    ASSERT_EXITS_WITH_OUTPUT(1,
+                             "rematWireTableInit: layer 1 (Softmax) runs its backward on "
+                             "ARITH_FLOAT32, which reads FLOAT32 wires; wire GRAD 1 has dtype 3",
+                             initSoftmaxWithPackedDx());
 }
 
 /* x -> Quantization SYM_INT32 = b1, x -> Quantization BFP = b2; ADD(b1, b2): no ADD kernel reads
@@ -6614,6 +6641,7 @@ int main(void) {
     RUN_TEST(testTableInitAdmitsASymInt32DyOfAnAdd);
     RUN_TEST(testTableInitAdmitsASymInt32CrossEntropySeedIntoAnAdd);
     RUN_TEST(testTableInitRefusesAMergeMixingSymInt32AndBfp);
+    RUN_TEST(testTableInitRefusesAFloat32SoftmaxBackwardOnAPackedWire);
     RUN_TEST(testTableInitAdmitsPackedSymAndAsymWires);
     RUN_TEST(testTableInitRefusesAGroupedSymWire);
     RUN_TEST(testTableInitRefusesAnAsymWireMeetingBfpInAMerge);

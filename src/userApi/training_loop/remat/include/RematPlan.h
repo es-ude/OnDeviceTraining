@@ -55,10 +55,11 @@ typedef struct rematWire {
     uint8_t borrowed;     /* ACT 0 only: the caller's tensor; never bound, released or poisoned */
     uint16_t index;       /* the buffer b of ACT, GRAD or PART b */
     uint16_t inheritFrom; /* GRAD or PART whose config comes from a LIVE header when it is
-                             bound: the seed's from ACT n, a Flatten's dx from its dy wire (the
-                             GRAD of its output); that wire's id, REMAT_NONE otherwise (the
-                             CrossEntropy seed of a BFP-declaring head is the last Softmax's dx:
-                             its propLossQ). The shape is always ACT index's */
+                             bound: the seed's from ACT n, the dx of a dxCopiesDy layer (Relu,
+                             ReLU6, Dropout, Flatten) from its dy wire (the GRAD of its output);
+                             that wire's id, REMAT_NONE otherwise (the CrossEntropy seed of a
+                             BFP-declaring head is the last Softmax's dx: its propLossQ). The shape
+                             is always ACT index's */
     size_t bytes;         /* exact dtype-aware payload bytes, dims[0] = B (key); never padded */
     size_t expCapacity; /* BFP exponent slots reserved in the slab; a bind needs numGroups <= it */
     uint32_t bindGen;   /* ++ on every rematWireBind; 0 after every rematWireTableBind */
@@ -165,9 +166,9 @@ void rematWireTableUnbind(rematWireTable_t *t); /* ACT 0 hdr = NULL, inPlace = N
 /* The row SDK: the ONLY writers of a header's ->data. Call after this
  * call's rematWireTableBind; bind and release chain roots only; bytes must be
  * non-NULL and satisfy the wire's size and alignment. Bind derives an
- * inherited GRAD header (the seed, Flatten's dx) from the LIVE ACT header,
- * whose data need not be resident (under LIVENESS a Flatten dx GRAD binds
- * after its source ACT died); the source's dtype, rank and payload size are
+ * inherited GRAD header (the seed; the dx of a Relu, ReLU6, Dropout or
+ * Flatten) from its source's LIVE header, whose data need not be resident
+ * (under LIVENESS the seed binds after ACT n died); the source's dtype, rank and payload size are
  * the ones the table bind checked. Both exit on the borrowed ACT 0, on an
  * unbalanced call, on a NULL bytes and on a wire id at or above numWires. While the table borrows a
  * plan's in-place marks (a training call), Bind and Release of a chain's root

@@ -1,4 +1,5 @@
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -2317,6 +2318,35 @@ void testSoftmaxBfpRawRejectsBadGeometryAndWideCodes(void) {
     ASSERT_EXITS_WITH_FAILURE(smRawWideCodesBody());
 }
 
+/* The FLOAT32 backward reads and writes floats, so every wire it touches must store FLOAT32: a
+ * packed SYM 8 dx (a uniform packed profile under MSE derives FLOAT32 math) would take 4 B per
+ * element into its 1 B. Each wire in turn exits, naming it. */
+void testSoftmaxFloat32BackwardRefusesAPackedWire(void) {
+    layerQuant_t lq;
+    quantization_t *floatQ = quantizationInitFloat();
+    layerQuantInitUniform(&lq, floatQ);
+    layer_t *softmaxLayer = softmaxLayerInit(&lq);
+    const char *names[3] = {"input", "loss", "propLoss"};
+    for (size_t w = 0; w < 3; w++) {
+        tensor_t *wires[3];
+        for (size_t k = 0; k < 3; k++) {
+            wires[k] = buildSoftmaxWire1D(4, k == w ? quantizationInitSym(8, HALF_AWAY)
+                                                    : quantizationInitFloat());
+        }
+        char expected[96];
+        snprintf(expected, sizeof expected,
+                 "Softmax backward: ARITH_FLOAT32 reads FLOAT32 wires, %s has dtype 3", names[w]);
+        ASSERT_EXITS_WITH_OUTPUT(
+            1, expected,
+            layerFunctions[SOFTMAX].backward(softmaxLayer, wires[0], wires[1], wires[2], NULL));
+        for (size_t k = 0; k < 3; k++) {
+            freeTensor(wires[k]);
+        }
+    }
+    freeSoftmaxLayer(softmaxLayer);
+    freeQuantization(floatQ);
+}
+
 int main() {
     UNITY_BEGIN();
     RUN_TEST(unitTestSoftmaxForwardFloat);
@@ -2386,5 +2416,6 @@ int main() {
     RUN_TEST(testSoftmaxBfpRawSumsToOneWithinTheNormalisationBound);
     RUN_TEST(testSoftmaxBfpRawMatchesTheGoldOnTheNativeFixtures);
     RUN_TEST(testSoftmaxBfpRawRejectsBadGeometryAndWideCodes);
+    RUN_TEST(testSoftmaxFloat32BackwardRefusesAPackedWire);
     return UNITY_END();
 }

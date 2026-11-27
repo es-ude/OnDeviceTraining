@@ -470,13 +470,29 @@ static void softmaxVjpRows(const float *x, const float *dLds, float *dLdx, size_
     }
 }
 
-/* The non-BFP arms run outside the funnel: FLOAT32 raw-casts all three wires, SYM converts
- * through input-sized scratch. Legal BFP-storage arithmetics are FLOAT32 fake-quant (funnel only)
- * and native BFP, so both arms deny BFP wires. */
+/* The SYM arm runs outside the funnel and converts through input-sized scratch. Legal
+ * BFP-storage arithmetics are FLOAT32 fake-quant (funnel only) and native BFP, so it denies BFP
+ * wires. */
 static void softmaxRequireNonBfpGradWires(tensor_t *input, tensor_t *loss, tensor_t *propLoss) {
     bfpRequireNoBfpWire(input, "Softmax backward (input)");
     bfpRequireNoBfpWire(loss, "Softmax backward (loss)");
     bfpRequireNoBfpWire(propLoss, "Softmax backward (propLoss)");
+    softmaxRequireWire(input, loss, "Softmax backward", "loss");
+    softmaxRequireWire(input, propLoss, "Softmax backward", "propLoss");
+}
+
+/* The FLOAT32 arm reads and writes the three wires as floats, so each must store FLOAT32: a packed
+ * dx would otherwise take 4 B per element into its narrower bytes. */
+static void softmaxRequireFloat32GradWires(tensor_t *input, tensor_t *loss, tensor_t *propLoss) {
+    tensor_t *wires[3] = {input, loss, propLoss};
+    const char *names[3] = {"input", "loss", "propLoss"};
+    for (size_t w = 0; w < 3; w++) {
+        if (wires[w]->quantization->type != FLOAT32) {
+            PRINT_ERROR("Softmax backward: ARITH_FLOAT32 reads FLOAT32 wires, %s has dtype %d",
+                        names[w], (int)wires[w]->quantization->type);
+            exit(1);
+        }
+    }
     softmaxRequireWire(input, loss, "Softmax backward", "loss");
     softmaxRequireWire(input, propLoss, "Softmax backward", "propLoss");
 }
@@ -640,7 +656,7 @@ void softmaxBackward(layer_t *softmaxLayer, tensor_t *input, tensor_t *loss, ten
     softmaxRequireInput(input);
     switch (cfg->propLossMath.type) {
     case ARITH_FLOAT32:
-        softmaxRequireNonBfpGradWires(input, loss, propLoss);
+        softmaxRequireFloat32GradWires(input, loss, propLoss);
         softmaxBackwardFloat(input, loss, propLoss);
         break;
     case ARITH_SYM_INT32:

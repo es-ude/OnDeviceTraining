@@ -188,24 +188,31 @@ this as it is (both sides alike); a normalized input would be a separate change 
 examples/kws_mfcc/data/12class_paper` runs the same-start check with masks on both sides (epoch 0's
 rows; the eval rows stay unmasked); its results go to `logs/same_start_A_full_specaug/`.
 
-Measured (seed 0, A full, `examples` preset, gcc 15.2 on Linux x86-64):
+Measured with commit f662d71a (`feat(examples): TC-ResNet8 SpecAugment arm`; A full, `examples`
+preset, gcc 15.2 on Linux x86-64). d(C) / bound per kind, FAIL marked:
 
-| check | unmasked | masked |
-|---|---|---|
-| 1. step-1 loss, relative | 0 (2.7250314) | 0 (2.8282332) |
-| 2. param: d(C) / bound | 1.24e-5 / 1.46e-5 | 5.43e-3 / 1.24e-5 (FAIL) |
-| 2. momentum: d(C) / bound | 1.24e-5 / 1.83e-5 | 6.38e-3 / 4.16e-5 (FAIL) |
-| 2. running mean: d(C) / bound | 2.95e-6 / 1.0e-5 | 6.66e-6 / 1.0e-5 |
-| 2. running var: d(C) / bound | 2.40e-6 / 1.0e-5 | 1.30e-5 / 1.0e-5 (FAIL) |
-| 3. eval argmax agreement | 200/200 | 200/200 |
-| curve: first step above 1e-4 (information) | 4 | 3 |
+| seed | arm | step-1 rel | param | momentum | running mean | running var | eval |
+|---|---|---|---|---|---|---|---|
+| 0 | unmasked | 0 | 1.24e-5 / 1.46e-5 | 1.24e-5 / 1.83e-5 | 2.95e-6 / 1e-5 | 2.40e-6 / 1e-5 | 200/200 |
+| 0 | masked | 0 | 5.43e-3 / 1.24e-5 FAIL | 6.38e-3 / 4.16e-5 FAIL | 6.66e-6 / 1e-5 | 1.30e-5 / 1e-5 FAIL | 200/200 |
+| 1 | unmasked | 7.9e-8 | 1.03e-2 / 1.31e-5 FAIL | 1.28e-2 / 5.24e-5 FAIL | 2.91e-6 / 1e-5 | 3.40e-6 / 1e-5 | 200/200 |
+| 1 | masked | 3.1e-7 | 1.91e-2 / 1.00e-5 FAIL | 2.64e-2 / 3.75e-5 FAIL | 1.05e-5 / 1e-5 FAIL | 6.28e-6 / 1e-5 | 200/200 |
+| 2 | unmasked | 8.1e-8 | 1.53e-5 / 1.00e-5 FAIL | 1.52e-5 / 3.38e-5 | 4.42e-6 / 1e-5 | 1.44e-6 / 1e-5 | 200/200 |
+| 2 | masked | 8.4e-8 | 7.39e-3 / 1.93e-5 FAIL | 1.18e-2 / 5.53e-5 FAIL | 1.68e-5 / 1e-5 FAIL | 1.20e-5 / 1e-5 FAIL | 200/200 |
 
-With masks both sides see the same inputs (the step-1 losses are bit-equal, and C ignoring the
-knob gives 3.7e-2), but C's state after one update misses the rule. The error sits in the BN
-shift gradients of the stem and the first two blocks and in block 3's first BN (up to 5.4e-3),
-while block 3's last two BNs and the head match to 2e-6, so it enters on the way back through
-block 3, not at the input. It is not the single float32 accumulator of the shift gradient: summing
-the float64 twin's dy in C's order in float32 gives errors of 1e-6 only. Open question.
+The unmasked path is unchanged by the arm (seed 0 is bit-identical to a run before it); seeds 1
+and 2 fail the rule there too, so the state rule passes only for some seeds with
+or without masks. With masks, both sides see the same inputs (seed 0's step-1 losses are
+bit-equal; C ignoring the knob gives 3.7e-2 and 3/200).
+
+Seed 0 masked, traced: the parameter and momentum failure is one ReLU tie. Block 3's `relu_a` has
+an input of -1.93e-6 in the float64 twin (sample 18, channel 32) that C rounds to the other side.
+The twin's gradient there is -1.379e-5, and C − float64 of that channel's BN shift is
++1.377e-6 = −LR × gradient; every other channel of it agrees to 5e-9. The error then flows into
+everything below block 3, which the rule normalises by tensors that are still close to 0 after
+one step. It is the same mechanism as the seed-42 note above, only on C's side alone. The running
+statistics misses (1.05–1.7 × the 1e-5 floor, masked only) are forward float32 statistics before
+any ReLU and are not explained by this; they are left open.
 
 ## Builds
 

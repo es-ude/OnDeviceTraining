@@ -25,7 +25,7 @@ pytestmark = pytest.mark.skipif(not BINARY.exists(), reason=f"{BINARY} not built
 SEED = 3
 F, T = 40, 32
 TRAIN = 100  # one batch
-VAL = 150  # more rows than the stream holds: a masked val sample would leave the stream
+VAL = 150  # val and test: more rows than the stream holds, so masking one would leave it
 EPOCHS = 2
 
 
@@ -33,7 +33,7 @@ EPOCHS = 2
 def data(tmp_path_factory) -> Path:
     d = tmp_path_factory.mktemp("tcr_specaug")
     rng = np.random.default_rng(0)
-    for split, rows in (("train", TRAIN), ("val", VAL), ("test", 10)):
+    for split, rows in (("train", TRAIN), ("val", VAL), ("test", VAL)):
         np.save(d / f"{split}_x.npy", rng.standard_normal((rows, F, T)).astype(np.float32))
         np.save(d / f"{split}_y.npy", (np.arange(rows) % 6).astype(np.int32))
     return d

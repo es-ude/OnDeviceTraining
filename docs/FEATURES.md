@@ -407,7 +407,8 @@ Notes on the qualified cells:
   `totalSteps`. `trainingRunOptions_t.lrStepPerOptimizerStep` steps the
   `lrScheduler` right after every `optimizerStep` (one per macro batch, whatever
   the micro-batch size) and skips the epoch-boundary step, so update `j` runs at
-  `lr(j)` and update 0 runs at LR 0 (the Keyword Transformer recipe).
+  `lr(j)` and update 0 runs at LR 0 (the Keyword Transformer recipe). The flag
+  without an `lrScheduler` stops `trainingRun` at its entry.
   `trainingEpochDefault` takes the scheduler as a trailing NULLable `perStepLr`.
   Parameter groups follow through `setLr` (group LR = scheduled LR x multiplier).
 - **Batch-size schedulers** (batch-size scheduler port):

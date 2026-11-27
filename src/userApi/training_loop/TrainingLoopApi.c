@@ -666,6 +666,11 @@ trainingRunResult_t trainingRun(const model_t *model, lossConfig_t lossConfig,
                     "loader over the same dataset)");
         exit(1);
     }
+    if (options != NULL && options->lrStepPerOptimizerStep && lrScheduler == NULL) {
+        PRINT_ERROR("trainingRun: lrStepPerOptimizerStep is set but lrScheduler is NULL (there is "
+                    "no scheduler to step per optimizer step)");
+        exit(1);
+    }
     if (lrScheduler != NULL && lrScheduler->optimizer != optimizer) {
         PRINT_ERROR("trainingRun: lrScheduler is wired to a different optimizer than the one "
                     "passed to trainingRun");

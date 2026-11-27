@@ -232,7 +232,7 @@ typedef struct trainingRunOptions {
                                     and the epoch counter advances after each evaluation. */
     /* Step lrScheduler right after every optimizer step (one per macro batch, however many
      * micro-batches it holds) instead of once per epoch; the epoch-boundary step is skipped.
-     * No effect without lrScheduler. */
+     * Requires lrScheduler: trainingRun stops at its entry otherwise. */
     bool lrStepPerOptimizerStep;
 } trainingRunOptions_t;
 

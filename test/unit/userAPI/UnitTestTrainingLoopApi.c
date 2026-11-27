@@ -3212,14 +3212,24 @@ static trainingStats_t *traceWeightUnitGrad(const model_t *model, lossConfig_t l
     return stats;
 }
 
-static size_t getThreeProbeSamplesSize(void) {
-    return 3;
+static size_t g_perStepSamples;
+
+static size_t getPerStepSamplesSize(void) {
+    return g_perStepSamples;
 }
 
-/* A 1x1 Linear (w = b = 0) trained by traceWeightUnitGrad for `epochs` epochs
- * of 3 single-sample batches under WARMUP_COSINE_LR (base 0.5, warm-up 2,
- * total 4), stepped per optimizer step. Returns the final weight. */
-static float runPerStepWarmupCosine(size_t epochs, lrScheduler_t *sched) {
+typedef struct {
+    size_t epochs;
+    size_t samples;
+    uint16_t batchSize;
+    size_t microBatchSize;
+} perStepRun_t;
+
+/* A 1x1 Linear (w = b = 0) trained by traceWeightUnitGrad under
+ * WARMUP_COSINE_LR (base 0.5, warm-up 2, total 4), stepped per optimizer
+ * step. sched NULL runs with the flag but without a scheduler. Returns the
+ * final weight. */
+static float runPerStepWarmupCosine(perStepRun_t run, lrScheduler_t *sched) {
     probeDatasetItem = buildFloatTensor1D(1, (float[]){1.f});
     probeDatasetLabel = buildFloatTensor1D(1, (float[]){0.f});
     tensor_t *wParam = buildFloatTensor2D(1, 1, (float[]){0.f}, 1);
@@ -3235,19 +3245,25 @@ static float runPerStepWarmupCosine(size_t epochs, lrScheduler_t *sched) {
     optimizer_t *sgd =
         sgdMCreateOptim(0.5f, 0.f, 0.f, &MODEL_CHAIN(model, 1), momentumQ,
                         (arithmetic_t){.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY});
-    dataLoader_t *trainDl =
-        dataLoaderInit(getProbeSample, getThreeProbeSamplesSize, 1, NULL, NULL, false, true);
+    g_perStepSamples = run.samples;
+    dataLoader_t *trainDl = dataLoaderInit(getProbeSample, getPerStepSamplesSize, run.batchSize,
+                                           NULL, NULL, false, true);
     dataLoader_t *evalDl =
-        dataLoaderInit(getProbeSample, getThreeProbeSamplesSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getProbeSample, getPerStepSamplesSize, 1, NULL, NULL, false, true);
     g_weightTraceCount = 0;
     g_traceParam = wParam;
     g_probeGrad = wGrad;
 
-    warmupCosineLrInit(sched, sgd, 2, 4);
-    (void)trainingRun(
-        &MODEL_CHAIN(model, 1), (lossConfig_t){.funcType = MSE, .backwardReduction = REDUCTION_SUM},
-        trainDl, evalDl, sgd, epochs, traceWeightUnitGrad, inferenceWithLoss,
-        &(trainingRunOptions_t){.lrScheduler = sched, .lrStepPerOptimizerStep = true});
+    if (sched != NULL) {
+        warmupCosineLrInit(sched, sgd, 2, 4);
+    }
+    (void)trainingRun(&MODEL_CHAIN(model, 1),
+                      (lossConfig_t){.funcType = MSE, .backwardReduction = REDUCTION_SUM}, trainDl,
+                      evalDl, sgd, run.epochs, traceWeightUnitGrad, inferenceWithLoss,
+                      &(trainingRunOptions_t){.lrScheduler = sched,
+                                              .lrStepPerOptimizerStep = true,
+                                              .microBatchSize = run.microBatchSize,
+                                              .evalMicroBatchSize = 1});
     float finalW = ((float *)wParam->data)[0];
 
     g_probeGrad = NULL;
@@ -3264,7 +3280,8 @@ static float runPerStepWarmupCosine(size_t epochs, lrScheduler_t *sched) {
 
 void testWarmupCosineUpdateZeroRunsAtLrZero(void) {
     lrScheduler_t sched;
-    float finalW = runPerStepWarmupCosine(1, &sched);
+    float finalW =
+        runPerStepWarmupCosine((perStepRun_t){.epochs = 1, .samples = 3, .batchSize = 1}, &sched);
 
     TEST_ASSERT_EQUAL_size_t(3, g_weightTraceCount);
     /* Update j runs at lr(j): update 0 does not move the weight at all. */
@@ -3275,10 +3292,25 @@ void testWarmupCosineUpdateZeroRunsAtLrZero(void) {
 
 void testPerStepFlagSkipsTheEpochStep(void) {
     lrScheduler_t sched;
-    (void)runPerStepWarmupCosine(2, &sched);
+    (void)runPerStepWarmupCosine((perStepRun_t){.epochs = 2, .samples = 3, .batchSize = 1}, &sched);
     /* One step per optimizer update (2 epochs x 3 batches), none at the epoch
      * boundaries. */
     TEST_ASSERT_EQUAL_size_t(6, sched.lastEpoch);
+}
+
+void testPerStepLrStepsOncePerMacroBatchNotPerMicroBatch(void) {
+    lrScheduler_t sched;
+    (void)runPerStepWarmupCosine(
+        (perStepRun_t){.epochs = 2, .samples = 8, .batchSize = 4, .microBatchSize = 2}, &sched);
+    /* 2 epochs x 2 macro batches of 2 micro-batches each: 4 optimizer steps,
+     * so 4 scheduler steps (8 would mean one per micro-batch). */
+    TEST_ASSERT_EQUAL_size_t(8, g_weightTraceCount);
+    TEST_ASSERT_EQUAL_size_t(4, sched.lastEpoch);
+}
+
+void testTrainingRunRejectsPerStepLrWithoutAScheduler(void) {
+    ASSERT_EXITS_WITH_FAILURE(
+        runPerStepWarmupCosine((perStepRun_t){.epochs = 1, .samples = 3, .batchSize = 1}, NULL));
 }
 
 void setUp() {}
@@ -4548,6 +4580,8 @@ int main(void) {
     RUN_TEST(testTrainingRunStepsSchedulerOncePerEpoch);
     RUN_TEST(testWarmupCosineUpdateZeroRunsAtLrZero);
     RUN_TEST(testPerStepFlagSkipsTheEpochStep);
+    RUN_TEST(testPerStepLrStepsOncePerMacroBatchNotPerMicroBatch);
+    RUN_TEST(testTrainingRunRejectsPerStepLrWithoutAScheduler);
     RUN_TEST(testTrainingRunNullSchedulerKeepsLrConstant);
     RUN_TEST(testTrainingRunRejectsSchedulerWiredToDifferentOptimizer);
     RUN_TEST(testTrainingRunCallbackObservesTheEpochsOwnLr);

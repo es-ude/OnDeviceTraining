@@ -310,8 +310,17 @@ void testWarmupCosineMatchesClosedFormAtKeySteps(void) {
             lrSchedulerStep(&sched);
             j++;
         }
-        assertLrBitsEqual(lr_gold_warmup_cosine_b0001_w720_t23040[k],
-                          optimizerFunctions[SGD_M].getLr(&optim), j);
+        float actual = optimizerFunctions[SGD_M].getLr(&optim);
+        if (keySteps[k] == 23039) {
+            /* cos(pi*j/T) + 1 cancels near -1: a 1-ulp libm cos difference in double
+             * (glibc vs macOS) moves the float32 result by up to 2 ulp. */
+            uint32_t e, a;
+            memcpy(&e, &lr_gold_warmup_cosine_b0001_w720_t23040[k], sizeof e);
+            memcpy(&a, &actual, sizeof a);
+            TEST_ASSERT_UINT32_WITHIN_MESSAGE(2, e, a, "LR beyond 2 ulp at step 23039");
+        } else {
+            assertLrBitsEqual(lr_gold_warmup_cosine_b0001_w720_t23040[k], actual, j);
+        }
     }
 }
 

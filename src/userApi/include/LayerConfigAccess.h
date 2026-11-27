@@ -21,7 +21,8 @@ quantization_t *layerOutputQ(layer_t *layer);
 /* Producer's declared backward config for the dx wire it emits. NULL
  * for Flatten -> passthrough of the upstream dtype (callers fall back to the
  * upstream tensor's quantization, e.g. the remat wire table's inherited GRAD
- * headers). */
+ * headers). Relu, ReLU6 and Dropout return their propLossQ, but remat ignores it: their dx
+ * carries dy's config (dxCopiesDy, remat D63). */
 quantization_t *backwardWireQ(layer_t *layer);
 
 /* The model head under CrossEntropy (ruling R2, arithmetic-bfp.md section

@@ -45,7 +45,7 @@ only) and grouped grad/optimizer-state templates (SYM/ASYM/BFP) are unsupported.
 | `LINEAR` | ✓ | ✓ | ✓ native (all 4 ops) | ✓ native (all 4 ops) | ~ requantize path (#270) | ✓ SYM/ASYM/BFP | ✓ |
 | `CONV1D` | ✓ | ✓ | ✓ native (all 4 ops) | ✓ native (all 4 ops) | ~ requantize path (#270) | ✓ SYM/ASYM/BFP | ✓ |
 | `CONV1D_TRANSPOSED` | ✓ | ✓ | ✓ native (all 4 ops) | ✓ native (all 4 ops) | ~ requantize path (#270) | ✓ SYM/ASYM/BFP | ✓ |
-| `CONV2D` | ✓ | ✓ | ✓ native (all 4 ops) | ✓ native (all 4 ops) | – | – | ✓ |
+| `CONV2D` | ✓ | ✓ | ✓ native (all 4 ops) | ✓ native (all 4 ops) | ~ requantize path (#270) | ~ SYM/ASYM/BFP (BFP pinned; SYM/ASYM: the shared funnel ACC, untested on Conv2d) | ✓ |
 | `LAYERNORM` | ✓ | ✓ | ✓ native fwd, ~ float-core bwd | ✓ native (fwd+bwd) | ~ SYM_INT32/BFP | ~ SYM/ASYM/BFP (SYM_INT32/BFP bwd only) | ✓ |
 | `GROUPNORM` | ✓ | ✓ | ✓ native fwd, ~ float-core bwd | ✓ native (fwd+bwd) | ~ SYM_INT32/BFP | ~ SYM/ASYM/BFP (SYM_INT32/BFP bwd only) | ✓ |
 | `BATCHNORM1D` | ✓ (affine) | ✓ | – FLOAT32 only | – FLOAT32 only | – | – | ✓ |
@@ -133,9 +133,9 @@ Notes on the qualified cells:
   builders (`test/unit/support/`).
 - **Quant grads** — the `weightGradStorage`/`biasGradStorage` knobs in `layerQuant_t`
   (plus `weightGradAccMode`/`biasGradAccMode`). Default is FLOAT32 everywhere; SYM and
-  ASYM packed grad storage work for the five non-BatchNorm trainable layers
-  (Linear/Conv1d/Conv1dTransposed/LayerNorm/GroupNorm; BatchNorm1d grads are
-  FLOAT32-only) via `gradInit`→`getQLike` (BOOL rejected, #269). `gradInit` rejects a
+  ASYM packed grad storage work for the six non-BatchNorm trainable layers
+  (Linear/Conv1d/Conv1dTransposed/Conv2d/LayerNorm/GroupNorm; Conv2d through the same funnel
+  ACC, without a Conv2d test; BatchNorm1d grads are FLOAT32-only) via `gradInit`→`getQLike` (BOOL rejected, #269). `gradInit` rejects a
   grouped SYM, ASYM or BFP template (grads are per-tensor, #300 axis; `deserializeParameter`
   likewise rejects a grouped SYM/ASYM grad record), and a SYM/ASYM/
   SYM_INT32 grad target wider than `ODT_SYM_GRAD_QMAXBITS` (16) fail-fasts at its first
@@ -147,8 +147,9 @@ Notes on the qualified cells:
   packed AND BFP grad storage at the first backward (the #261 hole; the factory rules
   deliberately do not close it — `docs/conventions/arithmetic-bfp.md` §5.8 R-N6 gap
   (a)). **BFP grad storage (epic PR3 Task 6; norms epic PR5)** — a
-  per-tensor-only (`{1,0}`) knob for the five trainable layers:
-  Linear/Conv1d/Conv1dTransposed since epic PR3, LayerNorm/GroupNorm on their
+  per-tensor-only (`{1,0}`) knob for the six trainable layers:
+  Linear/Conv1d/Conv1dTransposed since epic PR3, Conv2d since the 2D stack
+  (`testConv2dWeightGradBfpIntoBfpGradAccumulatesTwoCallsInIntegers`), LayerNorm/GroupNorm on their
   `ARITH_BFP` backward since epic PR5 (round trip pinned by
   `testBfpNormGradStorageAccumulatesAndSteps`). `gradInit`'s carrier
   gate accepts a per-tensor BFP template and rejects a grouped one ("per-tensor only,
@@ -449,7 +450,7 @@ Notes on the qualified cells:
 
 ## Serialization (`src/serial/`)
 
-- **Layers** — all 14 `layerType_t` have matching `serialize` + `deserialize` arms,
+- **Layers** — all 18 `layerType_t` have matching `serialize` + `deserialize` arms,
   each round-trip tested under `test/unit/serial/`.
 - **Dtypes** — all 7 `qtype_t` qconfigs serialize/deserialize symmetrically (INT32/
   FLOAT32/BOOL = type byte only; SYM_INT32 carries scale + rounding + bits; SYM, ASYM,
@@ -466,8 +467,9 @@ Notes on the qualified cells:
   CSR entry (`wiring mismatch on 'inputIds[e]' (file …, skeleton …)`, compared against the
   skeleton as it streams in, no allocation) / tag mismatch. The ADD record (tag 14) has
   the RELU layout — `arithmetic forwardMath, arithmetic propLossMath, quantization outputQ,
-  quantization propLossQ` — and the reader refuses any non-FLOAT32 value, as `addLayerInit`
-  does. Since v2
+  quantization propLossQ` — and the reader runs `addValidateConfig`, as `addLayerInit` does:
+  each math ARITH_FLOAT32, ARITH_SYM_INT32 or ARITH_BFP, each wire FLOAT32, SYM_INT32, SYM,
+  ASYM or BFP, and an ARITH_BFP op's wire BFP or FLOAT32. Since v2
   (#370) every count/dim/kernel field is `u32` little-endian via the checked
   `SerialWire` primitives, so a 64-bit host writes files a
   32-bit MCU loads bit-identically; all short reads/writes fail fast. Since v3 (#380)

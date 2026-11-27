@@ -168,6 +168,13 @@ void testOpTableConv2dReadsInputsIfTrainable(void) {
     TEST_ASSERT_EQUAL_UINT8(1u, opFunctions[CONV2D].arity);
 }
 
+/* RELU6 masks dy by x on both edges (0 < x < 6), so its backward always reads x; a wrong NEVER
+ * would let the remat plan free it. */
+void testOpTableRelu6ReadsInputsAlways(void) {
+    TEST_ASSERT_EQUAL_UINT8(OP_READS_ALWAYS, opFunctions[RELU6].readsInputs);
+    TEST_ASSERT_EQUAL_UINT8(1u, opFunctions[RELU6].arity);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testEveryLayerRowIsAUnaryRowWithAllThreeFunctions);
@@ -176,5 +183,6 @@ int main(void) {
     RUN_TEST(testUnaryShapePresetsTheInputRank);
     RUN_TEST(testUnaryShapePresetsRankTwoForFlatten);
     RUN_TEST(testOpTableConv2dReadsInputsIfTrainable);
+    RUN_TEST(testOpTableRelu6ReadsInputsAlways);
     return UNITY_END();
 }

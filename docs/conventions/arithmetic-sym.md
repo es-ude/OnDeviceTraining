@@ -597,6 +597,26 @@ default these bounds are unreachable; they exist for the legal wider-wire
 configs (`quantizationInitSymInt32WithBits` allows up to 31 bits, where even a
 2-term window sum overflows int32). Death-tested per call site.
 
+## ReLU6 SYM_INT32: the ceiling on the input grid
+
+`RELU6` stays outside the funnel like Relu and keeps the input scale, but its
+ceiling is not scale-free: the value 6 has to become a code on the input's
+grid. Once per call, from the forward input's run-time scale `s`:
+`c6 = min(roundHalfAway(6 / s), INT32_MAX)`. The quotient saturates in float
+before the int32 conversion, so a tiny `s` cannot overflow it. The float
+division runs once per call, never per element.
+
+- **Forward:** `clamp(code, 0, c6)`; the output keeps the scale `s`.
+- **Backward:** dy codes pass iff `0 < x_code < c6` (zero at both edges, as
+  PyTorch's `hardtanh_backward`); dx takes dy's scale. `c6` comes from the
+  forward input's scale, never from dy's.
+
+This is fake-quant ReLU6 on the input grid. When 6 is off the grid, the
+effective ceiling is `c6·s`, within `s/2` of 6 (`s = 0.3125`: `c6 = 19`,
+ceiling 5.9375). When `c6` exceeds the wire's qMax, the ceiling never fires and
+the layer acts as Relu. It copies codes verbatim, so it joins the
+transparent-copy width rule (`requireTransparentCopyWidth`, named "Relu6").
+
 ## Grouped backward & update — error analysis and path choice
 
 Group-quantized weights (group-quant epic PR2/PR3; decision register in

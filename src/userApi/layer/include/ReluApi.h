@@ -12,7 +12,12 @@ layer_t *reluLayerInit(layerQuant_t *lq);
  *  freeReluLayer frees the copies. */
 layer_t *reluLayerInitOwning(layerQuant_t *lq);
 
-/*! Tears down the layer. Reads config->ownsQuantizations to decide whether
+/*! ReLU6 (clamp at 0 and 6, PyTorch nn.ReLU6) with Relu's quantization slots; same borrowing
+ *  and owning contracts as reluLayerInit / reluLayerInitOwning. */
+layer_t *relu6LayerInit(layerQuant_t *lq);
+layer_t *relu6LayerInitOwning(layerQuant_t *lq);
+
+/*! Tears down a RELU or RELU6 layer. Reads config->ownsQuantizations to decide whether
  *  to also free the two quantization_t* and their qConfigs. */
 void freeReluLayer(layer_t *reluLayer);
 

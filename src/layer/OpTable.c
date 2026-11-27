@@ -46,11 +46,12 @@ const opFunctions_t opFunctions[] = {
     [CONV1D_TRANSPOSED] = UNARY(OP_READS_IF_TRAINABLE),
     [CONV2D] = UNARY(OP_READS_IF_TRAINABLE),
     /* Norms (LayerNorm/GroupNorm/BatchNorm1d) recompute x-hat from x, frozen or not; ReLU
-     * masks dy by the sign of x; Softmax recomputes softmax(x) for its Jacobian. */
+     * and ReLU6 mask dy by x; Softmax recomputes softmax(x) for its Jacobian. */
     [LAYERNORM] = UNARY(OP_READS_ALWAYS),
     [GROUPNORM] = UNARY(OP_READS_ALWAYS),
     [BATCHNORM1D] = UNARY(OP_READS_ALWAYS),
     [RELU] = UNARY(OP_READS_ALWAYS),
+    [RELU6] = UNARY(OP_READS_ALWAYS),
     [SOFTMAX] = UNARY(OP_READS_ALWAYS),
     /* Pools route dy by argmax indices or window geometry; Flatten reshapes; Quantization is
      * straight-through; Dropout uses its stored mask and p. */

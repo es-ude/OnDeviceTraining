@@ -38,7 +38,7 @@ end to end, plus BFP native forward+backward; packed SYM/ASYM serve as param (GE
 family, requantize route), grad and optimizer-state storage. BOOL storage (masks
 only) and grouped grad/optimizer-state templates (SYM/ASYM/BFP) are unsupported.
 
-## Layers (`layerType_t`, 16 total)
+## Layers (`layerType_t`, 17 total)
 
 | Layer | Trainable | FLOAT32 arith | SYM_INT32 arith | BFP arith | Quant params | Quant grads | (De)serialize |
 |---|:--:|:--:|:--:|:--:|:--:|:--:|:--:|
@@ -50,6 +50,7 @@ only) and grouped grad/optimizer-state templates (SYM/ASYM/BFP) are unsupported.
 | `GROUPNORM` | ✓ | ✓ | ✓ native fwd, ~ float-core bwd | ✓ native (fwd+bwd) | ~ SYM_INT32/BFP | ~ SYM/ASYM/BFP (SYM_INT32/BFP bwd only) | ✓ |
 | `BATCHNORM1D` | ✓ (affine) | ✓ | – FLOAT32 only | – FLOAT32 only | – | – | ✓ |
 | `RELU` | – | ✓ | ✓ scale-transparent | ✓ packed-transparent | n/a | n/a | ✓ |
+| `RELU6` | – | ✓ | ✓ scale-transparent (ceiling code `round(6/s)`) | ✓ packed-transparent (per-block ceiling) | n/a | n/a | ✓ |
 | `SOFTMAX` | – | ✓ | ~ dequant-to-float | ✓ native (fwd+bwd, i-exp + shift knob) | n/a | n/a | ✓ |
 | `FLATTEN` | – | ✓ | ✓ scale-transparent | ✓ packed-transparent | n/a | n/a | ✓ |
 | `DROPOUT` | – | ✓ | ✓ scale-transparent | ~ float bridge (BFP D4) | n/a | n/a | ✓ |
@@ -515,7 +516,8 @@ Notes on the qualified cells:
   bias record, `arithmetic forwardMath, weightGradMath, biasGradMath, propLossMath`,
   `quantization outputQ, propLossQ`; the reader re-checks the record with
   `conv2dValidateConfig` (dilation 1 on both axes, groups dividing outChannels, kernel
-  sizes equal to the weight's). v9 files fail at the version check (no shim).
+  sizes equal to the weight's). v9 files fail at the version check (no shim). The
+  RELU6 record (tag 16) is the RELU record under its own tag.
 - **Contract** — deserialize **fills a pre-constructed model in place** (no
   model/tensor allocation in the serial path — only a qconfig's group arrays,
   `scales[]`/`zeroPoints[]`/`exponents[]`, are freed and re-reserved on a

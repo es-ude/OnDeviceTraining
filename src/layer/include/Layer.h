@@ -44,13 +44,14 @@ typedef enum layerType {
     GROUPNORM,
     BATCHNORM1D,
     ADD,
-    CONV2D
+    CONV2D,
+    RELU6
 } layerType_t;
 
 /* The member count, outside the enum so exhaustive layer-type switches need no sentinel arm.
  * It bounds every table indexed by type: the tables' size asserts (Layer.c, OpTable.c) fail
  * when a row is added but this still names the old last member. */
-#define LAYER_TYPE_COUNT (CONV2D + 1)
+#define LAYER_TYPE_COUNT (RELU6 + 1)
 
 /* How a step touches one operand wire. WRITE opens a wire (a node's dx at its buffer's first
  * contribution); ACC adds into an already open one. READ also marks a slot that writes nothing. */

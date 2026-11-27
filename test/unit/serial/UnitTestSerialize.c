@@ -80,7 +80,8 @@ _Static_assert(BATCHNORM1D == 13,
                "layerType_t wire tag: BATCHNORM1D must stay 13 (append-only enum)");
 _Static_assert(ADD == 14, "layerType_t wire tag: ADD must stay 14 (append-only enum)");
 _Static_assert(CONV2D == 15, "layerType_t wire tag: CONV2D must stay 15 (append-only enum)");
-_Static_assert(LAYER_TYPE_COUNT == 16,
+_Static_assert(RELU6 == 16, "layerType_t wire tag: RELU6 must stay 16 (append-only enum)");
+_Static_assert(LAYER_TYPE_COUNT == 17,
                "new layerType_t member: append it after the last one, move LAYER_TYPE_COUNT to "
                "it and add its wire-tag pin above");
 
@@ -692,6 +693,46 @@ static void testRoundTripRelu(void) {
 
     TEST_ASSERT_EQUAL(BOOL, capturedSerialPropLossQType);
     TEST_ASSERT_EQUAL(capturedSerialPropLossQType, capturedDeserialPropLossQType);
+}
+
+/*! RELU6 writes RELU's record under its own tag: it round-trips into a RELU6 skeleton, and a RELU
+ *  skeleton refuses it, so a loaded model never silently loses its ceiling. */
+static void testRelu6RoundTrips(void) {
+    quantization_t *floatQ = quantizationInitFloat();
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, floatQ);
+    lq.forwardMath = (arithmetic_t){.type = ARITH_SYM_INT32, .roundingMode = SR_HALF_AWAY};
+    lq.propLossMath = (arithmetic_t){.type = ARITH_BFP, .roundingMode = HALF_AWAY};
+    layer_t *serialLayer = relu6LayerInitOwning(&lq);
+    layerQuantInitUniform(&lq, floatQ);
+    layer_t *deserialLayer = relu6LayerInitOwning(&lq);
+    layer_t *reluLayer = reluLayerInitOwning(&lq);
+    layer_t *serialModel[] = {serialLayer};
+    layer_t *deserialModel[] = {deserialLayer};
+    layer_t *reluModel[] = {reluLayer};
+
+    FILE *f = fopen(FILE_PATH, "wb");
+    serializeModel(&MODEL_CHAIN(serialModel, 1), f);
+    fclose(f);
+    f = fopen(FILE_PATH, "rb");
+    deserializeModel(&MODEL_CHAIN(deserialModel, 1), f);
+    fclose(f);
+    reluConfig_t got = *deserialLayer->config->relu;
+
+    f = fopen(FILE_PATH, "rb");
+    ASSERT_EXITS_WITH_OUTPUT(1,
+                             "deserializeModel: record tag 16 does not match expected layer type 1",
+                             deserializeModel(&MODEL_CHAIN(reluModel, 1), f));
+    fclose(f);
+
+    freeReluLayer(reluLayer);
+    freeReluLayer(deserialLayer);
+    freeReluLayer(serialLayer);
+    freeQuantization(floatQ);
+
+    TEST_ASSERT_EQUAL(ARITH_SYM_INT32, got.forwardMath.type);
+    TEST_ASSERT_EQUAL(SR_HALF_AWAY, got.forwardMath.roundingMode);
+    TEST_ASSERT_EQUAL(ARITH_BFP, got.propLossMath.type);
 }
 
 /*! SOFTMAX round trip; outputQ carries a SYM_INT32 storage config (scale +
@@ -3409,6 +3450,7 @@ int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testRoundTripLinear);
     RUN_TEST(testRoundTripRelu);
+    RUN_TEST(testRelu6RoundTrips);
     RUN_TEST(testRoundTripSoftmax);
     RUN_TEST(testRoundTripFlatten);
     RUN_TEST(testRoundTripConv1d);

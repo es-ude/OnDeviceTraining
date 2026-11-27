@@ -73,7 +73,8 @@ layerFunctions_t layerFunctions[] = {
     [GROUPNORM] = {groupNormForward, groupNormBackward, groupNormCalcOutputShape},
     [BATCHNORM1D] = {batchNorm1dForward, batchNorm1dBackward, batchNorm1dCalcOutputShape},
     [ADD] = {addChainForwardStub, addChainBackwardStub, addChainShapeStub},
-    [CONV2D] = {conv2dForward, conv2dBackward, conv2dCalcOutputShape}};
+    [CONV2D] = {conv2dForward, conv2dBackward, conv2dCalcOutputShape},
+    [RELU6] = {relu6Forward, relu6Backward, reluCalcOutputShape}};
 
 _Static_assert(sizeof layerFunctions / sizeof layerFunctions[0] == LAYER_TYPE_COUNT,
                "one layerFunctions row per layerType_t member: LAYER_TYPE_COUNT must follow the "

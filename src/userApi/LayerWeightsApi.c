@@ -48,6 +48,7 @@ layerLoadTargets_t layerLoadTargets(layer_t *layer) {
         }
         break;
     case RELU:
+    case RELU6:
     case SOFTMAX:
     case FLATTEN:
     case MAXPOOL1D:

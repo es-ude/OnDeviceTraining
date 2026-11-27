@@ -18,7 +18,7 @@
 #include "ReluApi.h"
 #include "unity.h"
 
-#define NUM_LAYERS 7u
+#define NUM_LAYERS 8u
 #define MAX_VISITS 16u
 
 static quantization_t *g_q;
@@ -38,8 +38,8 @@ static void recordVisit(const paramRef_t *ref, void *ctx) {
     log->refs[log->count++] = *ref;
 }
 
-/* Linear(bias), Conv1d(no bias), BN(affine), BN(non-affine), LayerNorm, frozen Linear, Relu:
- * one of every case the walk must tell apart. */
+/* Linear(bias), Conv1d(no bias), BN(affine), BN(non-affine), LayerNorm, frozen Linear, Relu,
+ * Relu6: one of every case the walk must tell apart. */
 static void buildMixedModel(layer_t **layers) {
     const rngKey_t key = rngKeyFromSeed(7u);
     static size_t normShape[] = {4};
@@ -62,9 +62,11 @@ static void buildMixedModel(layer_t **layers) {
                                                 .trainable = TRAINABLE_FALSE},
                                 &g_lq);
     layers[6] = reluLayerInit(&g_lq);
+    layers[7] = relu6LayerInit(&g_lq);
 }
 
 static void freeMixedModel(layer_t **layers) {
+    freeReluLayer(layers[7]);
     freeReluLayer(layers[6]);
     freeLinearLayer(layers[5]);
     freeLayerNormLayer(layers[4]);

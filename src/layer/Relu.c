@@ -11,6 +11,7 @@
 #include "Layer.h"
 #include "Quantization.h"
 #include "Relu.h"
+#include "Rounding.h"
 #include "ScaleCanon.h"
 #include "Tensor.h"
 #include "TensorConversion.h"
@@ -161,6 +162,207 @@ void reluBackward(layer_t *reluLayer, tensor_t *forwardInput, tensor_t *loss, te
             loss->quantization->qConfig, numberOfElements, propLoss->quantization->qConfig,
             calcNumberOfElementsByTensor(propLoss), "ReLU backward BFP (loss -> propLoss)");
         reluBackwardBfp(forwardInput, loss, propLoss);
+        break;
+    }
+    }
+}
+
+/* ---- RELU6 ------------------------------------------------------------------------------ */
+
+#define RELU6_CEILING 6
+
+static void relu6ForwardFloat(tensor_t *input, tensor_t *output) {
+    size_t numberOfElements = calcNumberOfElementsByTensor(input);
+    const float *in = (const float *)input->data;
+    float *out = (float *)output->data;
+    for (size_t i = 0; i < numberOfElements; i++) {
+        float v = in[i];
+        out[i] = v < 0.f ? 0.f : (v > (float)RELU6_CEILING ? (float)RELU6_CEILING : v);
+    }
+}
+
+/* The code of 6 on the grid of scale s. A tiny s puts 6 / s past int32, so it saturates in float
+ * before the conversion; a ceiling above the wire's qMax then never fires. */
+static int32_t relu6SymCeiling(float scale) {
+    float c = (float)RELU6_CEILING / scale;
+    if (c >= 2147483648.0f) {
+        return INT32_MAX;
+    }
+    return roundHalfAway(c);
+}
+
+/* The code of 6 in a block of exponent E: an exact left shift for E <= 0, a half-away right shift
+ * for E > 0, saturated at the block's qMax. mantissaBits <= 16, so from a shift of 16 on the code
+ * exceeds every qMax and the shift is never formed. */
+static int32_t relu6BfpCeiling(const bfpQConfig_t *qC, size_t group) {
+    int32_t qMax = (int32_t)((1u << (qC->mantissaBits - 1u)) - 1u);
+    int e = (int)qC->exponents[group] - (int)bfpExponentBias(qC);
+    if (e > 0) {
+        return bfpShrHalfAway(RELU6_CEILING, (unsigned)e);
+    }
+    if (-e >= 16) {
+        return qMax;
+    }
+    int32_t c = (int32_t)RELU6_CEILING << (unsigned)(-e);
+    return c < qMax ? c : qMax;
+}
+
+/* Clamps codes per block at that block's ceiling and copies the exponents (the grid stays valid,
+ * as for Relu). The ceiling is recomputed only when the walk enters a new block. */
+static void relu6ForwardBfp(tensor_t *input, tensor_t *output) {
+    size_t numberOfElements = calcNumberOfElementsByTensor(input);
+    const bfpQConfig_t *inQC = input->quantization->qConfig;
+    bfpQConfig_t *outQC = output->quantization->qConfig;
+
+    bfpGroupRange_t range = {0};
+    size_t ceilingGroup = SIZE_MAX;
+    int32_t ceiling = 0;
+    int32_t codes[ODT_CONVERSION_CHUNK_ELEMS];
+    for (size_t off = 0; off < numberOfElements; off += ODT_CONVERSION_CHUNK_ELEMS) {
+        size_t count = numberOfElements - off < ODT_CONVERSION_CHUNK_ELEMS
+                           ? numberOfElements - off
+                           : ODT_CONVERSION_CHUNK_ELEMS;
+        unpackSignExtend((const uint8_t *)input->data + off * inQC->mantissaBits / 8,
+                         inQC->mantissaBits, 0, codes, count);
+        for (size_t i = 0; i < count; i++) {
+            size_t group = bfpGroupAt(&range, inQC, off + i);
+            if (group != ceilingGroup) {
+                ceilingGroup = group;
+                ceiling = relu6BfpCeiling(inQC, group);
+            }
+            if (codes[i] < 0) {
+                codes[i] = 0;
+            } else if (codes[i] > ceiling) {
+                codes[i] = ceiling;
+            }
+        }
+        byteConversion((uint8_t *)codes, 32,
+                       (uint8_t *)output->data + off * outQC->mantissaBits / 8, outQC->mantissaBits,
+                       count);
+    }
+    memcpy(outQC->exponents, inQC->exponents, inQC->numGroups);
+}
+
+void relu6Forward(layer_t *layer, tensor_t *input, tensor_t *output, const layerExec_t *exec) {
+    arithmeticType_t math = layer->config->relu->forwardMath.type;
+    reluRequireWireTypes((tensor_t *[]){input, output}, 2, math, "ReLU6 forward");
+
+    switch (math) {
+    case ARITH_FLOAT32:
+        relu6ForwardFloat(input, output);
+        break;
+    case ARITH_SYM_INT32: {
+        symInt32QConfig_t *inputQC = input->quantization->qConfig;
+        symInt32QConfig_t *outputQC = output->quantization->qConfig;
+        float scale = loadCanonScale(&inputQC->scale);
+        int32_t ceiling = relu6SymCeiling(scale);
+        size_t numberOfElements = calcNumberOfElementsByTensor(input);
+        const int32_t *in = (const int32_t *)input->data;
+        int32_t *out = (int32_t *)output->data;
+        for (size_t i = 0; i < numberOfElements; i++) {
+            int32_t v = in[i];
+            out[i] = v < 0 ? 0 : (v > ceiling ? ceiling : v);
+        }
+        storeCanonScale(&outputQC->scale, scale);
+        break;
+    }
+    case ARITH_BFP:
+        bfpRequireSameGeometry(input->quantization->qConfig, calcNumberOfElementsByTensor(input),
+                               output->quantization->qConfig, calcNumberOfElementsByTensor(output),
+                               "ReLU6 forward BFP");
+        relu6ForwardBfp(input, output);
+        break;
+    }
+}
+
+/* Alias-capable: propLoss may share loss's bytes (same-index read-then-write). */
+static void relu6BackwardFloat(tensor_t *forwardInput, tensor_t *loss, tensor_t *propLoss) {
+    size_t numberOfElements = calcNumberOfElementsByTensor(forwardInput);
+    const float *x = (const float *)forwardInput->data;
+    const float *dy = (const float *)loss->data;
+    float *dx = (float *)propLoss->data;
+    for (size_t i = 0; i < numberOfElements; i++) {
+        dx[i] = (x[i] > 0.f && x[i] < (float)RELU6_CEILING) ? dy[i] : 0.f;
+    }
+}
+
+/* Alias-capable like reluBackwardSymInt32: codes index by index, then loss's scale onto propLoss.
+ * The ceiling comes from the forward input's scale. */
+static void relu6BackwardSymInt32(tensor_t *forwardInput, tensor_t *loss, tensor_t *propLoss) {
+    size_t numberOfElements = calcNumberOfElementsByTensor(forwardInput);
+    const symInt32QConfig_t *inputQC = forwardInput->quantization->qConfig;
+    int32_t ceiling = relu6SymCeiling(loadCanonScale(&inputQC->scale));
+    const int32_t *x = (const int32_t *)forwardInput->data;
+    const int32_t *dy = (const int32_t *)loss->data;
+    int32_t *dx = (int32_t *)propLoss->data;
+    for (size_t i = 0; i < numberOfElements; i++) {
+        dx[i] = (x[i] > 0 && x[i] < ceiling) ? dy[i] : 0;
+    }
+
+    symInt32QConfig_t *lossQC = loss->quantization->qConfig;
+    symInt32QConfig_t *propLossQC = propLoss->quantization->qConfig;
+    storeCanonScale(&propLossQC->scale, loadCanonScale(&lossQC->scale));
+}
+
+/* The mask is 0 < x_code < ceiling, the ceiling taken per block of forwardInput's own grid (which
+ * may differ from loss's). loss and propLoss share BFP geometry and disjoint storage; kept codes
+ * and loss's exponents are carried verbatim. */
+static void relu6BackwardBfp(tensor_t *forwardInput, tensor_t *loss, tensor_t *propLoss) {
+    size_t numberOfElements = calcNumberOfElementsByTensor(forwardInput);
+    const bfpQConfig_t *inQC = forwardInput->quantization->qConfig;
+    const bfpQConfig_t *lossQC = loss->quantization->qConfig;
+    bfpQConfig_t *propLossQC = propLoss->quantization->qConfig;
+
+    bfpGroupRange_t range = {0};
+    size_t ceilingGroup = SIZE_MAX;
+    int32_t ceiling = 0;
+    int32_t inCodes[ODT_CONVERSION_CHUNK_ELEMS];
+    int32_t lossCodes[ODT_CONVERSION_CHUNK_ELEMS];
+    for (size_t off = 0; off < numberOfElements; off += ODT_CONVERSION_CHUNK_ELEMS) {
+        size_t count = numberOfElements - off < ODT_CONVERSION_CHUNK_ELEMS
+                           ? numberOfElements - off
+                           : ODT_CONVERSION_CHUNK_ELEMS;
+        unpackSignExtend((const uint8_t *)forwardInput->data + off * inQC->mantissaBits / 8,
+                         inQC->mantissaBits, 0, inCodes, count);
+        unpackSignExtend((const uint8_t *)loss->data + off * lossQC->mantissaBits / 8,
+                         lossQC->mantissaBits, 0, lossCodes, count);
+        for (size_t i = 0; i < count; i++) {
+            size_t group = bfpGroupAt(&range, inQC, off + i);
+            if (group != ceilingGroup) {
+                ceilingGroup = group;
+                ceiling = relu6BfpCeiling(inQC, group);
+            }
+            if (inCodes[i] <= 0 || inCodes[i] >= ceiling) {
+                lossCodes[i] = 0;
+            }
+        }
+        byteConversion((uint8_t *)lossCodes, 32,
+                       (uint8_t *)propLoss->data + off * propLossQC->mantissaBits / 8,
+                       propLossQC->mantissaBits, count);
+    }
+    memcpy(propLossQC->exponents, lossQC->exponents, lossQC->numGroups);
+}
+
+void relu6Backward(layer_t *layer, tensor_t *forwardInput, tensor_t *loss, tensor_t *propLoss,
+                   const layerExec_t *exec) {
+    arithmeticType_t math = layer->config->relu->propLossMath.type;
+    reluRequireWireTypes((tensor_t *[]){forwardInput, loss, propLoss}, 3, math, "ReLU6 backward");
+
+    switch (math) {
+    case ARITH_FLOAT32:
+        relu6BackwardFloat(forwardInput, loss, propLoss);
+        break;
+    case ARITH_SYM_INT32:
+        relu6BackwardSymInt32(forwardInput, loss, propLoss);
+        break;
+    case ARITH_BFP: {
+        size_t numberOfElements = calcNumberOfElementsByTensor(forwardInput);
+        bfpRequireElementCount(calcNumberOfElementsByTensor(loss), numberOfElements,
+                               "ReLU6 backward BFP (loss vs forwardInput)");
+        bfpRequireSameGeometry(
+            loss->quantization->qConfig, numberOfElements, propLoss->quantization->qConfig,
+            calcNumberOfElementsByTensor(propLoss), "ReLU6 backward BFP (loss -> propLoss)");
+        relu6BackwardBfp(forwardInput, loss, propLoss);
         break;
     }
     }

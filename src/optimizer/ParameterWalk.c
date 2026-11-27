@@ -69,6 +69,7 @@ void forEachTrainableParameter(const model_t *m, paramVisitFn_t visit, void *ctx
             }
             break;
         case RELU:
+        case RELU6:
         case SOFTMAX:
         case FLATTEN:
         case MAXPOOL1D:

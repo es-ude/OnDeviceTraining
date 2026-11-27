@@ -714,6 +714,7 @@ void testLayerBackwardReadsInputTruthTable(void) {
     assertReadsInput(true, BATCHNORM1D, &(layerConfig_t){.batchNorm1d = &batchNormFrozen},
                      "frozen BATCHNORM1D");
     assertReadsInput(true, RELU, NULL, "RELU");
+    assertReadsInput(true, RELU6, NULL, "RELU6");
     assertReadsInput(true, SOFTMAX, NULL, "SOFTMAX");
     assertReadsInput(false, MAXPOOL1D, NULL, "MAXPOOL1D");
     assertReadsInput(false, AVGPOOL1D, NULL, "AVGPOOL1D");
@@ -758,6 +759,7 @@ void testLayerForwardUpdatesStateTruthTable(void) {
     assertUpdatesState(false, LAYERNORM, NULL, "LAYERNORM");
     assertUpdatesState(false, GROUPNORM, NULL, "GROUPNORM");
     assertUpdatesState(false, RELU, NULL, "RELU");
+    assertUpdatesState(false, RELU6, NULL, "RELU6");
     assertUpdatesState(false, SOFTMAX, NULL, "SOFTMAX");
     assertUpdatesState(false, MAXPOOL1D, NULL, "MAXPOOL1D");
     assertUpdatesState(false, AVGPOOL1D, NULL, "AVGPOOL1D");
@@ -822,6 +824,7 @@ void testLayerForwardCostTruthTable(void) {
     TEST_ASSERT_EQUAL_size_t_MESSAGE(6u, forwardCostOf(BATCHNORM1D, NULL, 7u, 6u), "BATCHNORM1D");
     TEST_ASSERT_EQUAL_size_t_MESSAGE(6u, forwardCostOf(SOFTMAX, NULL, 7u, 6u), "SOFTMAX");
     TEST_ASSERT_EQUAL_size_t_MESSAGE(6u, forwardCostOf(RELU, NULL, 7u, 6u), "RELU");
+    TEST_ASSERT_EQUAL_size_t_MESSAGE(6u, forwardCostOf(RELU6, NULL, 7u, 6u), "RELU6");
     TEST_ASSERT_EQUAL_size_t_MESSAGE(6u, forwardCostOf(DROPOUT, NULL, 7u, 6u), "DROPOUT");
     TEST_ASSERT_EQUAL_size_t_MESSAGE(6u, forwardCostOf(QUANTIZATION, NULL, 7u, 6u), "QUANTIZATION");
     /* A reshape computes nothing. */
@@ -1013,10 +1016,47 @@ void testLayerForwardNonFloat32FieldIgnoresBackwardOnlyFields(void) {
     }
 }
 
+/* RELU6 shares RELU's config: every accessor reads the relu union member. */
+void testRelu6AccessorsMatchConfig(void) {
+    quantization_t *q = quantizationInitFloat();
+    quantization_t *symQ = quantizationInitSymInt32(HALF_AWAY);
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, q);
+    lq.propLossQ = symQ;
+    layer_t *layer = relu6LayerInit(&lq);
+
+    reluConfig_t *cfg = layer->config->relu;
+    TEST_ASSERT_EQUAL_PTR(cfg->outputQ, layerOutputQ(layer));
+    TEST_ASSERT_EQUAL_PTR(cfg->propLossQ, backwardWireQ(layer));
+    assertUniformArithmetic(layerForwardMath(layer));
+    TEST_ASSERT_NULL(layerForwardNonFloat32Field(layer));
+    TEST_ASSERT_EQUAL_STRING("propLossQ", layerNonFloat32Field(layer));
+
+    freeReluLayer(layer);
+    freeQuantization(symQ);
+    freeQuantization(q);
+}
+
+/* RELU6 copies codes verbatim, as RELU does, so a narrower SYM_INT32 destination dies and the
+ * message names the layer. */
+void testRequireTransparentCopyWidthNamesRelu6(void) {
+    quantization_t *wide = quantizationInitSymInt32(HALF_AWAY);
+    quantization_t *narrow = quantizationInitSymInt32(HALF_AWAY);
+    ((symInt32QConfig_t *)wide->qConfig)->qMaxBits = 16;
+    ((symInt32QConfig_t *)narrow->qConfig)->qMaxBits = 8;
+    layer_t layer = {.type = RELU6, .config = NULL};
+    ASSERT_EXITS_WITH_OUTPUT(1, "layer 3 (Relu6) forward",
+                             requireTransparentCopyWidth(&layer, 3, "forward", wide, narrow));
+    freeQuantization(narrow);
+    freeQuantization(wide);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testLinearAccessorsMatchConfig);
     RUN_TEST(testReluAccessorsMatchConfig);
+    RUN_TEST(testRelu6AccessorsMatchConfig);
+    RUN_TEST(testRequireTransparentCopyWidthNamesRelu6);
     RUN_TEST(testConv1dAccessorsMatchConfig);
     RUN_TEST(testConv1dTransposedAccessorsMatchConfig);
     RUN_TEST(testMaxPool1dAccessorsMatchConfig);

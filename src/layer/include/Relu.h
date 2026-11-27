@@ -28,6 +28,17 @@ void reluForward(layer_t *reluLayer, tensor_t *input, tensor_t *output, const la
 void reluBackward(layer_t *reluLayer, tensor_t *forwardInput, tensor_t *loss, tensor_t *propLoss,
                   const layerExec_t *exec);
 
+/* ReLU6, clamp(x, 0, 6), shares reluConfig_t and RELU's wire rules. The ceiling is the value 6
+ * on the forward input's own grid: FLOAT32 clamps at 6.0f; SYM_INT32 at c6 = roundHalfAway(6 / s)
+ * (s the input's run-time scale, saturated at INT32_MAX), keeping the scale; BFP per block at
+ * roundHalfAway(6 * 2^-E) saturated at the block's qMax, keeping the exponents. The backward passes
+ * dy iff 0 < x < ceiling (zero at both edges, as PyTorch's hardtanh_backward), the ceiling taken
+ * from the forward input's scale or block exponent, never dy's. Same aliasing rules as Relu. */
+void relu6Forward(layer_t *layer, tensor_t *input, tensor_t *output, const layerExec_t *exec);
+void relu6Backward(layer_t *layer, tensor_t *forwardInput, tensor_t *loss, tensor_t *propLoss,
+                   const layerExec_t *exec);
+
+/* Shape rule of both RELU and RELU6: the output takes the input's shape. */
 void reluCalcOutputShape(layer_t *reluLayer, shape_t *inputShape, shape_t *outputShape);
 
 #endif // ENV5_RUNTIME_RELU_H

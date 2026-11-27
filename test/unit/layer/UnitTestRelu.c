@@ -9,6 +9,7 @@
 #include "QuantizationApi.h"
 #include "Relu.h"
 #include "ReluApi.h"
+#include "ScaleCanon.h"
 #include "StorageApi.h"
 #include "Tensor.h"
 #include "TensorApi.h"
@@ -732,8 +733,246 @@ void testReluBackwardSymInt32AliasedMatchesDisjoint(void) {
     TEST_ASSERT_EQUAL_MEMORY(&lossScale, &(float){odtScaleToFloat(qc[3].scale)}, sizeof(float));
 }
 
+/* ---- RELU6 ------------------------------------------------------------------------------- */
+
+typedef struct {
+    size_t dims[1];
+    size_t order[1];
+    shape_t shape;
+    symInt32QConfig_t qc;
+    quantization_t q;
+    tensor_t t;
+} symWire_t;
+
+/* A rank-1 SYM_INT32 wire over caller codes, at a stored scale and declared width. */
+static tensor_t *symWireInit(symWire_t *w, int32_t *codes, size_t n, odtScale_t scale,
+                             uint8_t qMaxBits) {
+    w->dims[0] = n;
+    w->order[0] = 0;
+    w->shape =
+        (shape_t){.dimensions = w->dims, .numberOfDimensions = 1, .orderOfDimensions = w->order};
+    initSymInt32QConfig(HALF_AWAY, &w->qc);
+    w->qc.scale = scale;
+    w->qc.qMaxBits = qMaxBits;
+    initSymInt32Quantization(&w->qc, &w->q);
+    setTensorValues(&w->t, (uint8_t *)codes, &w->shape, &w->q, NULL);
+    return &w->t;
+}
+
+/* Runs the SYM_INT32 forward of a RELU6 on codes at scale s; returns the output's stored scale. */
+static float relu6ForwardSym(int32_t *in, int32_t *out, size_t n, odtScale_t s, uint8_t bits) {
+    reluConfig_t cfg = {0};
+    cfg.forwardMath = (arithmetic_t){.type = ARITH_SYM_INT32, .roundingMode = HALF_AWAY};
+    layerConfig_t lc = {.relu = &cfg};
+    layer_t layer = {.type = RELU6, .config = &lc};
+    symWire_t inW;
+    symWire_t outW;
+    tensor_t *input = symWireInit(&inW, in, n, s, bits);
+    tensor_t *output = symWireInit(&outW, out, n, odtTestScale(1.f), bits);
+    layerFunctions[RELU6].forward(&layer, input, output, NULL);
+    return odtScaleToFloat(outW.qc.scale);
+}
+
+void testRelu6ForwardFloat32ClampsToZeroAndSix(void) {
+    quantization_t *floatQ = quantizationInitFloat();
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, floatQ);
+    layer_t *layer = relu6LayerInit(&lq);
+    TEST_ASSERT_EQUAL_INT(RELU6, layer->type);
+    tensor_t *input = buildFloatTensor1D(6);
+    tensor_t *output = buildFloatTensor1D(6);
+    tensorFillFromFloatBuffer(input, (float[]){-1.f, 0.f, 0.5f, 5.999f, 6.f, 7.5f}, 6);
+
+    layerFunctions[RELU6].forward(layer, input, output, NULL);
+
+    float expected[6] = {0.f, 0.f, 0.5f, 5.999f, 6.f, 6.f};
+    TEST_ASSERT_EQUAL_FLOAT_ARRAY(expected, (float *)output->data, 6);
+    freeTensor(output);
+    freeTensor(input);
+    freeReluLayer(layer);
+    freeQuantization(floatQ);
+}
+
+/* PyTorch's hardtanh_backward: dy passes only strictly inside (0, 6), so both edges get 0. */
+void testRelu6BackwardFloat32PassesOnlyStrictlyInside(void) {
+    quantization_t *floatQ = quantizationInitFloat();
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, floatQ);
+    layer_t *layer = relu6LayerInitOwning(&lq);
+    tensor_t *x = buildFloatTensor1D(6);
+    tensor_t *dy = buildFloatTensor1D(6);
+    tensor_t *dx = buildFloatTensor1D(6);
+    tensorFillFromFloatBuffer(x, (float[]){-1.f, 0.f, 0.5f, 5.999f, 6.f, 7.5f}, 6);
+    tensorFillFromFloatBuffer(dy, (float[]){1.f, 1.f, 1.f, 1.f, 1.f, 1.f}, 6);
+
+    layerFunctions[RELU6].backward(layer, x, dy, dx, NULL);
+
+    float expected[6] = {0.f, 0.f, 1.f, 1.f, 0.f, 0.f};
+    TEST_ASSERT_EQUAL_FLOAT_ARRAY(expected, (float *)dx->data, 6);
+    freeTensor(dx);
+    freeTensor(dy);
+    freeTensor(x);
+    freeReluLayer(layer);
+    freeQuantization(floatQ);
+}
+
+/* At s = 0.25 the value 6 is code 24 exactly; the output keeps the input's grid. */
+void testRelu6ForwardSymInt32ClampsAtTheCodeOfSix(void) {
+    int32_t in[7] = {-3, 0, 5, 23, 24, 25, 100};
+    int32_t out[7] = {-9, -9, -9, -9, -9, -9, -9};
+    float outScale = relu6ForwardSym(in, out, 7, odtTestScale(0.25f), 16);
+    int32_t expected[7] = {0, 0, 5, 23, 24, 24, 24};
+    TEST_ASSERT_EQUAL_INT32_ARRAY(expected, out, 7);
+    TEST_ASSERT_EQUAL_FLOAT(0.25f, outScale);
+}
+
+/* 6 / 0.3125 = 19.2: the ceiling is the nearest code, 19 (value 5.9375). */
+void testRelu6ForwardSymInt32OffGridCeilingRoundsToNearestCode(void) {
+    int32_t in[4] = {18, 19, 20, 25};
+    int32_t out[4] = {0};
+    relu6ForwardSym(in, out, 4, odtTestScale(0.3125f), 16);
+    int32_t expected[4] = {18, 19, 19, 19};
+    TEST_ASSERT_EQUAL_INT32_ARRAY(expected, out, 4);
+}
+
+/* 6 / 4 = 1.5 exactly: half away from zero gives 2, truncation would give 1. */
+void testRelu6ForwardSymInt32HalfWayCeilingRoundsAway(void) {
+    int32_t in[3] = {1, 2, 3};
+    int32_t out[3] = {0};
+    relu6ForwardSym(in, out, 3, odtTestScale(4.f), 16);
+    int32_t expected[3] = {1, 2, 2};
+    TEST_ASSERT_EQUAL_INT32_ARRAY(expected, out, 3);
+}
+
+/* 6 / 0.01 = 600 > 127: on an 8-bit grid the ceiling never fires, only the floor does. */
+void testRelu6ForwardSymInt32CeilingAboveRangeNeverClamps(void) {
+    int32_t in[2] = {-5, 127};
+    int32_t out[2] = {0};
+    odtScale_t s = odtScaleFromFloat(canonFixedScale(0.01f), ODT_SCALE_NEAREST);
+    relu6ForwardSym(in, out, 2, s, 8);
+    int32_t expected[2] = {0, 127};
+    TEST_ASSERT_EQUAL_INT32_ARRAY(expected, out, 2);
+}
+
+/* The ceiling comes from the forward input's scale (0.25 -> c6 = 24); dy sits on another grid
+ * (0.5, whose c6 would be 12), so a ceiling built from dy's scale shows. dx takes dy's scale. */
+void testRelu6BackwardSymInt32PassesOnlyInsideTheCodeRange(void) {
+    reluConfig_t cfg = {0};
+    cfg.propLossMath = (arithmetic_t){.type = ARITH_SYM_INT32, .roundingMode = HALF_AWAY};
+    layerConfig_t lc = {.relu = &cfg};
+    layer_t layer = {.type = RELU6, .config = &lc};
+    int32_t xCodes[5] = {0, 1, 23, 24, 25};
+    int32_t dyCodes[5] = {5, 6, 7, 8, 9};
+    int32_t dxCodes[5] = {-9, -9, -9, -9, -9};
+    symWire_t xW;
+    symWire_t dyW;
+    symWire_t dxW;
+    tensor_t *x = symWireInit(&xW, xCodes, 5, odtTestScale(0.25f), 16);
+    tensor_t *dy = symWireInit(&dyW, dyCodes, 5, odtTestScale(0.5f), 16);
+    tensor_t *dx = symWireInit(&dxW, dxCodes, 5, odtTestScale(1.f), 16);
+
+    layerFunctions[RELU6].backward(&layer, x, dy, dx, NULL);
+
+    int32_t expected[5] = {0, 6, 7, 0, 0};
+    TEST_ASSERT_EQUAL_INT32_ARRAY(expected, dxCodes, 5);
+    TEST_ASSERT_EQUAL_FLOAT(0.5f, odtScaleToFloat(dxW.qc.scale));
+}
+
+/* Biased exponents (bias 127): 125 is E = -2, so c6 = 6 * 2^2 = 24; 128 is E = 1, so c6 = 3.
+ * Each block clamps at its own ceiling and both exponents are copied. */
+void testRelu6ForwardBfpClampsPerBlockCeiling(void) {
+    reluConfig_t cfg = {0};
+    cfg.forwardMath = (arithmetic_t){.type = ARITH_BFP, .roundingMode = HALF_AWAY};
+    layerConfig_t lc = {.relu = &cfg};
+    layer_t layer = {.type = RELU6, .config = &lc};
+    size_t dims[] = {1, 8};
+    int32_t inCodes[8] = {-1, 10, 24, 30, 2, 3, 4, -5};
+    uint8_t inExps[2] = {125, 128};
+    int32_t outCodes[8] = {-9, -9, -9, -9, -9, -9, -9, -9};
+    uint8_t outExps[2] = {127, 127};
+    tensor_t *input = buildBfpWireWithCodes(dims, 2, 8, 8, 2, 4, inCodes, inExps);
+    tensor_t *output = buildBfpWireWithCodes(dims, 2, 8, 8, 2, 4, outCodes, outExps);
+
+    layerFunctions[RELU6].forward(&layer, input, output, NULL);
+
+    int32_t got[8];
+    unpackSignExtend(output->data, 8, 0, got, 8);
+    int32_t expected[8] = {0, 10, 24, 24, 2, 3, 3, 0};
+    TEST_ASSERT_EQUAL_INT32_ARRAY(expected, got, 8);
+    bfpQConfig_t *outQC = output->quantization->qConfig;
+    TEST_ASSERT_EQUAL_UINT8(125, outQC->exponents[0]);
+    TEST_ASSERT_EQUAL_UINT8(128, outQC->exponents[1]);
+    freeTensor(output);
+    freeTensor(input);
+}
+
+/* E = 2 (stored 129): 6 * 2^-2 = 1.5 rounds half away to code 2; a plain right shift gives 1. */
+void testRelu6ForwardBfpPositiveExponentCeilingRoundsAway(void) {
+    reluConfig_t cfg = {0};
+    cfg.forwardMath = (arithmetic_t){.type = ARITH_BFP, .roundingMode = HALF_AWAY};
+    layerConfig_t lc = {.relu = &cfg};
+    layer_t layer = {.type = RELU6, .config = &lc};
+    size_t dims[] = {1, 3};
+    int32_t inCodes[3] = {1, 2, 3};
+    uint8_t inExps[1] = {129};
+    tensor_t *input = buildBfpWireWithCodes(dims, 2, 8, 8, 1, 0, inCodes, inExps);
+    tensor_t *output = buildBfpWireWithCodes(dims, 2, 8, 8, 1, 0, NULL, NULL);
+
+    layerFunctions[RELU6].forward(&layer, input, output, NULL);
+
+    int32_t got[3];
+    unpackSignExtend(output->data, 8, 0, got, 3);
+    int32_t expected[3] = {1, 2, 2};
+    TEST_ASSERT_EQUAL_INT32_ARRAY(expected, got, 3);
+    freeTensor(output);
+    freeTensor(input);
+}
+
+/* The mask uses the forward input's block ceilings (E = -2 -> 24, E = 1 -> 3). dy carries other
+ * exponents on the same blocks (E = 0 -> 6, E = -3 -> 48), so a ceiling built from dy's exponent
+ * keeps or drops different positions. dx takes dy's exponents. */
+void testRelu6BackwardBfpUsesTheForwardInputBlockCeiling(void) {
+    reluConfig_t cfg = {0};
+    cfg.propLossMath = (arithmetic_t){.type = ARITH_BFP, .roundingMode = HALF_AWAY};
+    layerConfig_t lc = {.relu = &cfg};
+    layer_t layer = {.type = RELU6, .config = &lc};
+    size_t dims[] = {1, 8};
+    int32_t xCodes[8] = {0, 10, 24, 30, 2, 3, 4, -5};
+    uint8_t xExps[2] = {125, 128};
+    int32_t dyCodes[8] = {7, -8, 9, 10, 11, -12, 13, 14};
+    uint8_t dyExps[2] = {127, 124};
+    int32_t dxCodes[8] = {-9, -9, -9, -9, -9, -9, -9, -9};
+    uint8_t dxExps[2] = {127, 127};
+    tensor_t *x = buildBfpWireWithCodes(dims, 2, 8, 8, 2, 4, xCodes, xExps);
+    tensor_t *dy = buildBfpWireWithCodes(dims, 2, 8, 8, 2, 4, dyCodes, dyExps);
+    tensor_t *dx = buildBfpWireWithCodes(dims, 2, 8, 8, 2, 4, dxCodes, dxExps);
+
+    layerFunctions[RELU6].backward(&layer, x, dy, dx, NULL);
+
+    int32_t got[8];
+    unpackSignExtend(dx->data, 8, 0, got, 8);
+    int32_t expected[8] = {0, -8, 0, 0, 11, 0, 0, 0};
+    TEST_ASSERT_EQUAL_INT32_ARRAY(expected, got, 8);
+    bfpQConfig_t *dxQC = dx->quantization->qConfig;
+    TEST_ASSERT_EQUAL_UINT8(127, dxQC->exponents[0]);
+    TEST_ASSERT_EQUAL_UINT8(124, dxQC->exponents[1]);
+    freeTensor(dx);
+    freeTensor(dy);
+    freeTensor(x);
+}
+
 int main(void) {
     UNITY_BEGIN();
+    RUN_TEST(testRelu6ForwardFloat32ClampsToZeroAndSix);
+    RUN_TEST(testRelu6BackwardFloat32PassesOnlyStrictlyInside);
+    RUN_TEST(testRelu6ForwardSymInt32ClampsAtTheCodeOfSix);
+    RUN_TEST(testRelu6ForwardSymInt32OffGridCeilingRoundsToNearestCode);
+    RUN_TEST(testRelu6ForwardSymInt32HalfWayCeilingRoundsAway);
+    RUN_TEST(testRelu6ForwardSymInt32CeilingAboveRangeNeverClamps);
+    RUN_TEST(testRelu6BackwardSymInt32PassesOnlyInsideTheCodeRange);
+    RUN_TEST(testRelu6ForwardBfpClampsPerBlockCeiling);
+    RUN_TEST(testRelu6ForwardBfpPositiveExponentCeilingRoundsAway);
+    RUN_TEST(testRelu6BackwardBfpUsesTheForwardInputBlockCeiling);
     RUN_TEST(testReluForwardFloat);
     RUN_TEST(testReluForwardSymInt32);
 

@@ -740,6 +740,19 @@ negative codes to 0 (the block's grid stays valid, just no longer absmax-tight
 the loss codes by the SIGN of the forward input's codes. What is transparent in
 both cases is the GRID, never necessarily the code values.
 
+**ReLU6 (`RELU6`).** Block-transparent like Relu: the exponents are copied,
+and each block clamps its codes at its own ceiling
+`c6(E) = roundHalfAway(6·2^-E)`, saturated at the block's qMax
+`2^(mantissaBits−1) − 1`, with E the unbiased block exponent. For E ≤ 0 that
+is an exact left shift; for E > 0 it is a half-away right shift
+(`bfpShrHalfAway`). The ceiling is computed once per block, when the walk
+enters it, never per element. The backward passes loss codes iff
+`0 < x_code < c6(E_x)`, where `E_x` is the exponent of the FORWARD INPUT's
+block at that element (the forward input may carry its own grid), never the
+loss's. A block whose E puts 6 below half an LSB gets `c6 = 0` and clamps
+every code to 0: that grid cannot express 6, the same utilization drop
+deviations register 6 accepts for Relu. RELU6 uses Relu's wire gates.
+
 Both require the wire pair to share the same **element count** AND
 `{numGroups, groupSize, mantissaBits, exponentBits}`. The element count is a
 SEPARATE check (`bfpRequireElementCount`, not `bfpRequireSameGeometry`) for a
@@ -791,7 +804,8 @@ BFP bytes, so that the rule applied literally does not flag correct code:
    consumes;
 3. `gteBfpZero` in `src/arithmetic/Comparison.c` — **Relu's FORWARD packed walk
    lives there**, not in `Relu.c`, which only calls it;
-4. the three outside-funnel layers themselves: `Relu.c`'s backward sign mask,
+4. the three outside-funnel layers themselves: `Relu.c`'s backward sign mask
+   and its ReLU6 forward clamp and backward mask (per-block ceilings),
    `Dropout.c`'s two-pass bridge, and `Flatten.c`'s whole-payload `memcpy`.
 
 Anywhere else, a raw `->data` walk over BFP bytes is a bug. Test fixtures are

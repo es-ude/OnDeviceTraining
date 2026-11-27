@@ -11,7 +11,7 @@
 #include "StorageApi.h"
 #include "TensorApi.h"
 
-static layer_t *buildReluLayer(layerQuant_t *lq, bool owning, const char *who) {
+static layer_t *buildReluLayer(layerType_t type, layerQuant_t *lq, bool owning, const char *who) {
     if (lq == NULL) {
         PRINT_ERROR("%s: lq pointer is NULL", who);
         exit(1);
@@ -27,7 +27,7 @@ static layer_t *buildReluLayer(layerQuant_t *lq, bool owning, const char *who) {
     reluValidateConfig(&probe, who);
 
     layer_t *layer = reserveMemory(sizeof(layer_t));
-    layer->type = RELU;
+    layer->type = type;
     layerConfig_t *layerCfg = reserveMemory(sizeof(layerConfig_t));
     reluConfig_t *cfg = reserveMemory(sizeof(reluConfig_t));
     layerCfg->relu = cfg;
@@ -43,11 +43,19 @@ static layer_t *buildReluLayer(layerQuant_t *lq, bool owning, const char *who) {
 }
 
 layer_t *reluLayerInit(layerQuant_t *lq) {
-    return buildReluLayer(lq, false, "reluLayerInit");
+    return buildReluLayer(RELU, lq, false, "reluLayerInit");
 }
 
 layer_t *reluLayerInitOwning(layerQuant_t *lq) {
-    return buildReluLayer(lq, true, "reluLayerInitOwning");
+    return buildReluLayer(RELU, lq, true, "reluLayerInitOwning");
+}
+
+layer_t *relu6LayerInit(layerQuant_t *lq) {
+    return buildReluLayer(RELU6, lq, false, "relu6LayerInit");
+}
+
+layer_t *relu6LayerInitOwning(layerQuant_t *lq) {
+    return buildReluLayer(RELU6, lq, true, "relu6LayerInitOwning");
 }
 
 void freeReluLayer(layer_t *reluLayer) {

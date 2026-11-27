@@ -618,11 +618,13 @@ static void deserializeLayer(layer_t *layer, FILE *f) {
         linearValidateConfig(linearConfig, "deserializeModel: LINEAR");
         break;
     }
-    case RELU: {
+    case RELU:
+    case RELU6: {
         reluConfig_t *reluConfig = layer->config->relu;
         deserializeLayerTail(&reluConfig->forwardMath, &reluConfig->propLossMath,
                              reluConfig->outputQ, reluConfig->propLossQ, f);
-        reluValidateConfig(reluConfig, "deserializeModel: RELU");
+        reluValidateConfig(reluConfig, layer->type == RELU ? "deserializeModel: RELU"
+                                                           : "deserializeModel: RELU6");
         break;
     }
     case ADD: {

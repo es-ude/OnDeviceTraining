@@ -225,7 +225,8 @@ static void serializeLayer(layer_t *layer, FILE *f) {
         serializeQuantization(linearConfig->propLossQ, f);
         break;
     }
-    case RELU: {
+    case RELU:
+    case RELU6: {
         reluConfig_t *reluConfig = layer->config->relu;
         serializeLayerTail(&reluConfig->forwardMath, &reluConfig->propLossMath, reluConfig->outputQ,
                            reluConfig->propLossQ, f);

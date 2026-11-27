@@ -39,6 +39,7 @@ quantization_t *layerOutputQ(layer_t *layer) {
     case LINEAR:
         return layer->config->linear->outputQ;
     case RELU:
+    case RELU6:
         return layer->config->relu->outputQ;
     case SOFTMAX:
         return layer->config->softmax->outputQ;
@@ -151,6 +152,7 @@ quantization_t *backwardWireQ(layer_t *layer) {
     case ADAPTIVE_AVGPOOL1D:
         return layer->config->adaptiveAvgPool1d->propLossQ;
     case RELU:
+    case RELU6:
         return layer->config->relu->propLossQ;
     case SOFTMAX:
         return layer->config->softmax->propLossQ;
@@ -177,6 +179,7 @@ arithmetic_t layerForwardMath(layer_t *layer) {
     case LINEAR:
         return layer->config->linear->forwardMath;
     case RELU:
+    case RELU6:
         return layer->config->relu->forwardMath;
     case SOFTMAX:
         return layer->config->softmax->forwardMath;
@@ -335,7 +338,8 @@ static const char *nonFloat32Field(layer_t *layer, bool forwardOnly) {
     }
     case BATCHNORM1D:
         return NULL; /* the factory and the loader admit only FLOAT32 */
-    case RELU: {
+    case RELU:
+    case RELU6: {
         const reluConfig_t *c = layer->config->relu;
         return wireNonFloat32(c->forwardMath, c->propLossMath, c->outputQ, c->propLossQ,
                               forwardOnly);
@@ -423,6 +427,7 @@ bool layerForwardUpdatesState(const layer_t *layer) {
     case LAYERNORM:
     case GROUPNORM:
     case RELU:
+    case RELU6:
     case SOFTMAX:
     case MAXPOOL1D:
     case AVGPOOL1D:
@@ -491,6 +496,7 @@ size_t layerForwardCost(const layer_t *layer, size_t inElements, size_t outEleme
     case BATCHNORM1D:
     case SOFTMAX:
     case RELU:
+    case RELU6:
     case DROPOUT:
     case QUANTIZATION:
     case ADD:
@@ -505,6 +511,8 @@ static const char *scaleTransparentName(layerType_t type) {
     switch (type) {
     case RELU:
         return "Relu";
+    case RELU6:
+        return "Relu6";
     case DROPOUT:
         return "Dropout";
     case FLATTEN:

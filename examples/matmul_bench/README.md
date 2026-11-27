@@ -131,3 +131,42 @@ about 24× slower. The cost is the per-element index maths
 (`calcElementIndexByIndices` and byte-wise loads for every operand read),
 not the multiply-adds. A 5× gain over this baseline is therefore not a
 meaningful target; the speed work has to be judged against the ≈ 144× above.
+
+## Speed change 1: strided GEMM core with direct indexing
+
+Commit `c2cb5bfe3d17` (`perf(matmul): strided FLOAT32 GEMM core with direct
+indexing`) against the previous kernel `b75e89d3e5a4` (the naive one).
+`run_bench.py` with preset `examples_release`, gcc 15.2.0, Ryzen 9 9950X,
+`taskset -c 2`, `--reps 10` after 2 warm-ups, three runs. The machine was
+idle (load average 0.15–1.00, the bench's own thread included). Per shape,
+the three runs agree to within 8 % (qkv.fwd); 14 of the 18 shapes agree to within 2.5 %. The
+geometric mean vs prev is 17.34 / 17.45 / 17.37 over the three runs.
+
+| shape | M×K×N | aT | bT | GMAC/s (median of 3 runs) | min–max | vs prev | vs naive | bits = naive |
+|---|---|---|---|---|---|---|---|---|
+| qkv.fwd | 6336×64×192 | N | T | 4.0597 | 4.0547–4.3859 | 23.74 | 23.56 | yes |
+| qkv.dX | 6336×192×64 | N | N | 3.2184 | 3.0788–3.2245 | 18.80 | 18.78 | yes |
+| qkv.dW | 192×6336×64 | T | N | 1.0922 | 1.0878–1.0933 | 8.52 | 8.59 | yes |
+| out.fwd | 6336×64×64 | N | T | 4.3600 | 4.3510–4.3671 | 25.22 | 25.43 | yes |
+| out.dX | 6336×64×64 | N | N | 4.3445 | 4.3378–4.3473 | 25.14 | 25.16 | yes |
+| out.dW | 64×6336×64 | T | N | 1.1017 | 1.0972–1.1119 | 8.25 | 8.42 | yes |
+| mlp1.fwd | 6336×64×256 | N | T | 4.4106 | 4.4093–4.4131 | 25.64 | 25.73 | yes |
+| mlp1.dX | 6336×256×64 | N | N | 2.7969 | 2.7432–2.8082 | 16.64 | 16.58 | yes |
+| mlp1.dW | 256×6336×64 | T | N | 0.7483 | 0.7425–0.7502 | 5.84 | 5.92 | yes |
+| mlp2.fwd | 6336×256×64 | N | T | 3.2617 | 3.1514–3.2619 | 18.65 | 18.71 | yes |
+| mlp2.dX | 6336×64×256 | N | N | 3.1720 | 3.0380–3.1809 | 19.28 | 19.18 | yes |
+| mlp2.dW | 64×6336×256 | T | N | 0.8374 | 0.8225–0.8426 | 6.63 | 6.64 | yes |
+| attn.QKt | 99×64×99 | N | T | 4.3006 | 4.2990–4.3027 | 24.76 | 24.80 | yes |
+| attn.PV | 99×99×64 | N | N | 4.0535 | 4.0521–4.0554 | 23.24 | 23.27 | yes |
+| attn.dQ | 99×99×64 | N | N | 4.0539 | 4.0516–4.0555 | 23.28 | 23.26 | yes |
+| attn.dK | 99×99×64 | T | N | 4.0508 | 4.0485–4.0542 | 23.37 | 23.24 | yes |
+| attn.dP | 99×64×99 | N | T | 4.2989 | 4.2974–4.3030 | 24.77 | 24.84 | yes |
+| attn.dV | 99×99×64 | T | N | 4.0501 | 4.0480–4.0504 | 23.29 | 23.24 | yes |
+| **geomean** | | | | 2.81 | | **17.37** | 17.41 | |
+
+Gate K5 passes: the stated gain is ≥ 2×, the geometric mean vs prev is 17.37×,
+and the worst shape is mlp1.dW at 5.84× (≥ 0.95). Every shape stays bit-identical
+to the naive kernel. The large dW forms (A transposed, reduction over the 6336
+rows) are the slow ones, at 0.75–1.1 GMAC/s: with an i-j-k loop, both of their
+operands are read with a stride across rows. Against the ≈ 144× that is needed,
+this change brings 17.4×.

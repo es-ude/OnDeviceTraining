@@ -41,7 +41,7 @@ def checkout(repo: Path, work_root: Path, commit: str) -> Path:
 
 def build_and_run(ws: Path, preset: str, args: argparse.Namespace, json_out: Path) -> dict:
     shutil.rmtree(ws / "build" / preset, ignore_errors=True)
-    run(["cmake", "--preset", preset], cwd=ws)
+    run(["cmake", "--preset", preset, f"-DCMAKE_C_COMPILER={args.cc}"], cwd=ws)
     run(["cmake", "--build", "--preset", preset, "--target", "bench_matmul"], cwd=ws)
     binary = ws / "build" / preset / "examples" / "matmul_bench" / "bench_matmul"
     cmd = [str(binary), "--shapes", args.shapes, "--reps", str(args.reps), "--json", str(json_out)]
@@ -92,6 +92,7 @@ def main() -> None:
     parser.add_argument("--work-root", type=Path, help="parent of the per-revision workspaces (default: repo's parent)")
     parser.add_argument("--fetch", metavar="REMOTE", help="jj git fetch from this remote first")
     parser.add_argument("--preset", default="examples_release")
+    parser.add_argument("--cc", default="gcc", help="C compiler (the dev shell exports CC=clang; timings use gcc)")
     parser.add_argument("--shapes", default="kwt")
     parser.add_argument("--reps", type=int, default=10)
     parser.add_argument("--cpu", type=int, default=2, help="CPU to pin with taskset; -1 runs unpinned")

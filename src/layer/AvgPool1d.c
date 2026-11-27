@@ -306,20 +306,26 @@ void avgPool1dForward(layer_t *layer, tensor_t *input, tensor_t *output, const l
         output);
 }
 
-static void avgPool1dBackwardFloat(const avgPool1dConfig_t *cfg, tensor_t *lossGrad,
-                                   tensor_t *propLoss) {
+/* rawOut may be the target or uninitialized scratch: clear before accumulating overlapping
+ * contributions. */
+static void avgPool1dBackwardKernelFloat(tensor_t **ops, size_t n, tensor_t *rawOut,
+                                         tensor_t *auxOut, const void *ctx, rngStream_t *rs) {
+    (void)n;
+    (void)auxOut;
+    (void)rs;
+    const avgPool1dConfig_t *cfg = ctx;
+    const tensor_t *lossGrad = ops[0];
     size_t batch = lossGrad->shape->dimensions[0];
     size_t channels = lossGrad->shape->dimensions[1];
     size_t outputLength = lossGrad->shape->dimensions[2];
-    size_t inputLength = propLoss->shape->dimensions[2];
+    size_t inputLength = rawOut->shape->dimensions[2];
 
     windowGeometry1d_t geom = windowGeometry1dCalc(inputLength, cfg->kernel);
 
     float const *gyArr = (float const *)lossGrad->data;
-    float *gxArr = (float *)propLoss->data;
+    float *gxArr = (float *)rawOut->data;
     float divisor = (float)cfg->kernel->size;
 
-    // propLoss may hold stale bytes; clear before accumulating overlapping contributions.
     memset(gxArr, 0, batch * channels * inputLength * sizeof(float));
 
     for (size_t b = 0; b < batch; b++) {
@@ -505,15 +511,15 @@ void avgPool1dBackward(layer_t *layer, tensor_t *forwardInput, tensor_t *lossGra
 
     switch (cfg->propLossMath.type) {
     case ARITH_FLOAT32:
-        /* This path casts lossGrad and propLoss directly to float. */
         bfpRequireNoBfpWire(lossGrad, "AvgPool1d backward (lossGrad)");
         bfpRequireNoBfpWire(propLoss, "AvgPool1d backward (propLoss)");
-        avgPool1dBackwardFloat(cfg, lossGrad, propLoss);
-        break;
+        /* fall through */
     case ARITH_SYM_INT32:
         executeOp(
             &(opSpec_t){
-                .kernel = avgPool1dBackwardKernelSymInt32,
+                .kernel = cfg->propLossMath.type == ARITH_SYM_INT32
+                              ? avgPool1dBackwardKernelSymInt32
+                              : avgPool1dBackwardKernelFloat,
                 .ctx = cfg,
                 .inputs = (tensor_t *[]){lossGrad},
                 .nInputs = 1,

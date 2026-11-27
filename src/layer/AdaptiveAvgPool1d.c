@@ -217,16 +217,24 @@ void adaptiveAvgPool1dForward(layer_t *layer, tensor_t *input, tensor_t *output,
         output);
 }
 
-static void adaptiveAvgPool1dBackwardFloat(tensor_t *lossGrad, tensor_t *propLoss) {
+/* rawOut may be the target or uninitialized scratch: clear before accumulating overlapping
+ * contributions. */
+static void adaptiveAvgPool1dBackwardKernelFloat(tensor_t **ops, size_t n, tensor_t *rawOut,
+                                                 tensor_t *auxOut, const void *ctx,
+                                                 rngStream_t *rs) {
+    (void)n;
+    (void)auxOut;
+    (void)ctx;
+    (void)rs;
+    const tensor_t *lossGrad = ops[0];
     size_t batch = lossGrad->shape->dimensions[0];
     size_t channels = lossGrad->shape->dimensions[1];
     size_t outputLength = lossGrad->shape->dimensions[2];
-    size_t inputLength = propLoss->shape->dimensions[2];
+    size_t inputLength = rawOut->shape->dimensions[2];
 
     float const *gyArr = (float const *)lossGrad->data;
-    float *gxArr = (float *)propLoss->data;
+    float *gxArr = (float *)rawOut->data;
 
-    // propLoss may hold stale bytes; clear before accumulating overlapping contributions.
     memset(gxArr, 0, batch * channels * inputLength * sizeof(float));
 
     for (size_t b = 0; b < batch; b++) {
@@ -346,15 +354,15 @@ void adaptiveAvgPool1dBackward(layer_t *layer, tensor_t *forwardInput, tensor_t 
 
     switch (cfg->propLossMath.type) {
     case ARITH_FLOAT32:
-        /* This path casts lossGrad and propLoss directly to float. */
         bfpRequireNoBfpWire(lossGrad, "AdaptiveAvgPool1d backward (lossGrad)");
         bfpRequireNoBfpWire(propLoss, "AdaptiveAvgPool1d backward (propLoss)");
-        adaptiveAvgPool1dBackwardFloat(lossGrad, propLoss);
-        break;
+        /* fall through */
     case ARITH_SYM_INT32:
         executeOp(
             &(opSpec_t){
-                .kernel = adaptiveAvgPool1dBackwardKernelSymInt32,
+                .kernel = cfg->propLossMath.type == ARITH_SYM_INT32
+                              ? adaptiveAvgPool1dBackwardKernelSymInt32
+                              : adaptiveAvgPool1dBackwardKernelFloat,
                 .ctx = cfg,
                 .inputs = (tensor_t *[]){lossGrad},
                 .nInputs = 1,

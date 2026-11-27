@@ -16,6 +16,8 @@
 #include "expected_adaptive_avg_pool_1d.h"
 #include "unity.h"
 
+#include "PackedWire.h"
+
 void setUp(void) {}
 void tearDown(void) {}
 
@@ -788,6 +790,44 @@ void testAdaptiveAvgPool1dInitConfigClearsOwnsQuantizations(void) {
     TEST_ASSERT_EQUAL_UINT8(0, *(const unsigned char *)&cfg.ownsQuantizations);
 }
 
+/* A packed SYM 8 dy (5, -3 at scale 1/16) into a packed ASYM 8 dx under FLOAT32 math: the
+ * backward converts both wires instead of reading their bytes as floats, and writes no byte past
+ * the dx's four. One ASYM 8 step of the dx's [-3, 5] range is 8 / 255, so half of it bounds each
+ * decoded value's error. */
+#define POOL_PACKED_DX_TOL (0.5f * 8.0f / 255.0f + 1e-6f)
+
+static void poolPackedWires(packedWire_t *dy, packedWire_t *dx) {
+    static const size_t dyDims[3] = {1, 1, 2};
+    static const size_t dxDims[3] = {1, 1, 4};
+    (void)packedWireInit(dy, SYM, 8, (const int32_t[]){80, -48}, 2, 0.0625f, 0);
+    packedWireView(dy, dyDims, 3);
+    (void)packedWireInit(dx, ASYM, 8, (const int32_t[]){0, 0, 0, 0}, 4, 1.0f, 0);
+    packedWireView(dx, dxDims, 3);
+    memset(dx->bytes + 4, 0xEE, sizeof dx->bytes - 4);
+}
+
+static void assertPoolPackedDx(const packedWire_t *dx, const float *expected) {
+    for (size_t i = 4; i < sizeof dx->bytes; i++) {
+        TEST_ASSERT_EQUAL_HEX8_MESSAGE(0xEE, dx->bytes[i], "the backward wrote past the dx wire");
+    }
+    float got[4];
+    packedWireValues(dx, got);
+    for (size_t i = 0; i < 4; i++) {
+        TEST_ASSERT_FLOAT_WITHIN(POOL_PACKED_DX_TOL, expected[i], got[i]);
+    }
+}
+void testAdaptiveAvgPool1dFloatBackwardConvertsPackedWires(void) {
+    adaptivePoolRun_t r = build(NULL, (size_t[]){1, 1, 4}, 2, NULL, (size_t[]){1, 1, 2});
+    packedWire_t dy;
+    packedWire_t dx;
+    poolPackedWires(&dy, &dx);
+    adaptiveAvgPool1dBackward(r.layer, NULL, &dy.t, &dx.t, NULL);
+    assertPoolPackedDx(&dx, (const float[]){2.5f, 2.5f, -1.5f, -1.5f});
+    freeTensor(r.output);
+    freeTensor(r.input);
+    freeQuantization(r.q);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testForwardBasic);
@@ -816,5 +856,6 @@ int main(void) {
     RUN_TEST(testAdaptiveAvgPool1dBackwardRejectsMismatchedShapes);
     RUN_TEST(testAdaptiveAvgPool1dSrForwardIsAPureFunctionOfItsForwardOpKey);
     RUN_TEST(testAdaptiveAvgPool1dInitConfigClearsOwnsQuantizations);
+    RUN_TEST(testAdaptiveAvgPool1dFloatBackwardConvertsPackedWires);
     return UNITY_END();
 }

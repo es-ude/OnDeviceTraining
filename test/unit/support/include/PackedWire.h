@@ -17,8 +17,8 @@
 #define PACKED_WIRE_MAX_ELEMS 64u
 
 typedef struct packedWire {
-    size_t dims[1];
-    size_t order[1];
+    size_t dims[4];
+    size_t order[4];
     shape_t shape;
     odtScale_t scale;
     uint16_t zeroPoint;
@@ -66,12 +66,36 @@ static inline tensor_t *packedWireInit(packedWire_t *w, qtype_t type, uint8_t qB
     return &w->t;
 }
 
+/* Views the wire's n codes as a dense rank-`rank` tensor (rank <= 4) whose dims multiply to n. */
+static inline void packedWireView(packedWire_t *w, const size_t *dims, size_t rank) {
+    size_t n = 1;
+    for (size_t i = 0; i < rank; i++) {
+        n *= dims[i];
+    }
+    TEST_ASSERT_TRUE(rank <= 4u && n == w->dims[0]);
+    memcpy(w->dims, dims, rank * sizeof(size_t));
+    setOrderOfDimsForNewTensor(rank, w->order);
+    w->shape.numberOfDimensions = rank;
+}
+
 /* The wire's n codes, widened to int32 (sign-extended for SYM, zero-extended for ASYM). */
 static inline void packedWireCodes(const packedWire_t *w, int32_t *out) {
+    size_t n = calcNumberOfElementsByShape((shape_t *)&w->shape);
     if (w->q.type == SYM) {
-        unpackSignExtend(w->bytes, w->symQc.qBits, 0, out, w->dims[0]);
+        unpackSignExtend(w->bytes, w->symQc.qBits, 0, out, n);
     } else {
-        unpackZeroExtend(w->bytes, w->asymQc.qBits, 0, out, w->dims[0]);
+        unpackZeroExtend(w->bytes, w->asymQc.qBits, 0, out, n);
+    }
+}
+
+/* The wire's n values, decoded (ASYM codes minus the zero point) and scaled. */
+static inline void packedWireValues(const packedWire_t *w, float *out) {
+    size_t n = calcNumberOfElementsByShape((shape_t *)&w->shape);
+    int32_t codes[PACKED_WIRE_MAX_ELEMS];
+    packedWireCodes(w, codes);
+    int32_t zp = w->q.type == ASYM ? (int32_t)w->zeroPoint : 0;
+    for (size_t i = 0; i < n; i++) {
+        out[i] = (float)(codes[i] - zp) * odtScaleToFloat(w->scale);
     }
 }
 

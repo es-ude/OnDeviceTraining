@@ -373,6 +373,7 @@ add_elastic_ai_unit_test(
         LIB_UNDER_TEST
         MaxPool1d
         MORE_LIBS
+        odt_test_packed_wire
         CommonLayerLibs
         TensorApi
         QuantizationApi
@@ -391,6 +392,7 @@ add_elastic_ai_unit_test(
         LIB_UNDER_TEST
         AvgPool1d
         MORE_LIBS
+        odt_test_packed_wire
         CommonLayerLibs
         TensorApi
         QuantizationApi
@@ -423,6 +425,7 @@ add_elastic_ai_unit_test(
         LIB_UNDER_TEST
         AdaptiveAvgPool1d
         MORE_LIBS
+        odt_test_packed_wire
         CommonLayerLibs
         TensorApi
         QuantizationApi

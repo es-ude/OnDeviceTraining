@@ -20,6 +20,7 @@ target_link_libraries(RematPlan PRIVATE
         Common
         Rounding
         ArithmeticType
+        SymGroupFold
 )
 
 # Remat (#4): the swappable scheduler interface and its rows (ARENA and

@@ -49,7 +49,7 @@ only) and grouped grad/optimizer-state templates (SYM/ASYM/BFP) are unsupported.
 | `LAYERNORM` | ✓ | ✓ | ✓ native fwd, ~ float-core bwd | ✓ native (fwd+bwd) | ~ SYM_INT32/BFP | ~ SYM/ASYM/BFP (SYM_INT32/BFP bwd only) | ✓ |
 | `GROUPNORM` | ✓ | ✓ | ✓ native fwd, ~ float-core bwd | ✓ native (fwd+bwd) | ~ SYM_INT32/BFP | ~ SYM/ASYM/BFP (SYM_INT32/BFP bwd only) | ✓ |
 | `BATCHNORM1D` | ✓ (affine) | ✓ | – FLOAT32 only | – FLOAT32 only | – | – | ✓ |
-| `RELU` | – | ✓ | ✓ scale-transparent (SYM_INT32, packed SYM, ASYM: clamps at the zero point) | ✓ packed-transparent | n/a | n/a | ✓ |
+| `RELU` | – | ✓ | ✓ scale-transparent (SYM_INT32, packed SYM, ASYM: clamps at the zero point; the factories run a packed wire on codes) | ✓ packed-transparent | n/a | n/a | ✓ |
 | `RELU6` | – | ✓ | ✓ scale-transparent (ceiling code `round(6/s)`; packed SYM, ASYM: `[z, z + c6]`) | ✓ packed-transparent (per-block ceiling) | n/a | n/a | ✓ |
 | `SOFTMAX` | – | ✓ | ~ dequant-to-float | ✓ native (fwd+bwd, i-exp + shift knob) | n/a | n/a | ✓ |
 | `FLATTEN` | – | ✓ | ✓ scale-transparent (packed SYM, ASYM: byte copy, equal dtype and width) | ✓ packed-transparent | n/a | n/a | ✓ |
@@ -213,7 +213,10 @@ Notes on the qualified cells:
   (integer block alignment). The config admits FLOAT32, SYM_INT32, SYM, ASYM or BFP wires
   (an `ARITH_BFP` slot writes a BFP or FLOAT32 wire), and training runs all five. The fan-out
   accumulate into a quantized gradient (a packed SYM or ASYM one through the SYM kernel) runs the
-  same kernel under HALF_AWAY, so every remat plan gives the same bits.
+  same kernel under HALF_AWAY, so every remat plan gives the same bits. The fold caps its
+  operands at 16 bits and reads an ASYM code minus its zero point at qBits + 1, so a remat init
+  refuses, by wire, an ASYM 16 (or wider SYM-class) wire into an `ARITH_SYM_INT32` ADD or into
+  an accumulate onto a SYM-class gradient.
 - **Training** — a wire read by more than one node (fan-out) gets one gradient from
   each reader; the backward writes the first and sums the rest into it, so the
   gradient is complete before it flows past the fork.

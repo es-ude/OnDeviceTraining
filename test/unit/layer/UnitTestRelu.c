@@ -1201,6 +1201,38 @@ void testReluForwardRefusesAnAsymToSymPair(void) {
                              reluForward(&layer, in, out, NULL));
 }
 
+/* A uniform packed profile derives FLOAT32 math (arithmeticFromQuantization); the factories run
+ * a packed wire in the code domain instead, as Dropout does, so a Relu and a ReLU6 built from
+ * the same lq as their neighbours run their first forward. */
+static void assertFactoryRunsPackedForward(layerType_t type, qtype_t dtype) {
+    quantization_t *q =
+        dtype == SYM ? quantizationInitSym(8, HALF_AWAY) : quantizationInitAsym(8, HALF_AWAY);
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, q);
+    layer_t *layer = type == RELU ? reluLayerInit(&lq) : relu6LayerInit(&lq);
+    TEST_ASSERT_EQUAL_INT(ARITH_SYM_INT32, layer->config->relu->forwardMath.type);
+    TEST_ASSERT_EQUAL_INT(ARITH_SYM_INT32, layer->config->relu->propLossMath.type);
+    packedWire_t inW;
+    packedWire_t outW;
+    uint16_t z = dtype == ASYM ? 10u : 0u;
+    tensor_t *in =
+        packedWireInit(&inW, dtype, 8, (int32_t[]){(int32_t)z - 3, (int32_t)z + 5}, 2, 0.5f, z);
+    tensor_t *out = packedWireInit(&outW, dtype, 8, (int32_t[]){0, 0}, 2, 1.f, 0);
+    layerFunctions[type].forward(layer, in, out, NULL);
+    int32_t got[2];
+    packedWireCodes(&outW, got);
+    TEST_ASSERT_EQUAL_INT32_ARRAY(((int32_t[]){(int32_t)z, (int32_t)z + 5}), got, 2);
+    freeReluLayer(layer);
+    freeQuantization(q);
+}
+
+void testReluFactoriesRunAPackedProfileInTheCodeDomain(void) {
+    assertFactoryRunsPackedForward(RELU, SYM);
+    assertFactoryRunsPackedForward(RELU, ASYM);
+    assertFactoryRunsPackedForward(RELU6, SYM);
+    assertFactoryRunsPackedForward(RELU6, ASYM);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testRelu6ForwardFloat32ClampsToZeroAndSix);
@@ -1243,5 +1275,6 @@ int main(void) {
     RUN_TEST(testReluBackwardAsymGradMasksToTheGradsZeroPoint);
     RUN_TEST(testReluBackwardSymInt32DyIntoPackedSymDx);
     RUN_TEST(testReluForwardRefusesAnAsymToSymPair);
+    RUN_TEST(testReluFactoriesRunAPackedProfileInTheCodeDomain);
     return UNITY_END();
 }

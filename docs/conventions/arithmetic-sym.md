@@ -647,9 +647,12 @@ for SYM_INT32 and SYM.
   declared at least as wide as the source; `requireTransparentCopyWidth`
   compares SYM_INT32 `qMaxBits` and SYM / ASYM `qBits` at setup.
 - **Arithmetic slot:** `arithmeticFromQuantization` maps SYM / ASYM to
-  `ARITH_FLOAT32`, which reads FLOAT32 wires only. Dropout's factory maps a
-  packed template to `ARITH_SYM_INT32` itself; a Relu or ReLU6 on packed
-  wires takes `ARITH_SYM_INT32` from its `layerQuant_t`.
+  `ARITH_FLOAT32`, which reads FLOAT32 wires only. The Dropout, Relu and
+  ReLU6 factories map a slot whose wire is packed to `ARITH_SYM_INT32`
+  themselves (Relu and ReLU6 per slot: `forwardMath` from `outputQ`,
+  `propLossMath` from `propLossQ`).
+- **Flatten's dx** carries its dy's config (remat D63), so a FLOAT32 head
+  behind a packed backbone passes a FLOAT32 gradient through the Flatten.
 
 ## ADD SYM_INT32: both inputs on one power-of-two scale
 

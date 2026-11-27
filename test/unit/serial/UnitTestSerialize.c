@@ -2386,7 +2386,7 @@ static void testGoldenBytesModelReluV5(void) {
         /* wiring: chain */ 0x00,
         /* tag RELU */ 0x01,
         /* forwardMath: ARITH_FLOAT32, HALF_AWAY */ 0x00, 0x00,
-        /* propLossMath: ARITH_FLOAT32, HALF_AWAY */ 0x00, 0x00,
+        /* propLossMath: ARITH_SYM_INT32 (packed propLossQ), HALF_AWAY */ 0x01, 0x00,
         /* outputQ: SYM_INT32, scale 0.5 = m 16384, e -15, SR_HALF_AWAY, qMaxBits 12 */
         0x02, 0x00, 0x40, 0xF1, 0xFF, 0x01, 0x0C,
         /* propLossQ: ASYM, numGroups 1 u32 LE, groupSize 0 u32 LE, scales[0]
@@ -2440,7 +2440,8 @@ static void testSerializeScaleRecordIsDyadicV9(void) {
         /* layerCount u32 LE */ 0x01, 0x00, 0x00, 0x00,
         /* wiring: chain */ 0x00,
         /* tag RELU */ 0x01,
-        /* forwardMath, propLossMath: ARITH_FLOAT32, HALF_AWAY */ 0x00, 0x00, 0x00, 0x00,
+        /* forwardMath ARITH_FLOAT32, propLossMath ARITH_SYM_INT32 (packed propLossQ) */ 0x00, 0x00,
+        0x01, 0x00,
         /* outputQ: SYM_INT32, scale m 24576 u16 LE, e -16 i16 LE, SR_HALF_AWAY,
          * qMaxBits 12 */
         0x02, 0x00, 0x60, 0xF0, 0xFF, 0x01, 0x0C,
@@ -2525,7 +2526,7 @@ static void testGoldenBytesModelReluAsymGroupedPropLossV5(void) {
         /* wiring: chain */ 0x00,
         /* tag RELU */ 0x01,
         /* forwardMath: ARITH_FLOAT32, HALF_AWAY */ 0x00, 0x00,
-        /* propLossMath: ARITH_FLOAT32, HALF_AWAY */ 0x00, 0x00,
+        /* propLossMath: ARITH_SYM_INT32 (packed propLossQ), HALF_AWAY */ 0x01, 0x00,
         /* outputQ FLOAT32 */ 0x01,
         /* propLossQ: ASYM, numGroups 2 u32 LE, groupSize 3 u32 LE,
          * scales[0] 0.5 = {16384, -15} / scales[1] 0.25 = {16384, -16},
@@ -2577,18 +2578,18 @@ static void testGoldenBytesModelReluSymOutputV5(void) {
     freeQuantization(symOutputQ);
     freeQuantization(floatQ);
 
-    static const uint8_t expected[] = {/* magic */ 'O', 'D', 'T', 'S',
-                                       /* version u32 LE */ 0x0A, 0x00, 0x00, 0x00,
-                                       /* layerCount u32 LE */ 0x01, 0x00, 0x00, 0x00,
-                                       /* wiring: chain */ 0x00,
-                                       /* tag RELU */ 0x01,
-                                       /* forwardMath: ARITH_FLOAT32, HALF_AWAY */ 0x00, 0x00,
-                                       /* propLossMath: ARITH_FLOAT32, HALF_AWAY */ 0x00, 0x00,
-                                       /* outputQ: SYM, numGroups 1 u32 LE, groupSize 0 u32 LE,
-                                        * scales[0] 0.5 = {16384, -15}, qBits 6, HALF_AWAY */
-                                       0x03, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                                       0x40, 0xF1, 0xFF, 0x06, 0x00,
-                                       /* propLossQ FLOAT32 */ 0x01};
+    static const uint8_t expected[] = {
+        /* magic */ 'O', 'D', 'T', 'S',
+        /* version u32 LE */ 0x0A, 0x00, 0x00, 0x00,
+        /* layerCount u32 LE */ 0x01, 0x00, 0x00, 0x00,
+        /* wiring: chain */ 0x00,
+        /* tag RELU */ 0x01,
+        /* forwardMath: ARITH_SYM_INT32 (packed outputQ), HALF_AWAY */ 0x01, 0x00,
+        /* propLossMath: ARITH_FLOAT32, HALF_AWAY */ 0x00, 0x00,
+        /* outputQ: SYM, numGroups 1 u32 LE, groupSize 0 u32 LE,
+         * scales[0] 0.5 = {16384, -15}, qBits 6, HALF_AWAY */
+        0x03, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0xF1, 0xFF, 0x06, 0x00,
+        /* propLossQ FLOAT32 */ 0x01};
 
     uint8_t got[sizeof(expected) + 8] = {0};
     f = fopen(FILE_PATH, "rb");
@@ -2629,19 +2630,20 @@ static void testGoldenBytesModelReluSymGroupedOutputV5(void) {
     freeQuantization(symGroupedOutputQ);
     freeQuantization(floatQ);
 
-    static const uint8_t expected[] = {/* magic */ 'O', 'D', 'T', 'S',
-                                       /* version u32 LE */ 0x0A, 0x00, 0x00, 0x00,
-                                       /* layerCount u32 LE */ 0x01, 0x00, 0x00, 0x00,
-                                       /* wiring: chain */ 0x00,
-                                       /* tag RELU */ 0x01,
-                                       /* forwardMath: ARITH_FLOAT32, HALF_AWAY */ 0x00, 0x00,
-                                       /* propLossMath: ARITH_FLOAT32, HALF_AWAY */ 0x00, 0x00,
-                                       /* outputQ: SYM, numGroups 2 u32 LE, groupSize 3 u32 LE,
-                                        * scales[0] 0.5 = {16384, -15} / scales[1] 0.25 = {16384,
-                                        * -16}, qBits 6, HALF_AWAY */
-                                       0x03, 0x02, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00,
-                                       0x40, 0xF1, 0xFF, 0x00, 0x40, 0xF0, 0xFF, 0x06, 0x00,
-                                       /* propLossQ FLOAT32 */ 0x01};
+    static const uint8_t expected[] = {
+        /* magic */ 'O', 'D', 'T', 'S',
+        /* version u32 LE */ 0x0A, 0x00, 0x00, 0x00,
+        /* layerCount u32 LE */ 0x01, 0x00, 0x00, 0x00,
+        /* wiring: chain */ 0x00,
+        /* tag RELU */ 0x01,
+        /* forwardMath: ARITH_SYM_INT32 (packed outputQ), HALF_AWAY */ 0x01, 0x00,
+        /* propLossMath: ARITH_FLOAT32, HALF_AWAY */ 0x00, 0x00,
+        /* outputQ: SYM, numGroups 2 u32 LE, groupSize 3 u32 LE,
+         * scales[0] 0.5 = {16384, -15} / scales[1] 0.25 = {16384,
+         * -16}, qBits 6, HALF_AWAY */
+        0x03, 0x02, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x40, 0xF1, 0xFF, 0x00, 0x40,
+        0xF0, 0xFF, 0x06, 0x00,
+        /* propLossQ FLOAT32 */ 0x01};
 
     uint8_t got[sizeof(expected) + 8] = {0};
     f = fopen(FILE_PATH, "rb");

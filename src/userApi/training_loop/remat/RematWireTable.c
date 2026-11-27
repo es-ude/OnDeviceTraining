@@ -17,6 +17,7 @@
 #include "RematPlan.h"
 #include "RematPlanPolicy.h"
 #include "StorageApi.h"
+#include "SymGroupFold.h"
 #include "Tensor.h"
 
 const char *rematWireKindName(uint8_t kind) {
@@ -218,16 +219,60 @@ static void requireNoSymBfpMix(const rematWireFact_t *facts, const uint16_t *ids
     }
 }
 
+/* Exits when a SYM-class wire would enter the ADD fold wider than its cap: the fold reads
+ * SYM_INT32 at qMaxBits, SYM at qBits, and an ASYM code minus its zero point at qBits + 1. */
+static void requireFoldWidth(const rematWireFact_t *f, const char *caller) {
+    unsigned bits = 0;
+    const char *name = NULL;
+    unsigned declared = 0;
+    if (f->dtype == SYM_INT32) {
+        declared = ((const symInt32QConfig_t *)f->tmpl->qConfig)->qMaxBits;
+        bits = declared;
+        name = "SYM_INT32 qMaxBits";
+    } else if (f->dtype == SYM) {
+        declared = ((const symQConfig_t *)f->tmpl->qConfig)->qBits;
+        bits = declared;
+        name = "SYM qBits";
+    } else if (f->dtype == ASYM) {
+        declared = ((const asymQConfig_t *)f->tmpl->qConfig)->qBits;
+        bits = declared + 1u;
+        name = "ASYM qBits";
+    } else {
+        return;
+    }
+    if (bits > ODT_GROUP_FOLD_MAX_X_BITS) {
+        PRINT_ERROR("%s: wire %s %u (%s %u) enters the ADD fold at %u bits, over its %d-bit cap "
+                    "-- declare it narrower (an ASYM code minus its zero point needs qBits + 1)",
+                    caller, rematWireKindName(f->kind), (unsigned)f->index, name, declared, bits,
+                    ODT_GROUP_FOLD_MAX_X_BITS);
+        exit(1);
+    }
+}
+
+/* addAccumulate(src, target) folds both through the SYM kernel when the target is of the SYM
+ * class; a FLOAT32 or BFP target takes its own arm. */
+static void requireAccumulateFoldWidths(const rematWireFact_t *facts, uint16_t target, uint16_t src,
+                                        const char *caller) {
+    if (!isSymClassWire(facts[target].dtype)) {
+        return;
+    }
+    requireFoldWidth(&facts[target], caller);
+    requireFoldWidth(&facts[src], caller);
+}
+
 /* Merge numerics follow the wires (addAccumulate dispatches on its target and trusts this check),
  * so a non-chain model is refused at init, before any block holds its wires, when
  *   - one merge or accumulate mixes SYM-class and BFP wires. The groups: an ADD's input ACTs and
  *     its output ACT; an ADD's dy GRAD and its dx wires (its ACC slots are the only ones: no
  *     other op accumulates dx); a PART and the GRAD its SUM step adds it into;
- *   - an ARITH_BFP ADD reads a non-BFP ACT: the integer forward stages nothing.
+ *   - an ARITH_BFP ADD reads a non-BFP ACT: the integer forward stages nothing;
+ *   - a SYM-class wire enters the ADD fold over its width cap: the input ACTs of an
+ *     ARITH_SYM_INT32 ADD, and both sides of an accumulate (an ACC dx slot, a PART's SUM) into a
+ *     SYM-class target.
  * Needs the facts and the dx slots numbered. Never called on a chain, which has no merge. */
 static void requireCompatibleMergeWires(const rematWireFact_t *facts, size_t numWires,
                                         const model_t *m, lossFuncType_t lt, const uint16_t *dxWire,
-                                        const char *caller) {
+                                        const uint8_t *dxMode, const char *caller) {
     size_t n = m->numLayers;
     for (size_t j = 0; j < n; j++) {
         if (!isMerge(m, j)) {
@@ -237,6 +282,11 @@ static void requireCompatibleMergeWires(const rematWireFact_t *facts, size_t num
         uint8_t k = modelNodeInputs(m, j, ids);
         ids[k] = (uint16_t)(j + 1u);
         requireNoSymBfpMix(facts, ids, k + 1u, caller);
+        if (layerForwardMath(m->layers[j]).type == ARITH_SYM_INT32) {
+            for (uint8_t i = 0; i < k; i++) {
+                requireFoldWidth(&facts[ids[i]], caller);
+            }
+        }
         if (layerForwardMath(m->layers[j]).type != ARITH_BFP) {
             continue;
         }
@@ -259,6 +309,7 @@ static void requireCompatibleMergeWires(const rematWireFact_t *facts, size_t num
             }
             const uint16_t pair[2] = {(uint16_t)open, (uint16_t)id};
             requireNoSymBfpMix(facts, pair, 2u, caller);
+            requireAccumulateFoldWidths(facts, (uint16_t)open, (uint16_t)id, caller);
             continue;
         }
         /* GRAD b is node b - 1's dy; under CROSS_ENTROPY the seed GRAD n is the Softmax input's
@@ -270,9 +321,13 @@ static void requireCompatibleMergeWires(const rematWireFact_t *facts, size_t num
         uint16_t ids[MODEL_MAX_ARITY + 1u] = {(uint16_t)id};
         size_t k = 1u;
         for (size_t s = 0; s < MODEL_MAX_ARITY; s++) {
-            uint16_t w = dxWire[(b - 1u) * MODEL_MAX_ARITY + s];
+            size_t slot = (b - 1u) * MODEL_MAX_ARITY + s;
+            uint16_t w = dxWire[slot];
             if (w != REMAT_NONE) {
                 ids[k++] = w;
+                if (dxMode[slot] == OP_MODE_ACC) {
+                    requireAccumulateFoldWidths(facts, w, (uint16_t)id, caller);
+                }
             }
         }
         requireNoSymBfpMix(facts, ids, k, caller);
@@ -566,7 +621,7 @@ static void tableInit(rematWireTable_t **out, const model_t *m, lossFuncType_t l
         totalBytes = addSize(totalBytes, f->bytes, f, "total wire bytes");
     }
     if (!isChain) {
-        requireCompatibleMergeWires(facts, numWires, m, lt, dxWire, caller);
+        requireCompatibleMergeWires(facts, numWires, m, lt, dxWire, dxMode, caller);
     }
 
     slabLayout_t sizing = {.base = NULL, .cursor = 0};

@@ -5,7 +5,9 @@
 #include "LayerQuant.h"
 
 /*! Borrowing variant: the layer keeps lq->outputQ / lq->propLossQ, which must outlive it.
- *  Use when the quantizations are shared or long-lived. Exits on unsupported arithmetic. */
+ *  Use when the quantizations are shared or long-lived. Exits on unsupported arithmetic. A
+ *  FLOAT32 math slot whose wire is packed SYM or ASYM runs as ARITH_SYM_INT32 (on codes), so a
+ *  uniform packed profile builds a Relu that runs. */
 layer_t *reluLayerInit(layerQuant_t *lq);
 
 /*! Owning variant: deep-copies both quantizations, so the caller may drop them at once;

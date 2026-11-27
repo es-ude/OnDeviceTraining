@@ -2321,6 +2321,78 @@ void testTableInitRefusesAnAsymWireMeetingBfpInAMerge(void) {
     freeQuantization(asymQ);
 }
 
+/* x -> Quantization ASYM bits = b1, x -> Quantization ASYM bits = b2; ADD(b1, b2) on
+ * ARITH_SYM_INT32. The fold reads an ASYM code minus its zero point at bits + 1. */
+static void initAsymFoldMerge(uint8_t bits) {
+    quantization_t *asymQ = quantizationInitAsym(bits, HALF_AWAY);
+    quantization_t *symQ = quantizationInitSymInt32WithBits(HALF_AWAY, 16);
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, symQ);
+    lq.propLossQ = dagFloatQ();
+    dagFixture_t f;
+    dagBegin(&f);
+    uint16_t b1 = graphNode(&f.g, makeQuant(asymQ, &g_floatQ), GRAPH_INPUT);
+    uint16_t b2 = graphNode(&f.g, makeQuant(asymQ, &g_floatQ), GRAPH_INPUT);
+    (void)graphMerge(&f.g, addLayerInit(&lq), b1, b2);
+    f.m = graphFinish(&f.g);
+    dagTensor_t xs;
+    tensor_t *x = dagInput(&xs, 1, 2);
+    rematWireTable_t *t = NULL;
+    rematWireTableInit(&t, &f.m, defaultLossConfig(MSE), x);
+    rematWireTableFree(t);
+    freeQuantLayer(f.layers[0]);
+    freeQuantLayer(f.layers[1]);
+    freeAddLayer(f.layers[2]);
+    freeQuantization(symQ);
+    freeQuantization(asymQ);
+}
+
+/* The ADD fold caps its operands at 16 bits: ASYM 15 enters at 16 and is admitted, ASYM 16 would
+ * enter at 17 and is refused at init, naming the limit. */
+void testTableInitRefusesAnAsymMergeInputOverTheFoldCap(void) {
+    initAsymFoldMerge(15);
+    ASSERT_EXITS_WITH_OUTPUT(
+        1,
+        "rematWireTableInit: wire ACT 1 (ASYM qBits 16) enters the ADD fold at "
+        "17 bits, over its 16-bit cap",
+        initAsymFoldMerge(16));
+}
+
+/* n0 = Linear(b0); n1 = Linear(b1); n2 = ADD(b2, b1), its dx wires ASYM 16. GRAD 1 is the ADD's
+ * dx and the Linear's PART 1 is summed into it: the sum folds the ASYM GRAD at 17 bits. With
+ * selfAdd, n1 = ADD(b1, b1) instead: its second slot accumulates into the GRAD its first opened. */
+static void initAsymAccumulate(bool selfAdd) {
+    quantization_t *asymQ = quantizationInitAsym(16, HALF_AWAY);
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, dagFloatQ());
+    lq.propLossQ = asymQ;
+    dagFixture_t f;
+    dagBegin(&f);
+    uint16_t b1 = graphNode(&f.g, dagLinear(0, 1.0f, 1.0f, false), GRAPH_INPUT);
+    if (selfAdd) {
+        (void)graphMerge(&f.g, addLayerInit(&lq), b1, b1);
+    } else {
+        uint16_t b2 = graphNode(&f.g, dagLinear(0, 1.0f, 1.0f, false), b1);
+        (void)graphMerge(&f.g, addLayerInit(&lq), b2, b1);
+    }
+    f.m = graphFinish(&f.g);
+    dagTensor_t xs;
+    tensor_t *x = dagInput(&xs, 1, 2);
+    rematWireTable_t *t = NULL;
+    rematWireTableInit(&t, &f.m, defaultLossConfig(MSE), x);
+}
+
+void testTableInitRefusesAnAsymGradOverTheFoldCapInASum(void) {
+    ASSERT_EXITS_WITH_OUTPUT(1,
+                             "rematWireTableInit: wire GRAD 1 (ASYM qBits 16) enters the ADD fold "
+                             "at 17 bits, over its 16-bit cap",
+                             initAsymAccumulate(false));
+    ASSERT_EXITS_WITH_OUTPUT(1,
+                             "rematWireTableInit: wire GRAD 1 (ASYM qBits 16) enters the ADD fold "
+                             "at 17 bits, over its 16-bit cap",
+                             initAsymAccumulate(true));
+}
+
 /* x [1, 2] -> Linear(2 -> 4, SYM_INT32 8 output) -> Relu -> Linear(4 -> 2, dx SYM_INT32 8) under
  * MSE, FLOAT32 params and grads, every op on ARITH_SYM_INT32. relu dx is the Relu's dx wire. */
 static void buildInPlaceWidthChain(layer_t **model, quantization_t *sym32, quantization_t *reluDx) {
@@ -6504,6 +6576,8 @@ int main(void) {
     RUN_TEST(testTableInitAdmitsPackedSymAndAsymWires);
     RUN_TEST(testTableInitRefusesAGroupedSymWire);
     RUN_TEST(testTableInitRefusesAnAsymWireMeetingBfpInAMerge);
+    RUN_TEST(testTableInitRefusesAnAsymMergeInputOverTheFoldCap);
+    RUN_TEST(testTableInitRefusesAnAsymGradOverTheFoldCapInASum);
     RUN_TEST(testInPlaceChainSkipsAWidthMismatch);
     RUN_TEST(testFlattenOfAsymActivationsTrainsAFloat32Head);
     RUN_TEST(testQuantBackboneTrainsThroughFlattenIntoAFloat32Head);

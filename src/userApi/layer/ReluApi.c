@@ -11,6 +11,16 @@
 #include "StorageApi.h"
 #include "TensorApi.h"
 
+/* A packed SYM or ASYM wire runs in the code domain (ARITH_SYM_INT32), where Relu clamps codes
+ * at the zero point: the FLOAT32 math a uniform packed profile derives reads floats and would
+ * refuse the wire. Any other math is kept as declared. */
+static arithmetic_t reluMathOf(arithmetic_t declared, const quantization_t *wire) {
+    if (declared.type == ARITH_FLOAT32 && (wire->type == SYM || wire->type == ASYM)) {
+        declared.type = ARITH_SYM_INT32;
+    }
+    return declared;
+}
+
 static layer_t *buildReluLayer(layerType_t type, layerQuant_t *lq, bool owning, const char *who) {
     if (lq == NULL) {
         PRINT_ERROR("%s: lq pointer is NULL", who);
@@ -20,8 +30,8 @@ static layer_t *buildReluLayer(layerType_t type, layerQuant_t *lq, bool owning, 
         PRINT_ERROR("%s: layerQuant.outputQ and layerQuant.propLossQ must be set", who);
         exit(1);
     }
-    reluConfig_t probe = {.forwardMath = lq->forwardMath,
-                          .propLossMath = lq->propLossMath,
+    reluConfig_t probe = {.forwardMath = reluMathOf(lq->forwardMath, lq->outputQ),
+                          .propLossMath = reluMathOf(lq->propLossMath, lq->propLossQ),
                           .outputQ = lq->outputQ,
                           .propLossQ = lq->propLossQ};
     reluValidateConfig(&probe, who);

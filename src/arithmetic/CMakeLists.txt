@@ -109,6 +109,23 @@ target_link_libraries(Matmul PRIVATE
         m
 )
 
+# Never linked by a layer: only the tests, the bench and the ODT_MATMUL_REFERENCE route use it.
+add_library(MatmulReference MatmulReference.c)
+target_include_directories(MatmulReference PUBLIC include)
+target_link_libraries(MatmulReference PRIVATE
+        Arithmetic
+        Mul
+        Common
+        Tensor
+        DTypes
+        Quantization
+        Rounding
+)
+if(ODT_MATMUL_REFERENCE)
+    target_link_libraries(Matmul PRIVATE MatmulReference)
+    target_compile_definitions(Matmul PRIVATE ODT_MATMUL_REFERENCE)
+endif()
+
 add_library(Mul Mul.c)
 target_include_directories(Mul PUBLIC include)
 target_link_libraries(Mul PRIVATE

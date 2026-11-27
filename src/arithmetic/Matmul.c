@@ -17,6 +17,9 @@
 #include "Common.h"
 #include "DTypes.h"
 #include "Matmul.h"
+#ifdef ODT_MATMUL_REFERENCE
+#include "MatmulReference.h"
+#endif
 #include "Mul.h"
 #include "Rounding.h"
 #include "ScaleCanon.h"
@@ -195,19 +198,30 @@ static void matmulFloatCore(tensor_t *aTensor, tensor_t *bTensor, tensor_t *outp
     }
 }
 
+/* ODT_MATMUL_REFERENCE sends every FLOAT32 entry to the frozen naive kernel, so an end-to-end
+ * naive timing can be taken at any commit. */
+static void matmulFloatRoute(tensor_t *aTensor, tensor_t *bTensor, tensor_t *outputTensor,
+                             tensor_t *bias) {
+#ifdef ODT_MATMUL_REFERENCE
+    matmulFloat32Reference(aTensor, bTensor, outputTensor, bias);
+#else
+    matmulFloatCore(aTensor, bTensor, outputTensor, bias != NULL ? bias->data : NULL);
+#endif
+}
+
 void matmulFloatTensors(tensor_t *aTensor, tensor_t *bTensor, tensor_t *outputTensor) {
-    matmulFloatCore(aTensor, bTensor, outputTensor, NULL);
+    matmulFloatRoute(aTensor, bTensor, outputTensor, NULL);
 }
 
 void matmulFloatTensorsWithInstructionCounter(tensor_t *aTensor, tensor_t *bTensor,
                                               tensor_t *outputTensor) {
-    matmulFloatCore(aTensor, bTensor, outputTensor, NULL);
+    matmulFloatRoute(aTensor, bTensor, outputTensor, NULL);
     ++matmulInstructionCounter;
 }
 
 void matmulFloat32TensorsWithBias(tensor_t *aTensor, tensor_t *bTensor, tensor_t *outputTensor,
                                   tensor_t *bias) {
-    matmulFloatCore(aTensor, bTensor, outputTensor, bias != NULL ? bias->data : NULL);
+    matmulFloatRoute(aTensor, bTensor, outputTensor, bias);
 }
 
 void matmulFloat32Tensors(tensor_t *aTensor, tensor_t *bTensor, tensor_t *outputTensor) {

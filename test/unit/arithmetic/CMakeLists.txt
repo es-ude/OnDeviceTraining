@@ -221,6 +221,19 @@ target_include_directories(UnitTestMatmul PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 
 add_elastic_ai_unit_test(
         LIB_UNDER_TEST
+        MatmulReference
+        MORE_LIBS
+        Matmul
+        Tensor
+        Quantization
+        DTypes
+        Rounding
+        RNG
+        Common
+)
+
+add_elastic_ai_unit_test(
+        LIB_UNDER_TEST
         Mul
         MORE_LIBS
         Rounding

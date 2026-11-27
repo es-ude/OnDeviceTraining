@@ -16,6 +16,7 @@ acceptance demo with no PyTorch twin.
 | `kws_mfcc/` | SpeechCommands keyword spotting (MFCC features) | Stage 3 ✅ |
 | `kws_raw/` | SpeechCommands keyword spotting (raw waveform + in-model downsample) | Stage 3 ✅ |
 | `mixed_width_mlp/` | Mixed-width SYM_INT32 MLP on MNIST (C-only, no PyTorch twin) | ✅ |
+| `matmul_bench/` | FLOAT32 GEMM speed bench on the KWT shapes (C-only, no model; see its README) | ✅ |
 | `kws_denoising_ae/` | SpeechCommands additive-noise denoising | Stage 4 (planned) |
 
 ## Running an example

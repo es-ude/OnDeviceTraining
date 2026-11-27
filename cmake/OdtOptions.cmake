@@ -15,6 +15,8 @@ option(DEBUG_MODE_DEBUG "Enable PRINT_DEBUG log output" OFF)
 
 option(ODT_MEM_PROFILE "Track heap usage of reserveMemory/freeReservedMemory (peak RAM profiling)" OFF)
 option(ODT_TRACK_INSTRUCTIONS "Count arithmetic instructions in the kernels (op-count profiling)" OFF)
+option(ODT_MATMUL_REFERENCE
+        "Route every FLOAT32 matmul to the frozen naive kernel (end-to-end baseline timing)" OFF)
 
 option(ODT_REMAT_VERIFY "Poison remat wire bytes at bind and release (test builds)" OFF)
 option(ODT_REMAT_CHECK "Validate every remat step before the driver runs it; OFF saves flash" ON)

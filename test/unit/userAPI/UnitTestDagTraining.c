@@ -299,13 +299,12 @@ void testResidualBlockMatchesPyTorchOnEveryAdmittedPlan(void) {
     }
 }
 
-/* A Linear on wires q (every math slot from q) with params requantized onto wq / bq and FLOAT32
+/* A Linear on the wires and math of `wires` with params requantized onto wq / bq and FLOAT32
  * grads: FLOAT32 init plus requantizeTensorInPlace, the documented path to quantized params. */
 static layer_t *quantLinear(size_t in, size_t out, const float *w, const float *b, size_t node,
-                            quantization_t *q, quantization_t *wq, quantization_t *bq) {
+                            const layerQuant_t *wires, quantization_t *wq, quantization_t *bq) {
     TEST_ASSERT_TRUE(in * out <= GOLD_MAX_WEIGHTS);
-    layerQuant_t lq;
-    layerQuantInitUniform(&lq, q);
+    layerQuant_t lq = *wires;
     lq.weightStorage = dagFloatQ();
     lq.biasStorage = dagFloatQ();
     lq.weightGradStorage = dagFloatQ();
@@ -326,21 +325,24 @@ static layer_t *quantLinear(size_t in, size_t out, const float *w, const float *
     return layer;
 }
 
-/* Model R with dagRunInit's params on the wires q, params on wq / bq. `input`, when set, is the
- * first node and quantizes the model input (the BFP forward reads no FLOAT32 wire). */
-static void buildQuantResidual(dagGraph_t *f, layer_t *input, quantization_t *q, quantization_t *wq,
-                               quantization_t *bq) {
-    layerQuant_t lq;
-    layerQuantInitUniform(&lq, q);
+/* Model R with dagRunInit's params on the wires and math of lq, params on wq / bq; the head's
+ * output is headQ (MSE reads no packed output). `input`, when set, is the first node and quantizes
+ * the model input (the BFP forward reads no FLOAT32 wire). */
+static void buildQuantResidual(dagGraph_t *f, layer_t *input, const layerQuant_t *lq,
+                               quantization_t *headQ, quantization_t *wq, quantization_t *bq) {
+    layerQuant_t wires = *lq;
+    layerQuant_t head = *lq;
+    head.outputQ = headQ;
     dagGraphBegin(f);
     uint16_t h0 = input != NULL ? graphNode(&f->g, input, GRAPH_INPUT) : GRAPH_INPUT;
     uint16_t h1 =
-        graphNode(&f->g, quantLinear(4, 4, dagRunInit, dagRunInit + 16, 0, q, wq, bq), h0);
-    uint16_t h2 = graphNode(&f->g, reluLayerInit(&lq), h1);
-    uint16_t h3 =
-        graphNode(&f->g, quantLinear(4, 4, dagRunInit + 20, dagRunInit + 36, 2, q, wq, bq), h2);
-    uint16_t h4 = graphMerge(&f->g, addLayerInit(&lq), h1, h3);
-    (void)graphNode(&f->g, quantLinear(4, 2, dagRunInit + 40, dagRunInit + 48, 4, q, wq, bq), h4);
+        graphNode(&f->g, quantLinear(4, 4, dagRunInit, dagRunInit + 16, 0, &wires, wq, bq), h0);
+    uint16_t h2 = graphNode(&f->g, reluLayerInit(&wires), h1);
+    uint16_t h3 = graphNode(
+        &f->g, quantLinear(4, 4, dagRunInit + 20, dagRunInit + 36, 2, &wires, wq, bq), h2);
+    uint16_t h4 = graphMerge(&f->g, addLayerInit(&wires), h1, h3);
+    (void)graphNode(&f->g, quantLinear(4, 2, dagRunInit + 40, dagRunInit + 48, 4, &head, wq, bq),
+                    h4);
     f->m = graphFinish(&f->g);
 }
 
@@ -385,8 +387,8 @@ static void assertNearFloatGrads(const float *ref, const float *got, float tol) 
 /* Model R on quantized wires (q, params wq / bq), first training sample: every admitted remat
  * plan must give the reference grads bit for bit, and those must stay within tol of the
  * FLOAT32 R. */
-static void runQuantResidualParity(layer_t *input, quantization_t *q, quantization_t *wq,
-                                   quantization_t *bq, float tol) {
+static void runQuantResidualParity(layer_t *input, const layerQuant_t *lq, quantization_t *headQ,
+                                   quantization_t *wq, quantization_t *bq, float tol) {
     tensor_t *x = buildFloatTensor((size_t[]){4}, 1, dagRunX);
     tensor_t *y = buildFloatTensor((size_t[]){2}, 1, dagRunY);
     batchView_t xv;
@@ -397,7 +399,7 @@ static void runQuantResidualParity(layer_t *input, quantization_t *q, quantizati
     floatResidualGrads(xb, yb, floatRef);
 
     dagGraph_t f;
-    buildQuantResidual(&f, input, q, wq, bq);
+    buildQuantResidual(&f, input, lq, headQ, wq, bq);
     parityRun_t r;
     runParity(&f.m, defaultLossConfig(MSE), xb, yb, 2, &r);
     freeTensor(y);
@@ -424,7 +426,9 @@ void testSymResidualIsBitIdenticalOnEveryAdmittedPlan(void) {
     quantization_t *q = quantizationInitSymInt32WithBits(HALF_AWAY, 8);
     quantization_t *wq = quantizationInitSymInt32WithBits(HALF_AWAY, 8);
     quantization_t *bq = quantizationInitSymInt32WithBits(HALF_AWAY, 16);
-    runQuantResidualParity(NULL, q, wq, bq, QUANT_R_GRAD_TOL);
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, q);
+    runQuantResidualParity(NULL, &lq, q, wq, bq, QUANT_R_GRAD_TOL);
     freeQuantization(q);
     freeQuantization(wq);
     freeQuantization(bq);
@@ -437,8 +441,33 @@ void testBfpResidualIsBitIdenticalOnEveryAdmittedPlan(void) {
     quantization_t *wq = quantizationInitBfp(8, 8, HALF_AWAY);
     quantization_t *bq = quantizationInitBfp(16, 8, HALF_AWAY);
     layer_t *input = quantLayerInit(&(layerQuant_t){.outputQ = q, .propLossQ = dagFloatQ()});
-    runQuantResidualParity(input, q, wq, bq, QUANT_R_GRAD_TOL);
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, q);
+    runQuantResidualParity(input, &lq, q, wq, bq, QUANT_R_GRAD_TOL);
     freeQuantization(q);
+    freeQuantization(wq);
+    freeQuantization(bq);
+}
+
+/* The SYM8w + ASYM8a arm on R: every hidden ACT is ASYM 8 (h1, h2 the Relu's, h3, h4 the ADD's),
+ * every gradient wire packed SYM 8, every op on ARITH_SYM_INT32 (the Relu in the code domain),
+ * weights SYM_INT32 8, biases 16; the head writes FLOAT32 (MSE reads no packed output). The
+ * fan-out of h1 accumulates into a packed SYM GRAD, and its PART is summed in the same kernel.
+ * The tolerance is the SYM one: the same dozen 8-bit roundings (an ASYM step is (max - min) / 255,
+ * no coarser than a SYM 8 step (2 absmax / 254) for any band containing 0). */
+void testAsymResidualIsBitIdenticalOnEveryAdmittedPlan(void) {
+    quantization_t *asym8 = quantizationInitAsym(8, HALF_AWAY);
+    quantization_t *sym8 = quantizationInitSym(8, HALF_AWAY);
+    quantization_t *wq = quantizationInitSymInt32WithBits(HALF_AWAY, 8);
+    quantization_t *bq = quantizationInitSymInt32WithBits(HALF_AWAY, 16);
+    const arithmetic_t code = {ARITH_SYM_INT32, HALF_AWAY};
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, asym8);
+    lq.forwardMath = lq.weightGradMath = lq.biasGradMath = lq.propLossMath = code;
+    lq.propLossQ = sym8;
+    runQuantResidualParity(NULL, &lq, dagFloatQ(), wq, bq, QUANT_R_GRAD_TOL);
+    freeQuantization(asym8);
+    freeQuantization(sym8);
     freeQuantization(wq);
     freeQuantization(bq);
 }
@@ -1128,6 +1157,7 @@ int main(void) {
     RUN_TEST(testResidualBlockMatchesPyTorchOnEveryAdmittedPlan);
     RUN_TEST(testSymResidualIsBitIdenticalOnEveryAdmittedPlan);
     RUN_TEST(testBfpResidualIsBitIdenticalOnEveryAdmittedPlan);
+    RUN_TEST(testAsymResidualIsBitIdenticalOnEveryAdmittedPlan);
     RUN_TEST(testResidualIntoSoftmaxMatchesPyTorchUnderCrossEntropy);
     RUN_TEST(testAddOfOneBufferWithItselfDoublesItsGradient);
     RUN_TEST(testSkipFromTheModelInputGetsNoGradient);

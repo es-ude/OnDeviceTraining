@@ -361,6 +361,7 @@ target_link_libraries(Flatten PRIVATE
         DyadicScale
         DTypes
         Tensor
+        TensorConversion
         Quantization
         Arithmetic
         Layer

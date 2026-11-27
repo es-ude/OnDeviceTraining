@@ -19,6 +19,7 @@
 #include "LayerWeightsApi.h"
 #include "QuantizationApi.h"
 #include "RNG.h"
+#include "ScaleCanon.h"
 #include "StorageApi.h"
 #include "Tensor.h"
 #include "TensorApi.h"
@@ -860,6 +861,78 @@ void testConv2dMatchesConv1dWhenHeightIsOneBfp(void) {
     }
 }
 
+/* ---- packed ASYM wires through the funnel ---------------------------------------------------- */
+
+/* The values of an ASYM tensor, as a FLOAT32 tensor of its shape. */
+static tensor_t *dequantizedCopy(tensor_t *t) {
+    tensor_t *f = makeFloatTensor(t->shape->dimensions, t->shape->numberOfDimensions, NULL);
+    convertTensor(t, f, NULL);
+    return f;
+}
+
+/* Every element of got (ASYM) within half its step of ref. */
+static void assertWithinHalfStep(const char *what, tensor_t *ref, tensor_t *got) {
+    size_t n = calcNumberOfElementsByTensor(ref);
+    tensor_t *g = dequantizedCopy(got);
+    const asymQConfig_t *qc = got->quantization->qConfig;
+    float half = 0.5f * loadCanonScale(&qc->scales[0]);
+    const float *r = (const float *)ref->data;
+    const float *v = (const float *)g->data;
+    for (size_t i = 0; i < n; i++) {
+        if (!(fabsf(r[i] - v[i]) <= half * (1.0f + 1e-5f))) {
+            char msg[128];
+            snprintf(msg, sizeof msg, "%s[%zu]: ref %.9g got %.9g, half step %.9g", what, i,
+                     (double)r[i], (double)v[i], (double)half);
+            TEST_FAIL_MESSAGE(msg);
+        }
+    }
+    freeTensor(g);
+}
+
+/* FLOAT32 math on ASYM 8 wires: the prologue dequantizes x and dy, and the OUT_WRITE epilogue
+ * requantizes y and dx onto fresh ASYM grids. Against the FLOAT32-wire run on the same values,
+ * each output is off by its own storage rounding only: at most half an ASYM step. */
+void testConv2dReadsAndWritesAsymWires(void) {
+    const conv2dGold_t *f = &conv2dGolds[F_MBV2_S2_IDX];
+    quantization_t *floatQ = quantizationInitFloat();
+    quantization_t *asymQ = quantizationInitAsym(8, HALF_AWAY);
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, floatQ);
+    layer_t *floatLayer = buildMbv2Layer(&lq, TRAINABLE_DEFAULT);
+    lq.outputQ = asymQ;
+    lq.propLossQ = asymQ;
+    layer_t *asymLayer = buildMbv2Layer(&lq, TRAINABLE_DEFAULT);
+
+    tensor_t *x = makeQTensor(f->x, 4, quantizationInitAsym(8, HALF_AWAY), f->xData);
+    tensor_t *dy = makeQTensor(f->y, 4, quantizationInitAsym(8, HALF_AWAY), f->dyData);
+    tensor_t *y = makeQTensor(f->y, 4, quantizationInitAsym(8, HALF_AWAY), NULL);
+    tensor_t *dx = makeQTensor(f->x, 4, quantizationInitAsym(8, HALF_AWAY), NULL);
+    tensor_t *xf = dequantizedCopy(x);
+    tensor_t *dyf = dequantizedCopy(dy);
+    tensor_t *yf = makeFloatTensor(f->y, 4, NULL);
+    tensor_t *dxf = makeFloatTensor(f->x, 4, NULL);
+
+    conv2dForward(asymLayer, x, y, NULL);
+    conv2dBackward(asymLayer, x, dy, dx, NULL);
+    conv2dForward(floatLayer, xf, yf, NULL);
+    conv2dBackward(floatLayer, xf, dyf, dxf, NULL);
+
+    assertWithinHalfStep("y", yf, y);
+    assertWithinHalfStep("dx", dxf, dx);
+    freeTensor(dxf);
+    freeTensor(yf);
+    freeTensor(dyf);
+    freeTensor(xf);
+    freeTensor(dx);
+    freeTensor(y);
+    freeTensor(dy);
+    freeTensor(x);
+    freeConv2dLayer(asymLayer);
+    freeConv2dLayer(floatLayer);
+    freeQuantization(asymQ);
+    freeQuantization(floatQ);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testConv2dLayerForwardBackwardFloat32MatchesKernelGolds);
@@ -874,5 +947,6 @@ int main(void) {
     RUN_TEST(testConv2dForwardBfpRejectsFloat32Weights);
     RUN_TEST(testConv2dWeightGradBfpIntoBfpGradAccumulatesTwoCallsInIntegers);
     RUN_TEST(testConv2dMatchesConv1dWhenHeightIsOneBfp);
+    RUN_TEST(testConv2dReadsAndWritesAsymWires);
     return UNITY_END();
 }

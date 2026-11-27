@@ -1,5 +1,6 @@
 #define SOURCE_FILE "UNIT_TEST_ADD_LAYER"
 
+#include <math.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -12,9 +13,11 @@
 #include "OpTable.h"
 #include "Quantization.h"
 #include "QuantizationApi.h"
+#include "ScaleCanon.h"
 #include "StorageApi.h"
 #include "Tensor.h"
 #include "TensorApi.h"
+#include "TensorConversion.h"
 #include "unity.h"
 
 #include "BfpRawFixture.h"
@@ -348,6 +351,44 @@ void testAddBackwardBfpWriteCopiesDyOntoTheDxGrid(void) {
     freeTensor(expected);
 }
 
+/* ---- packed SYM / ASYM wires ---------------------------------------------------------------- */
+
+/* ASYM 8 inputs and output under ARITH_SYM_INT32: the prologue unpacks code - z, the fold and the
+ * OUT_WRITE requant run as for SYM_INT32. Each output is within half an output step of the float
+ * sum of the dequantized inputs, plus the fold's own rounding (half a step of
+ * A = 2^(ceil(log2 max s) - 8) per input, at most max(s) / 128 for both together). An ASYM
+ * accumulate target runs the same rule: same codes, scale and zero point. */
+void testAddSymKernelAcceptsAsymInputs(void) {
+    tensor_t *a = tensorOf(quantizationInitAsym(8, HALF_AWAY), kTarget, 6);
+    tensor_t *b = tensorOf(quantizationInitAsym(8, HALF_AWAY), kSrc, 6);
+    tensor_t *out = tensorOf(quantizationInitAsym(8, HALF_AWAY), kTarget, 6);
+    addConfig_t cfg;
+    layerConfig_t lc;
+    layer_t add = addOf(&cfg, &lc, ARITH_SYM_INT32);
+    addForward(&add, (tensor_t *const[]){a, b}, 2, out, NULL);
+
+    float av[6], bv[6], ov[6];
+    dequantChunkToFloat(a, 0, 6, av);
+    dequantChunkToFloat(b, 0, 6, bv);
+    dequantChunkToFloat(out, 0, 6, ov);
+    const asymQConfig_t *aq = a->quantization->qConfig, *bq = b->quantization->qConfig;
+    const asymQConfig_t *oq = out->quantization->qConfig;
+    float sMax = fmaxf(loadCanonScale(&aq->scales[0]), loadCanonScale(&bq->scales[0]));
+    float bound = 0.5f * loadCanonScale(&oq->scales[0]) + sMax / 128.0f;
+    for (size_t i = 0; i < 6; i++) {
+        TEST_ASSERT_FLOAT_WITHIN(bound, av[i] + bv[i], ov[i]);
+    }
+
+    addAccumulate(b, a);
+    const asymQConfig_t *tq = a->quantization->qConfig;
+    TEST_ASSERT_EQUAL_MEMORY(out->data, a->data, 6);
+    TEST_ASSERT_EQUAL_MEMORY(&oq->scales[0], &tq->scales[0], sizeof(odtScale_t));
+    TEST_ASSERT_EQUAL_UINT16(oq->zeroPoints[0], tq->zeroPoints[0]);
+    freeTensor(a);
+    freeTensor(b);
+    freeTensor(out);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testAddForwardSumsElementwise);
@@ -366,5 +407,6 @@ int main(void) {
     RUN_TEST(testAddAccumulateSymEqualsTheForwardRule);
     RUN_TEST(testAddAccumulateBfpEqualsTheForwardRuleAndAliasesSafely);
     RUN_TEST(testAddBackwardBfpWriteCopiesDyOntoTheDxGrid);
+    RUN_TEST(testAddSymKernelAcceptsAsymInputs);
     return UNITY_END();
 }

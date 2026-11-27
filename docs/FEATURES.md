@@ -49,11 +49,11 @@ only) and grouped grad/optimizer-state templates (SYM/ASYM/BFP) are unsupported.
 | `LAYERNORM` | ✓ | ✓ | ✓ native fwd, ~ float-core bwd | ✓ native (fwd+bwd) | ~ SYM_INT32/BFP | ~ SYM/ASYM/BFP (SYM_INT32/BFP bwd only) | ✓ |
 | `GROUPNORM` | ✓ | ✓ | ✓ native fwd, ~ float-core bwd | ✓ native (fwd+bwd) | ~ SYM_INT32/BFP | ~ SYM/ASYM/BFP (SYM_INT32/BFP bwd only) | ✓ |
 | `BATCHNORM1D` | ✓ (affine) | ✓ | – FLOAT32 only | – FLOAT32 only | – | – | ✓ |
-| `RELU` | – | ✓ | ✓ scale-transparent | ✓ packed-transparent | n/a | n/a | ✓ |
-| `RELU6` | – | ✓ | ✓ scale-transparent (ceiling code `round(6/s)`) | ✓ packed-transparent (per-block ceiling) | n/a | n/a | ✓ |
+| `RELU` | – | ✓ | ✓ scale-transparent (SYM_INT32, packed SYM, ASYM: clamps at the zero point) | ✓ packed-transparent | n/a | n/a | ✓ |
+| `RELU6` | – | ✓ | ✓ scale-transparent (ceiling code `round(6/s)`; packed SYM, ASYM: `[z, z + c6]`) | ✓ packed-transparent (per-block ceiling) | n/a | n/a | ✓ |
 | `SOFTMAX` | – | ✓ | ~ dequant-to-float | ✓ native (fwd+bwd, i-exp + shift knob) | n/a | n/a | ✓ |
-| `FLATTEN` | – | ✓ | ✓ scale-transparent | ✓ packed-transparent | n/a | n/a | ✓ |
-| `DROPOUT` | – | ✓ | ✓ scale-transparent | ~ float bridge (BFP D4) | n/a | n/a | ✓ |
+| `FLATTEN` | – | ✓ | ✓ scale-transparent (packed SYM, ASYM: byte copy, equal dtype and width) | ✓ packed-transparent | n/a | n/a | ✓ |
+| `DROPOUT` | – | ✓ | ✓ scale-transparent (packed SYM, ASYM: dropped = zero point) | ~ float bridge (BFP D4) | n/a | n/a | ✓ |
 | `MAXPOOL1D` | – | ✓ | ✓ native (fwd+bwd) | ✓ native (fwd+bwd) | n/a | n/a | ✓ |
 | `AVGPOOL1D` | – | ✓ | ✓ native (fwd+bwd) | ✓ native (fwd+bwd) | n/a | n/a | ✓ |
 | `ADAPTIVE_AVGPOOL1D` | – | ✓ | ✓ native (fwd+bwd) | ✓ native (fwd+bwd) | n/a | n/a | ✓ |
@@ -211,9 +211,9 @@ Notes on the qualified cells:
 - **`ADD`** — the merge node (`addLayerInit`): sums its two inputs, no parameters, in
   FLOAT32, SYM_INT32 (both inputs folded onto one power-of-two scale, int32 only) or BFP
   (integer block alignment). The config admits FLOAT32, SYM_INT32, SYM, ASYM or BFP wires
-  (an `ARITH_BFP` slot writes a BFP or FLOAT32 wire); training today runs FLOAT32,
-  SYM_INT32 and BFP wires, since the remat wire table does not yet take packed SYM/ASYM. The fan-out accumulate into a quantized
-  gradient runs the same kernel under HALF_AWAY, so every remat plan gives the same bits.
+  (an `ARITH_BFP` slot writes a BFP or FLOAT32 wire), and training runs all five. The fan-out
+  accumulate into a quantized gradient (a packed SYM or ASYM one through the SYM kernel) runs the
+  same kernel under HALF_AWAY, so every remat plan gives the same bits.
 - **Training** — a wire read by more than one node (fan-out) gets one gradient from
   each reader; the backward writes the first and sums the rest into it, so the
   gradient is complete before it flows past the fork.
@@ -873,7 +873,12 @@ checkpointing, limitations, literature).
   (`examples/har_classifier/mem_instrument.c`) and the report-only CI job
   `c-stack-watermark`.
 - **Tensor rematerialization (#4)** —
-  `src/userApi/training_loop/remat/`: a static wire plan (`RematPlan`,
+  `src/userApi/training_loop/remat/`: a static wire plan (`RematPlan`; a training wire is
+  FLOAT32, SYM_INT32, BFP, packed SYM (2..16 bits) or ASYM (1..16 bits), the last two
+  per-tensor and stored at their packed width, so an 8-bit activation or gradient costs 1 B
+  per element; a merge never mixes the SYM class with BFP; the out-of-funnel layers read the
+  packed codes under `ARITH_SYM_INT32`, which Dropout's factory derives from a packed template
+  and the Relu family takes from `layerQuant_t`; an MSE head writes no packed output;
   `REMAT_PLAN_STORE_ALL`/`REMAT_PLAN_LIVENESS`, or `REMAT_PLAN_SEQUENCE`: a caller's
   own TRAIN step list, length-checked before anything is reserved, copied into the
   plan, its ranges derived by one scan of the steps, and validated by the plan

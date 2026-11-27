@@ -241,6 +241,8 @@ add_elastic_ai_unit_test(
         Relu
         MORE_LIBS
         odt_test_scale
+        odt_test_packed_wire
+        TensorConversion
         DyadicScale
         ArithmeticType
         CommonLayerLibs
@@ -322,6 +324,9 @@ add_elastic_ai_unit_test(
         Flatten
         MORE_LIBS
         odt_test_scale
+        odt_test_packed_wire
+        TensorConversion
+        Quantization
         DyadicScale
         CommonLayerLibs
         FlattenApi
@@ -452,6 +457,7 @@ add_elastic_ai_unit_test(
         Dropout
         MORE_LIBS
         odt_test_scale
+        odt_test_packed_wire
         CommonLayerLibs
         DyadicScale
         Bernoulli

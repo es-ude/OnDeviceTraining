@@ -64,7 +64,7 @@ static size_t elementsOf(const shape_t *shape, const rematWireFact_t *f) {
 }
 
 /* calcNumberOfBytesForData (Tensor.c:94-116), checked: every dtype a borrowed
- * ACT 0 may have; slab wires are FLOAT32, SYM_INT32 or BFP (init enforces it). */
+ * ACT 0 may have; slab wires are FLOAT32, SYM_INT32, SYM, ASYM or BFP (init enforces it). */
 static size_t wireBytes(const quantization_t *q, size_t elements, const rematWireFact_t *f) {
     size_t bits;
     switch (q->type) {
@@ -206,8 +206,8 @@ static void requireNoSymBfpMix(const rematWireFact_t *facts, const uint16_t *ids
         if (first == NULL) {
             first = f;
         } else if ((f->dtype == BFP) != (first->dtype == BFP)) {
-            PRINT_ERROR("%s: merge or accumulate mixes SYM_INT32 and BFP: wire %s %u has dtype %u, "
-                        "wire %s %u has dtype %u",
+            PRINT_ERROR("%s: merge or accumulate mixes the SYM class (SYM_INT32, SYM, ASYM) and "
+                        "BFP: wire %s %u has dtype %u, wire %s %u has dtype %u",
                         caller, rematWireKindName(first->kind), (unsigned)first->index,
                         (unsigned)first->dtype, rematWireKindName(f->kind), (unsigned)f->index,
                         (unsigned)f->dtype);
@@ -402,8 +402,17 @@ static rematWireTable_t *layoutTable(slabLayout_t *layout, const rematWireFact_t
         size_t *order = SLAB_PLACE(layout, size_t, f->rank, f);
         quantization_t *q = SLAB_PLACE(layout, quantization_t, 1u, f);
         void *qConfig = NULL;
+        odtScale_t *scaleSlot = NULL; /* SYM / ASYM: the per-tensor scale, written at each bind */
+        uint16_t *zeroPointSlot = NULL;
         if (f->dtype == SYM_INT32) {
             qConfig = SLAB_PLACE(layout, symInt32QConfig_t, 1u, f);
+        } else if (f->dtype == SYM) {
+            qConfig = SLAB_PLACE(layout, symQConfig_t, 1u, f);
+            scaleSlot = SLAB_PLACE(layout, odtScale_t, 1u, f);
+        } else if (f->dtype == ASYM) {
+            qConfig = SLAB_PLACE(layout, asymQConfig_t, 1u, f);
+            scaleSlot = SLAB_PLACE(layout, odtScale_t, 1u, f);
+            zeroPointSlot = SLAB_PLACE(layout, uint16_t, 1u, f);
         } else if (f->dtype == BFP) {
             qConfig = SLAB_PLACE(layout, bfpQConfig_t, 1u, f);
         }
@@ -412,6 +421,12 @@ static rematWireTable_t *layoutTable(slabLayout_t *layout, const rematWireFact_t
             *shape = (shape_t){
                 .numberOfDimensions = f->rank, .dimensions = dims, .orderOfDimensions = order};
             *q = (quantization_t){.type = (qtype_t)f->dtype, .qConfig = qConfig};
+            if (f->dtype == SYM) {
+                ((symQConfig_t *)qConfig)->scales = scaleSlot;
+            } else if (f->dtype == ASYM) {
+                ((asymQConfig_t *)qConfig)->scales = scaleSlot;
+                ((asymQConfig_t *)qConfig)->zeroPoints = zeroPointSlot;
+            }
             wires[id] = recordOf(f, hdr);
         }
     }
@@ -429,6 +444,48 @@ static rematWireTable_t *layoutTable(slabLayout_t *layout, const rematWireFact_t
         }
     }
     return t;
+}
+
+/* A slab wire is FLOAT32, SYM_INT32, BFP, or a per-tensor packed SYM (2..16 bits) or ASYM
+ * (1..16 bits): the widths every SYM-class kernel and the ADD fold take. */
+static void requireWireDtype(const rematWireFact_t *f, const char *caller) {
+    uint8_t bits = 0;
+    size_t groups = 1;
+    switch (f->dtype) {
+    case FLOAT32:
+    case SYM_INT32:
+    case BFP:
+        return;
+    case SYM: {
+        const symQConfig_t *qc = f->tmpl->qConfig;
+        bits = qc->qBits;
+        groups = qc->numGroups;
+        break;
+    }
+    case ASYM: {
+        const asymQConfig_t *qc = f->tmpl->qConfig;
+        bits = qc->qBits;
+        groups = qc->numGroups;
+        break;
+    }
+    default:
+        PRINT_ERROR("%s: wire %s %u has dtype %u; remat wires are FLOAT32, SYM_INT32, SYM, ASYM or "
+                    "BFP",
+                    caller, rematWireKindName(f->kind), (unsigned)f->index, (unsigned)f->dtype);
+        exit(1);
+    }
+    if (groups != 1u) {
+        PRINT_ERROR("%s: wire %s %u: remat wires of dtype SYM/ASYM are per-tensor (its template "
+                    "has %zu groups)",
+                    caller, rematWireKindName(f->kind), (unsigned)f->index, groups);
+        exit(1);
+    }
+    if (bits < (f->dtype == SYM ? 2u : 1u) || bits > 16u) {
+        PRINT_ERROR("%s: wire %s %u has %s qBits %u; remat wires take SYM 2..16 and ASYM 1..16",
+                    caller, rematWireKindName(f->kind), (unsigned)f->index,
+                    f->dtype == SYM ? "SYM" : "ASYM", (unsigned)bits);
+        exit(1);
+    }
 }
 
 /* evalOnly: every gradient flag stays 0 (reserveMemory zeroes the flag block), so the derivation
@@ -497,11 +554,7 @@ static void tableInit(rematWireTable_t **out, const model_t *m, lossFuncType_t l
     size_t totalBytes = 0;
     for (size_t id = 1; id < numWires; id++) {
         const rematWireFact_t *f = &facts[id];
-        if (f->dtype != FLOAT32 && f->dtype != SYM_INT32 && f->dtype != BFP) {
-            PRINT_ERROR("%s: wire %s %u has dtype %u; remat wires are FLOAT32, SYM_INT32 or BFP",
-                        caller, rematWireKindName(f->kind), (unsigned)f->index, (unsigned)f->dtype);
-            exit(1);
-        }
+        requireWireDtype(f, caller);
         if (f->bytes == 0) {
             PRINT_ERROR("%s: wire %s %u has zero bytes (#160)", caller, rematWireKindName(f->kind),
                         (unsigned)f->index);
@@ -608,8 +661,9 @@ static void bindBfpInto(rematWireTable_t *t, uint16_t id, const bfpQConfig_t *tm
     initBfpQuantization(qc, q);
 }
 
-/* Config fields from the template; dynamic state fresh (SYM scale 1, BFP
- * exponents at the bias). The slab's structural pointers were set at init. */
+/* Config fields from the template; dynamic state fresh (SYM-class scale 1, ASYM zero point 0, BFP
+ * exponents at the bias). The slab's structural pointers were set at init; SYM and ASYM wires are
+ * per-tensor (init enforces it). */
 static void writeWireConfig(rematWireTable_t *t, uint16_t id, const quantization_t *tmpl,
                             size_t elements) {
     quantization_t *q = t->wires[id].hdr->quantization;
@@ -620,6 +674,25 @@ static void writeWireConfig(rematWireTable_t *t, uint16_t id, const quantization
         symInt32QConfig_t *dst = q->qConfig;
         initSymInt32QConfigWithQMaxBits(src->roundingMode, dst, src->qMaxBits);
         initSymInt32Quantization(dst, q);
+    } else if (tmpl->type == SYM) {
+        const symQConfig_t *src = tmpl->qConfig;
+        symQConfig_t *dst = q->qConfig;
+        dst->numGroups = 1;
+        dst->groupSize = 0;
+        dst->roundingMode = src->roundingMode;
+        dst->qBits = src->qBits;
+        odtScaleStore(&dst->scales[0], ODT_SCALE_ONE);
+        initSymQuantization(dst, q);
+    } else if (tmpl->type == ASYM) {
+        const asymQConfig_t *src = tmpl->qConfig;
+        asymQConfig_t *dst = q->qConfig;
+        dst->numGroups = 1;
+        dst->groupSize = 0;
+        dst->roundingMode = src->roundingMode;
+        dst->qBits = src->qBits;
+        odtScaleStore(&dst->scales[0], ODT_SCALE_ONE);
+        dst->zeroPoints[0] = 0;
+        initAsymQuantization(dst, q);
     } else { /* BFP: the only other wire dtype */
         bindBfpInto(t, id, tmpl->qConfig, elements);
     }
@@ -831,13 +904,15 @@ static void deriveInheritedHeader(rematWireTable_t *t, uint16_t id) {
 /* Test builds (ODT_REMAT_VERIFY). Poison at Bind stops calloc zeros from
  * masking a read of never-written bytes on the first call (the arena reuses
  * bytes without zeroing); poison at Release, while the bytes are still owned,
- * makes a read of released bytes loud. FLOAT32 gets a signalling NaN. */
+ * makes a read of released bytes loud. FLOAT32 gets a signalling NaN, SYM_INT32
+ * INT32_MIN; the packed dtypes (BFP, SYM, ASYM) a byte pattern, since their
+ * bytes need not fill whole 4-byte words. */
 #define REMAT_POISON_FLOAT32_BITS 0x7FA00000u
-#define REMAT_POISON_BFP_BYTE 0xA5u
+#define REMAT_POISON_PACKED_BYTE 0xA5u
 
 static void poisonWireBytes(const rematWire_t *w, uint8_t *bytes) {
-    if (w->dtype == BFP) {
-        memset(bytes, REMAT_POISON_BFP_BYTE, w->bytes);
+    if (w->dtype == BFP || w->dtype == SYM || w->dtype == ASYM) {
+        memset(bytes, REMAT_POISON_PACKED_BYTE, w->bytes);
         return;
     }
     uint32_t pattern = (w->dtype == FLOAT32) ? REMAT_POISON_FLOAT32_BITS : (uint32_t)INT32_MIN;

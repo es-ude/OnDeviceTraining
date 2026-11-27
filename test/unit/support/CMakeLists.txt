@@ -69,3 +69,9 @@ target_include_directories(odt_test_dag_fixtures INTERFACE ${CMAKE_CURRENT_SOURC
 # consumer also links DyadicScale and unity.
 add_library(odt_test_scale INTERFACE)
 target_include_directories(odt_test_scale INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+
+# Rank-1 packed SYM / ASYM stack wires over test codes (PackedWire.h), for the out-of-funnel
+# layers' packed arms. Header-only; a consumer also links Quantization, Tensor, TensorConversion,
+# DyadicScale and unity.
+add_library(odt_test_packed_wire INTERFACE)
+target_include_directories(odt_test_packed_wire INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)

@@ -617,6 +617,40 @@ ceiling 5.9375). When `c6` exceeds the wire's qMax, the ceiling never fires and
 the layer acts as Relu. It copies codes verbatim, so it joins the
 transparent-copy width rule (`requireTransparentCopyWidth`, named "Relu6").
 
+## Packed SYM and ASYM wires in the out-of-funnel layers
+
+Relu, ReLU6, Dropout and Flatten stay outside the funnel on packed wires too.
+Under `ARITH_SYM_INT32` they read the whole SYM class (SYM_INT32, packed SYM,
+ASYM) as codes, chunk by chunk (`ODT_CONVERSION_CHUNK_ELEMS`, through
+`CodeWire.h`: `unpackSignExtend` / `unpackZeroExtend` in, `byteConversion`
+out), so a packed wire needs no element-sized scratch and costs its packed
+width. Every wire is per-tensor. Value 0 is code `z`: the ASYM zero point, 0
+for SYM_INT32 and SYM.
+
+- **SYM (packed):** the SYM_INT32 rule, code for code, scale copied. A
+  SYM_INT32 wire and a packed SYM wire pair freely (both have `z = 0`).
+- **ASYM:** codes keep their zero point, so an ASYM wire pairs only with an
+  ASYM wire (refused per call, and at setup by `requireTransparentCopyWidth`).
+  - Relu clamps at `z`; its backward passes dy iff `x_code > z_x`.
+  - ReLU6 clamps to `[z, z + c6]`, `c6 = roundHalfAway(6/s)` as above, and
+    `z + c6` saturates at the top code `2^qBits - 1` (then the ceiling never
+    fires). The backward passes dy iff `0 < x_code - z_x < c6`, on the
+    *forward input's* codes, so the top code passes when the ceiling is above
+    the range.
+  - Dropout writes `z` for a dropped element and keeps the kept codes; the
+    `1/(1-p)` factor folds into the scale exactly as the SYM_INT32 path
+    (`canonCoeffScale`); the zero point is unchanged.
+  - A masked gradient element is dy's own zero code, not 0 and not the forward
+    input's `z`; dx takes dy's scale and zero point.
+- **Flatten** copies bytes: both wires need one dtype, a packed pair one width.
+- **Width:** a packed write keeps the low `qBits`, so the destination must be
+  declared at least as wide as the source; `requireTransparentCopyWidth`
+  compares SYM_INT32 `qMaxBits` and SYM / ASYM `qBits` at setup.
+- **Arithmetic slot:** `arithmeticFromQuantization` maps SYM / ASYM to
+  `ARITH_FLOAT32`, which reads FLOAT32 wires only. Dropout's factory maps a
+  packed template to `ARITH_SYM_INT32` itself; a Relu or ReLU6 on packed
+  wires takes `ARITH_SYM_INT32` from its `layerQuant_t`.
+
 ## ADD SYM_INT32: both inputs on one power-of-two scale
 
 The residual merge (`addSymInt32Kernel`, `AddLayer.c`) sums two codes with

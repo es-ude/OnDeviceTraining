@@ -537,20 +537,54 @@ static const char *scaleTransparentName(layerType_t type) {
     }
 }
 
+static bool isSymClassQ(const quantization_t *q) {
+    return q->type == SYM_INT32 || q->type == SYM || q->type == ASYM;
+}
+
+/* The declared code width of a SYM-class config. */
+static uint8_t symClassBits(const quantization_t *q) {
+    switch (q->type) {
+    case SYM_INT32:
+        return ((const symInt32QConfig_t *)q->qConfig)->qMaxBits;
+    case SYM:
+        return ((const symQConfig_t *)q->qConfig)->qBits;
+    default:
+        return ((const asymQConfig_t *)q->qConfig)->qBits;
+    }
+}
+
+static const char *symClassWidthName(const quantization_t *q) {
+    switch (q->type) {
+    case SYM_INT32:
+        return "SYM_INT32 qMaxBits";
+    case SYM:
+        return "SYM qBits";
+    default:
+        return "ASYM qBits";
+    }
+}
+
 void requireTransparentCopyWidth(const layer_t *layer, size_t index, const char *direction,
                                  const quantization_t *src, const quantization_t *dst) {
     const char *name = scaleTransparentName(layer->type);
-    if (name == NULL || src->type != SYM_INT32 || dst->type != SYM_INT32) {
+    if (name == NULL || !isSymClassQ(src) || !isSymClassQ(dst)) {
         return;
     }
-    uint8_t srcBits = ((const symInt32QConfig_t *)src->qConfig)->qMaxBits;
-    uint8_t dstBits = ((const symInt32QConfig_t *)dst->qConfig)->qMaxBits;
+    if ((src->type == ASYM) != (dst->type == ASYM)) {
+        PRINT_ERROR("layer %zu (%s) %s: one of its wires is ASYM and the other is not (dtypes %d "
+                    "and %d) -- the layer copies codes with their zero point, so declare both "
+                    "wires ASYM or neither",
+                    index, name, direction, (int)src->type, (int)dst->type);
+        exit(1);
+    }
+    uint8_t srcBits = symClassBits(src);
+    uint8_t dstBits = symClassBits(dst);
     if (dstBits < srcBits) {
-        PRINT_ERROR("layer %zu (%s) %s: its destination wire is declared SYM_INT32 qMaxBits %u, "
-                    "narrower than its source wire's %u -- the layer copies codes verbatim, so "
-                    "declare the destination at least %u bits wide",
-                    index, name, direction, (unsigned)dstBits, (unsigned)srcBits,
-                    (unsigned)srcBits);
+        PRINT_ERROR("layer %zu (%s) %s: its destination wire is declared %s %u, narrower than its "
+                    "source wire's %u -- the layer copies codes verbatim, so declare the "
+                    "destination at least %u bits wide",
+                    index, name, direction, symClassWidthName(dst), (unsigned)dstBits,
+                    (unsigned)srcBits, (unsigned)srcBits);
         exit(1);
     }
 }

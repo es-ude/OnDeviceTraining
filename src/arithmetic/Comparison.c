@@ -19,16 +19,6 @@ void gteFloatValue(tensor_t *a, float b, float altNumber, tensor_t *result) {
     }
 }
 
-void gteSymInt32Zero(tensor_t *a, int32_t altNumber, tensor_t *result) {
-    size_t numberOfValues = calcNumberOfElementsByTensor(a);
-    int32_t *inputValues = (int32_t *)a->data;
-    int32_t *outputValues = (int32_t *)result->data;
-
-    for (size_t i = 0; i < numberOfValues; i++) {
-        outputValues[i] = inputValues[i] < 0 ? altNumber : inputValues[i];
-    }
-}
-
 /* Clamps in the code domain and copies the group exponents: zeroing a code only
  * shrinks its block's absmax, so every group's 2^E grid stays valid (no longer
  * absmax-tight). Re-deriving the exponents through executeOp would quantize unchanged

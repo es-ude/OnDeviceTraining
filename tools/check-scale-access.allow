@@ -22,3 +22,6 @@ src/userApi/LayerQuant.c	odtScale_t *scales = reserveMemory(srcQC->numGroups * s
 src/userApi/LayerQuant.c	dstQC->scales = scales;	ownership: hands the deep copy its own array (replaces the aliased pointer the byte copy left)
 src/tensor/Tensor.c	memcpy(dest->qConfig, src->qConfig, qConfigSize);	whole-config copy: copyQuantization's SYM_INT32 arm byte-copies the config (the stored odtScale_t verbatim); SYM/ASYM use copyCanonScales instead
 src/arithmetic/include/SymGroupedWeight.h	*asymView = (symQConfig_t){.scales = qc->scales,	borrow: the grouped-ASYM view shares the ASYM config's scales array for the duration of one executeOp call; no value is read or written here
+src/userApi/training_loop/remat/RematWireTable.c	odtScale_t *scaleSlot = NULL;	init: the slab slot of a packed wire's per-tensor scales array (placed, not a value); every bind writes it with odtScaleStore
+src/userApi/training_loop/remat/RematWireTable.c	((symQConfig_t *)qConfig)->scales = scaleSlot;	ownership: hands the slab slot to the SYM wire's qConfig, as the BFP exponents are handed over
+src/userApi/training_loop/remat/RematWireTable.c	((asymQConfig_t *)qConfig)->scales = scaleSlot;	ownership: ASYM twin of the SYM hand-over above

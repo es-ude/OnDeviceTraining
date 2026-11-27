@@ -9,6 +9,7 @@
 #include "ArithmeticType.h"
 #include "Bernoulli.h"
 #include "BfpKernelSupport.h"
+#include "CodeWire.h"
 #include "Common.h"
 #include "Layer.h"
 #include "LayerExec.h"
@@ -29,6 +30,16 @@ void dropoutValidateConfig(const dropoutConfig_t *cfg, const char *who) {
     }
 }
 
+/* A packed SYM or ASYM wire maps to the code domain (ARITH_SYM_INT32), where Dropout masks codes
+ * and folds 1/(1-p) into the scale; the float default would refuse the wire it was derived from. */
+static arithmetic_t dropoutMathOf(const quantization_t *q) {
+    arithmetic_t math = arithmeticFromQuantizationOrDefault(q);
+    if (q != NULL && (q->type == SYM || q->type == ASYM)) {
+        math.type = ARITH_SYM_INT32;
+    }
+    return math;
+}
+
 void initDropoutConfig(dropoutConfig_t *cfg, float p, tensor_t *mask, quantization_t *forwardQ,
                        quantization_t *backwardQ) {
     cfg->p = p;
@@ -39,19 +50,25 @@ void initDropoutConfig(dropoutConfig_t *cfg, float p, tensor_t *mask, quantizati
     }
     cfg->training = false;
     cfg->mask = mask;
-    cfg->forwardMath = arithmeticFromQuantizationOrDefault(forwardQ);
-    cfg->propLossMath = arithmeticFromQuantizationOrDefault(backwardQ);
+    cfg->forwardMath = dropoutMathOf(forwardQ);
+    cfg->propLossMath = dropoutMathOf(backwardQ);
     cfg->outputQ = forwardQ;
     cfg->propLossQ = backwardQ;
     cfg->ownsQuantizations = false;
 }
 
 /* This path operates directly on storage; admit compatible wire dtypes before applying it. Each
- * arithmetic reads its own storage dtype, and the BFP arms copy codes between equal geometries. */
+ * arithmetic reads its own storage dtype (ARITH_SYM_INT32: the SYM class as codes), and the BFP
+ * arms copy codes between equal geometries. */
 static void dropoutRequireWires(tensor_t *src, tensor_t *dst, arithmeticType_t math,
                                 const char *where) {
-    static const qtype_t wireType[] = {
-        [ARITH_FLOAT32] = FLOAT32, [ARITH_SYM_INT32] = SYM_INT32, [ARITH_BFP] = BFP};
+    if (math == ARITH_SYM_INT32) {
+        codeWireRequire(src, where, 0);
+        codeWireRequire(dst, where, 1);
+        codeWireRequirePair(src, dst, where);
+        return;
+    }
+    static const qtype_t wireType[] = {[ARITH_FLOAT32] = FLOAT32, [ARITH_BFP] = BFP};
     if (src->quantization->type != wireType[math] || dst->quantization->type != wireType[math]) {
         PRINT_ERROR("%s: arithmetic %d requires dtype %d wires, got %d and %d", where, (int)math,
                     (int)wireType[math], (int)src->quantization->type,
@@ -93,28 +110,28 @@ static void dropoutForwardFloat(dropoutConfig_t *cfg, tensor_t *input, tensor_t 
     }
 }
 
-static void dropoutForwardSymInt32(dropoutConfig_t *cfg, tensor_t *input, tensor_t *output) {
-    size_t numberOfElements = calcNumberOfElementsByTensor(input);
-    int32_t *in = (int32_t *)input->data;
-    int32_t *out = (int32_t *)output->data;
-    symInt32QConfig_t *inQC = input->quantization->qConfig;
-    symInt32QConfig_t *outQC = output->quantization->qConfig;
-
-    if (!cfg->training) {
-        for (size_t i = 0; i < numberOfElements; i++) {
-            out[i] = in[i];
+/* The SYM-class rule of both directions: masking keeps the masked codes, writes the zero code for
+ * dropped ones and folds 1/(1-p) into the scale (canonicalized NEAREST via canonCoeffScale); the
+ * eval forward (mask false) copies codes and grid. The zero point is unchanged. Alias-capable (dx
+ * over dy): each index is read before it is written, and each wire keeps its own qConfig. */
+static void dropoutCodes(dropoutConfig_t *cfg, bool mask, tensor_t *src, tensor_t *dst) {
+    size_t n = calcNumberOfElementsByTensor(src);
+    int32_t zero = codeWireZero(src);
+    float scale = codeWireScale(src);
+    int32_t buf[ODT_CONVERSION_CHUNK_ELEMS];
+    for (size_t off = 0; off < n; off += ODT_CONVERSION_CHUNK_ELEMS) {
+        size_t count = codeWireChunk(n, off);
+        const int32_t *in = codeWireLoad(src, off, count, buf);
+        int32_t *out = codeWireTarget(dst, off, buf);
+        for (size_t i = 0; i < count; i++) {
+            out[i] = (!mask || tensorBoolGet(cfg->mask, off + i)) ? in[i] : zero;
         }
-        storeCanonScale(&outQC->scale, loadCanonScale(&inQC->scale));
-        return;
+        codeWireCommit(dst, off, count, out);
     }
-
-    float scale = dropoutScale(cfg->p);
-    for (size_t i = 0; i < numberOfElements; i++) {
-        out[i] = tensorBoolGet(cfg->mask, i) ? in[i] : 0;
+    codeWireCopyGrid(src, dst);
+    if (mask) {
+        codeWireSetScale(dst, canonCoeffScale(scale, dropoutScale(cfg->p)));
     }
-    /* scale-fold: ints copied unchanged, the 1/(1-p) factor goes into the quant
-     * scale -- canonicalized NEAREST, folded with odtScaleMul (canonCoeffScale) */
-    storeCanonScale(&outQC->scale, canonCoeffScale(loadCanonScale(&inQC->scale), scale));
 }
 
 /* Eval preserves codes and exponents. Skip each copy independently when its storage aliases
@@ -235,7 +252,7 @@ void dropoutForward(layer_t *dropoutLayer, tensor_t *input, tensor_t *output,
         dropoutForwardFloat(cfg, input, output);
         break;
     case ARITH_SYM_INT32:
-        dropoutForwardSymInt32(cfg, input, output);
+        dropoutCodes(cfg, cfg->training, input, output);
         break;
     case ARITH_BFP: {
         rngStream_t bridgeStorage;
@@ -260,25 +277,6 @@ static void dropoutBackwardFloat(dropoutConfig_t *cfg, tensor_t *loss, tensor_t 
     }
 }
 
-/* Alias-capable: propLoss may share loss's bytes (same-index read-then-write),
- * as an in-place dx plan binds them; the two wires keep their own qConfigs, so
- * the scale fold below writes propLoss's config only. */
-static void dropoutBackwardSymInt32(dropoutConfig_t *cfg, tensor_t *loss, tensor_t *propLoss) {
-    size_t numberOfElements = calcNumberOfElementsByTensor(loss);
-    int32_t *gradOut = (int32_t *)loss->data;
-    int32_t *gradIn = (int32_t *)propLoss->data;
-    symInt32QConfig_t *lossQC = loss->quantization->qConfig;
-    symInt32QConfig_t *propLossQC = propLoss->quantization->qConfig;
-    float scale = dropoutScale(cfg->p);
-
-    for (size_t i = 0; i < numberOfElements; i++) {
-        gradIn[i] = tensorBoolGet(cfg->mask, i) ? gradOut[i] : 0;
-    }
-    /* scale-fold: ints copied unchanged, the 1/(1-p) factor goes into the quant
-     * scale -- canonicalized NEAREST, folded with odtScaleMul (canonCoeffScale) */
-    storeCanonScale(&propLossQC->scale, canonCoeffScale(loadCanonScale(&lossQC->scale), scale));
-}
-
 void dropoutBackward(layer_t *dropoutLayer, tensor_t *forwardInput, tensor_t *loss,
                      tensor_t *propLoss, const layerExec_t *exec) {
     (void)forwardInput; // not needed: the stored mask + p fully determine the gradient.
@@ -290,7 +288,7 @@ void dropoutBackward(layer_t *dropoutLayer, tensor_t *forwardInput, tensor_t *lo
         dropoutBackwardFloat(cfg, loss, propLoss);
         break;
     case ARITH_SYM_INT32:
-        dropoutBackwardSymInt32(cfg, loss, propLoss);
+        dropoutCodes(cfg, true, loss, propLoss);
         break;
     case ARITH_BFP: {
         rngStream_t bridgeStorage;

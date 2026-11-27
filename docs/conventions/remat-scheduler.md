@@ -125,7 +125,8 @@ A scheduler binds against the model as it is at each call.
 - **Always on**: ARENA's init-time placement verifier, the plan grammar at
   build, the dispatch protocol checks and the key check at every bind.
 - **`ODT_REMAT_VERIFY`** (a CMake option, default OFF): dtype-aware poison of
-  wire bytes at bind and at release.
+  wire bytes at bind and at release (a FLOAT32 signalling NaN, SYM_INT32
+  INT32_MIN, a byte pattern for the packed BFP, SYM and ASYM wires).
   ON in the `unit_test`, `unit_test_debug` and `unit_test_asan` presets, and in
   `unit_test_ubsan` through `unit_test_debug` and `unit_test_nocheck` through `unit_test`; OFF in `unit_test_error`,
   `unit_test_info` and every non-test preset. It is a PUBLIC compile definition
@@ -445,6 +446,20 @@ decisions and those with nothing in force yet are left out.
   runtime validator looks each step's slice up and the driver executes it.
   Ranges come from one scan over the slices, for every policy; nothing
   depends on a step's position in the stream.
+- **remat D62** Wire dtypes. A slab wire (every wire but the borrowed ACT 0)
+  is FLOAT32, SYM_INT32, BFP, packed SYM (`qBits` 2..16) or ASYM (`qBits`
+  1..16), as an ACT, GRAD or PART; anything else exits at init naming the wire.
+  SYM and ASYM wires are per-tensor (a grouped template exits: "remat wires of
+  dtype SYM/ASYM are per-tensor") and hold their packed bytes, ceil(bits · n /
+  8), so an 8-bit wire costs a quarter of a FLOAT32 one. Their qConfig, scale
+  and zero point live in the table block; a bind writes the template's width
+  and rounding with a fresh grid (scale 1, zero point 0), and
+  `ODT_REMAT_VERIFY` poisons them, like BFP, with a byte pattern. For the merge
+  mix rule SYM and ASYM are of the SYM_INT32 class. In-place dx stays FLOAT32
+  and SYM_INT32 only (remat D41): a packed dx next to a SYM_INT32 dy gets its
+  own bytes. Every funnel op converts a packed operand into int32 stack
+  scratch for the duration of the op, so the wire bytes are not the whole
+  transient footprint.
 
 **Row contract** (in full above).
 - **remat R1** A row writes a header's `data` pointer only through

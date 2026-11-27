@@ -5,6 +5,7 @@
 
 #include "ArithmeticType.h"
 #include "BfpKernelSupport.h"
+#include "CodeWire.h"
 #include "Common.h"
 #include "Comparison.h"
 #include "DTypes.h"
@@ -30,11 +31,18 @@ void reluValidateConfig(const reluConfig_t *cfg, const char *who) {
 }
 
 /* This path operates directly on storage; admit compatible wire dtypes before applying it. Each
- * arithmetic reads its own storage dtype: FLOAT32 floats, SYM_INT32 mantissas, BFP packed codes. */
+ * arithmetic reads its own storage dtype: FLOAT32 floats, the SYM class (SYM_INT32, SYM, ASYM)
+ * as codes, BFP packed codes. The last two wires are the code copy's source and destination. */
 static void reluRequireWireTypes(tensor_t *const *wires, size_t n, arithmeticType_t math,
                                  const char *where) {
-    static const qtype_t wireType[] = {
-        [ARITH_FLOAT32] = FLOAT32, [ARITH_SYM_INT32] = SYM_INT32, [ARITH_BFP] = BFP};
+    if (math == ARITH_SYM_INT32) {
+        for (size_t w = 0; w < n; w++) {
+            codeWireRequire(wires[w], where, w);
+        }
+        codeWireRequirePair(wires[n - 2u], wires[n - 1u], where);
+        return;
+    }
+    static const qtype_t wireType[] = {[ARITH_FLOAT32] = FLOAT32, [ARITH_BFP] = BFP};
     for (size_t w = 0; w < n; w++) {
         if (wires[w]->quantization->type != wireType[math]) {
             PRINT_ERROR("%s: arithmetic %d requires dtype %d wires, wire %zu has dtype %d", where,
@@ -42,6 +50,23 @@ static void reluRequireWireTypes(tensor_t *const *wires, size_t n, arithmeticTyp
             exit(1);
         }
     }
+}
+
+/* Clamps every code below the zero code up to it; the output keeps the input's grid. */
+static void reluForwardCodes(tensor_t *input, tensor_t *output) {
+    size_t n = calcNumberOfElementsByTensor(input);
+    int32_t zero = codeWireZero(input);
+    int32_t buf[ODT_CONVERSION_CHUNK_ELEMS];
+    for (size_t off = 0; off < n; off += ODT_CONVERSION_CHUNK_ELEMS) {
+        size_t count = codeWireChunk(n, off);
+        const int32_t *in = codeWireLoad(input, off, count, buf);
+        int32_t *out = codeWireTarget(output, off, buf);
+        for (size_t i = 0; i < count; i++) {
+            out[i] = in[i] < zero ? zero : in[i];
+        }
+        codeWireCommit(output, off, count, out);
+    }
+    codeWireCopyGrid(input, output);
 }
 
 void reluForward(layer_t *reluLayer, tensor_t *input, tensor_t *output, const layerExec_t *exec) {
@@ -53,13 +78,9 @@ void reluForward(layer_t *reluLayer, tensor_t *input, tensor_t *output, const la
     case ARITH_FLOAT32:
         gteFloatValue(input, 0, 0, output);
         break;
-    case ARITH_SYM_INT32: {
-        symInt32QConfig_t *inputQC = input->quantization->qConfig;
-        symInt32QConfig_t *outputQC = output->quantization->qConfig;
-        gteSymInt32Zero(input, 0, output);
-        storeCanonScale(&outputQC->scale, loadCanonScale(&inputQC->scale));
+    case ARITH_SYM_INT32:
+        reluForwardCodes(input, output);
         break;
-    }
     case ARITH_BFP:
         bfpRequireSameGeometry(input->quantization->qConfig, calcNumberOfElementsByTensor(input),
                                output->quantization->qConfig, calcNumberOfElementsByTensor(output),
@@ -87,27 +108,29 @@ static void reluBackwardFloat(tensor_t *forwardInput, tensor_t *loss, tensor_t *
     }
 }
 
-/* Alias-capable: propLoss may share loss's bytes (same-index read-then-write),
- * as an in-place dx plan binds them; the two wires keep their own qConfigs, so
- * the scale copy below goes from one config to the other. */
-static void reluBackwardSymInt32(tensor_t *forwardInput, tensor_t *loss, tensor_t *propLoss) {
-    size_t numberOfElements = calcNumberOfElementsByTensor(forwardInput);
-
-    int32_t *inputArray = (int32_t *)forwardInput->data;
-    int32_t *gradOutputArray = (int32_t *)loss->data;
-    int32_t *gradInputArray = (int32_t *)propLoss->data;
-
-    for (size_t i = 0; i < numberOfElements; i++) {
-        if (inputArray[i] <= 0) {
-            gradInputArray[i] = 0;
-        } else {
-            gradInputArray[i] = gradOutputArray[i];
+/* The SYM-class backward of the Relu family: dx = dy where the forward input's code lies strictly
+ * above its zero code (and, with a ceiling, strictly below zero + ceiling), else dy's zero code; dx
+ * takes dy's grid. Alias-capable: propLoss may share loss's bytes, and each wire keeps its own
+ * qConfig. The forward input may be on any SYM-class grid. */
+static void reluFamilyBackwardCodes(tensor_t *forwardInput, tensor_t *loss, tensor_t *propLoss,
+                                    bool hasCeiling, int32_t ceiling) {
+    size_t n = calcNumberOfElementsByTensor(forwardInput);
+    int32_t xZero = codeWireZero(forwardInput);
+    int32_t dyZero = codeWireZero(loss);
+    int32_t xBuf[ODT_CONVERSION_CHUNK_ELEMS];
+    int32_t dyBuf[ODT_CONVERSION_CHUNK_ELEMS];
+    for (size_t off = 0; off < n; off += ODT_CONVERSION_CHUNK_ELEMS) {
+        size_t count = codeWireChunk(n, off);
+        const int32_t *x = codeWireLoad(forwardInput, off, count, xBuf);
+        const int32_t *dy = codeWireLoad(loss, off, count, dyBuf);
+        int32_t *dx = codeWireTarget(propLoss, off, dyBuf);
+        for (size_t i = 0; i < count; i++) {
+            int32_t above = x[i] - xZero; /* |codes| <= 2^16 for ASYM: no overflow */
+            dx[i] = (above <= 0 || (hasCeiling && above >= ceiling)) ? dyZero : dy[i];
         }
+        codeWireCommit(propLoss, off, count, dx);
     }
-
-    symInt32QConfig_t *lossQC = loss->quantization->qConfig;
-    symInt32QConfig_t *propLossQC = propLoss->quantization->qConfig;
-    storeCanonScale(&propLossQC->scale, loadCanonScale(&lossQC->scale));
+    codeWireCopyGrid(loss, propLoss);
 }
 
 /* Uses forward-input signs only (code <= 0 iff value <= 0); loss and destination must share BFP
@@ -152,7 +175,7 @@ void reluBackward(layer_t *reluLayer, tensor_t *forwardInput, tensor_t *loss, te
         reluBackwardFloat(forwardInput, loss, propLoss);
         break;
     case ARITH_SYM_INT32:
-        reluBackwardSymInt32(forwardInput, loss, propLoss);
+        reluFamilyBackwardCodes(forwardInput, loss, propLoss, false, 0);
         break;
     case ARITH_BFP: {
         size_t numberOfElements = calcNumberOfElementsByTensor(forwardInput);
@@ -245,6 +268,27 @@ static void relu6ForwardBfp(tensor_t *input, tensor_t *output) {
     memcpy(outQC->exponents, inQC->exponents, inQC->numGroups);
 }
 
+/* Clamps codes to [z, z + c6], c6 the code of 6 on the input's scale; z + c6 saturates at the
+ * top code, where the ceiling never fires. The output keeps the input's grid. */
+static void relu6ForwardCodes(tensor_t *input, tensor_t *output) {
+    size_t n = calcNumberOfElementsByTensor(input);
+    int32_t zero = codeWireZero(input);
+    int32_t top = codeWireTopCode(input);
+    int32_t c6 = relu6SymCeiling(codeWireScale(input));
+    int32_t ceiling = c6 > top - zero ? top : zero + c6;
+    int32_t buf[ODT_CONVERSION_CHUNK_ELEMS];
+    for (size_t off = 0; off < n; off += ODT_CONVERSION_CHUNK_ELEMS) {
+        size_t count = codeWireChunk(n, off);
+        const int32_t *in = codeWireLoad(input, off, count, buf);
+        int32_t *out = codeWireTarget(output, off, buf);
+        for (size_t i = 0; i < count; i++) {
+            out[i] = in[i] < zero ? zero : (in[i] > ceiling ? ceiling : in[i]);
+        }
+        codeWireCommit(output, off, count, out);
+    }
+    codeWireCopyGrid(input, output);
+}
+
 void relu6Forward(layer_t *layer, tensor_t *input, tensor_t *output, const layerExec_t *exec) {
     arithmeticType_t math = layer->config->relu->forwardMath.type;
     reluRequireWireTypes((tensor_t *[]){input, output}, 2, math, "ReLU6 forward");
@@ -253,21 +297,9 @@ void relu6Forward(layer_t *layer, tensor_t *input, tensor_t *output, const layer
     case ARITH_FLOAT32:
         relu6ForwardFloat(input, output);
         break;
-    case ARITH_SYM_INT32: {
-        symInt32QConfig_t *inputQC = input->quantization->qConfig;
-        symInt32QConfig_t *outputQC = output->quantization->qConfig;
-        float scale = loadCanonScale(&inputQC->scale);
-        int32_t ceiling = relu6SymCeiling(scale);
-        size_t numberOfElements = calcNumberOfElementsByTensor(input);
-        const int32_t *in = (const int32_t *)input->data;
-        int32_t *out = (int32_t *)output->data;
-        for (size_t i = 0; i < numberOfElements; i++) {
-            int32_t v = in[i];
-            out[i] = v < 0 ? 0 : (v > ceiling ? ceiling : v);
-        }
-        storeCanonScale(&outputQC->scale, scale);
+    case ARITH_SYM_INT32:
+        relu6ForwardCodes(input, output);
         break;
-    }
     case ARITH_BFP:
         bfpRequireSameGeometry(input->quantization->qConfig, calcNumberOfElementsByTensor(input),
                                output->quantization->qConfig, calcNumberOfElementsByTensor(output),
@@ -286,24 +318,6 @@ static void relu6BackwardFloat(tensor_t *forwardInput, tensor_t *loss, tensor_t 
     for (size_t i = 0; i < numberOfElements; i++) {
         dx[i] = (x[i] > 0.f && x[i] < (float)RELU6_CEILING) ? dy[i] : 0.f;
     }
-}
-
-/* Alias-capable like reluBackwardSymInt32: codes index by index, then loss's scale onto propLoss.
- * The ceiling comes from the forward input's scale. */
-static void relu6BackwardSymInt32(tensor_t *forwardInput, tensor_t *loss, tensor_t *propLoss) {
-    size_t numberOfElements = calcNumberOfElementsByTensor(forwardInput);
-    const symInt32QConfig_t *inputQC = forwardInput->quantization->qConfig;
-    int32_t ceiling = relu6SymCeiling(loadCanonScale(&inputQC->scale));
-    const int32_t *x = (const int32_t *)forwardInput->data;
-    const int32_t *dy = (const int32_t *)loss->data;
-    int32_t *dx = (int32_t *)propLoss->data;
-    for (size_t i = 0; i < numberOfElements; i++) {
-        dx[i] = (x[i] > 0 && x[i] < ceiling) ? dy[i] : 0;
-    }
-
-    symInt32QConfig_t *lossQC = loss->quantization->qConfig;
-    symInt32QConfig_t *propLossQC = propLoss->quantization->qConfig;
-    storeCanonScale(&propLossQC->scale, loadCanonScale(&lossQC->scale));
 }
 
 /* The mask is 0 < x_code < ceiling, the ceiling taken per block of forwardInput's own grid (which
@@ -354,8 +368,9 @@ void relu6Backward(layer_t *layer, tensor_t *forwardInput, tensor_t *loss, tenso
     case ARITH_FLOAT32:
         relu6BackwardFloat(forwardInput, loss, propLoss);
         break;
-    case ARITH_SYM_INT32:
-        relu6BackwardSymInt32(forwardInput, loss, propLoss);
+    case ARITH_SYM_INT32: /* the ceiling from the forward input's scale */
+        reluFamilyBackwardCodes(forwardInput, loss, propLoss, true,
+                                relu6SymCeiling(codeWireScale(forwardInput)));
         break;
     case ARITH_BFP: {
         size_t numberOfElements = calcNumberOfElementsByTensor(forwardInput);

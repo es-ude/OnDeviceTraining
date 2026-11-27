@@ -5,6 +5,7 @@
 #include "DTypes.h"
 #include "DeathTest.h"
 #include "LayerQuant.h"
+#include "PackedWire.h"
 #include "Quantization.h"
 #include "QuantizationApi.h"
 #include "Relu.h"
@@ -1023,6 +1024,183 @@ void testRelu6BackwardBfpDropsTheCodeOfSixWhenSixIsInRange(void) {
     TEST_ASSERT_EQUAL_INT32_ARRAY(expected, got, 4);
 }
 
+/* ---- packed SYM / ASYM wires (code domain, ARITH_SYM_INT32) ------------------------------ */
+
+static layer_t symCodeLayer(layerType_t type, reluConfig_t *cfg, layerConfig_t *lc) {
+    *cfg = (reluConfig_t){0};
+    cfg->forwardMath = (arithmetic_t){.type = ARITH_SYM_INT32, .roundingMode = HALF_AWAY};
+    cfg->propLossMath = cfg->forwardMath;
+    lc->relu = cfg;
+    return (layer_t){.type = type, .config = lc};
+}
+
+/* ASYM value 0 is code z: Relu clamps there, and the output keeps the input's scale and z. */
+void testReluForwardAsymClampsAtTheZeroPoint(void) {
+    reluConfig_t cfg;
+    layerConfig_t lc;
+    layer_t layer = symCodeLayer(RELU, &cfg, &lc);
+    packedWire_t inW;
+    packedWire_t outW;
+    tensor_t *in = packedWireInit(&inW, ASYM, 8, (int32_t[]){3, 10, 11, 200}, 4, 0.5f, 10);
+    tensor_t *out = packedWireInit(&outW, ASYM, 8, (int32_t[]){7, 7, 7, 7}, 4, 1.f, 0);
+
+    reluForward(&layer, in, out, NULL);
+
+    int32_t got[4];
+    packedWireCodes(&outW, got);
+    TEST_ASSERT_EQUAL_INT32_ARRAY(((int32_t[]){10, 10, 11, 200}), got, 4);
+    TEST_ASSERT_EQUAL_FLOAT(0.5f, packedWireScale(&outW));
+    TEST_ASSERT_EQUAL_UINT16(10, outW.zeroPoint);
+}
+
+/* Packed SYM 8 follows the SYM_INT32 @8 rule code for code, the scale copied. */
+void testReluForwardPackedSymMatchesSymInt32Path(void) {
+    reluConfig_t cfg;
+    layerConfig_t lc;
+    layer_t layer = symCodeLayer(RELU, &cfg, &lc);
+    int32_t codes[6] = {-128, -1, 0, 1, 64, 127};
+    packedWire_t inW;
+    packedWire_t outW;
+    tensor_t *in = packedWireInit(&inW, SYM, 8, codes, 6, 0.125f, 0);
+    tensor_t *out = packedWireInit(&outW, SYM, 8, (int32_t[]){5, 5, 5, 5, 5, 5}, 6, 1.f, 0);
+    reluForward(&layer, in, out, NULL);
+
+    int32_t symIn[6];
+    int32_t symOut[6] = {9, 9, 9, 9, 9, 9};
+    memcpy(symIn, codes, sizeof symIn);
+    symWire_t inS;
+    symWire_t outS;
+    reluForward(&layer, symWireInit(&inS, symIn, 6, odtTestScale(0.125f), 8),
+                symWireInit(&outS, symOut, 6, odtTestScale(1.f), 8), NULL);
+
+    int32_t got[6];
+    packedWireCodes(&outW, got);
+    TEST_ASSERT_EQUAL_INT32_ARRAY(symOut, got, 6);
+    TEST_ASSERT_EQUAL_FLOAT(odtScaleToFloat(outS.qc.scale), packedWireScale(&outW));
+}
+
+/* s = 0.25 puts 6 at c6 = 24 codes above z = 10, so the ceiling is code 34. */
+void testRelu6ForwardAsymClampsToZeroPointPlusCeiling(void) {
+    reluConfig_t cfg;
+    layerConfig_t lc;
+    layer_t layer = symCodeLayer(RELU6, &cfg, &lc);
+    packedWire_t inW;
+    packedWire_t outW;
+    tensor_t *in = packedWireInit(&inW, ASYM, 8, (int32_t[]){3, 33, 34, 40}, 4, 0.25f, 10);
+    tensor_t *out = packedWireInit(&outW, ASYM, 8, (int32_t[]){0, 0, 0, 0}, 4, 1.f, 0);
+
+    relu6Forward(&layer, in, out, NULL);
+
+    int32_t got[4];
+    packedWireCodes(&outW, got);
+    TEST_ASSERT_EQUAL_INT32_ARRAY(((int32_t[]){10, 33, 34, 34}), got, 4);
+    TEST_ASSERT_EQUAL_FLOAT(0.25f, packedWireScale(&outW));
+    TEST_ASSERT_EQUAL_UINT16(10, outW.zeroPoint);
+}
+
+/* At s = 0.03125 the code of 6 is 192 above z = 100, past the 8-bit top 255: the ceiling never
+ * fires forward, and backward keeps the top code (its value is below 6). */
+void testRelu6AsymCeilingAboveTheCodeRangeNeverFires(void) {
+    reluConfig_t cfg;
+    layerConfig_t lc;
+    layer_t layer = symCodeLayer(RELU6, &cfg, &lc);
+    packedWire_t inW;
+    packedWire_t outW;
+    tensor_t *in = packedWireInit(&inW, ASYM, 8, (int32_t[]){99, 254, 255}, 3, 0.03125f, 100);
+    tensor_t *out = packedWireInit(&outW, ASYM, 8, (int32_t[]){0, 0, 0}, 3, 1.f, 0);
+    relu6Forward(&layer, in, out, NULL);
+    int32_t got[3];
+    packedWireCodes(&outW, got);
+    TEST_ASSERT_EQUAL_INT32_ARRAY(((int32_t[]){100, 254, 255}), got, 3);
+
+    packedWire_t dyW;
+    packedWire_t dxW;
+    tensor_t *dy = packedWireInit(&dyW, SYM, 8, (int32_t[]){5, 6, 7}, 3, 0.5f, 0);
+    tensor_t *dx = packedWireInit(&dxW, SYM, 8, (int32_t[]){9, 9, 9}, 3, 1.f, 0);
+    relu6Backward(&layer, in, dy, dx, NULL);
+    packedWireCodes(&dxW, got);
+    TEST_ASSERT_EQUAL_INT32_ARRAY(((int32_t[]){0, 6, 7}), got, 3);
+}
+
+/* The mask is z < x < z + c6 on the forward input's codes (z = 10, c6 = 24); dy and dx are
+ * packed SYM gradients on their own grid, and dx takes dy's scale. */
+void testRelu6BackwardAsymMasksStrictlyInside(void) {
+    reluConfig_t cfg;
+    layerConfig_t lc;
+    layer_t layer = symCodeLayer(RELU6, &cfg, &lc);
+    packedWire_t xW;
+    packedWire_t dyW;
+    packedWire_t dxW;
+    tensor_t *x = packedWireInit(&xW, ASYM, 8, (int32_t[]){10, 11, 33, 34}, 4, 0.25f, 10);
+    tensor_t *dy = packedWireInit(&dyW, SYM, 8, (int32_t[]){5, 6, 7, 8}, 4, 0.5f, 0);
+    tensor_t *dx = packedWireInit(&dxW, SYM, 8, (int32_t[]){9, 9, 9, 9}, 4, 1.f, 0);
+
+    relu6Backward(&layer, x, dy, dx, NULL);
+
+    int32_t got[4];
+    packedWireCodes(&dxW, got);
+    TEST_ASSERT_EQUAL_INT32_ARRAY(((int32_t[]){0, 6, 7, 0}), got, 4);
+    TEST_ASSERT_EQUAL_FLOAT(0.5f, packedWireScale(&dxW));
+}
+
+/* An ASYM gradient's 0 is its own zero point: a masked element of dx holds dy's z (20), not 0
+ * and not the forward input's z (10); dx takes dy's scale and z. */
+void testReluBackwardAsymGradMasksToTheGradsZeroPoint(void) {
+    reluConfig_t cfg;
+    layerConfig_t lc;
+    layer_t layer = symCodeLayer(RELU, &cfg, &lc);
+    packedWire_t xW;
+    packedWire_t dyW;
+    packedWire_t dxW;
+    tensor_t *x = packedWireInit(&xW, ASYM, 8, (int32_t[]){9, 10, 11, 60}, 4, 0.25f, 10);
+    tensor_t *dy = packedWireInit(&dyW, ASYM, 8, (int32_t[]){1, 2, 3, 40}, 4, 0.5f, 20);
+    tensor_t *dx = packedWireInit(&dxW, ASYM, 8, (int32_t[]){99, 99, 99, 99}, 4, 1.f, 0);
+
+    reluBackward(&layer, x, dy, dx, NULL);
+
+    int32_t got[4];
+    packedWireCodes(&dxW, got);
+    TEST_ASSERT_EQUAL_INT32_ARRAY(((int32_t[]){20, 20, 3, 40}), got, 4);
+    TEST_ASSERT_EQUAL_FLOAT(0.5f, packedWireScale(&dxW));
+    TEST_ASSERT_EQUAL_UINT16(20, dxW.zeroPoint);
+}
+
+/* A SYM_INT32 dy into a packed SYM dx keeps codes and scale: the in-place-ineligible pair the
+ * remat table gives its own bytes. */
+void testReluBackwardSymInt32DyIntoPackedSymDx(void) {
+    reluConfig_t cfg;
+    layerConfig_t lc;
+    layer_t layer = symCodeLayer(RELU, &cfg, &lc);
+    int32_t xCodes[4] = {-3, 0, 2, 7};
+    int32_t dyCodes[4] = {-100, 50, -7, 127};
+    symWire_t xW;
+    symWire_t dyW;
+    packedWire_t dxW;
+    tensor_t *x = symWireInit(&xW, xCodes, 4, odtTestScale(0.5f), 8);
+    tensor_t *dy = symWireInit(&dyW, dyCodes, 4, odtTestScale(0.0625f), 8);
+    tensor_t *dx = packedWireInit(&dxW, SYM, 8, (int32_t[]){1, 1, 1, 1}, 4, 1.f, 0);
+
+    reluBackward(&layer, x, dy, dx, NULL);
+
+    int32_t got[4];
+    packedWireCodes(&dxW, got);
+    TEST_ASSERT_EQUAL_INT32_ARRAY(((int32_t[]){0, 0, -7, 127}), got, 4);
+    TEST_ASSERT_EQUAL_FLOAT(0.0625f, packedWireScale(&dxW));
+}
+
+/* ASYM codes carry a zero point a code copy cannot drop: an ASYM wire next to a SYM one dies. */
+void testReluForwardRefusesAnAsymToSymPair(void) {
+    reluConfig_t cfg;
+    layerConfig_t lc;
+    layer_t layer = symCodeLayer(RELU, &cfg, &lc);
+    packedWire_t inW;
+    packedWire_t outW;
+    tensor_t *in = packedWireInit(&inW, ASYM, 8, (int32_t[]){3, 10}, 2, 0.5f, 10);
+    tensor_t *out = packedWireInit(&outW, SYM, 8, (int32_t[]){0, 0}, 2, 1.f, 0);
+    ASSERT_EXITS_WITH_OUTPUT(1, "ReLU forward: an ASYM wire pairs only with an ASYM wire",
+                             reluForward(&layer, in, out, NULL));
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testRelu6ForwardFloat32ClampsToZeroAndSix);
@@ -1057,5 +1235,13 @@ int main(void) {
     RUN_TEST(testReluLayerInitBorrowingStoresLqPointers);
     RUN_TEST(testReluLayerInitOwningDeepCopiesLqPointers);
     RUN_TEST(testReluLayerInitRejectsUnsupportedArithmetic);
+    RUN_TEST(testReluForwardAsymClampsAtTheZeroPoint);
+    RUN_TEST(testReluForwardPackedSymMatchesSymInt32Path);
+    RUN_TEST(testRelu6ForwardAsymClampsToZeroPointPlusCeiling);
+    RUN_TEST(testRelu6AsymCeilingAboveTheCodeRangeNeverFires);
+    RUN_TEST(testRelu6BackwardAsymMasksStrictlyInside);
+    RUN_TEST(testReluBackwardAsymGradMasksToTheGradsZeroPoint);
+    RUN_TEST(testReluBackwardSymInt32DyIntoPackedSymDx);
+    RUN_TEST(testReluForwardRefusesAnAsymToSymPair);
     return UNITY_END();
 }

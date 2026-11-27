@@ -13,6 +13,7 @@
 #include "KeyedDrawCheck.h"
 #include "Layer.h"
 #include "LayerExec.h"
+#include "PackedWire.h"
 #include "Quantization.h"
 #include "QuantizationApi.h"
 #include "Rounding.h"
@@ -1368,6 +1369,84 @@ void testDropoutLayerInitRejectsAnOutOfRangeP(void) {
     freeTensor(mask);
 }
 
+/* ---- packed SYM / ASYM wires (code domain) ---- */
+
+/* An ASYM wire's 0 is its zero point: a dropped element holds z (12 forward, dy's 20 backward),
+ * the kept codes stay and 1/(1-p) folds into the scale, as the SYM_INT32 arm folds it. The
+ * factory maps an ASYM template to the code-domain arithmetic. */
+void testDropoutPackedAsymDroppedElementsHoldTheZeroPoint(void) {
+    tensor_t *mask = buildBoolMask(4);
+    quantization_t *q = quantizationInitAsym(8, HALF_AWAY);
+    dropoutConfig_t dcfg;
+    initDropoutConfig(&dcfg, 0.5f, mask, q, q);
+    TEST_ASSERT_EQUAL_INT(ARITH_SYM_INT32, dcfg.forwardMath.type);
+    TEST_ASSERT_EQUAL_INT(ARITH_SYM_INT32, dcfg.propLossMath.type);
+    dcfg.training = true;
+    layerConfig_t lcfg;
+    layer_t layer = makeDropoutLayer(&dcfg, &lcfg);
+    packedWire_t inW;
+    packedWire_t outW;
+    tensor_t *in = packedWireInit(&inW, ASYM, 8, (int32_t[]){30, 5, 40, 200}, 4, 0.25f, 12);
+    tensor_t *out = packedWireInit(&outW, ASYM, 8, (int32_t[]){0, 0, 0, 0}, 4, 1.f, 0);
+
+    bernoulliFillMaskFn_t saved = bernoulliGetFillMaskFn();
+    bernoulliSetFillMaskFn(stubKeepEven);
+    dropoutForward(&layer, in, out, NULL);
+    bernoulliSetFillMaskFn(saved);
+
+    int32_t got[4];
+    packedWireCodes(&outW, got);
+    TEST_ASSERT_EQUAL_INT32_ARRAY(((int32_t[]){30, 12, 40, 12}), got, 4);
+    TEST_ASSERT_EQUAL_FLOAT(0.5f, packedWireScale(&outW));
+    TEST_ASSERT_EQUAL_UINT16(12, outW.zeroPoint);
+
+    packedWire_t dyW;
+    packedWire_t dxW;
+    tensor_t *dy = packedWireInit(&dyW, ASYM, 8, (int32_t[]){1, 2, 3, 4}, 4, 0.125f, 20);
+    tensor_t *dx = packedWireInit(&dxW, ASYM, 8, (int32_t[]){0, 0, 0, 0}, 4, 1.f, 0);
+    dropoutBackward(&layer, NULL, dy, dx, NULL);
+    packedWireCodes(&dxW, got);
+    TEST_ASSERT_EQUAL_INT32_ARRAY(((int32_t[]){1, 20, 3, 20}), got, 4);
+    TEST_ASSERT_EQUAL_FLOAT(0.25f, packedWireScale(&dxW));
+    TEST_ASSERT_EQUAL_UINT16(20, dxW.zeroPoint);
+
+    freeQuantization(q);
+    freeTensor(mask);
+}
+
+/* Packed SYM 4: dropped codes are 0, the kept ones and the folded scale match the SYM_INT32 arm.
+ * Eval copies codes and scale. */
+void testDropoutPackedSymFoldsTheScaleAndEvalCopies(void) {
+    tensor_t *mask = buildBoolMask(4);
+    quantization_t *q = quantizationInitSym(4, HALF_AWAY);
+    dropoutConfig_t dcfg;
+    initDropoutConfig(&dcfg, 0.5f, mask, q, q);
+    layerConfig_t lcfg;
+    layer_t layer = makeDropoutLayer(&dcfg, &lcfg);
+    packedWire_t inW;
+    packedWire_t outW;
+    tensor_t *in = packedWireInit(&inW, SYM, 4, (int32_t[]){-8, 7, -1, 3}, 4, 0.5f, 0);
+    tensor_t *out = packedWireInit(&outW, SYM, 4, (int32_t[]){0, 0, 0, 0}, 4, 1.f, 0);
+    int32_t got[4];
+
+    dropoutForward(&layer, in, out, NULL);
+    packedWireCodes(&outW, got);
+    TEST_ASSERT_EQUAL_INT32_ARRAY(((int32_t[]){-8, 7, -1, 3}), got, 4);
+    TEST_ASSERT_EQUAL_FLOAT(0.5f, packedWireScale(&outW));
+
+    dcfg.training = true;
+    bernoulliFillMaskFn_t saved = bernoulliGetFillMaskFn();
+    bernoulliSetFillMaskFn(stubKeepEven);
+    dropoutForward(&layer, in, out, NULL);
+    bernoulliSetFillMaskFn(saved);
+    packedWireCodes(&outW, got);
+    TEST_ASSERT_EQUAL_INT32_ARRAY(((int32_t[]){-8, 0, -1, 0}), got, 4);
+    TEST_ASSERT_EQUAL_FLOAT(1.f, packedWireScale(&outW));
+
+    freeQuantization(q);
+    freeTensor(mask);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testDropoutLayerInitRejectsANonBoolMask);
@@ -1400,5 +1479,7 @@ int main(void) {
     RUN_TEST(testForwardTrainingFloatP025Scale);
     RUN_TEST(testDropoutBfpForwardBridgeRoundsWithItsForwardBridgeStream);
     RUN_TEST(testDropoutBfpBackwardBridgeRoundsWithItsBackwardBridgeStream);
+    RUN_TEST(testDropoutPackedAsymDroppedElementsHoldTheZeroPoint);
+    RUN_TEST(testDropoutPackedSymFoldsTheScaleAndEvalCopies);
     return UNITY_END();
 }

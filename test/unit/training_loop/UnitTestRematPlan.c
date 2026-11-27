@@ -40,6 +40,7 @@
 #include "RematPlan.h"
 #include "RematPlanPolicy.h"
 #include "RematTestFixtures.h"
+#include "ScaleCanon.h"
 #include "Serialize.h"
 #include "Softmax.h"
 #include "SoftmaxApi.h"
@@ -1011,19 +1012,40 @@ void testTableInitExitsOnAnInputRankAboveTheRankField(void) {
     freeModel(model, 1);
 }
 
+/* BOOL is no wire dtype: a 1-bit code has no grid any layer reads. */
 void testTableInitExitsOnAnUnsupportedWireDtype(void) {
-    odtScale_t scale = odtTestScale(1.f);
-    symQConfig_t symQc = {
-        .scales = &scale, .numGroups = 1, .groupSize = 0, .roundingMode = HALF_AWAY, .qBits = 8};
-    quantization_t symQ = {.type = SYM, .qConfig = &symQc};
-    layer_t *model[1] = {makeRelu(&symQ)};
+    quantization_t boolQ = {.type = BOOL, .qConfig = NULL};
+    layer_t *model[1] = {makeRelu(&boolQ)};
     inputLike_t in;
     tensor_t *x = makeInput(&in, (size_t[]){1, 4}, 2, &g_floatQ);
     rematWireTable_t *t = NULL;
     ASSERT_EXITS_WITH_OUTPUT(
-        1, "wire ACT 1 has dtype 3; remat wires are FLOAT32, SYM_INT32 or BFP",
+        1, "wire ACT 1 has dtype 5; remat wires are FLOAT32, SYM_INT32, SYM, ASYM or BFP",
         rematWireTableInit(&t, &MODEL_CHAIN(model, 1), defaultLossConfig(MSE), x));
     freeModel(model, 1);
+}
+
+/* x [1, 7] FLOAT32 -> Quantization SYM 4 (ACT 1) -> Quantization ASYM 8 (ACT 2) -> Quantization
+ * FLOAT32 (ACT 3); nothing trains, so there is no GRAD wire. By hand: ACT 1 holds 7 * 4 = 28 bits
+ * = 4 B (ceil), ACT 2 7 * 8 bits = 7 B, ACT 3 7 * 4 B = 28 B; the borrowed ACT 0 is not table
+ * storage. 4 + 7 + 28 = 39 B, where a FLOAT32 chain would hold 3 * 28 = 84 B. */
+void testTableTotalBytesForPackedWiresMatchLiteral(void) {
+    quantization_t *sym4 = quantizationInitSym(4, HALF_AWAY);
+    quantization_t *asym8 = quantizationInitAsym(8, HALF_AWAY);
+    layer_t *model[3] = {makeQuant(sym4, &g_floatQ), makeQuant(asym8, &g_floatQ),
+                         makeQuant(&g_floatQ, &g_floatQ)};
+    inputLike_t in;
+    rematWireTable_t *t = initTable(model, 3, MSE, makeInput(&in, (size_t[]){1, 7}, 2, &g_floatQ));
+    TEST_ASSERT_EQUAL_size_t(4, t->numWires);
+    size_t total = 0;
+    for (uint16_t w = 1; w < t->numWires; w++) {
+        total += rematWireBytes(t, w);
+    }
+    TEST_ASSERT_EQUAL_size_t(39, total);
+    rematWireTableFree(t);
+    freeModel(model, 3);
+    freeQuantization(asym8);
+    freeQuantization(sym4);
 }
 
 /* #160: a zero-size block is implementation-defined (a zero-byte request may return NULL). */
@@ -1913,6 +1935,274 @@ void testTableInitAdmitsASymInt32CrossEntropySeedIntoAnAdd(void) {
     freeSoftmaxLayer(f.layers[2]);
 }
 
+/* Linear(2 -> 4) -> Relu -> Linear(4 -> 2) under MSE: the hidden ACTs are ASYM 8, both
+ * gradient wires the Relu and the last Linear write are packed SYM 8, and the Relu reads codes
+ * (ARITH_SYM_INT32). Wires: ACT 0..3, the seed GRAD 3 (FLOAT32), GRAD 2 (SYM), GRAD 1 (SYM).
+ * A bind writes each packed header fresh: the template's width, scale 1, zero point 0. One
+ * remat call trains it to a finite loss and finite grads. */
+void testTableInitAdmitsPackedSymAndAsymWires(void) {
+    quantization_t *asym8 = quantizationInitAsym(8, HALF_AWAY);
+    quantization_t *sym8 = quantizationInitSym(8, HALF_AWAY);
+    const arithmetic_t code = {ARITH_SYM_INT32, HALF_AWAY};
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, dagFloatQ());
+    lq.outputQ = asym8;
+    const rngKey_t k0 = rngFold(rngKeyFromSeed(1u), RNG_TAG_INIT, 0u);
+    const rngKey_t k2 = rngFold(rngKeyFromSeed(1u), RNG_TAG_INIT, 2u);
+    layer_t *model[3];
+    model[0] = linearLayerInit(
+        &(linearInit_t){.inFeatures = 2, .outFeatures = 4, .weightInit.key = &k0}, &lq);
+    model[1] = reluLayerInit(&(layerQuant_t){
+        .forwardMath = code, .propLossMath = code, .outputQ = asym8, .propLossQ = sym8});
+    lq.outputQ = dagFloatQ();
+    lq.propLossQ = sym8;
+    model[2] = linearLayerInit(
+        &(linearInit_t){.inFeatures = 4, .outFeatures = 2, .weightInit.key = &k2}, &lq);
+    dagTensor_t xs;
+    tensor_t *x = dagInput(&xs, 0.75f, -0.5f);
+
+    rematWireTable_t *t = initTable(model, 3, MSE, x);
+    TEST_ASSERT_EQUAL_size_t(7, t->numWires);
+    static const uint8_t dtypes[7] = {FLOAT32, ASYM, ASYM, FLOAT32, FLOAT32, SYM, SYM};
+    static const size_t bytes[7] = {8, 4, 4, 8, 8, 4, 4};
+    for (uint16_t w = 0; w < 7; w++) {
+        TEST_ASSERT_EQUAL_UINT8(dtypes[w], t->wires[w].dtype);
+        TEST_ASSERT_EQUAL_size_t(bytes[w], rematWireBytes(t, w));
+    }
+    rematWireTableBind(t, &MODEL_CHAIN(model, 3), MSE, REMAT_MODE_TRAIN, x);
+    const asymQConfig_t *act1 = rematWireHdr(t, 1)->quantization->qConfig;
+    TEST_ASSERT_EQUAL_UINT8(8, act1->qBits);
+    TEST_ASSERT_EQUAL_size_t(1, act1->numGroups);
+    TEST_ASSERT_EQUAL_size_t(0, act1->groupSize);
+    TEST_ASSERT_EQUAL_UINT16(0, act1->zeroPoints[0]);
+    TEST_ASSERT_EQUAL_FLOAT(1.0f, loadCanonScale(&act1->scales[0]));
+    const symQConfig_t *grad2 = rematWireHdr(t, 5)->quantization->qConfig;
+    TEST_ASSERT_EQUAL_UINT8(8, grad2->qBits);
+    TEST_ASSERT_EQUAL_size_t(1, grad2->numGroups);
+    TEST_ASSERT_EQUAL_FLOAT(1.0f, loadCanonScale(&grad2->scales[0]));
+    rematWireTableUnbind(t);
+    rematWireTableFree(t);
+
+    rematScheduler_t s;
+    rematHeapInit(&s, &MODEL_CHAIN(model, 3), defaultLossConfig(MSE), x, &g_liveness);
+    dagTensor_t ys;
+    trainingStats_t *st =
+        calculateGradsSequential(&MODEL_CHAIN(model, 3), defaultLossConfig(MSE), REDUCTION_MEAN, x,
+                                 dagInput(&ys, 1.0f, 0.0f), &(trainingCall_t){.remat = &s});
+    TEST_ASSERT_TRUE(isfinite(st->loss));
+    freeTrainingStats(st);
+    rematSchedulerDeinit(&s);
+    for (size_t j = 0; j < 3; j += 2) {
+        tensor_t *g = model[j]->config->linear->weights->grad;
+        for (size_t i = 0; i < calcNumberOfElementsByTensor(g); i++) {
+            TEST_ASSERT_TRUE(isfinite(((const float *)g->data)[i]));
+        }
+    }
+    freeModel(model, 3);
+    freeQuantization(sym8);
+    freeQuantization(asym8);
+}
+
+/* Linear(2 -> 4, outputQ act) -> Flatten -> Linear(4 -> 2, FLOAT32 output, dx headDx) under MSE,
+ * FLOAT32 math and params: the MbV2 head shape (pool -> Flatten -> head). Flatten's dx (GRAD 1,
+ * wire 6) inherits ACT 1, so with ASYM activations it is an ASYM GRAD derived at bind. One remat
+ * call; *grads gets the 22 param grads. */
+static void flattenHeadGrads(quantization_t *act, quantization_t *headDx, float *grads) {
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, dagFloatQ());
+    lq.outputQ = act;
+    const rngKey_t k0 = rngFold(rngKeyFromSeed(1u), RNG_TAG_INIT, 0u);
+    const rngKey_t k2 = rngFold(rngKeyFromSeed(1u), RNG_TAG_INIT, 2u);
+    layer_t *model[3];
+    model[0] = linearLayerInit(
+        &(linearInit_t){.inFeatures = 2, .outFeatures = 4, .weightInit.key = &k0}, &lq);
+    model[1] = flattenLayerInit();
+    lq.outputQ = dagFloatQ();
+    lq.propLossQ = headDx;
+    model[2] = linearLayerInit(
+        &(linearInit_t){.inFeatures = 4, .outFeatures = 2, .weightInit.key = &k2}, &lq);
+    const model_t m = MODEL_CHAIN(model, 3);
+    dagTensor_t xs;
+    dagTensor_t ys;
+    tensor_t *x = dagInput(&xs, 0.75f, -0.5f);
+    rematScheduler_t s;
+    rematHeapInit(&s, &m, defaultLossConfig(MSE), x, &g_liveness);
+    TEST_ASSERT_EQUAL_size_t(7, s.wires->numWires);
+    TEST_ASSERT_EQUAL_UINT16(1, s.wires->wires[6].inheritFrom);
+    TEST_ASSERT_EQUAL_UINT8(act->type, s.wires->wires[6].dtype);
+    trainingStats_t *st =
+        calculateGradsSequential(&m, defaultLossConfig(MSE), REDUCTION_MEAN, x,
+                                 dagInput(&ys, 1.0f, 0.0f), &(trainingCall_t){.remat = &s});
+    TEST_ASSERT_TRUE(isfinite(st->loss));
+    freeTrainingStats(st);
+    rematSchedulerDeinit(&s);
+    size_t k = 0;
+    for (size_t j = 0; j < 3; j += 2) {
+        parameter_t *ps[2] = {model[j]->config->linear->weights, model[j]->config->linear->bias};
+        for (size_t p = 0; p < 2; p++) {
+            size_t count = calcNumberOfElementsByTensor(ps[p]->grad);
+            memcpy(grads + k, ps[p]->grad->data, count * sizeof(float));
+            k += count;
+        }
+    }
+    TEST_ASSERT_EQUAL_size_t(22, k);
+    freeModel(model, 3);
+}
+
+/* Each grad passes at most three ASYM 8 roundings (ACT 1 into the head's weight grad and into
+ * the output, the head's dx into the first weight grad), each at most half a step, (max - min)
+ * / 510 <= absmax / 255, so 3 / 255 ~ 1.2 % of a tensor's largest grad bounds the drift to first
+ * order; 0.03 leaves room for products of rounded factors. */
+#define FLATTEN_HEAD_GRAD_TOL 0.03f
+
+/* The head behind a Flatten trains on ASYM activations when the head's dx wire is declared like
+ * the activation Flatten passes it to: the inherited ASYM GRAD gets a fresh grid at bind and the
+ * byte copy keeps its zero point. The grads stay within tolerance of the FLOAT32 twin. */
+void testFlattenPassesAnAsymGradientToTheLayerBelow(void) {
+    quantization_t *asym8 = quantizationInitAsym(8, HALF_AWAY);
+    float packed[22];
+    float twin[22];
+    flattenHeadGrads(asym8, asym8, packed);
+    flattenHeadGrads(dagFloatQ(), dagFloatQ(), twin);
+    static const size_t sizes[4] = {8, 4, 8, 2};
+    size_t k = 0;
+    for (size_t p = 0; p < 4; p++) {
+        float amax = 0.0f;
+        for (size_t i = 0; i < sizes[p]; i++) {
+            amax = fmaxf(amax, fabsf(twin[k + i]));
+        }
+        TEST_ASSERT_TRUE_MESSAGE(amax > 0.0f, "a FLOAT32 reference grad tensor is all zero");
+        for (size_t i = 0; i < sizes[p]; i++) {
+            TEST_ASSERT_TRUE_MESSAGE(fabsf(packed[k + i] - twin[k + i]) <=
+                                         FLATTEN_HEAD_GRAD_TOL * amax,
+                                     "an ASYM-wire grad drifted from the FLOAT32 twin");
+        }
+        k += sizes[p];
+    }
+    freeQuantization(asym8);
+}
+
+/* A grouped SYM wire has no per-tensor grid the code-domain layers or the merges read. */
+void testTableInitRefusesAGroupedSymWire(void) {
+    quantization_t *grouped = quantizationInitSymGrouped(8, HALF_AWAY, 2, 2);
+    layer_t *model[1] = {makeQuant(grouped, &g_floatQ)};
+    inputLike_t in;
+    tensor_t *x = makeInput(&in, (size_t[]){1, 4}, 2, &g_floatQ);
+    rematWireTable_t *t = NULL;
+    ASSERT_EXITS_WITH_OUTPUT(
+        1, "rematWireTableInit: wire ACT 1: remat wires of dtype SYM/ASYM are per-tensor",
+        rematWireTableInit(&t, &MODEL_CHAIN(model, 1), defaultLossConfig(MSE), x));
+    freeModel(model, 1);
+    freeQuantization(grouped);
+}
+
+/* x -> Quantization ASYM = b1, x -> Quantization BFP = b2; ADD(b1, b2): ASYM is of the SYM
+ * class, and no ADD kernel reads the SYM class and BFP together. */
+void testTableInitRefusesAnAsymWireMeetingBfpInAMerge(void) {
+    quantization_t *asymQ = quantizationInitAsym(8, HALF_AWAY);
+    quantization_t *bfpQ = quantizationInitBfp(8, 8, HALF_AWAY);
+    dagFixture_t f;
+    dagBegin(&f);
+    uint16_t b1 = graphNode(&f.g, makeQuant(asymQ, &g_floatQ), GRAPH_INPUT);
+    uint16_t b2 = graphNode(&f.g, makeQuant(bfpQ, &g_floatQ), GRAPH_INPUT);
+    (void)graphMerge(&f.g, addLayerInit(NULL), b1, b2);
+    f.m = graphFinish(&f.g);
+    dagTensor_t xs;
+    tensor_t *x = dagInput(&xs, 1, 2);
+    rematWireTable_t *t = NULL;
+    ASSERT_EXITS_WITH_OUTPUT(1,
+                             "rematWireTableInit: merge or accumulate mixes the SYM class "
+                             "(SYM_INT32, SYM, ASYM) and BFP: wire ACT 1 has dtype 4, wire ACT 2 "
+                             "has dtype 6",
+                             rematWireTableInit(&t, &f.m, defaultLossConfig(MSE), x));
+    freeQuantLayer(f.layers[0]);
+    freeQuantLayer(f.layers[1]);
+    freeAddLayer(f.layers[2]);
+    freeQuantization(bfpQ);
+    freeQuantization(asymQ);
+}
+
+/* x [1, 2] -> Linear(2 -> 4, SYM_INT32 8 output) -> Relu -> Linear(4 -> 2, dx SYM_INT32 8) under
+ * MSE, FLOAT32 params and grads, every op on ARITH_SYM_INT32. relu dx is the Relu's dx wire. */
+static void buildInPlaceWidthChain(layer_t **model, quantization_t *sym32, quantization_t *reluDx) {
+    const arithmetic_t code = {ARITH_SYM_INT32, HALF_AWAY};
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, sym32);
+    lq.weightStorage = dagFloatQ();
+    lq.biasStorage = dagFloatQ();
+    lq.weightGradStorage = dagFloatQ();
+    lq.biasGradStorage = dagFloatQ();
+    const rngKey_t k0 = rngFold(rngKeyFromSeed(1u), RNG_TAG_INIT, 0u);
+    const rngKey_t k2 = rngFold(rngKeyFromSeed(1u), RNG_TAG_INIT, 2u);
+    model[0] = linearLayerInit(
+        &(linearInit_t){.inFeatures = 2, .outFeatures = 4, .weightInit.key = &k0}, &lq);
+    model[1] = reluLayerInit(&(layerQuant_t){
+        .forwardMath = code, .propLossMath = code, .outputQ = sym32, .propLossQ = reluDx});
+    lq.outputQ = dagFloatQ();
+    model[2] = linearLayerInit(
+        &(linearInit_t){.inFeatures = 4, .outFeatures = 2, .weightInit.key = &k2}, &lq);
+}
+
+/* The grads of buildInPlaceWidthChain under LIVENESS with inPlaceDx; *mark is the plan's mark on
+ * the Relu's dx wire (GRAD 1, wire 6). */
+static void inPlaceWidthGrads(quantization_t *sym32, quantization_t *reluDx, float *grads,
+                              uint8_t *mark) {
+    layer_t *model[3];
+    buildInPlaceWidthChain(model, sym32, reluDx);
+    const model_t m = MODEL_CHAIN(model, 3);
+    dagTensor_t xs;
+    dagTensor_t ys;
+    tensor_t *x = dagInput(&xs, 0.75f, -0.5f);
+    rematScheduler_t s;
+    rematHeapInit(&s, &m, defaultLossConfig(MSE), x, &g_livenessInPlace);
+    TEST_ASSERT_EQUAL_size_t(7, s.wires->numWires);
+    TEST_ASSERT_EQUAL_UINT8(REMAT_WIRE_GRAD, s.wires->wires[6].kind);
+    TEST_ASSERT_EQUAL_UINT16(1, s.wires->wires[6].index);
+    *mark = s.plan->inPlace[6];
+    trainingStats_t *st =
+        calculateGradsSequential(&m, defaultLossConfig(MSE), REDUCTION_MEAN, x,
+                                 dagInput(&ys, 1.0f, 0.0f), &(trainingCall_t){.remat = &s});
+    freeTrainingStats(st);
+    rematSchedulerDeinit(&s);
+    size_t k = 0;
+    for (size_t j = 0; j < 3; j += 2) {
+        parameter_t *ps[2] = {model[j]->config->linear->weights, model[j]->config->linear->bias};
+        for (size_t p = 0; p < 2; p++) {
+            size_t count = calcNumberOfElementsByTensor(ps[p]->grad);
+            memcpy(grads + k, ps[p]->grad->data, count * sizeof(float));
+            k += count;
+        }
+    }
+    TEST_ASSERT_EQUAL_size_t(22, k);
+    freeModel(model, 3);
+}
+
+/* A Relu whose dx is packed SYM 8 over a SYM_INT32 8 dy never aliases it (a quarter of the
+ * bytes): the plan leaves it unmarked and it gets its own bytes. Its grads equal, bit for bit,
+ * the twin's whose dx is SYM_INT32 8, which does alias: the same codes and scale reach the first
+ * Linear either way. */
+void testInPlaceChainSkipsAWidthMismatch(void) {
+    quantization_t *sym32 = quantizationInitSymInt32WithBits(HALF_AWAY, 8);
+    quantization_t *sym8 = quantizationInitSym(8, HALF_AWAY);
+    float packed[22];
+    float twin[22];
+    uint8_t packedMark = 1;
+    uint8_t twinMark = 0;
+    inPlaceWidthGrads(sym32, sym8, packed, &packedMark);
+    inPlaceWidthGrads(sym32, sym32, twin, &twinMark);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0, packedMark, "a SYM 8 dx over a SYM_INT32 dy aliased");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1, twinMark, "the SYM_INT32 twin did not alias");
+    TEST_ASSERT_EQUAL_MEMORY(twin, packed, sizeof packed);
+    bool nonzero = false;
+    for (size_t i = 0; i < 22; i++) {
+        TEST_ASSERT_TRUE(isfinite(packed[i]));
+        nonzero = nonzero || packed[i] != 0.0f;
+    }
+    TEST_ASSERT_TRUE_MESSAGE(nonzero, "every grad is zero: the comparison would be vacuous");
+    freeQuantization(sym8);
+    freeQuantization(sym32);
+}
+
 /* x -> Quantization SYM_INT32 = b1, x -> Quantization BFP = b2; ADD(b1, b2): no ADD kernel reads
  * both classes. */
 void testTableInitRefusesAMergeMixingSymInt32AndBfp(void) {
@@ -1931,8 +2221,8 @@ void testTableInitRefusesAMergeMixingSymInt32AndBfp(void) {
     rematWireTable_t *t = NULL;
     ASSERT_EXITS_WITH_OUTPUT(
         1,
-        "rematWireTableInit: merge or accumulate mixes SYM_INT32 and BFP: wire "
-        "ACT 1 has dtype 2, wire ACT 2 has dtype 6",
+        "rematWireTableInit: merge or accumulate mixes the SYM class (SYM_INT32, SYM, ASYM) "
+        "and BFP: wire ACT 1 has dtype 2, wire ACT 2 has dtype 6",
         rematWireTableInit(&t, &f.m, defaultLossConfig(MSE), x));
     freeQuantLayer(f.layers[0]);
     freeQuantLayer(f.layers[1]);
@@ -2394,14 +2684,16 @@ static bool isSignallingNan(uint32_t bits) {
 }
 
 /* One wire per wire dtype: ACT 1 FLOAT32 (16 B), ACT 2 SYM_INT32 (16 B),
- * ACT 3 BFP m8 per-tensor (4 B). */
+ * ACT 3 BFP m8 per-tensor (4 B), ACT 4 SYM 4 (2 B: no whole 4-byte word), ACT 5 ASYM 8 (4 B). */
 typedef struct dtypeFixture {
     symInt32QConfig_t symQc;
     quantization_t symQ;
     uint8_t bfpExponent[1];
     bfpQConfig_t bfpQc;
     quantization_t bfpQ;
-    layer_t *model[3];
+    quantization_t *sym4Q;
+    quantization_t *asym8Q;
+    layer_t *model[5];
     inputLike_t in;
     tensor_t *x;
     rematWireTable_t *t;
@@ -2415,17 +2707,33 @@ static void buildDtypeFixture(dtypeFixture_t *f) {
     f->model[0] = makeRelu(&g_floatQ);
     f->model[1] = makeQuant(&f->symQ, &g_floatQ);
     f->model[2] = makeQuant(&f->bfpQ, &g_floatQ);
+    f->sym4Q = quantizationInitSym(4, HALF_AWAY);
+    f->asym8Q = quantizationInitAsym(8, HALF_AWAY);
+    f->model[3] = makeQuant(f->sym4Q, &g_floatQ);
+    f->model[4] = makeQuant(f->asym8Q, &g_floatQ);
     f->x = makeInput(&f->in, (size_t[]){1, 4}, 2, &g_floatQ);
-    f->t = initTable(f->model, 3, MSE, f->x);
-    rematWireTableBind(f->t, &MODEL_CHAIN(f->model, 3), MSE, REMAT_MODE_TRAIN, f->x);
+    f->t = initTable(f->model, 5, MSE, f->x);
+    rematWireTableBind(f->t, &MODEL_CHAIN(f->model, 5), MSE, REMAT_MODE_TRAIN, f->x);
 }
 
-static void assertPoisoned(const uint32_t *f32, const uint32_t *sym, const uint8_t *bfp) {
+static void freeDtypeFixture(dtypeFixture_t *f) {
+    rematWireTableFree(f->t);
+    freeModel(f->model, 5);
+    freeQuantization(f->asym8Q);
+    freeQuantization(f->sym4Q);
+}
+
+/* Packed wires take the byte pattern: a 4-byte word would run past ACT 4's 2 bytes, into the
+ * guard bytes behind them. */
+static void assertPoisoned(const uint32_t *f32, const uint32_t *sym, const uint8_t *bfp,
+                           const uint8_t *sym4, const uint8_t *asym8) {
     for (size_t k = 0; k < 4; k++) {
         TEST_ASSERT_TRUE_MESSAGE(isSignallingNan(f32[k]), "FLOAT32 word is not an sNaN");
         TEST_ASSERT_EQUAL_HEX32(0x80000000u, sym[k]);
         TEST_ASSERT_EQUAL_HEX8(0xA5, bfp[k]);
+        TEST_ASSERT_EQUAL_HEX8(0xA5, asym8[k]);
     }
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(((uint8_t[]){0xA5, 0xA5, 0x3C, 0x3C}), sym4, 4);
 }
 
 /* Poison at Bind stops calloc zeros from masking a read of never-written bytes. */
@@ -2435,12 +2743,15 @@ void testWireBindPoisonsFreshBytesByDtype(void) {
     uint32_t f32[4] = {0};
     uint32_t sym[4] = {0};
     uint8_t bfp[4] = {0};
+    uint8_t sym4[4] = {0, 0, 0x3C, 0x3C};
+    uint8_t asym8[4] = {0};
     rematWireBind(f.t, 1, (uint8_t *)f32);
     rematWireBind(f.t, 2, (uint8_t *)sym);
     rematWireBind(f.t, 3, bfp);
-    assertPoisoned(f32, sym, bfp);
-    rematWireTableFree(f.t);
-    freeModel(f.model, 3);
+    rematWireBind(f.t, 4, sym4);
+    rematWireBind(f.t, 5, asym8);
+    assertPoisoned(f32, sym, bfp, sym4, asym8);
+    freeDtypeFixture(&f);
 }
 
 /* Poison at Release (while the bytes are still owned) makes a read of released
@@ -2451,20 +2762,27 @@ void testWireReleasePoisonsTheOldBytesByDtype(void) {
     uint32_t f32[4];
     uint32_t sym[4];
     uint8_t bfp[4];
+    uint8_t sym4[4];
+    uint8_t asym8[4];
     rematWireBind(f.t, 1, (uint8_t *)f32);
     rematWireBind(f.t, 2, (uint8_t *)sym);
     rematWireBind(f.t, 3, bfp);
+    rematWireBind(f.t, 4, sym4);
+    rematWireBind(f.t, 5, asym8);
     for (size_t k = 0; k < 4; k++) { /* the producers' writes */
         f32[k] = 0x3F800000u;        /* 1.0f */
         sym[k] = 7u;
         bfp[k] = 0x11u;
+        sym4[k] = 0x3Cu; /* bytes 2..3 stay the guard */
+        asym8[k] = 0x22u;
     }
     rematWireRelease(f.t, 1);
     rematWireRelease(f.t, 2);
     rematWireRelease(f.t, 3);
-    assertPoisoned(f32, sym, bfp);
-    rematWireTableFree(f.t);
-    freeModel(f.model, 3);
+    rematWireRelease(f.t, 4);
+    rematWireRelease(f.t, 5);
+    assertPoisoned(f32, sym, bfp, sym4, asym8);
+    freeDtypeFixture(&f);
 }
 #endif
 
@@ -5943,6 +6261,7 @@ int main(void) {
     RUN_TEST(testTableInitExitsWhenWireIdsWouldReachRematNone);
     RUN_TEST(testTableInitExitsOnAnInputRankAboveTheRankField);
     RUN_TEST(testTableInitExitsOnAnUnsupportedWireDtype);
+    RUN_TEST(testTableTotalBytesForPackedWiresMatchLiteral);
     RUN_TEST(testTableInitExitsOnAZeroByteWire);
     RUN_TEST(testTableInitExitsOnAReluOutputNarrowerThanItsInput);
     RUN_TEST(testTableInitExitsOnAFlattenDxNarrowerThanTheLossItCopies);
@@ -5983,6 +6302,11 @@ int main(void) {
     RUN_TEST(testTableInitAdmitsASymInt32DyOfAnAdd);
     RUN_TEST(testTableInitAdmitsASymInt32CrossEntropySeedIntoAnAdd);
     RUN_TEST(testTableInitRefusesAMergeMixingSymInt32AndBfp);
+    RUN_TEST(testTableInitAdmitsPackedSymAndAsymWires);
+    RUN_TEST(testTableInitRefusesAGroupedSymWire);
+    RUN_TEST(testTableInitRefusesAnAsymWireMeetingBfpInAMerge);
+    RUN_TEST(testInPlaceChainSkipsAWidthMismatch);
+    RUN_TEST(testFlattenPassesAnAsymGradientToTheLayerBelow);
     RUN_TEST(testTableInitRefusesBfpAddWithAFloat32Input);
     RUN_TEST(testUnbindClearsTheBorrowedInputOnly);
 #ifdef ODT_TEST_ASAN

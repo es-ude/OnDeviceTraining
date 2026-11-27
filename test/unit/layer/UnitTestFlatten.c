@@ -8,6 +8,7 @@
 #include "Flatten.h"
 #include "FlattenApi.h"
 #include "Layer.h"
+#include "PackedWire.h"
 #include "Quantization.h"
 #include "QuantizationApi.h"
 #include "StorageApi.h"
@@ -524,6 +525,38 @@ void testFlattenBackwardAliasedIsIdentity(void) {
     TEST_ASSERT_EQUAL_UINT8(130, exponents[0]);
 }
 
+/* Flatten copies bytes, so a packed wire on one side needs the same dtype and width on the
+ * other: here a SYM 4 dx under a SYM 8 dy (half the bytes) and an ASYM output of a SYM input. */
+void testFlattenPackedWireRequiresEqualConfigs(void) {
+    packedWire_t sym8W;
+    packedWire_t sym4W;
+    packedWire_t asymW;
+    tensor_t *sym8 = packedWireInit(&sym8W, SYM, 8, (int32_t[]){1, -2, 3, -4}, 4, 0.5f, 0);
+    tensor_t *sym4 = packedWireInit(&sym4W, SYM, 4, (int32_t[]){0, 0, 0, 0}, 4, 1.f, 0);
+    tensor_t *asym = packedWireInit(&asymW, ASYM, 8, (int32_t[]){0, 0, 0, 0}, 4, 1.f, 0);
+    ASSERT_EXITS_WITH_OUTPUT(1,
+                             "Flatten backward (loss -> propLoss): its SYM wires differ in width",
+                             flattenBackward(NULL, NULL, sym8, sym4, NULL));
+    ASSERT_EXITS_WITH_OUTPUT(1,
+                             "Flatten forward (input -> output): it copies bytes, so both "
+                             "wires need one dtype -- got dtypes 3 and 4",
+                             flattenForward(NULL, sym8, asym, NULL));
+}
+
+/* An ASYM wire passes through Flatten with its codes, scale and zero point. */
+void testFlattenCarriesAnAsymWireWithItsZeroPoint(void) {
+    packedWire_t inW;
+    packedWire_t outW;
+    tensor_t *in = packedWireInit(&inW, ASYM, 8, (int32_t[]){0, 9, 200, 255}, 4, 0.25f, 9);
+    tensor_t *out = packedWireInit(&outW, ASYM, 8, (int32_t[]){1, 1, 1, 1}, 4, 1.f, 0);
+    flattenForward(NULL, in, out, NULL);
+    int32_t got[4];
+    packedWireCodes(&outW, got);
+    TEST_ASSERT_EQUAL_INT32_ARRAY(((int32_t[]){0, 9, 200, 255}), got, 4);
+    TEST_ASSERT_EQUAL_FLOAT(0.25f, packedWireScale(&outW));
+    TEST_ASSERT_EQUAL_UINT16(9, outW.zeroPoint);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testFlattenLayerInit_ReturnsFlattenTypedLayer);
@@ -537,5 +570,7 @@ int main(void) {
     RUN_TEST(testFlattenBackwardAliasedIsIdentity);
     RUN_TEST(testFlattenRejectsMixedAndMismatchedBfpWires);
     RUN_TEST(testFlattenRejectsUnequalBfpElementCounts);
+    RUN_TEST(testFlattenPackedWireRequiresEqualConfigs);
+    RUN_TEST(testFlattenCarriesAnAsymWireWithItsZeroPoint);
     return UNITY_END();
 }

@@ -961,6 +961,68 @@ void testRelu6BackwardBfpUsesTheForwardInputBlockCeiling(void) {
     freeTensor(x);
 }
 
+/* An in-place dx plan binds RELU6's dy and dx to one block (two headers, own qConfigs): the
+ * aliased run leaves the disjoint run's codes, and dx's header takes dy's scale. */
+void testRelu6BackwardSymInt32AliasedMatchesDisjoint(void) {
+    reluConfig_t cfg = {0};
+    cfg.propLossMath = (arithmetic_t){.type = ARITH_SYM_INT32, .roundingMode = HALF_AWAY};
+    layerConfig_t lc = {.relu = &cfg};
+    layer_t layer = {.type = RELU6, .config = &lc};
+    int32_t xCodes[5] = {0, 1, 23, 24, 25};
+    int32_t block[5] = {5, 6, 7, 8, 9};
+    symWire_t xW;
+    symWire_t dyW;
+    symWire_t dxW;
+    tensor_t *x = symWireInit(&xW, xCodes, 5, odtTestScale(0.25f), 16);
+    tensor_t *dy = symWireInit(&dyW, block, 5, odtTestScale(0.5f), 16);
+    tensor_t *dx = symWireInit(&dxW, block, 5, odtTestScale(1.f), 16);
+
+    layerFunctions[RELU6].backward(&layer, x, dy, dx, NULL);
+
+    int32_t expected[5] = {0, 6, 7, 0, 0};
+    TEST_ASSERT_EQUAL_INT32_ARRAY(expected, block, 5);
+    TEST_ASSERT_EQUAL_FLOAT(0.5f, odtScaleToFloat(dxW.qc.scale));
+    TEST_ASSERT_EQUAL_FLOAT(0.5f, odtScaleToFloat(dyW.qc.scale));
+}
+
+/* Runs the BFP backward of a RELU6 over one per-tensor block of four codes (m = 8, bias 127) at
+ * the forward input's stored exponent, dy = 5 everywhere, and writes dx's codes into got. */
+static void relu6BackwardBfpBlock(int32_t *xCodes, uint8_t xExp, int32_t *got) {
+    reluConfig_t cfg = {0};
+    cfg.propLossMath = (arithmetic_t){.type = ARITH_BFP, .roundingMode = HALF_AWAY};
+    layerConfig_t lc = {.relu = &cfg};
+    layer_t layer = {.type = RELU6, .config = &lc};
+    size_t dims[] = {1, 4};
+    int32_t dyCodes[4] = {5, 5, 5, 5};
+    uint8_t dyExp[1] = {127};
+    tensor_t *x = buildBfpWireWithCodes(dims, 2, 8, 8, 1, 0, xCodes, &xExp);
+    tensor_t *dy = buildBfpWireWithCodes(dims, 2, 8, 8, 1, 0, dyCodes, dyExp);
+    tensor_t *dx = buildBfpWireWithCodes(dims, 2, 8, 8, 1, 0, NULL, NULL);
+    layerFunctions[RELU6].backward(&layer, x, dy, dx, NULL);
+    unpackSignExtend(dx->data, 8, 0, got, 4);
+    freeTensor(dx);
+    freeTensor(dy);
+    freeTensor(x);
+}
+
+/* E = -5 (stored 122): 6 is code 192, above qMax 127, so every code of the block lies below 6.
+ * The block maximum 127 (about 3.97) must keep its gradient like any other positive code. */
+void testRelu6BackwardBfpKeepsTheBlockMaximumWhenSixIsAboveTheRange(void) {
+    int32_t got[4];
+    relu6BackwardBfpBlock((int32_t[]){127, 126, 1, 0}, 122, got);
+    int32_t expected[4] = {5, 5, 5, 0};
+    TEST_ASSERT_EQUAL_INT32_ARRAY(expected, got, 4);
+}
+
+/* E = -4 (stored 123): 6 is code 96, inside the range, so x == 6 gets 0 (strict <, as PyTorch),
+ * and so does anything above it. */
+void testRelu6BackwardBfpDropsTheCodeOfSixWhenSixIsInRange(void) {
+    int32_t got[4];
+    relu6BackwardBfpBlock((int32_t[]){95, 96, 127, 0}, 123, got);
+    int32_t expected[4] = {5, 0, 0, 0};
+    TEST_ASSERT_EQUAL_INT32_ARRAY(expected, got, 4);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testRelu6ForwardFloat32ClampsToZeroAndSix);
@@ -973,6 +1035,9 @@ int main(void) {
     RUN_TEST(testRelu6ForwardBfpClampsPerBlockCeiling);
     RUN_TEST(testRelu6ForwardBfpPositiveExponentCeilingRoundsAway);
     RUN_TEST(testRelu6BackwardBfpUsesTheForwardInputBlockCeiling);
+    RUN_TEST(testRelu6BackwardSymInt32AliasedMatchesDisjoint);
+    RUN_TEST(testRelu6BackwardBfpKeepsTheBlockMaximumWhenSixIsAboveTheRange);
+    RUN_TEST(testRelu6BackwardBfpDropsTheCodeOfSixWhenSixIsInRange);
     RUN_TEST(testReluForwardFloat);
     RUN_TEST(testReluForwardSymInt32);
 

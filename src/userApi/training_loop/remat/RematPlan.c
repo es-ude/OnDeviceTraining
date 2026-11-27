@@ -691,7 +691,7 @@ static void requireRangesWellFormed(const rematProgram_t *p, const rematWireTabl
 
 /* The stored marks, against the grammar's own reading of the model (the
  * generator decides them apart from it): a mark sits on the dx GRAD l of a
- * ReLU, Dropout or Flatten, so wire - 1 is a GRAD too, never ACT n; the
+ * ReLU, ReLU6, Dropout or Flatten, so wire - 1 is a GRAD too, never ACT n; the
  * gradient BACKWARD(l) reads is wire - 1; and the two wires share one dtype,
  * FLOAT32 or SYM_INT32, and their bytes. BFP wires never alias. It runs
  * before the steps, so rematChainRoot only ever walks down a valid chain.
@@ -721,9 +721,9 @@ static void requireMarksOnAliasPairs(const grammarModel_t *g, const uint8_t *inP
         }
         size_t l = out->index;
         layerType_t type = m->layers[l]->type;
-        if (type != RELU && type != DROPOUT && type != FLATTEN) {
+        if (type != RELU && type != RELU6 && type != DROPOUT && type != FLATTEN) {
             PRINT_ERROR("rematPlanBuild: wire %zu carries an in-place mark, but layer %zu is not a "
-                        "ReLU, Dropout or Flatten",
+                        "ReLU, ReLU6, Dropout or Flatten",
                         w, l);
             exit(1);
         }

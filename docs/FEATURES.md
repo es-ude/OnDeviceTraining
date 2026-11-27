@@ -929,7 +929,7 @@ checkpointing, limitations, literature).
   grammar and `rematBegin` (once per training call, with the validator OFF too)
   reject recomputing a BatchNorm1d that tracks running statistics and is not
   frozen (its second forward would move them again).
-  With `rematPlanSpec_t.inPlaceDx` a ReLU, Dropout or Flatten backward writes
+  With `rematPlanSpec_t.inPlaceDx` a ReLU, ReLU6, Dropout or Flatten backward writes
   its dx into the bytes of the gradient it reads when both have one dtype, FLOAT32 or
   SYM_INT32, and equal bytes (a BFP wire never shares); the plan keeps one
   range per such chain, the buffer table binds the chain with its root, and

@@ -385,7 +385,7 @@ decisions and those with nothing in force yet are left out.
 - **remat D33** ARENA conformance runs under `unit_test_asan` (its
   `undefined` sanitizer covers alignment) plus manual poisoning.
 - **remat D41** In-place dx, opt-in (`rematPlanSpec_t.inPlaceDx`, any
-  policy): the BACKWARD of a ReLU, Dropout or Flatten writes its dx into the
+  policy): the BACKWARD of a ReLU, ReLU6, Dropout or Flatten writes its dx into the
   bytes of the gradient it reads when both wires have one dtype, FLOAT32 or
   SYM_INT32, and equal bytes; a BFP wire never shares. Pairs are decided per
   BACKWARD step from the keyed table, so no schedule-key field is added, and

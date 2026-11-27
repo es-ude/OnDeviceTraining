@@ -5459,6 +5459,10 @@ void testInPlaceEligibilityTruthTable(void) {
     quantization_t sym12Q = {.type = SYM_INT32, .qConfig = &sym12Qc};
     quantization_t sym14Q = {.type = SYM_INT32, .qConfig = &sym14Qc};
     TEST_ASSERT_EQUAL_UINT8_MESSAGE(1, middleLayerMark(makeRelu(&g_floatQ), NULL, 0), "ReLU");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1, middleLayerMark(makeRelu6(&g_floatQ), NULL, 0), "ReLU6");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1, middleLayerMark(makeRelu6(&sym14Q), &sym12Q, 0),
+                                    "SYM_INT32 ReLU6");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0, middleLayerMark(makeRelu6(&bfpQ), &bfpQ, 0), "BFP ReLU6");
     TEST_ASSERT_EQUAL_UINT8_MESSAGE(1, middleLayerMark(flattenLayerInit(), NULL, 0), "Flatten");
     TEST_ASSERT_EQUAL_UINT8_MESSAGE(0, middleLayerMark(makeLinear(4, 4, false, 1), NULL, 0),
                                     "square Linear");
@@ -5658,7 +5662,7 @@ void testGrammarRejectsAMarkOnALayerThatNeverAliases(void) {
     const rematRange_t ranges[] = MLP3_IN_PLACE_RANGES;
     ASSERT_HAND_EXITS_WITH(1,
                            "rematPlanBuild: wire 6 carries an in-place mark, but layer 1 is not a "
-                           "ReLU, Dropout or Flatten",
+                           "ReLU, ReLU6, Dropout or Flatten",
                            buildSquareLinearHand, steps, ranges, validateHandMarkingGrad1);
 }
 

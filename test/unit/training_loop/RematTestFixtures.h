@@ -52,6 +52,10 @@ static layer_t *makeRelu(quantization_t *q) {
     return reluLayerInit(&(layerQuant_t){.outputQ = q, .propLossQ = q});
 }
 
+static layer_t *makeRelu6(quantization_t *q) {
+    return relu6LayerInit(&(layerQuant_t){.outputQ = q, .propLossQ = q});
+}
+
 static layer_t *makeSoftmax(void) {
     layerQuant_t lq;
     layerQuantInitUniform(&lq, &g_floatQ);
@@ -79,6 +83,7 @@ static void freeModel(layer_t **model, size_t n) {
             freeLinearLayer(model[i]);
             break;
         case RELU:
+        case RELU6:
             freeReluLayer(model[i]);
             break;
         case SOFTMAX:

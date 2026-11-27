@@ -45,7 +45,7 @@ bool rematInPlaceMember(const rematWireTable_t *t, size_t w) {
         return false;
     }
     uint8_t type = t->layerType[out->index];
-    if (type != RELU && type != DROPOUT && type != FLATTEN) {
+    if (type != RELU && type != RELU6 && type != DROPOUT && type != FLATTEN) {
         return false;
     }
     const rematWire_t *in = &t->wires[w - 1u];

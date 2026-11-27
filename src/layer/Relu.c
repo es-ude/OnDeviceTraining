@@ -192,19 +192,21 @@ static int32_t relu6SymCeiling(float scale) {
 }
 
 /* The code of 6 in a block of exponent E: an exact left shift for E <= 0, a half-away right shift
- * for E > 0, saturated at the block's qMax. mantissaBits <= 16, so from a shift of 16 on the code
- * exceeds every qMax and the shift is never formed. */
+ * for E > 0. When 6 lies above the block's range the ceiling saturates at qMax + 1, so the forward
+ * clamps nothing and the backward (x < ceiling) keeps the block maximum, whose value is below 6.
+ * mantissaBits <= 16, so from a shift of 16 on the code exceeds every qMax and is never formed. */
 static int32_t relu6BfpCeiling(const bfpQConfig_t *qC, size_t group) {
     int32_t qMax = (int32_t)((1u << (qC->mantissaBits - 1u)) - 1u);
     int e = (int)qC->exponents[group] - (int)bfpExponentBias(qC);
+    int32_t c;
     if (e > 0) {
-        return bfpShrHalfAway(RELU6_CEILING, (unsigned)e);
+        c = bfpShrHalfAway(RELU6_CEILING, (unsigned)e);
+    } else if (-e >= 16) {
+        return qMax + 1;
+    } else {
+        c = (int32_t)RELU6_CEILING << (unsigned)(-e);
     }
-    if (-e >= 16) {
-        return qMax;
-    }
-    int32_t c = (int32_t)RELU6_CEILING << (unsigned)(-e);
-    return c < qMax ? c : qMax;
+    return c > qMax ? qMax + 1 : c;
 }
 
 /* Clamps codes per block at that block's ceiling and copies the exponents (the grid stays valid,

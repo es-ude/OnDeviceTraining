@@ -742,10 +742,12 @@ both cases is the GRID, never necessarily the code values.
 
 **ReLU6 (`RELU6`).** Block-transparent like Relu: the exponents are copied,
 and each block clamps its codes at its own ceiling
-`c6(E) = roundHalfAway(6·2^-E)`, saturated at the block's qMax
-`2^(mantissaBits−1) − 1`, with E the unbiased block exponent. For E ≤ 0 that
-is an exact left shift; for E > 0 it is a half-away right shift
-(`bfpShrHalfAway`). The ceiling is computed once per block, when the walk
+`c6(E) = roundHalfAway(6·2^-E)`, with E the unbiased block exponent. For
+E ≤ 0 that is an exact left shift; for E > 0 it is a half-away right shift
+(`bfpShrHalfAway`). When 6 lies above the block's range (`c6` above qMax
+`2^(mantissaBits−1) − 1`), the ceiling saturates at qMax + 1: the forward
+clamps nothing, and the backward keeps the block maximum, whose value is
+below 6 (saturating at qMax would drop that code's gradient). The ceiling is computed once per block, when the walk
 enters it, never per element. The backward passes loss codes iff
 `0 < x_code < c6(E_x)`, where `E_x` is the exponent of the FORWARD INPUT's
 block at that element (the forward input may carry its own grid), never the

@@ -77,9 +77,9 @@ void rematScanRanges(const rematWireTable_t *t, const rematProgram_t *p, rematPl
 /* FORWARD 0..n-1, LOSS_FORWARD; then, when a backward runs, LOSS_BACKWARD and a BACKWARD for
  * every runsBackward node, descending, each followed by a SUM if it writes a PART. */
 void rematFillTrainSteps(const rematWireTable_t *t, rematStep_t *steps);
-/* Is wire w an in-place member: the dx GRAD l of a ReLU, Dropout or Flatten whose wire and wire
- * w - 1, the gradient its BACKWARD reads, have one dtype, FLOAT32 or SYM_INT32, and equal bytes?
- * The one membership predicate: the marks and the sizing pass's range count both use it. */
+/* Is wire w an in-place member: the dx GRAD l of a ReLU, ReLU6, Dropout or Flatten whose wire and
+ * wire w - 1, the gradient its BACKWARD reads, have one dtype, FLOAT32 or SYM_INT32, and equal
+ * bytes? The one membership predicate: the marks and the sizing pass's range count both use it. */
 bool rematInPlaceMember(const rematWireTable_t *t, size_t w);
 /* inPlace[w] = 1 for every in-place member w, 0 for every other wire; returns
  * the number of members. With inPlace == NULL it only counts. */

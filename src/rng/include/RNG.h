@@ -53,6 +53,8 @@ rngKey_t rngKeyFromSeed(uint64_t seed);
 #define RNG_TAG_CLASS 24u
 #define RNG_TAG_SLOT 25u
 #define RNG_TAG_SHUFFLE_EVAL 26u
+#define RNG_TAG_SPEC_AUGMENT 27u
+#define RNG_TAG_SAMPLE 28u
 
 /* The draws under one key. Owned by its caller, usually on the stack of the op
  * that draws. Backend v1: keyed xorshift32. Start a stream with rngOpen only:

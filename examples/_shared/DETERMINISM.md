@@ -50,7 +50,8 @@ written out:
     |-- EVAL(epoch) -- CALL(c) -- ... as under STEP  trainingRngEvalKey
     |-- SHUFFLE(epoch, or 0)                         trainingRngShuffleKey
     |-- SHUFFLE_EVAL(0)                              trainingRngShuffleEvalKey
-    `-- INIT(l) -- PARAM(slot)                       trainingRngInitKey
+    |-- INIT(l) -- PARAM(slot)                       trainingRngInitKey
+    `-- SPEC_AUGMENT(epoch) -- SAMPLE(id)            spec_augment.py (Python only)
 
 `trainingRngAdvance` moves `step` after each update and
 `trainingRngAdvanceEpoch` moves `epoch` after each epoch; a counter that would
@@ -137,6 +138,35 @@ reproduces every order in Python:
 per-epoch reshuffle). The PyTorch twins train in these orders:
 `KeyedShuffleSampler(n, SEED, reshuffle)` (`examples/_shared/keyed_sampler.py`)
 yields them, so both sides see the same samples in the same order.
+
+## SpecAugment masks
+
+`examples/_shared/spec_augment.py` draws the SpecAugment masks of every training
+sample in Python, under `SPEC_AUGMENT(epoch) -- SAMPLE(id)` of the run seed's
+root, and writes one file per seed: `<i4 [epochs, n, 8]`, row
+`(t0, tw, t1, tw1, f0, fw, f1, fw1)`, the first index and width of two time
+stripes (frames) and two frequency stripes (MFCC coefficients) set to +0.0.
+The C trainer reads one epoch's rows at a time (`spec_augment.{h,c}`) and the
+PyTorch twin applies the same rows (`apply_masks`), so both mask a sample
+identically; a mask is indexed by sample id, so it follows the sample through
+the keyed shuffle. C never draws these values.
+
+The draws follow the KWT reference (`kws_streaming/layers/spectrogram_augment.py`
+of github.com/ARM-software/keyword-transformer, flags of its `train.sh`):
+after the MFCC and its normalizer, 2 time masks of width 0..24 frames, then 2
+frequency masks of width 0..6 coefficients (`tf.random.uniform` excludes the
+flags' maxima 25 and 7), each stripe beginning in `[1, dim - width]` (the
+reference counts its start from the axis end). Two deviations: the reference
+multiplies by the mask (a negative value becomes -0.0) where both sides here
+write +0.0, and the reference draws one mask set per batch where every sample
+here draws its own.
+
+A file of 320 epochs over the 36,923 data-A training samples is 378 MB, so
+10 seeds take 3.8 GB of disk; TC-ResNet8 arms read its first 81 epochs.
+`python/tests/test_spec_augment.py` checks the vectorised writer against the
+scalar `keyed_rng.py` draws, C's applier against Python's bit for bit, and runs
+the C self-checks of `verify_spec_augment.c` (a mask follows its sample id; a
+whole macro batch of masked samples survives in the ring).
 
 ## Resuming
 

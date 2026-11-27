@@ -44,6 +44,8 @@ TAGS = {
     "CLASS": 24,
     "SLOT": 25,
     "SHUFFLE_EVAL": 26,
+    "SPEC_AUGMENT": 27,
+    "SAMPLE": 28,
 }
 
 # Threefry-2x32 rotation constants; round i uses entry i % 8.

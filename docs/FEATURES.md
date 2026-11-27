@@ -228,6 +228,11 @@ Notes on the qualified cells:
 - **Example** — `examples/har_classifier/train_c_residual.c`
   (`train_c_har_residual`): HAR with one skip connection, bit-parity checked against
   PyTorch in CI; its memory numbers are in `examples/har_classifier/README.md`.
+- **2D CNN** — a MobileNetV2-style block (Conv2d stride 2 → ReLU6 → depthwise Conv2d →
+  ReLU6 → pointwise Conv2d, residual ADD, GlobalAvgPool2d → Flatten → FLOAT32 Linear head,
+  Softmax under CrossEntropy) trains end to end in FLOAT32 (matches PyTorch on every remat
+  plan), SYM_INT32, packed SYM 8 (bit-identical to SYM_INT32 @8 at a quarter of its wire
+  bytes), BFP and SYM8w + ASYM8a, each tracking PyTorch (`UnitTestCnn2dTraining`).
 
 ## Optimizer (`optimizerType_t`)
 

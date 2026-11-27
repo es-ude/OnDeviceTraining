@@ -916,3 +916,67 @@ target_link_libraries(UnitTestScaleStorageIdentity PRIVATE
         DyadicScale
 )
 __register_target_as_unit_test(UnitTestScaleStorageIdentity)
+
+# The tiny 2D CNN T2D against PyTorch in every arithmetic arm: the acceptance test of the 2D
+# layers. Own binary: it has no library under test and needs the gold generator.
+set(GEN_CNN2D_HEADER ${CMAKE_CURRENT_BINARY_DIR}/expected_cnn2d.h)
+add_custom_command(
+        OUTPUT ${GEN_CNN2D_HEADER}
+        COMMAND uv run ${CMAKE_CURRENT_SOURCE_DIR}/generate_expected_cnn2d.py
+                --out ${GEN_CNN2D_HEADER}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/generate_expected_cnn2d.py
+        COMMENT "Generating expected_cnn2d.h via PyTorch"
+        VERBATIM
+)
+add_custom_target(generate_expected_cnn2d DEPENDS ${GEN_CNN2D_HEADER})
+
+add_executable(UnitTestCnn2dTraining UnitTestCnn2dTraining.c)
+target_link_libraries(UnitTestCnn2dTraining PRIVATE
+        unity
+        ModelGraphApi
+        Model
+        OpTable
+        AddApi
+        AddLayer
+        Conv2dApi
+        Conv2d
+        GlobalPool2dApi
+        GlobalAvgPool2d
+        TrainingLoopApi
+        TrainingEpochDefault
+        TrainingBatchDefault
+        CalculateGradsSequential
+        RematScheduler
+        RematPlan
+        CommonLayerLibs
+        LayerConfigAccess
+        LinearApi
+        ReluApi
+        SoftmaxApi
+        FlattenApi
+        LayerQuant
+        LayerCommon
+        LayerWeightsApi
+        ArithmeticType
+        Quantization
+        QuantizationApi
+        TensorApi
+        Tensor
+        Rounding
+        StorageApi
+        MemProfile
+        LossFunction
+        InferenceApi
+        DataLoader
+        DataLoaderApi
+        OptimizerApi
+        Optimizer
+        Sgd
+        SgdApi
+        RNG
+        Common
+        odt_test_layer_builders
+)
+add_dependencies(UnitTestCnn2dTraining generate_expected_cnn2d)
+target_include_directories(UnitTestCnn2dTraining PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+__register_target_as_unit_test(UnitTestCnn2dTraining)

@@ -31,13 +31,17 @@ static void opUnaryBackward(layer_t *layer, tensor_t *const *in, uint8_t k, tens
     layerFunctions[layer->type].backward(layer, in[0], dy, dx[0], exec);
 }
 
-#define UNARY(reads)                                                                               \
+#define UNARY_ROW(reads, copiesDy)                                                                 \
     {.forward = opUnaryForward,                                                                    \
      .backward = opUnaryBackward,                                                                  \
      .shape = opUnaryShape,                                                                        \
      .arity = 1u,                                                                                  \
      .readsInputs = (reads),                                                                       \
-     .accumulatesDx = false}
+     .accumulatesDx = false,                                                                       \
+     .dxCopiesDy = (copiesDy)}
+#define UNARY(reads) UNARY_ROW(reads, false)
+/* The scale-transparent layers: Relu, ReLU6 and Dropout mask dy, Flatten copies it. */
+#define TRANSPARENT(reads) UNARY_ROW(reads, true)
 
 const opFunctions_t opFunctions[] = {
     /* x feeds only the weight grad (dW from dy and x); a frozen layer skips it. */
@@ -50,8 +54,8 @@ const opFunctions_t opFunctions[] = {
     [LAYERNORM] = UNARY(OP_READS_ALWAYS),
     [GROUPNORM] = UNARY(OP_READS_ALWAYS),
     [BATCHNORM1D] = UNARY(OP_READS_ALWAYS),
-    [RELU] = UNARY(OP_READS_ALWAYS),
-    [RELU6] = UNARY(OP_READS_ALWAYS),
+    [RELU] = TRANSPARENT(OP_READS_ALWAYS),
+    [RELU6] = TRANSPARENT(OP_READS_ALWAYS),
     [SOFTMAX] = UNARY(OP_READS_ALWAYS),
     /* Pools route dy by argmax indices or window geometry; Flatten reshapes; Quantization is
      * straight-through; Dropout uses its stored mask and p. */
@@ -59,16 +63,17 @@ const opFunctions_t opFunctions[] = {
     [AVGPOOL1D] = UNARY(OP_READS_NEVER),
     [ADAPTIVE_AVGPOOL1D] = UNARY(OP_READS_NEVER),
     [GLOBAL_AVGPOOL2D] = UNARY(OP_READS_NEVER),
-    [FLATTEN] = UNARY(OP_READS_NEVER),
+    [FLATTEN] = TRANSPARENT(OP_READS_NEVER),
     [QUANTIZATION] = UNARY(OP_READS_NEVER),
-    [DROPOUT] = UNARY(OP_READS_NEVER),
+    [DROPOUT] = TRANSPARENT(OP_READS_NEVER),
     /* dx = dy on both slots: no input and no output is read. */
     [ADD] = {.forward = addForward,
              .backward = addBackward,
              .shape = addShape,
              .arity = 2u,
              .readsInputs = OP_READS_NEVER,
-             .accumulatesDx = true},
+             .accumulatesDx = true,
+             .dxCopiesDy = false},
 };
 
 _Static_assert(sizeof opFunctions / sizeof opFunctions[0] == LAYER_TYPE_COUNT,

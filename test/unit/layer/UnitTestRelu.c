@@ -533,9 +533,9 @@ void testReluForwardBfpArmRejectsUnequalElementCounts(void) {
     freeTensor(longWire);
 }
 
-/* BFP epic PR4 (R-P7d): FLOAT32 arm still rejects a BFP wire (#315 parity, now
- * via the per-arm dtype guard); the ARITH_BFP arm rejects a non-BFP wire. */
-void testReluBackwardBfpArmRejectsNonBfpWire(void) {
+/* The masked copy runs in dy's dtype, so a BFP dy pairs only with a BFP dx; the forward input
+ * may be FLOAT32 (the mask reads it in its own dtype). */
+void testReluBackwardRefusesAMixedBfpGradientPair(void) {
     reluConfig_t cfg = {0};
     cfg.propLossMath = (arithmetic_t){.type = ARITH_BFP, .roundingMode = HALF_AWAY};
     layerConfig_t lc = {.relu = &cfg};
@@ -545,7 +545,6 @@ void testReluBackwardBfpArmRejectsNonBfpWire(void) {
     tensor_t *otherBfp = buildBfpWireWithCodes(dims, 2, 6, 8, 2, 4, NULL, NULL);
     tensor_t *floatWire = buildFloatTensor1D(8);
 
-    ASSERT_EXITS_WITH_FAILURE(reluBackward(&layer, floatWire, bfpWire, otherBfp, NULL));
     ASSERT_EXITS_WITH_FAILURE(reluBackward(&layer, bfpWire, floatWire, otherBfp, NULL));
     ASSERT_EXITS_WITH_FAILURE(reluBackward(&layer, bfpWire, otherBfp, floatWire, NULL));
 
@@ -581,13 +580,10 @@ void testReluBackwardBfpArmRejectsUnequalElementCounts(void) {
     freeTensor(longA);
 }
 
-/* #315: reluBackward dispatches on the layer's DECLARED propLossMath and
- * raw-casts the wire data pointers without checking the wires' ACTUAL dtype. A
- * FLOAT32 arm fed SYM_INT32 wires reads int mantissa codes as floats — silent
- * garbage grads that propagate with no diagnostic (the SYM arm on FLOAT32 wires
- * NULL-derefs qConfig instead). Guard the wire dtypes and fail fast, mirroring
- * the LayerNorm/GroupNorm backward guards. */
-void testReluBackwardExitsOnDtypeMismatch() {
+/* The backward reads each wire in its ACTUAL dtype, never as the declared propLossMath: a
+ * FLOAT32-declared layer fed SYM_INT32 wires masks codes (no floats read from int bits), and a
+ * gradient pair of two dtypes exits. */
+void testReluBackwardReadsEachWireInItsOwnDtype(void) {
     symInt32QConfig_t qc;
     initSymInt32QConfig(HALF_AWAY, &qc);
     qc.scale = odtTestScale(1.f);
@@ -617,14 +613,12 @@ void testReluBackwardExitsOnDtypeMismatch() {
     layer_t *reluLayer = reluLayerInit(&lq);
     layerFunctions_t reluFns = layerFunctions[RELU];
 
-    ASSERT_EXITS_WITH_FAILURE(reluFns.backward(reluLayer, &forwardInput, &loss, &propLoss, NULL));
+    reluFns.backward(reluLayer, &forwardInput, &loss, &propLoss, NULL);
+    TEST_ASSERT_EQUAL_INT32_ARRAY(((int32_t[]){0, 0, -4, 6, 3, 0}), propLossData, 6);
 
-    /* BFP epic PR4: the same FLOAT32-declared arm fed a BFP-STORED wire. The
-     * blanket pre-dispatch reject is gone, so this now exercises the per-arm
-     * #315 guard on a packed wire. */
     tensor_t *bfpWire = buildBfpTensor1D(6);
     tensor_t *floatWire = buildFloatTensor1D(6);
-    ASSERT_EXITS_WITH_FAILURE(reluFns.backward(reluLayer, bfpWire, floatWire, floatWire, NULL));
+    ASSERT_EXITS_WITH_FAILURE(reluFns.backward(reluLayer, floatWire, floatWire, bfpWire, NULL));
 
     freeTensor(floatWire);
     freeTensor(bfpWire);
@@ -1233,6 +1227,51 @@ void testReluFactoriesRunAPackedProfileInTheCodeDomain(void) {
     assertFactoryRunsPackedForward(RELU6, ASYM);
 }
 
+/* The backward's dx carries its dy's config (remat D63); the mask reads the forward input in its
+ * own dtype. Packed ASYM codes (z = 10) mask a FLOAT32 gradient under either declared math. */
+void testReluFamilyMasksAFloat32GradientWithPackedCodes(void) {
+    reluConfig_t cfg;
+    layerConfig_t lc;
+    layer_t relu = symCodeLayer(RELU, &cfg, &lc);
+    packedWire_t xW;
+    tensor_t *x = packedWireInit(&xW, ASYM, 8, (int32_t[]){9, 10, 11, 200}, 4, 0.25f, 10);
+    tensor_t *dy = buildFloatTensor1D(4);
+    tensor_t *dx = buildFloatTensor1D(4);
+    memcpy(dy->data, (float[]){1.f, 2.f, 3.f, 4.f}, sizeof(float[4]));
+    reluBackward(&relu, x, dy, dx, NULL);
+    TEST_ASSERT_EQUAL_FLOAT_ARRAY(((float[]){0.f, 0.f, 3.f, 4.f}), (float *)dx->data, 4);
+
+    /* s = 0.25: the ceiling code 6 / s = 24 above z, so above-z codes 1 and 23 pass, 24 not. */
+    layer_t relu6 = symCodeLayer(RELU6, &cfg, &lc);
+    cfg.propLossMath = (arithmetic_t){ARITH_FLOAT32, HALF_AWAY};
+    (void)packedWireInit(&xW, ASYM, 8, (int32_t[]){10, 11, 33, 34}, 4, 0.25f, 10);
+    relu6Backward(&relu6, x, dy, dx, NULL);
+    TEST_ASSERT_EQUAL_FLOAT_ARRAY(((float[]){0.f, 2.f, 3.f, 0.f}), (float *)dx->data, 4);
+    freeTensor(dx);
+    freeTensor(dy);
+}
+
+/* The other direction: FLOAT32 activations mask packed SYM gradient codes (masked: dy's zero). */
+void testReluMasksPackedGradientCodesWithFloat32Activations(void) {
+    reluConfig_t cfg = {0};
+    cfg.forwardMath = (arithmetic_t){ARITH_FLOAT32, HALF_AWAY};
+    cfg.propLossMath = cfg.forwardMath;
+    layerConfig_t lc = {.relu = &cfg};
+    layer_t relu = {.type = RELU, .config = &lc};
+    tensor_t *x = buildFloatTensor1D(4);
+    memcpy(x->data, (float[]){-1.f, 2.f, 0.5f, 0.f}, sizeof(float[4]));
+    packedWire_t dyW;
+    packedWire_t dxW;
+    tensor_t *dy = packedWireInit(&dyW, SYM, 8, (int32_t[]){5, 6, -7, 8}, 4, 0.5f, 0);
+    tensor_t *dx = packedWireInit(&dxW, SYM, 8, (int32_t[]){1, 1, 1, 1}, 4, 1.f, 0);
+    reluBackward(&relu, x, dy, dx, NULL);
+    int32_t got[4];
+    packedWireCodes(&dxW, got);
+    TEST_ASSERT_EQUAL_INT32_ARRAY(((int32_t[]){0, 6, -7, 0}), got, 4);
+    TEST_ASSERT_EQUAL_FLOAT(0.5f, packedWireScale(&dxW));
+    freeTensor(x);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testRelu6ForwardFloat32ClampsToZeroAndSix);
@@ -1255,13 +1294,13 @@ int main(void) {
     RUN_TEST(testReluBackwardSymInt32);
     RUN_TEST(testReluBackwardFloatAliasedMatchesDisjoint);
     RUN_TEST(testReluBackwardSymInt32AliasedMatchesDisjoint);
-    RUN_TEST(testReluBackwardExitsOnDtypeMismatch);
+    RUN_TEST(testReluBackwardReadsEachWireInItsOwnDtype);
     RUN_TEST(testReluForwardBfpArmDispatchesThroughReluForward);
     RUN_TEST(testReluForwardFloat32ArmRejectsNonFloat32Wire);
     RUN_TEST(testReluForwardBfpArmRejectsNonBfpWireAndGeometryMismatch);
     RUN_TEST(testReluForwardBfpArmRejectsUnequalElementCounts);
     RUN_TEST(testReluBackwardBfpArmDispatchesThroughReluBackward);
-    RUN_TEST(testReluBackwardBfpArmRejectsNonBfpWire);
+    RUN_TEST(testReluBackwardRefusesAMixedBfpGradientPair);
     RUN_TEST(testReluBackwardBfpArmRejectsUnequalElementCounts);
 
     RUN_TEST(testReluLayerInitBorrowingStoresLqPointers);
@@ -1276,5 +1315,7 @@ int main(void) {
     RUN_TEST(testReluBackwardSymInt32DyIntoPackedSymDx);
     RUN_TEST(testReluForwardRefusesAnAsymToSymPair);
     RUN_TEST(testReluFactoriesRunAPackedProfileInTheCodeDomain);
+    RUN_TEST(testReluFamilyMasksAFloat32GradientWithPackedCodes);
+    RUN_TEST(testReluMasksPackedGradientCodesWithFloat32Activations);
     return UNITY_END();
 }

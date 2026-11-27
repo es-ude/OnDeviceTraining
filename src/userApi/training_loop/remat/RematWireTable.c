@@ -334,27 +334,17 @@ static void requireCompatibleMergeWires(const rematWireFact_t *facts, size_t num
     }
 }
 
-/* Once per init, on the templates, after gradIdOf is filled: a scale-transparent layer copies the
- * codes of the wire it reads into the wire it writes. Forward, node j reads ACT in_0(j) and writes
- * ACT j+1. Backward, a running node reads its output's gradient GRAD gradIdOf[j+1] (the seed under
- * CROSS_ENTROPY too) and writes its slot-0 dx wire. Reads the wiring from the table's copy, so
- * that copy must be filled first. */
+/* Once per init, on the templates: a scale-transparent layer copies the codes of the wire it reads
+ * into the wire it writes. Forward, node j reads ACT in_0(j) and writes ACT j+1. Its backward dx
+ * carries its dy's config (remat D63), so that pair needs no check. Reads the wiring from the
+ * table's copy, so that copy must be filled first. */
 static void requireTransparentCopyWidths(const rematWireFact_t *facts, const model_t *m,
                                          const rematWireTable_t *t) {
-    size_t n = m->numLayers;
-    for (size_t j = 0; j < n; j++) {
+    for (size_t j = 0; j < m->numLayers; j++) {
         uint16_t ids[MODEL_MAX_ARITY];
         (void)rematNodeInputs(t, j, ids);
         requireTransparentCopyWidth(m->layers[j], j, "forward", facts[ids[0]].tmpl,
                                     facts[j + 1u].tmpl);
-    }
-    for (size_t j = n; j-- > 0;) { /* BACKWARD order: the first violation it would meet exits */
-        uint16_t dx = t->dxWire[j * MODEL_MAX_ARITY];
-        if (!t->runsBackward[j] || dx == REMAT_NONE) {
-            continue;
-        }
-        requireTransparentCopyWidth(m->layers[j], j, "backward", facts[t->gradIdOf[j + 1u]].tmpl,
-                                    facts[dx].tmpl);
     }
 }
 

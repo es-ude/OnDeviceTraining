@@ -45,8 +45,8 @@ static uint16_t openGradOf(const model_t *m, const uint8_t *runsBackward, const 
 /* The wire node j's backward reads as dy: the GRAD that buffer j + 1's first contributor opened,
  * or the seed when no later node contributes to it (the model output, or the Softmax input under
  * CrossEntropy, whose gradient is the seed). Every node after j is numbered before j. */
-static uint16_t flattenDyWire(const model_t *m, const uint8_t *runsBackward, const uint16_t *dxWire,
-                              size_t j) {
+static uint16_t dyWireOf(const model_t *m, const uint8_t *runsBackward, const uint16_t *dxWire,
+                         size_t j) {
     uint16_t open = openGradOf(m, runsBackward, dxWire, j, 0u, (uint16_t)(j + 1u));
     return open != REMAT_NONE ? open : (uint16_t)(m->numLayers + 1u);
 }
@@ -55,10 +55,11 @@ static uint16_t flattenDyWire(const model_t *m, const uint8_t *runsBackward, con
  * (crossEntropyHeadDeclaresBfp) it IS the last Softmax's dx wire (the combined gradient replaces
  * its backward), so its template is the Softmax's propLossQ, type-derived. Every other seed -- MSE,
  * and CrossEntropy on a FLOAT32 / SYM head, whose propLossQ stays unused -- inherits ACT n, the
- * model output it is the gradient of. A Flatten copies its dy's bytes into its dx, so the GRAD or
- * PART it writes inherits its dy wire's config (its shape stays that of the ACT it is the
- * gradient of). Under CrossEntropy no contribution reaches the
- * seed: the Softmax input n - 1 has the sink as its only consumer. */
+ * model output it is the gradient of. A scale-transparent layer (Relu, ReLU6, Dropout, Flatten:
+ * opFunctions[].dxCopiesDy) writes dy's values in dy's format into its dx, so the GRAD or PART it
+ * writes inherits its dy wire's config (its shape stays that of the ACT it is the gradient of).
+ * Under CrossEntropy no contribution reaches the seed: the Softmax input n - 1 has the sink as its
+ * only consumer. */
 size_t rematDeriveGradWires(const model_t *m, lossFuncType_t lt, const uint8_t *needsGrad,
                             const uint8_t *runsBackward, rematWireFact_t *facts, uint16_t *dxWire,
                             uint8_t *dxMode) {
@@ -103,8 +104,9 @@ size_t rematDeriveGradWires(const model_t *m, lossFuncType_t lt, const uint8_t *
                 facts[id] = (rematWireFact_t){
                     .kind = (open == REMAT_NONE) ? REMAT_WIRE_GRAD : REMAT_WIRE_PART,
                     .index = b,
-                    .inheritFrom =
-                        (type == FLATTEN) ? flattenDyWire(m, runsBackward, dxWire, j) : REMAT_NONE};
+                    .inheritFrom = opFunctions[type].dxCopiesDy
+                                       ? dyWireOf(m, runsBackward, dxWire, j)
+                                       : REMAT_NONE};
             }
             dxWire[slot] = (uint16_t)id;
             dxMode[slot] = OP_MODE_WRITE;

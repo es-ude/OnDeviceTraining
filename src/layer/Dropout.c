@@ -277,13 +277,28 @@ static void dropoutBackwardFloat(dropoutConfig_t *cfg, tensor_t *loss, tensor_t 
     }
 }
 
+/* The backward's dx carries its dy's config (remat D63), so the masked copy runs in dy's dtype,
+ * not propLossMath: FLOAT32 floats, the SYM class as codes, BFP through the float bridge. */
+static arithmeticType_t dropoutGradientMath(const tensor_t *dy, const tensor_t *dx) {
+    qtype_t a = dy->quantization->type;
+    qtype_t b = dx->quantization->type;
+    if (a != b && !(codeWireIsSymClass(a) && codeWireIsSymClass(b))) {
+        PRINT_ERROR("Dropout backward: dy and dx must share a dtype (the SYM class pairs as "
+                    "codes), got dtypes %d and %d",
+                    (int)a, (int)b);
+        exit(1);
+    }
+    return codeWireIsSymClass(a) ? ARITH_SYM_INT32 : (a == BFP ? ARITH_BFP : ARITH_FLOAT32);
+}
+
 void dropoutBackward(layer_t *dropoutLayer, tensor_t *forwardInput, tensor_t *loss,
                      tensor_t *propLoss, const layerExec_t *exec) {
     (void)forwardInput; // not needed: the stored mask + p fully determine the gradient.
     dropoutConfig_t *cfg = dropoutLayer->config->dropout;
     dropoutRequireMaskCount(cfg, loss, "Dropout backward");
-    dropoutRequireWires(loss, propLoss, cfg->propLossMath.type, "Dropout backward");
-    switch (cfg->propLossMath.type) {
+    arithmeticType_t math = dropoutGradientMath(loss, propLoss);
+    dropoutRequireWires(loss, propLoss, math, "Dropout backward");
+    switch (math) {
     case ARITH_FLOAT32:
         dropoutBackwardFloat(cfg, loss, propLoss);
         break;

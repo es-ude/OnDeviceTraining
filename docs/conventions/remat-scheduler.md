@@ -463,13 +463,19 @@ decisions and those with nothing in force yet are left out.
 - **remat D63** Inherited gradient configs. Two gradient wires take their
   config from another wire's live header instead of a layer's `propLossQ`:
   the loss seed from ACT n (the model output it is the gradient of, unless a
-  BFP-declaring CrossEntropy head), and the GRAD or PART a Flatten writes
-  from the Flatten's dy, the gradient of its output. A Flatten copies its dy's
-  bytes, so its dx holds dy's dtype and grid; taking its input activation's
-  config instead would make a quantized backbone in front of a FLOAT32 head
-  exit at its first backward. The shape is always that of the ACT the wire is
-  the gradient of (a GlobalAvgPool2d output [N, C, 1, 1] behind a Flatten
-  [N, C]).
+  BFP-declaring CrossEntropy head), and the GRAD or PART a scale-transparent
+  layer writes (Relu, ReLU6, Dropout, Flatten: `opFunctions[].dxCopiesDy`)
+  from that layer's dy, the gradient of its output. These backwards write dy's
+  values (Flatten copied, Relu and ReLU6 masked by the forward input, Dropout
+  masked and scaled) in dy's format, so the gradient's producer sets the
+  format and the layer's own `propLossQ` is not used for the wire. Taking the
+  input activation's config instead made a quantized backbone in front of a
+  FLOAT32 head, or packed activations with FLOAT32 gradients, exit at the
+  first backward. The mask still reads the forward activation in its own
+  dtype. The shape is always that of the ACT the wire is the gradient of (a
+  GlobalAvgPool2d output [N, C, 1, 1] behind a Flatten [N, C]). The in-place
+  rule (remat D41) is unchanged: a pair needs one dtype, FLOAT32 or SYM_INT32,
+  and equal bytes, which an inherited dx now always has.
 
 **Row contract** (in full above).
 - **remat R1** A row writes a header's `data` pointer only through

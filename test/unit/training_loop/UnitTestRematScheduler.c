@@ -2174,13 +2174,10 @@ static uint8_t qMaxBitsOf(const tensor_t *hdr) {
     return ((const symInt32QConfig_t *)hdr->quantization->qConfig)->qMaxBits;
 }
 
-/* The declared-width contract: declared widths are the caller's
- * responsibility; setup rejects a narrower destination once; a width changed
- * after setup is trusted unchecked, a wrong one is the caller's error. An
- * in-place pair shares bytes, never a config, so while the pair shares bytes
- * each header keeps the width its own layer declared; the scheduler never
- * widens or narrows one wire to match the other. */
-void testAnInPlaceSymPairKeepsEachWiresDeclaredWidthOnBothRows(void) {
+/* A Relu's dx carries its dy's config (remat D63), whatever width its propLossQ declares: the
+ * in-place member is derived from the root's header, so while the pair shares bytes both headers
+ * hold the root's 12 bits, on both rows, not the Relu's declared 14. */
+void testAnInPlaceSymPairCarriesTheRootsWidthOnBothRows(void) {
     const rowInit_t inits[] = {initArena, initHeap};
     for (size_t k = 0; k < 2u; k++) {
         fixture_t f;
@@ -2196,7 +2193,7 @@ void testAnInPlaceSymPairKeepsEachWiresDeclaredWidthOnBothRows(void) {
             if (member->data != NULL) {
                 TEST_ASSERT_EQUAL_PTR(root->data, member->data);
                 TEST_ASSERT_EQUAL_UINT8(12, qMaxBitsOf(root));
-                TEST_ASSERT_EQUAL_UINT8(14, qMaxBitsOf(member));
+                TEST_ASSERT_EQUAL_UINT8(12, qMaxBitsOf(member));
                 sharedSteps++;
             }
             rematDone(&s, &st);
@@ -2400,23 +2397,23 @@ void testARootsBindAndReleaseExitWhenAMemberLeftItsBytes(void) {
                           "hold its root's bytes");
 }
 
-static void beginAfterTheMembersDtypeChanged(fixture_t *f, rematScheduler_t *s) {
-    f->model[1]->config->relu->propLossQ = &g_sym12Q;
+static void beginAfterTheRootsDtypeChanged(fixture_t *f, rematScheduler_t *s) {
+    f->model[2]->config->linear->propLossQ = &g_sym12Q;
     bindAndBegin(f, s);
 }
 
-/* The plan decided its pairs from the keyed wire facts: a call on a model
- * whose paired dx changed dtype since init exits at the key check, before any
- * chain is bound. */
-void testAnInPlaceCallExitsAtTheKeyCheckWhenAMemberChangedDtype(void) {
+/* The plan decided its pairs from the keyed wire facts: a call on a model whose paired dy changed
+ * dtype since init (and with it the dx that carries its config) exits at the key check, before
+ * any chain is bound. */
+void testAnInPlaceCallExitsAtTheKeyCheckWhenAPairChangedDtype(void) {
     fixture_t f;
     buildMlp3Model(&f);
     rematScheduler_t s = initHeap(&f, &g_livenessInPlace);
     TEST_ASSERT_EQUAL_UINT8(1, s.plan->inPlace[6]);
     initSymInt32QConfigWithQMaxBits(HALF_AWAY, &g_sym12Qc, 12);
     ASSERT_EXITS_WITH_OUTPUT(
-        1, "rematWireTableBind: key mismatch on wire GRAD 1, field 'dtype': built 1, live 2",
-        beginAfterTheMembersDtypeChanged(&f, &s));
+        1, "rematWireTableBind: key mismatch on wire GRAD 2, field 'dtype': built 1, live 2",
+        beginAfterTheRootsDtypeChanged(&f, &s));
     freeFixture(&f, &s);
 }
 
@@ -3220,12 +3217,12 @@ int main(void) {
     RUN_TEST(testRowContractArenaInPlaceUnderEveryPolicy);
     RUN_TEST(testRowContractHeapInPlaceUnderEveryPolicy);
     RUN_TEST(testAnInPlaceSymPairKeepsTwoHeadersOnBothRows);
-    RUN_TEST(testAnInPlaceSymPairKeepsEachWiresDeclaredWidthOnBothRows);
+    RUN_TEST(testAnInPlaceSymPairCarriesTheRootsWidthOnBothRows);
     RUN_TEST(testAnInPlaceFlattenMemberTakesItsHeaderAtItsRootsBind);
     RUN_TEST(testHarLivenessInPlaceObservesItsPlannedPeakOnBothRows);
     RUN_TEST(testBindAndReleaseExitOnAnInPlaceMember);
     RUN_TEST(testARootsBindAndReleaseExitWhenAMemberLeftItsBytes);
-    RUN_TEST(testAnInPlaceCallExitsAtTheKeyCheckWhenAMemberChangedDtype);
+    RUN_TEST(testAnInPlaceCallExitsAtTheKeyCheckWhenAPairChangedDtype);
 #ifdef ODT_TEST_ASAN
     RUN_TEST(testArenaIsPoisonedUntilARangeOpens);
     RUN_TEST(testArenaPadStaysPoisonedWhileBound);

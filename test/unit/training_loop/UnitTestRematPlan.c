@@ -20,6 +20,7 @@
 #include "DagFixtures.h"
 #include "DeathTest.h"
 #include "Deserialize.h"
+#include "DropoutApi.h"
 #include "FlattenApi.h"
 #include "GlobalPool2dApi.h"
 #include "GroupNorm.h"
@@ -1086,30 +1087,6 @@ void testTableInitExitsOnAReluOutputNarrowerThanItsInput(void) {
     freeModel(model, 1);
 }
 
-/* The declared-width contract (see the Relu test above), backward half of the setup check:
- * the Relu's dx is its propLossQ (@8) while the loss it copies verbatim is GRAD 3, Quant's
- * propLossQ (@16). Every other pair is equal-width or not SYM_INT32 on both sides. A Flatten
- * never meets this: its dx carries its dy's config. */
-void testTableInitExitsOnAReluDxNarrowerThanTheLossItCopies(void) {
-    symInt32QConfig_t wideQc;
-    initSymInt32QConfigWithQMaxBits(HALF_AWAY, &wideQc, 16);
-    quantization_t wideQ = {.type = SYM_INT32, .qConfig = &wideQc};
-    symInt32QConfig_t narrowQc;
-    initSymInt32QConfigWithQMaxBits(HALF_AWAY, &narrowQc, 8);
-    quantization_t narrowQ = {.type = SYM_INT32, .qConfig = &narrowQc};
-    layer_t *model[4] = {makeLinear(2, 4, false, 0), makeQuant(&narrowQ, &g_floatQ),
-                         makeRelu(&narrowQ), makeQuant(&g_floatQ, &wideQ)};
-    inputLike_t in;
-    tensor_t *x = makeInput(&in, (size_t[]){1, 2}, 2, &g_floatQ);
-    rematWireTable_t *t = NULL;
-    ASSERT_EXITS_WITH_OUTPUT(
-        1,
-        "layer 2 (Relu) backward: its destination wire is declared "
-        "SYM_INT32 qMaxBits 8, narrower than its source wire's 16",
-        rematWireTableInit(&t, &MODEL_CHAIN(model, 4), defaultLossConfig(MSE), x));
-    freeModel(model, 4);
-}
-
 /* The declared-width contract (see the Relu test above), its "once" half, as wanted behaviour:
  * setup checks the widths once and a later bind does not. A valid Relu (input and wires @16)
  * inits; the programmer then narrows the Relu's wires to 8 bits, below its 16-bit input. The
@@ -1352,6 +1329,11 @@ void testBindCopiesForwardOrderAndGivesGradsIdentityOrder(void) {
 
     TEST_ASSERT_EQUAL_size_t(1, rematActHdr(t, 1)->shape->orderOfDimensions[0]);
     TEST_ASSERT_EQUAL_size_t(0, rematActHdr(t, 1)->shape->orderOfDimensions[1]);
+    /* The Relu's dx inherits the seed's config, so both headers are derived when bound. */
+    float seed[4];
+    float grad1[4];
+    rematWireBind(t, rematGradId(t, 2), (uint8_t *)seed);
+    rematWireBind(t, rematGradId(t, 1), (uint8_t *)grad1);
     assertDims(rematGradHdr(t, 1)->shape, (size_t[]){1, 4}, 2);
     TEST_ASSERT_EQUAL_size_t(0, rematGradHdr(t, 1)->shape->orderOfDimensions[0]);
     TEST_ASSERT_EQUAL_size_t(1, rematGradHdr(t, 1)->shape->orderOfDimensions[1]);
@@ -2272,6 +2254,18 @@ static void assertFlattenTrapTrains(quantization_t *act, quantization_t *grad) {
     }
 }
 
+/* Packed activations, FLOAT32 gradients: the Relu's dx carries its dy's FLOAT32 config while its
+ * mask still reads the packed forward codes, so the first backward runs. Only the two activation
+ * roundings remain, inside the bound above. */
+void testPackedActivationsTrainWithFloat32Gradients(void) {
+    quantization_t *sym8 = quantizationInitSym(8, HALF_AWAY);
+    quantization_t *asym8 = quantizationInitAsym(8, HALF_AWAY);
+    assertFlattenTrapTrains(sym8, dagFloatQ());
+    assertFlattenTrapTrains(asym8, dagFloatQ());
+    freeQuantization(asym8);
+    freeQuantization(sym8);
+}
+
 void testQuantBackboneTrainsThroughFlattenIntoAFloat32Head(void) {
     quantization_t *sym8 = quantizationInitSym(8, HALF_AWAY);
     quantization_t *asym8 = quantizationInitAsym(8, HALF_AWAY);
@@ -2448,11 +2442,9 @@ static void inPlaceWidthGrads(quantization_t *sym32, quantization_t *reluDx, flo
     freeModel(model, 3);
 }
 
-/* A Relu whose dx is packed SYM 8 over a SYM_INT32 8 dy never aliases it (a quarter of the
- * bytes): the plan leaves it unmarked and it gets its own bytes. Its grads equal, bit for bit,
- * the twin's whose dx is SYM_INT32 8, which does alias: the same codes and scale reach the first
- * Linear either way. */
-void testInPlaceChainSkipsAWidthMismatch(void) {
+/* A Relu whose propLossQ is packed SYM 8 over a SYM_INT32 8 dy: its dx takes dy's SYM_INT32
+ * config, so it aliases dy like the twin declared SYM_INT32 8, and the grads match bit for bit. */
+void testInPlaceChainTakesDyConfigOverADeclaredPackedDx(void) {
     quantization_t *sym32 = quantizationInitSymInt32WithBits(HALF_AWAY, 8);
     quantization_t *sym8 = quantizationInitSym(8, HALF_AWAY);
     float packed[22];
@@ -2461,7 +2453,7 @@ void testInPlaceChainSkipsAWidthMismatch(void) {
     uint8_t twinMark = 0;
     inPlaceWidthGrads(sym32, sym8, packed, &packedMark);
     inPlaceWidthGrads(sym32, sym32, twin, &twinMark);
-    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0, packedMark, "a SYM 8 dx over a SYM_INT32 dy aliased");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1, packedMark, "the declared packed dx did not alias");
     TEST_ASSERT_EQUAL_UINT8_MESSAGE(1, twinMark, "the SYM_INT32 twin did not alias");
     TEST_ASSERT_EQUAL_MEMORY(twin, packed, sizeof packed);
     bool nonzero = false;
@@ -6077,9 +6069,13 @@ void testScanRangesLandsAnInPlaceMembersWriteInItsRootsRange(void) {
 
 /* Linear(2->4) -> middle -> Linear(4->2) under MSE, layer 2's dx stored as
  * dxQ (NULL: FLOAT32): the middle layer's BACKWARD writes GRAD 1 (wire 6) and
- * reads GRAD 2 (wire 5), both of 4 elements. Returns wire 6's mark; no other
- * wire may carry one. Frees the model. */
-static uint8_t middleLayerMark(layer_t *middle, quantization_t *dxQ, size_t grad1Bytes) {
+ * reads GRAD 2 (wire 5), both of 4 elements. A nonzero grad1Bytes, or a
+ * grad1Dtype other than NO_FORGE, overwrites wire 6's record with what no real
+ * layer produces. Returns wire 6's mark; no other wire may carry one. Frees
+ * the model. */
+#define NO_FORGE 0xFFu
+static uint8_t middleLayerMark(layer_t *middle, quantization_t *dxQ, size_t grad1Bytes,
+                               uint8_t grad1Dtype) {
     layer_t *model[3] = {makeLinear(2, 4, false, 0), middle, makeLinear(4, 2, false, 2)};
     if (dxQ != NULL) {
         model[2]->config->linear->propLossQ = dxQ;
@@ -6087,7 +6083,10 @@ static uint8_t middleLayerMark(layer_t *middle, quantization_t *dxQ, size_t grad
     inputLike_t in;
     rematWireTable_t *t = initTable(model, 3, MSE, makeInput(&in, (size_t[]){1, 2}, 2, &g_floatQ));
     if (grad1Bytes != 0u) {
-        t->wires[6].bytes = grad1Bytes; /* a record no real layer produces */
+        t->wires[6].bytes = grad1Bytes;
+    }
+    if (grad1Dtype != NO_FORGE) {
+        t->wires[6].dtype = grad1Dtype;
     }
     rematPlan_t *p = buildPlan(t, model, &g_livenessInPlace);
     TEST_ASSERT_EQUAL_size_t(7, t->numWires);
@@ -6101,10 +6100,45 @@ static uint8_t middleLayerMark(layer_t *middle, quantization_t *dxQ, size_t grad
     return mark;
 }
 
+/* Linear(2 -> 4) -> middle (FLOAT32 profile) -> Linear(4 -> 2, dx SYM_INT32 12) under MSE: each
+ * scale-transparent middle layer's dx (GRAD 1, wire 6) inherits its dy (GRAD 2, wire 5) and so is
+ * SYM_INT32, not the FLOAT32 its own propLossQ declares. */
+void testATransparentLayersDxInheritsItsDy(void) {
+    symInt32QConfig_t sym12Qc;
+    initSymInt32QConfigWithQMaxBits(HALF_AWAY, &sym12Qc, 12);
+    quantization_t sym12Q = {.type = SYM_INT32, .qConfig = &sym12Qc};
+    quantization_t *boolQ = quantizationInitBool();
+    uint8_t maskBytes[1] = {0};
+    inputLike_t maskLike;
+    tensor_t *mask = makeInput(&maskLike, (size_t[]){1, 4}, 2, boolQ);
+    mask->data = maskBytes;
+    layer_t *middles[4] = {makeRelu(&g_floatQ), makeRelu6(&g_floatQ),
+                           dropoutLayerInit(0.5f, mask, &g_floatQ, &g_floatQ), flattenLayerInit()};
+    const char *names[4] = {"Relu", "ReLU6", "Dropout", "Flatten"};
+    for (size_t k = 0; k < 4; k++) {
+        layer_t *model[3] = {makeLinear(2, 4, false, 0), middles[k], makeLinear(4, 2, false, 2)};
+        model[2]->config->linear->propLossQ = &sym12Q;
+        inputLike_t in;
+        rematWireTable_t *t =
+            initTable(model, 3, MSE, makeInput(&in, (size_t[]){1, 2}, 2, &g_floatQ));
+        TEST_ASSERT_EQUAL_UINT16_MESSAGE(5, t->wires[6].inheritFrom, names[k]);
+        TEST_ASSERT_EQUAL_UINT8_MESSAGE(SYM_INT32, t->wires[6].dtype, names[k]);
+        rematWireTableFree(t);
+        freeLinearLayer(model[0]);
+        freeLinearLayer(model[2]);
+        if (middles[k]->type == DROPOUT) {
+            freeDropoutLayer(middles[k]);
+        } else {
+            freeModel(&middles[k], 1);
+        }
+    }
+    freeQuantization(boolQ);
+}
+
 /* The rows a type-, dtype- or size-blind rule would pair: each keeps four
- * elements on both wires. SYM_INT32 widths are not compared (a 14-bit dx over
- * a 12-bit loss pairs; table init rejects the narrower dx): each wire keeps
- * its own qConfig. Dropout's row is in the
+ * elements on both wires. A transparent layer's dx takes its dy's config, so
+ * a dtype or width it declares differently never reaches the record; the
+ * dtype rule is pinned on a forged record. Dropout's row is in the
  * driver's conformance suite, whose binary links the Dropout layer. */
 void testInPlaceEligibilityTruthTable(void) {
     uint8_t exponent[1];
@@ -6117,25 +6151,33 @@ void testInPlaceEligibilityTruthTable(void) {
     initSymInt32QConfigWithQMaxBits(HALF_AWAY, &sym14Qc, 14);
     quantization_t sym12Q = {.type = SYM_INT32, .qConfig = &sym12Qc};
     quantization_t sym14Q = {.type = SYM_INT32, .qConfig = &sym14Qc};
-    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1, middleLayerMark(makeRelu(&g_floatQ), NULL, 0), "ReLU");
-    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1, middleLayerMark(makeRelu6(&g_floatQ), NULL, 0), "ReLU6");
-    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1, middleLayerMark(makeRelu6(&sym14Q), &sym12Q, 0),
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1, middleLayerMark(makeRelu(&g_floatQ), NULL, 0, NO_FORGE),
+                                    "ReLU");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1, middleLayerMark(makeRelu6(&g_floatQ), NULL, 0, NO_FORGE),
+                                    "ReLU6");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1, middleLayerMark(makeRelu6(&sym14Q), &sym12Q, 0, NO_FORGE),
                                     "SYM_INT32 ReLU6");
-    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0, middleLayerMark(makeRelu6(&bfpQ), &bfpQ, 0), "BFP ReLU6");
-    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1, middleLayerMark(flattenLayerInit(), NULL, 0), "Flatten");
-    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0, middleLayerMark(makeLinear(4, 4, false, 1), NULL, 0),
-                                    "square Linear");
-    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0, middleLayerMark(makeLayerNorm(4, false), NULL, 0),
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0, middleLayerMark(makeRelu6(&bfpQ), &bfpQ, 0, NO_FORGE),
+                                    "BFP ReLU6");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1, middleLayerMark(flattenLayerInit(), NULL, 0, NO_FORGE),
+                                    "Flatten");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(
+        0, middleLayerMark(makeLinear(4, 4, false, 1), NULL, 0, NO_FORGE), "square Linear");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0, middleLayerMark(makeLayerNorm(4, false), NULL, 0, NO_FORGE),
                                     "LayerNorm");
-    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0, middleLayerMark(makeSoftmax(), NULL, 0), "Softmax");
-    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0, middleLayerMark(makeQuant(&g_floatQ, &g_floatQ), NULL, 0),
-                                    "FLOAT32 Quantization");
-    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1, middleLayerMark(makeRelu(&sym14Q), &sym12Q, 0),
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0, middleLayerMark(makeSoftmax(), NULL, 0, NO_FORGE),
+                                    "Softmax");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(
+        0, middleLayerMark(makeQuant(&g_floatQ, &g_floatQ), NULL, 0, NO_FORGE),
+        "FLOAT32 Quantization");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1, middleLayerMark(makeRelu(&sym14Q), &sym12Q, 0, NO_FORGE),
                                     "SYM_INT32 14 over 12 bits");
-    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0, middleLayerMark(makeRelu(&bfpQ), &bfpQ, 0), "BFP");
-    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0, middleLayerMark(makeRelu(&sym12Q), NULL, 0),
-                                    "SYM_INT32 under FLOAT32");
-    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0, middleLayerMark(makeRelu(&g_floatQ), NULL, 32),
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0, middleLayerMark(makeRelu(&bfpQ), &bfpQ, 0, NO_FORGE), "BFP");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1, middleLayerMark(makeRelu(&sym12Q), NULL, 0, NO_FORGE),
+                                    "SYM_INT32-declared dx under FLOAT32 dy (dx takes dy's)");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0, middleLayerMark(makeRelu(&g_floatQ), NULL, 0, SYM_INT32),
+                                    "SYM_INT32 record under FLOAT32");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0, middleLayerMark(makeRelu(&g_floatQ), NULL, 32, NO_FORGE),
                                     "other bytes");
 }
 
@@ -6535,7 +6577,6 @@ int main(void) {
     RUN_TEST(testTableTotalBytesForPackedWiresMatchLiteral);
     RUN_TEST(testTableInitExitsOnAZeroByteWire);
     RUN_TEST(testTableInitExitsOnAReluOutputNarrowerThanItsInput);
-    RUN_TEST(testTableInitExitsOnAReluDxNarrowerThanTheLossItCopies);
     RUN_TEST(testAWidthNarrowedAfterSetupIsTrustedAsTheCallersResponsibility);
     RUN_TEST(testTableInitAcceptsAPackedBorrowedInputAndSizesItExactly);
     RUN_TEST(testTableInitExitsOnAnUnknownInputQtype);
@@ -6578,9 +6619,10 @@ int main(void) {
     RUN_TEST(testTableInitRefusesAnAsymWireMeetingBfpInAMerge);
     RUN_TEST(testTableInitRefusesAnAsymMergeInputOverTheFoldCap);
     RUN_TEST(testTableInitRefusesAnAsymGradOverTheFoldCapInASum);
-    RUN_TEST(testInPlaceChainSkipsAWidthMismatch);
+    RUN_TEST(testInPlaceChainTakesDyConfigOverADeclaredPackedDx);
     RUN_TEST(testFlattenOfAsymActivationsTrainsAFloat32Head);
     RUN_TEST(testQuantBackboneTrainsThroughFlattenIntoAFloat32Head);
+    RUN_TEST(testPackedActivationsTrainWithFloat32Gradients);
     RUN_TEST(testAFlattenAtTheModelOutputTakesTheSeedsConfig);
     RUN_TEST(testTableInitRefusesBfpAddWithAFloat32Input);
     RUN_TEST(testUnbindClearsTheBorrowedInputOnly);
@@ -6757,6 +6799,7 @@ int main(void) {
     RUN_TEST(testInPlaceReluAtTheCrossEntropyTopSharesTheSeed);
     RUN_TEST(testInPlaceChainOfTwoMembersHasOneRange);
     RUN_TEST(testScanRangesLandsAnInPlaceMembersWriteInItsRootsRange);
+    RUN_TEST(testATransparentLayersDxInheritsItsDy);
     RUN_TEST(testInPlaceEligibilityTruthTable);
     RUN_TEST(testInPlaceDxWithoutAPairKeepsThePlan);
     RUN_TEST(testInPlaceRetainListHarRunsARootOverAReforwardRun);

@@ -651,8 +651,12 @@ for SYM_INT32 and SYM.
   ReLU6 factories map a slot whose wire is packed to `ARITH_SYM_INT32`
   themselves (Relu and ReLU6 per slot: `forwardMath` from `outputQ`,
   `propLossMath` from `propLossQ`).
-- **Flatten's dx** carries its dy's config (remat D63), so a FLOAT32 head
-  behind a packed backbone passes a FLOAT32 gradient through the Flatten.
+- **dx carries dy's config** in all four layers (remat D63): the backward
+  ignores `propLossMath`; Relu and ReLU6 read the mask from the forward input
+  in its own dtype and write dy (or dy's zero) in dy's dtype, Dropout masks
+  and scales in dy's dtype, Flatten copies. So packed activations train with
+  FLOAT32 gradients, and a FLOAT32 head behind a packed backbone passes a
+  FLOAT32 gradient through the Flatten.
 
 ## ADD SYM_INT32: both inputs on one power-of-two scale
 

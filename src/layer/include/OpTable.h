@@ -32,6 +32,8 @@ typedef struct opFunctions {
     uint8_t arity;       /* number of input buffers a node of this op reads */
     uint8_t readsInputs; /* opReads_t: whether backward reads the forward inputs */
     bool accumulatesDx;  /* backward can add into an open dx wire (OP_MODE_ACC) */
+    bool dxCopiesDy;     /* backward writes dy's values (masked or scaled) in dy's format, so its
+                            dx wire carries dy's config, not the layer's propLossQ */
 } opFunctions_t;
 
 /* Indexed by layerType_t. const so it stays flash-resident; the rows dispatch

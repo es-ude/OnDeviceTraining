@@ -32,8 +32,9 @@ void dropoutValidateConfig(const dropoutConfig_t *cfg, const char *who);
 /* Each direction requires both wires stored in its arithmetic's dtype, rejected before the mask
  * is touched (ARITH_SYM_INT32: per-tensor SYM_INT32, packed SYM or ASYM codes, an ASYM wire pairing
  * only with an ASYM one; initDropoutConfig derives it from a packed template); ARITH_BFP also
- * requires equal counts, grids and widths. A training-mode BFP pair must not share storage; eval
- * mode accepts aliases. */
+ * requires equal counts, grids and widths. The forward's arithmetic is forwardMath; the backward's
+ * is the one dy's dtype names (dy and dx share it), not propLossMath, since its dx carries dy's
+ * config. A training-mode BFP pair must not share storage; eval mode accepts aliases. */
 
 void dropoutForward(layer_t *dropoutLayer, tensor_t *input, tensor_t *output,
                     const layerExec_t *exec);

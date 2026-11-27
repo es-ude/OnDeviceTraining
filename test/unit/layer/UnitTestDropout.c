@@ -44,6 +44,16 @@ static tensor_t *buildFloatTensor(size_t n, const float *vals) {
     return t;
 }
 
+static tensor_t *buildWire1D(size_t n, quantization_t *q) {
+    size_t *dims = reserveMemory(sizeof(size_t));
+    dims[0] = n;
+    size_t *order = reserveMemory(sizeof(size_t));
+    setOrderOfDimsForNewTensor(1, order);
+    shape_t *shape = reserveMemory(sizeof(shape_t));
+    setShape(shape, dims, 1, order);
+    return initTensor(shape, q, NULL);
+}
+
 static tensor_t *buildBoolMask(size_t n) {
     size_t *dims = reserveMemory(sizeof(size_t));
     dims[0] = n;
@@ -881,49 +891,64 @@ void testForwardTrainingFloatP025Scale(void) {
     }
 }
 
-/* #315: dropoutBackward dispatches on the layer's DECLARED propLossMath and
- * raw-casts loss/propLoss data pointers (forwardInput is unused). A FLOAT32 arm
- * fed SYM_INT32 wires reads int mantissa codes as floats — silent garbage grads
- * (the SYM arm on FLOAT32 wires NULL-derefs qConfig). Guard the dereferenced
- * wire dtypes and fail fast, mirroring the LayerNorm/GroupNorm backward guards. */
-void testDropoutBackwardExitsOnDtypeMismatch(void) {
-    size_t n = 4;
-
-    size_t *ldims = reserveMemory(sizeof(size_t));
-    ldims[0] = n;
-    size_t *lorder = reserveMemory(sizeof(size_t));
-    setOrderOfDimsForNewTensor(1, lorder);
-    shape_t *lshape = reserveMemory(sizeof(shape_t));
-    setShape(lshape, ldims, 1, lorder);
-    tensor_t *loss = initTensor(lshape, quantizationInitSymInt32(HALF_AWAY), NULL);
-
-    size_t *pdims = reserveMemory(sizeof(size_t));
-    pdims[0] = n;
-    size_t *porder = reserveMemory(sizeof(size_t));
-    setOrderOfDimsForNewTensor(1, porder);
-    shape_t *pshape = reserveMemory(sizeof(shape_t));
-    setShape(pshape, pdims, 1, porder);
-    tensor_t *propLoss = initTensor(pshape, quantizationInitSymInt32(HALF_AWAY), NULL);
-
-    tensor_t *mask = buildBoolMask(n);
+/* The backward's dx carries its dy's config (remat D63), so the copy follows dy's dtype, not
+ * propLossMath: a FLOAT32-declared Dropout fed SYM_INT32 wires masks codes and folds 1/(1-p)
+ * into the scale; a SYM_INT32-declared one fed FLOAT32 wires masks and scales floats. */
+void testDropoutBackwardFollowsTheGradientsDtype(void) {
+    tensor_t *mask = buildBoolMask(4);
     fillMaskKeepEven(mask);
-
-    /* FLOAT32-declared dropout (propLossMath = ARITH_FLOAT32) fed SYM_INT32 wires. */
-    quantization_t *fq = quantizationInitFloat();
-    quantization_t *bq = quantizationInitFloat();
+    quantization_t *floatQ = quantizationInitFloat();
+    quantization_t *symQ = quantizationInitSymInt32(HALF_AWAY);
+    layerConfig_t lcfg;
     dropoutConfig_t dcfg;
-    initDropoutConfig(&dcfg, 0.5f, mask, fq, bq);
+
+    initDropoutConfig(&dcfg, 0.5f, mask, floatQ, floatQ);
+    dcfg.training = true;
+    layer_t layer = makeDropoutLayer(&dcfg, &lcfg);
+    tensor_t *dyCodes = buildWire1D(4, quantizationInitSymInt32(HALF_AWAY));
+    tensor_t *dxCodes = buildWire1D(4, quantizationInitSymInt32(HALF_AWAY));
+    memcpy(dyCodes->data, (int32_t[]){5, 6, 7, 8}, sizeof(int32_t[4]));
+    ((symInt32QConfig_t *)dyCodes->quantization->qConfig)->scale = odtTestScale(0.25f);
+    dropoutBackward(&layer, NULL, dyCodes, dxCodes, NULL);
+    TEST_ASSERT_EQUAL_INT32_ARRAY(((int32_t[]){5, 0, 7, 0}), (int32_t *)dxCodes->data, 4);
+    TEST_ASSERT_EQUAL_FLOAT(
+        0.5f, odtScaleToFloat(((symInt32QConfig_t *)dxCodes->quantization->qConfig)->scale));
+
+    initDropoutConfig(&dcfg, 0.5f, mask, symQ, symQ);
+    dcfg.training = true;
+    layer = makeDropoutLayer(&dcfg, &lcfg);
+    tensor_t *dy = buildFloatTensor(4, (float[]){1.f, 2.f, 3.f, 4.f});
+    tensor_t *dx = buildFloatTensor(4, NULL);
+    dropoutBackward(&layer, NULL, dy, dx, NULL);
+    TEST_ASSERT_EQUAL_FLOAT_ARRAY(((float[]){2.f, 0.f, 6.f, 0.f}), (float *)dx->data, 4);
+
+    freeTensor(dx);
+    freeTensor(dy);
+    freeTensor(dxCodes);
+    freeTensor(dyCodes);
+    freeQuantization(symQ);
+    freeQuantization(floatQ);
+    freeTensor(mask);
+}
+
+/* dy and dx of different dtypes cannot be one masked copy: the backward exits. */
+void testDropoutBackwardExitsOnAGradientPairOfTwoDtypes(void) {
+    tensor_t *mask = buildBoolMask(4);
+    fillMaskKeepEven(mask);
+    quantization_t *floatQ = quantizationInitFloat();
+    dropoutConfig_t dcfg;
+    initDropoutConfig(&dcfg, 0.5f, mask, floatQ, floatQ);
     dcfg.training = true;
     layerConfig_t lcfg;
     layer_t layer = makeDropoutLayer(&dcfg, &lcfg);
-
-    ASSERT_EXITS_WITH_FAILURE(dropoutBackward(&layer, NULL, loss, propLoss, NULL));
-
-    freeQuantization(bq);
-    freeQuantization(fq);
+    tensor_t *dy = buildFloatTensor(4, (float[]){1.f, 2.f, 3.f, 4.f});
+    tensor_t *dx = buildWire1D(4, quantizationInitSymInt32(HALF_AWAY));
+    ASSERT_EXITS_WITH_OUTPUT(1, "Dropout backward: dy and dx must share a dtype",
+                             dropoutBackward(&layer, NULL, dy, dx, NULL));
+    freeTensor(dx);
+    freeTensor(dy);
+    freeQuantization(floatQ);
     freeTensor(mask);
-    freeTensor(propLoss);
-    freeTensor(loss);
 }
 
 /* The backward's BFP arm is the forward's bridge on the loss wire, so it reuses the forward's gold:
@@ -1464,7 +1489,8 @@ int main(void) {
     RUN_TEST(testSymInt32ScaleFoldIsCanonicalNearest);
     RUN_TEST(testDropoutBackwardFloatAliasedMatchesDisjoint);
     RUN_TEST(testDropoutBackwardSymInt32AliasedMatchesDisjoint);
-    RUN_TEST(testDropoutBackwardExitsOnDtypeMismatch);
+    RUN_TEST(testDropoutBackwardFollowsTheGradientsDtype);
+    RUN_TEST(testDropoutBackwardExitsOnAGradientPairOfTwoDtypes);
     RUN_TEST(testDropoutForwardTrainingBfpBridgeRepacksWithFreshExponents);
     RUN_TEST(testDropoutForwardTrainingBfpSaturatesAtTheExponentCap);
     RUN_TEST(testDropoutForwardEvalIdentityBfp);

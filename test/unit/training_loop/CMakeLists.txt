@@ -53,6 +53,7 @@ add_elastic_ai_unit_test(
         RematScheduler
         Conv2dApi
         GlobalPool2dApi
+        DropoutApi
         CalculateGradsSequential
         TrainingLoopApi
         DataLoader

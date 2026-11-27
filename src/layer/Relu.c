@@ -90,106 +90,6 @@ void reluForward(layer_t *reluLayer, tensor_t *input, tensor_t *output, const la
     }
 }
 
-/* Alias-capable: propLoss may share loss's bytes (same-index read-then-write),
- * as an in-place dx plan binds them. */
-static void reluBackwardFloat(tensor_t *forwardInput, tensor_t *loss, tensor_t *propLoss) {
-    size_t numberOfElements = calcNumberOfElementsByTensor(forwardInput);
-
-    float *inputArray = (float *)forwardInput->data;
-    float *gradOutArray = (float *)loss->data;
-    float *gradInArray = (float *)propLoss->data;
-
-    for (size_t i = 0; i < numberOfElements; i++) {
-        if (inputArray[i] <= 0) {
-            gradInArray[i] = 0;
-        } else {
-            gradInArray[i] = gradOutArray[i];
-        }
-    }
-}
-
-/* The SYM-class backward of the Relu family: dx = dy where the forward input's code lies strictly
- * above its zero code (and, with a ceiling, strictly below zero + ceiling), else dy's zero code; dx
- * takes dy's grid. Alias-capable: propLoss may share loss's bytes, and each wire keeps its own
- * qConfig. The forward input may be on any SYM-class grid. */
-static void reluFamilyBackwardCodes(tensor_t *forwardInput, tensor_t *loss, tensor_t *propLoss,
-                                    bool hasCeiling, int32_t ceiling) {
-    size_t n = calcNumberOfElementsByTensor(forwardInput);
-    int32_t xZero = codeWireZero(forwardInput);
-    int32_t dyZero = codeWireZero(loss);
-    int32_t xBuf[ODT_CONVERSION_CHUNK_ELEMS];
-    int32_t dyBuf[ODT_CONVERSION_CHUNK_ELEMS];
-    for (size_t off = 0; off < n; off += ODT_CONVERSION_CHUNK_ELEMS) {
-        size_t count = codeWireChunk(n, off);
-        const int32_t *x = codeWireLoad(forwardInput, off, count, xBuf);
-        const int32_t *dy = codeWireLoad(loss, off, count, dyBuf);
-        int32_t *dx = codeWireTarget(propLoss, off, dyBuf);
-        for (size_t i = 0; i < count; i++) {
-            int32_t above = x[i] - xZero; /* |codes| <= 2^16 for ASYM: no overflow */
-            dx[i] = (above <= 0 || (hasCeiling && above >= ceiling)) ? dyZero : dy[i];
-        }
-        codeWireCommit(propLoss, off, count, dx);
-    }
-    codeWireCopyGrid(loss, propLoss);
-}
-
-/* Uses forward-input signs only (code <= 0 iff value <= 0); loss and destination must share BFP
- * geometry and disjoint storage. forwardInput may carry any grid of the same length. Kept codes
- * and loss's exponents are carried verbatim: zeroing codes only shrinks a block's absmax. */
-static void reluBackwardBfp(tensor_t *forwardInput, tensor_t *loss, tensor_t *propLoss) {
-    size_t numberOfElements = calcNumberOfElementsByTensor(forwardInput);
-    const bfpQConfig_t *inQC = forwardInput->quantization->qConfig;
-    const bfpQConfig_t *lossQC = loss->quantization->qConfig;
-    bfpQConfig_t *propLossQC = propLoss->quantization->qConfig;
-
-    int32_t inCodes[ODT_CONVERSION_CHUNK_ELEMS];
-    int32_t lossCodes[ODT_CONVERSION_CHUNK_ELEMS];
-    for (size_t off = 0; off < numberOfElements; off += ODT_CONVERSION_CHUNK_ELEMS) {
-        size_t count = numberOfElements - off < ODT_CONVERSION_CHUNK_ELEMS
-                           ? numberOfElements - off
-                           : ODT_CONVERSION_CHUNK_ELEMS;
-        unpackSignExtend((const uint8_t *)forwardInput->data + off * inQC->mantissaBits / 8,
-                         inQC->mantissaBits, 0, inCodes, count);
-        unpackSignExtend((const uint8_t *)loss->data + off * lossQC->mantissaBits / 8,
-                         lossQC->mantissaBits, 0, lossCodes, count);
-        for (size_t i = 0; i < count; i++) {
-            if (inCodes[i] <= 0) {
-                lossCodes[i] = 0;
-            }
-        }
-        byteConversion((uint8_t *)lossCodes, 32,
-                       (uint8_t *)propLoss->data + off * propLossQC->mantissaBits / 8,
-                       propLossQC->mantissaBits, count);
-    }
-    memcpy(propLossQC->exponents, lossQC->exponents, lossQC->numGroups);
-}
-
-void reluBackward(layer_t *reluLayer, tensor_t *forwardInput, tensor_t *loss, tensor_t *propLoss,
-                  const layerExec_t *exec) {
-    reluConfig_t *reluConfig = reluLayer->config->relu;
-    arithmeticType_t math = reluConfig->propLossMath.type;
-    reluRequireWireTypes((tensor_t *[]){forwardInput, loss, propLoss}, 3, math, "ReLU backward");
-
-    switch (math) {
-    case ARITH_FLOAT32:
-        reluBackwardFloat(forwardInput, loss, propLoss);
-        break;
-    case ARITH_SYM_INT32:
-        reluFamilyBackwardCodes(forwardInput, loss, propLoss, false, 0);
-        break;
-    case ARITH_BFP: {
-        size_t numberOfElements = calcNumberOfElementsByTensor(forwardInput);
-        bfpRequireElementCount(calcNumberOfElementsByTensor(loss), numberOfElements,
-                               "ReLU backward BFP (loss vs forwardInput)");
-        bfpRequireSameGeometry(
-            loss->quantization->qConfig, numberOfElements, propLoss->quantization->qConfig,
-            calcNumberOfElementsByTensor(propLoss), "ReLU backward BFP (loss -> propLoss)");
-        reluBackwardBfp(forwardInput, loss, propLoss);
-        break;
-    }
-    }
-}
-
 /* ---- RELU6 ------------------------------------------------------------------------------ */
 
 #define RELU6_CEILING 6
@@ -310,79 +210,161 @@ void relu6Forward(layer_t *layer, tensor_t *input, tensor_t *output, const layer
 }
 
 /* Alias-capable: propLoss may share loss's bytes (same-index read-then-write). */
-static void relu6BackwardFloat(tensor_t *forwardInput, tensor_t *loss, tensor_t *propLoss) {
-    size_t numberOfElements = calcNumberOfElementsByTensor(forwardInput);
-    const float *x = (const float *)forwardInput->data;
-    const float *dy = (const float *)loss->data;
-    float *dx = (float *)propLoss->data;
-    for (size_t i = 0; i < numberOfElements; i++) {
-        dx[i] = (x[i] > 0.f && x[i] < (float)RELU6_CEILING) ? dy[i] : 0.f;
+/* ---- Relu-family backward ----------------------------------------------------------------
+ * dx = dy where the forward input passes the mask, else dy's zero. The mask reads the forward
+ * input in its own dtype; the copy runs in dy's, and dx carries dy's config (remat D63), so
+ * neither follows propLossMath. Alias-capable for FLOAT32 and SYM-class pairs: dx may share dy's
+ * bytes (same-index read-then-write). A BFP pair needs one geometry and disjoint storage. */
+
+typedef struct reluMask {
+    const tensor_t *x;
+    bool hasCeiling;
+    int32_t zero;    /* SYM class: the forward input's zero code */
+    int32_t ceiling; /* SYM class: the code distance of 6 above zero; BFP: per block */
+    bfpGroupRange_t range;
+    size_t ceilingGroup;
+} reluMask_t;
+
+static reluMask_t reluMaskInit(const tensor_t *x, bool hasCeiling, const char *where) {
+    reluMask_t mk = {.x = x, .hasCeiling = hasCeiling, .ceilingGroup = SIZE_MAX};
+    qtype_t type = x->quantization->type;
+    if (codeWireIsSymClass(type)) {
+        codeWireRequire(x, where, 0);
+        mk.zero = codeWireZero(x);
+        mk.ceiling = hasCeiling ? relu6SymCeiling(codeWireScale(x)) : 0;
+    } else if (type != FLOAT32 && type != BFP) {
+        PRINT_ERROR("%s: the forward input is FLOAT32, the SYM class or BFP, got dtype %d", where,
+                    (int)type);
+        exit(1);
+    }
+    return mk;
+}
+
+/* keep[i] for elements off .. off + count - 1; count <= ODT_CONVERSION_CHUNK_ELEMS. */
+static void reluMaskChunk(reluMask_t *mk, size_t off, size_t count, bool *keep) {
+    const tensor_t *x = mk->x;
+    switch (x->quantization->type) {
+    case FLOAT32: {
+        const float *v = (const float *)x->data + off;
+        for (size_t i = 0; i < count; i++) {
+            keep[i] = v[i] > 0.f && (!mk->hasCeiling || v[i] < (float)RELU6_CEILING);
+        }
+        return;
+    }
+    case BFP: {
+        const bfpQConfig_t *qC = x->quantization->qConfig;
+        int32_t codes[ODT_CONVERSION_CHUNK_ELEMS];
+        unpackSignExtend((const uint8_t *)x->data + off * qC->mantissaBits / 8, qC->mantissaBits, 0,
+                         codes, count);
+        for (size_t i = 0; i < count; i++) {
+            bool below = true;
+            if (mk->hasCeiling) {
+                size_t group = bfpGroupAt(&mk->range, qC, off + i);
+                if (group != mk->ceilingGroup) {
+                    mk->ceilingGroup = group;
+                    mk->ceiling = relu6BfpCeiling(qC, group);
+                }
+                below = codes[i] < mk->ceiling;
+            }
+            keep[i] = codes[i] > 0 && below;
+        }
+        return;
+    }
+    default: { /* the SYM class */
+        int32_t buf[ODT_CONVERSION_CHUNK_ELEMS];
+        const int32_t *codes = codeWireLoad(x, off, count, buf);
+        for (size_t i = 0; i < count; i++) {
+            int32_t above = codes[i] - mk->zero; /* |codes| <= 2^16 for ASYM: no overflow */
+            keep[i] = above > 0 && (!mk->hasCeiling || above < mk->ceiling);
+        }
+        return;
+    }
     }
 }
 
-/* The mask is 0 < x_code < ceiling, the ceiling taken per block of forwardInput's own grid (which
- * may differ from loss's). loss and propLoss share BFP geometry and disjoint storage; kept codes
- * and loss's exponents are carried verbatim. */
-static void relu6BackwardBfp(tensor_t *forwardInput, tensor_t *loss, tensor_t *propLoss) {
-    size_t numberOfElements = calcNumberOfElementsByTensor(forwardInput);
-    const bfpQConfig_t *inQC = forwardInput->quantization->qConfig;
-    const bfpQConfig_t *lossQC = loss->quantization->qConfig;
-    bfpQConfig_t *propLossQC = propLoss->quantization->qConfig;
+static bool reluSameDomain(qtype_t a, qtype_t b) {
+    return a == b || (codeWireIsSymClass(a) && codeWireIsSymClass(b));
+}
 
-    bfpGroupRange_t range = {0};
-    size_t ceilingGroup = SIZE_MAX;
-    int32_t ceiling = 0;
-    int32_t inCodes[ODT_CONVERSION_CHUNK_ELEMS];
-    int32_t lossCodes[ODT_CONVERSION_CHUNK_ELEMS];
-    for (size_t off = 0; off < numberOfElements; off += ODT_CONVERSION_CHUNK_ELEMS) {
-        size_t count = numberOfElements - off < ODT_CONVERSION_CHUNK_ELEMS
-                           ? numberOfElements - off
-                           : ODT_CONVERSION_CHUNK_ELEMS;
-        unpackSignExtend((const uint8_t *)forwardInput->data + off * inQC->mantissaBits / 8,
-                         inQC->mantissaBits, 0, inCodes, count);
-        unpackSignExtend((const uint8_t *)loss->data + off * lossQC->mantissaBits / 8,
-                         lossQC->mantissaBits, 0, lossCodes, count);
-        for (size_t i = 0; i < count; i++) {
-            size_t group = bfpGroupAt(&range, inQC, off + i);
-            if (group != ceilingGroup) {
-                ceilingGroup = group;
-                ceiling = relu6BfpCeiling(inQC, group);
-            }
-            if (inCodes[i] <= 0 || inCodes[i] >= ceiling) {
-                lossCodes[i] = 0;
-            }
-        }
-        byteConversion((uint8_t *)lossCodes, 32,
-                       (uint8_t *)propLoss->data + off * propLossQC->mantissaBits / 8,
-                       propLossQC->mantissaBits, count);
+static void reluFamilyBackward(tensor_t *x, tensor_t *dy, tensor_t *dx, bool hasCeiling,
+                               const char *where) {
+    size_t n = calcNumberOfElementsByTensor(x);
+    qtype_t type = dy->quantization->type;
+    if (!reluSameDomain(type, dx->quantization->type)) {
+        PRINT_ERROR("%s: dy and dx must share a dtype (the SYM class pairs as codes), got dtypes "
+                    "%d and %d",
+                    where, (int)type, (int)dx->quantization->type);
+        exit(1);
     }
-    memcpy(propLossQC->exponents, lossQC->exponents, lossQC->numGroups);
+    if (calcNumberOfElementsByTensor(dy) != n) {
+        PRINT_ERROR("%s: dy has %zu elements, the forward input %zu", where,
+                    calcNumberOfElementsByTensor(dy), n);
+        exit(1);
+    }
+    if (codeWireIsSymClass(type)) {
+        codeWireRequire(dy, where, 1);
+        codeWireRequire(dx, where, 2);
+        codeWireRequirePair(dy, dx, where);
+    } else if (type == BFP) {
+        bfpRequireSameGeometry(dy->quantization->qConfig, n, dx->quantization->qConfig,
+                               calcNumberOfElementsByTensor(dx), where);
+    } else if (type != FLOAT32) {
+        PRINT_ERROR("%s: dy is FLOAT32, the SYM class or BFP, got dtype %d", where, (int)type);
+        exit(1);
+    }
+    reluMask_t mk = reluMaskInit(x, hasCeiling, where);
+    int32_t dyZero = codeWireIsSymClass(type) ? codeWireZero(dy) : 0;
+    bool keep[ODT_CONVERSION_CHUNK_ELEMS];
+    int32_t buf[ODT_CONVERSION_CHUNK_ELEMS];
+    for (size_t off = 0; off < n; off += ODT_CONVERSION_CHUNK_ELEMS) {
+        size_t count = codeWireChunk(n, off);
+        reluMaskChunk(&mk, off, count, keep);
+        if (type == FLOAT32) {
+            const float *g = (const float *)dy->data + off;
+            float *out = (float *)dx->data + off;
+            for (size_t i = 0; i < count; i++) {
+                out[i] = keep[i] ? g[i] : 0.f;
+            }
+        } else if (type == BFP) {
+            const bfpQConfig_t *dyQC = dy->quantization->qConfig;
+            const bfpQConfig_t *dxQC = dx->quantization->qConfig;
+            unpackSignExtend((const uint8_t *)dy->data + off * dyQC->mantissaBits / 8,
+                             dyQC->mantissaBits, 0, buf, count);
+            for (size_t i = 0; i < count; i++) {
+                buf[i] = keep[i] ? buf[i] : 0;
+            }
+            byteConversion((uint8_t *)buf, 32, (uint8_t *)dx->data + off * dxQC->mantissaBits / 8,
+                           dxQC->mantissaBits, count);
+        } else {
+            const int32_t *g = codeWireLoad(dy, off, count, buf);
+            int32_t *out = codeWireTarget(dx, off, buf);
+            for (size_t i = 0; i < count; i++) {
+                out[i] = keep[i] ? g[i] : dyZero;
+            }
+            codeWireCommit(dx, off, count, out);
+        }
+    }
+    if (type == BFP) {
+        const bfpQConfig_t *dyQC = dy->quantization->qConfig;
+        memcpy(((bfpQConfig_t *)dx->quantization->qConfig)->exponents, dyQC->exponents,
+               dyQC->numGroups);
+    } else if (type != FLOAT32) {
+        codeWireCopyGrid(dy, dx);
+    }
+}
+
+void reluBackward(layer_t *reluLayer, tensor_t *forwardInput, tensor_t *loss, tensor_t *propLoss,
+                  const layerExec_t *exec) {
+    (void)reluLayer;
+    (void)exec;
+    reluFamilyBackward(forwardInput, loss, propLoss, false, "ReLU backward");
 }
 
 void relu6Backward(layer_t *layer, tensor_t *forwardInput, tensor_t *loss, tensor_t *propLoss,
                    const layerExec_t *exec) {
-    arithmeticType_t math = layer->config->relu->propLossMath.type;
-    reluRequireWireTypes((tensor_t *[]){forwardInput, loss, propLoss}, 3, math, "ReLU6 backward");
-
-    switch (math) {
-    case ARITH_FLOAT32:
-        relu6BackwardFloat(forwardInput, loss, propLoss);
-        break;
-    case ARITH_SYM_INT32: /* the ceiling from the forward input's scale */
-        reluFamilyBackwardCodes(forwardInput, loss, propLoss, true,
-                                relu6SymCeiling(codeWireScale(forwardInput)));
-        break;
-    case ARITH_BFP: {
-        size_t numberOfElements = calcNumberOfElementsByTensor(forwardInput);
-        bfpRequireElementCount(calcNumberOfElementsByTensor(loss), numberOfElements,
-                               "ReLU6 backward BFP (loss vs forwardInput)");
-        bfpRequireSameGeometry(
-            loss->quantization->qConfig, numberOfElements, propLoss->quantization->qConfig,
-            calcNumberOfElementsByTensor(propLoss), "ReLU6 backward BFP (loss -> propLoss)");
-        relu6BackwardBfp(forwardInput, loss, propLoss);
-        break;
-    }
-    }
+    (void)layer;
+    (void)exec;
+    reluFamilyBackward(forwardInput, loss, propLoss, true, "ReLU6 backward");
 }
 
 void reluCalcOutputShape(layer_t *reluLayer, shape_t *inputShape, shape_t *outputShape) {

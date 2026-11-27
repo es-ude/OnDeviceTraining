@@ -21,10 +21,13 @@ typedef struct reluConfig {
  *  deserializer. `who` prefixes the message. */
 void reluValidateConfig(const reluConfig_t *cfg, const char *who);
 
-/* Each direction requires every wire stored in its arithmetic's dtype: ARITH_SYM_INT32 reads any
+/* The forward requires every wire stored in forwardMath's dtype: ARITH_SYM_INT32 reads any
  * per-tensor SYM-class wire (SYM_INT32, packed SYM, ASYM) as codes, an ASYM wire pairing only with
  * an ASYM one (docs/conventions/arithmetic-sym.md, packed wires). ARITH_BFP also requires equal
- * counts, and equal grids and widths between the copied pair; BFP wires never share storage. */
+ * counts, and equal grids and widths between the copied pair; BFP wires never share storage.
+ * The backward ignores propLossMath: its mask reads the forward input in that wire's own dtype
+ * (FLOAT32, the SYM class, BFP), and dx = dy or dy's zero is written in dy's dtype, so dy and dx
+ * must share one (the SYM class pairs as codes; BFP: one geometry, disjoint storage). */
 void reluForward(layer_t *reluLayer, tensor_t *input, tensor_t *output, const layerExec_t *exec);
 void reluBackward(layer_t *reluLayer, tensor_t *forwardInput, tensor_t *loss, tensor_t *propLoss,
                   const layerExec_t *exec);

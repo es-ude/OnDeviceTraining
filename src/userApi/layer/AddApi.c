@@ -1,41 +1,22 @@
 #define SOURCE_FILE "ADD_API"
 
 #include <stdbool.h>
-#include <stdlib.h> /* exit */
 
 #include "AddApi.h"
 #include "AddLayer.h"
 #include "ArithmeticType.h"
-#include "Common.h" /* PRINT_ERROR */
 #include "LayerQuant.h"
 #include "QuantizationApi.h"
 #include "StorageApi.h"
 #include "TensorApi.h"
 
-static void requireFloat32Math(arithmetic_t a, const char *field) {
-    if (a.type != ARITH_FLOAT32) {
-        PRINT_ERROR("addLayerInit: layerQuant.%s is not FLOAT32", field);
-        exit(1);
-    }
-}
-
-static void requireFloat32Wire(const quantization_t *q, const char *field) {
-    if (q == NULL) {
-        PRINT_ERROR("addLayerInit: layerQuant.%s must be set", field);
-        exit(1);
-    }
-    if (q->type != FLOAT32) {
-        PRINT_ERROR("addLayerInit: layerQuant.%s is not FLOAT32", field);
-        exit(1);
-    }
-}
-
 layer_t *addLayerInit(layerQuant_t *lq) {
     if (lq != NULL) {
-        requireFloat32Math(lq->forwardMath, "forwardMath");
-        requireFloat32Math(lq->propLossMath, "propLossMath");
-        requireFloat32Wire(lq->outputQ, "outputQ");
-        requireFloat32Wire(lq->propLossQ, "propLossQ");
+        addValidateConfig(&(addConfig_t){.forwardMath = lq->forwardMath,
+                                         .propLossMath = lq->propLossMath,
+                                         .outputQ = lq->outputQ,
+                                         .propLossQ = lq->propLossQ},
+                          "addLayerInit");
     }
 
     layer_t *layer = reserveMemory(sizeof(layer_t));

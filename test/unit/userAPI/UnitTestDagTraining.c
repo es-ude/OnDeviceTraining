@@ -294,6 +294,76 @@ void testResidualBlockMatchesPyTorchOnEveryAdmittedPlan(void) {
     }
 }
 
+/* A Linear on SYM_INT32 wires q with SYM_INT32 weights (8 bit) and bias (16 bit), its grads
+ * FLOAT32: FLOAT32 init plus requantizeTensorInPlace, the documented path to SYM-native params. */
+static layer_t *symLinear(size_t in, size_t out, const float *w, const float *b, size_t node,
+                          quantization_t *q) {
+    TEST_ASSERT_TRUE(in * out <= GOLD_MAX_WEIGHTS);
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, q);
+    lq.weightStorage = dagFloatQ();
+    lq.biasStorage = dagFloatQ();
+    lq.weightGradStorage = dagFloatQ();
+    lq.biasGradStorage = dagFloatQ();
+    const rngKey_t key = rngFold(rngKeyFromSeed(1u), RNG_TAG_INIT, (uint32_t)node);
+    layer_t *layer = linearLayerInit(&(linearInit_t){.inFeatures = in,
+                                                     .outFeatures = out,
+                                                     .trainable = TRAINABLE_DEFAULT,
+                                                     .weightInit.key = &key},
+                                     &lq);
+    float wCopy[GOLD_MAX_WEIGHTS];
+    float bCopy[GOLD_MAX_WEIGHTS];
+    memcpy(wCopy, w, in * out * sizeof(float));
+    memcpy(bCopy, b, out * sizeof(float));
+    layerLoadWeights(layer, wCopy, bCopy);
+    quantization_t *wq = quantizationInitSymInt32WithBits(HALF_AWAY, 8);
+    quantization_t *bq = quantizationInitSymInt32WithBits(HALF_AWAY, 16);
+    requantizeTensorInPlace(layer->config->linear->weights->param, wq);
+    requantizeTensorInPlace(layer->config->linear->bias->param, bq);
+    freeQuantization(wq);
+    freeQuantization(bq);
+    return layer;
+}
+
+/* Model R on SYM_INT32 8-bit wires: the fan-out of b1 is a SYM_INT32 accumulate, which no plan
+ * may round differently, so every admitted plan yields the reference grads bit for bit. */
+void testSymResidualIsBitIdenticalOnEveryAdmittedPlan(void) {
+    quantization_t *q = quantizationInitSymInt32WithBits(HALF_AWAY, 8);
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, q);
+    dagGraph_t f;
+    dagGraphBegin(&f);
+    uint16_t h1 = graphNode(&f.g, symLinear(4, 4, dagRunInit, dagRunInit + 16, 0, q), GRAPH_INPUT);
+    uint16_t h2 = graphNode(&f.g, reluLayerInit(&lq), h1);
+    uint16_t h3 = graphNode(&f.g, symLinear(4, 4, dagRunInit + 20, dagRunInit + 36, 2, q), h2);
+    uint16_t h4 = graphMerge(&f.g, addLayerInit(&lq), h1, h3);
+    (void)graphNode(&f.g, symLinear(4, 2, dagRunInit + 40, dagRunInit + 48, 4, q), h4);
+    f.m = graphFinish(&f.g);
+    tensor_t *x = buildFloatTensor((size_t[]){4}, 1, dagRunX);
+    tensor_t *y = buildFloatTensor((size_t[]){2}, 1, dagRunY);
+    batchView_t xv;
+    batchView_t yv;
+
+    parityRun_t r;
+    runParity(&f.m, defaultLossConfig(MSE), batchViewOf(&xv, x), batchViewOf(&yv, y), 2, &r);
+
+    freeTensor(y);
+    freeTensor(x);
+    dagGraphFree(&f);
+    freeQuantization(q);
+
+    TEST_ASSERT_EQUAL_size_t(RES_GRADS, r.count);
+    size_t nonzero = 0;
+    for (size_t i = 0; i < r.count; i++) {
+        TEST_ASSERT_TRUE(isfinite(r.ref[i]));
+        nonzero += r.ref[i] != 0.0f;
+    }
+    TEST_ASSERT_TRUE_MESSAGE(nonzero > RES_GRADS / 2, "the SYM grads are mostly zero");
+    for (size_t c = 0; c < 4; c++) {
+        TEST_ASSERT_EQUAL_INT_MESSAGE(0, r.cellDiff[c], kCells[c].name);
+    }
+}
+
 /* The Softmax sink couples with CE: the ADD output's gradient is the seed p - y, and the
  * Softmax itself never runs backward. */
 void testResidualIntoSoftmaxMatchesPyTorchUnderCrossEntropy(void) {
@@ -977,6 +1047,7 @@ void testObservedPeakEqualsPlanPeakOnADag(void) {
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testResidualBlockMatchesPyTorchOnEveryAdmittedPlan);
+    RUN_TEST(testSymResidualIsBitIdenticalOnEveryAdmittedPlan);
     RUN_TEST(testResidualIntoSoftmaxMatchesPyTorchUnderCrossEntropy);
     RUN_TEST(testAddOfOneBufferWithItselfDoublesItsGradient);
     RUN_TEST(testSkipFromTheModelInputGetsNoGradient);

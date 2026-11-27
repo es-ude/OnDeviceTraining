@@ -2535,6 +2535,33 @@ align live logits many binades lower onto `2^0` (the test fixture: logits
 group of 6, which cannot hold an all-zero group next to live codes: HAR is
 unaffected (identity below).
 
+**ADD, the residual merge (2026-11-27).** `addBfpRawKernel` (`AddLayer.c`)
+emits a `BFP_RAW` on the target's geometry from two BFP-stored inputs
+(`BFP_RAW_FORWARD`; the remat wire table refuses an `ARITH_BFP` ADD with a
+non-BFP input at init, so the forward stages nothing):
+
+- **Exponent:** per raw target group, `E_t = E_top − (30 − mMax)`. `E_top` is
+  the max over the group's elements of the exponents of their NONZERO codes in
+  either input (the zero-group rule of §13; an all-zero group has `E_top = 0`),
+  `mMax` the wider mantissa width.
+- **Entry:** each code enters as `bfpAlignPartial(code, E_t − E_i)`: an exact
+  left shift, or a HALF_AWAY right shift for a code more than `30 − mMax`
+  binades below `E_top`. Every `|code| <= 2^(m−1)` lands below `2^29`, so each
+  term is `< 2^30` and the sum `< 2^31`. The input groups may differ from the
+  target's; each code looks up its own group.
+- **Rounding:** the fold rounds only codes far below the group top; the
+  re-block rounds once onto the output grid by the op's mode (§13).
+- **dx WRITE:** dy is copied onto a `BFP_RAW` on the dx geometry with the
+  Quantization layer's BFP -> BFP rule (`bfpRawEmitFromGroupExponents`,
+  `BFP_RAW_BACKWARD_DX`), because `executeOpIdentityKernel` cannot read
+  unpacked BFP. A FLOAT32 dy stages on dx's grid, or on `propLossQ`'s widths
+  when dx is FLOAT32 too (no BFP anchor there exits by name).
+- **Accumulate** (ADD's ACC slot and the remat SUM step, `addAccumulate`):
+  the same kernel on `{target, src}`, `OUT_WRITE` into the target under
+  `BFP_RAW_BACKWARD_DX` (a FLOAT32 src stages at the target's widths), always
+  HALF_AWAY and without an RNG key, so every remat plan produces the same
+  bits. A SYM-class src is refused at init (no kernel reads both).
+
 ## 15. Integer training primitives: scalar, add-and-round, integer rescale accumulate
 
 The integer backward, gradient accumulation and optimizer (full-BFP training)

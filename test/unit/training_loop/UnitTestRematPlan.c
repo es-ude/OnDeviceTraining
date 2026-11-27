@@ -1,5 +1,6 @@
 #define SOURCE_FILE "UNIT_TEST_REMAT_PLAN"
 
+#include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -9,6 +10,7 @@
 #include "AdaptiveAvgPool1d.h"
 #include "AsanDeath.h"
 #include "BatchNorm1d.h"
+#include "CalculateGradsSequential.h"
 #include "Common.h"
 #include "Conv1d.h"
 #include "Conv1dApi.h"
@@ -1744,9 +1746,39 @@ static layer_t *dagLinearWithPropLossQ(size_t position, quantization_t *propLoss
                            &lq);
 }
 
-/* x -> Quantization (SYM_INT32 12 bit) = b1; ADD(b1, b0): nothing trains, so the refusal rests on
- * the forward wire alone. */
-void testTableInitRefusesASymInt32WireIntoAnAdd(void) {
+/* A SYM_INT32 wire next to FLOAT32 ones is an admitted merge: init passes, and one gradient call
+ * leaves a finite loss and finite grads. */
+static void assertAdmittedAndTrains(const model_t *m, lossConfig_t loss, tensor_t *x) {
+    rematWireTable_t *t = NULL;
+    rematWireTableInit(&t, m, loss, x);
+    rematWireTableFree(t);
+    dagTensor_t ys;
+    tensor_t *y = dagInput(&ys, 1.0f, 0.0f);
+    trainingStats_t *st = calculateGradsSequential(m, loss, REDUCTION_MEAN, x, y, NULL);
+    TEST_ASSERT_TRUE(isfinite(st->loss));
+    freeTrainingStats(st);
+    for (size_t j = 0; j < m->numLayers; j++) {
+        parameter_t *w = NULL, *b = NULL;
+        if (!layerParameters(m->layers[j], &w, &b)) {
+            continue;
+        }
+        parameter_t *ps[2] = {w, b};
+        for (size_t p = 0; p < 2; p++) {
+            if (ps[p] == NULL) {
+                continue;
+            }
+            TEST_ASSERT_EQUAL_INT(FLOAT32, ps[p]->grad->quantization->type);
+            const float *g = (const float *)ps[p]->grad->data;
+            for (size_t i = 0; i < calcNumberOfElementsByTensor(ps[p]->grad); i++) {
+                TEST_ASSERT_TRUE(isfinite(g[i]));
+            }
+        }
+    }
+}
+
+/* x -> Quantization (SYM_INT32 12 bit) = b1; ADD(b1, b0): nothing trains, so the admission rests
+ * on the forward wire alone. */
+void testTableInitAdmitsASymInt32WireIntoAnAdd(void) {
     symInt32QConfig_t symQc;
     initSymInt32QConfigWithQMaxBits(HALF_AWAY, &symQc, 12);
     quantization_t symQ = {.type = SYM_INT32, .qConfig = &symQc};
@@ -1757,15 +1789,13 @@ void testTableInitRefusesASymInt32WireIntoAnAdd(void) {
     f.m = graphFinish(&f.g);
     dagTensor_t xs;
     tensor_t *x = dagInput(&xs, 1, 2);
-    rematWireTable_t *t = NULL;
-    ASSERT_EXITS_WITH_OUTPUT(1, "non-FLOAT32 merge or accumulate: wire ACT 1 has dtype 2",
-                             rematWireTableInit(&t, &f.m, defaultLossConfig(MSE), x));
+    assertAdmittedAndTrains(&f.m, defaultLossConfig(MSE), x);
     freeQuantLayer(f.layers[0]);
     freeAddLayer(f.layers[1]);
 }
 
 /* The same model through the eval-only table: the merge reads ACT 1 at inference too. */
-void testEvalOnlyTableInitRefusesASymInt32WireIntoAnAdd(void) {
+void testEvalOnlyTableInitAdmitsASymInt32WireIntoAnAdd(void) {
     symInt32QConfig_t symQc;
     initSymInt32QConfigWithQMaxBits(HALF_AWAY, &symQc, 12);
     quantization_t symQ = {.type = SYM_INT32, .qConfig = &symQc};
@@ -1777,17 +1807,15 @@ void testEvalOnlyTableInitRefusesASymInt32WireIntoAnAdd(void) {
     dagTensor_t xs;
     tensor_t *x = dagInput(&xs, 1, 2);
     rematWireTable_t *t = NULL;
-    ASSERT_EXITS_WITH_OUTPUT(1, "non-FLOAT32 merge or accumulate: wire ACT 1 has dtype 2",
-                             rematWireTableInitEval(&t, &f.m, x));
-    ASSERT_EXITS_WITH_OUTPUT(1, "rematWireTableInitEval: non-FLOAT32",
-                             rematWireTableInitEval(&t, &f.m, x));
+    rematWireTableInitEval(&t, &f.m, x);
+    rematWireTableFree(t);
     freeQuantLayer(f.layers[0]);
     freeAddLayer(f.layers[1]);
 }
 
 /* F3 with n1's dx wire SYM_INT32: n1 is b1's third contributor, so that wire is PART 1, which
  * the SUM step adds into GRAD 1. */
-void testTableInitRefusesASymInt32Part(void) {
+void testTableInitAdmitsASymInt32Part(void) {
     symInt32QConfig_t symQc;
     initSymInt32QConfigWithQMaxBits(HALF_AWAY, &symQc, 12);
     quantization_t symQ = {.type = SYM_INT32, .qConfig = &symQc};
@@ -1800,16 +1828,14 @@ void testTableInitRefusesASymInt32Part(void) {
     f.m = graphFinish(&f.g);
     dagTensor_t xs;
     tensor_t *x = dagInput(&xs, 1, 2);
-    rematWireTable_t *t = NULL;
-    ASSERT_EXITS_WITH_OUTPUT(1, "non-FLOAT32 merge or accumulate: wire PART 1 has dtype 2",
-                             rematWireTableInit(&t, &f.m, defaultLossConfig(MSE), x));
+    assertAdmittedAndTrains(&f.m, defaultLossConfig(MSE), x);
     dagFree(&f);
 }
 
 /* n0 = Linear(b0); n1 = Linear(b1); n2 = Linear(b1), dx SYM_INT32; n3 = ADD(b2, b3). n2 opens
  * GRAD 1 and n1 writes a FLOAT32 PART that the SUM step adds into it: no slot accumulates, yet
  * GRAD 1 is an accumulate target. */
-void testTableInitRefusesASymInt32GradASumAddsInto(void) {
+void testTableInitAdmitsASymInt32GradASumAddsInto(void) {
     symInt32QConfig_t symQc;
     initSymInt32QConfigWithQMaxBits(HALF_AWAY, &symQc, 12);
     quantization_t symQ = {.type = SYM_INT32, .qConfig = &symQc};
@@ -1822,15 +1848,13 @@ void testTableInitRefusesASymInt32GradASumAddsInto(void) {
     f.m = graphFinish(&f.g);
     dagTensor_t xs;
     tensor_t *x = dagInput(&xs, 1, 2);
-    rematWireTable_t *t = NULL;
-    ASSERT_EXITS_WITH_OUTPUT(1, "non-FLOAT32 merge or accumulate: wire GRAD 1 has dtype 2",
-                             rematWireTableInit(&t, &f.m, defaultLossConfig(MSE), x));
+    assertAdmittedAndTrains(&f.m, defaultLossConfig(MSE), x);
     dagFree(&f);
 }
 
 /* n0 = Linear(b0); n1 = ADD(b1, b0); n2 = Linear(b1), dx SYM_INT32; n3 = ADD(b2, b3). n2 opens
  * GRAD 1, and the ADD n1 accumulates into it. */
-void testTableInitRefusesASymInt32GradAnAddAccumulatesInto(void) {
+void testTableInitAdmitsASymInt32GradAnAddAccumulatesInto(void) {
     symInt32QConfig_t symQc;
     initSymInt32QConfigWithQMaxBits(HALF_AWAY, &symQc, 12);
     quantization_t symQ = {.type = SYM_INT32, .qConfig = &symQc};
@@ -1843,15 +1867,13 @@ void testTableInitRefusesASymInt32GradAnAddAccumulatesInto(void) {
     f.m = graphFinish(&f.g);
     dagTensor_t xs;
     tensor_t *x = dagInput(&xs, 1, 2);
-    rematWireTable_t *t = NULL;
-    ASSERT_EXITS_WITH_OUTPUT(1, "non-FLOAT32 merge or accumulate: wire GRAD 1 has dtype 2",
-                             rematWireTableInit(&t, &f.m, defaultLossConfig(MSE), x));
+    assertAdmittedAndTrains(&f.m, defaultLossConfig(MSE), x);
     dagFree(&f);
 }
 
 /* n0 = Linear(b0); n1 = ADD(b1, b1); n2 = Linear(b2), dx SYM_INT32: GRAD 2, which n2 opens, is
  * the dy the ADD accumulates from. */
-void testTableInitRefusesASymInt32DyOfAnAdd(void) {
+void testTableInitAdmitsASymInt32DyOfAnAdd(void) {
     symInt32QConfig_t symQc;
     initSymInt32QConfigWithQMaxBits(HALF_AWAY, &symQc, 12);
     quantization_t symQ = {.type = SYM_INT32, .qConfig = &symQc};
@@ -1863,16 +1885,14 @@ void testTableInitRefusesASymInt32DyOfAnAdd(void) {
     f.m = graphFinish(&f.g);
     dagTensor_t xs;
     tensor_t *x = dagInput(&xs, 1, 2);
-    rematWireTable_t *t = NULL;
-    ASSERT_EXITS_WITH_OUTPUT(1, "non-FLOAT32 merge or accumulate: wire GRAD 2 has dtype 2",
-                             rematWireTableInit(&t, &f.m, defaultLossConfig(MSE), x));
+    assertAdmittedAndTrains(&f.m, defaultLossConfig(MSE), x);
     dagFree(&f);
 }
 
 /* n0 = Linear(b0); n1 = ADD(b1, b1); n2 = Softmax, outputQ SYM_INT32, under CrossEntropy: the
  * seed GRAD 3 inherits the SYM_INT32 output and, the Softmax's backward being skipped, is the dy
  * the ADD accumulates from. */
-void testTableInitRefusesASymInt32CrossEntropySeedIntoAnAdd(void) {
+void testTableInitAdmitsASymInt32CrossEntropySeedIntoAnAdd(void) {
     symInt32QConfig_t symQc;
     initSymInt32QConfigWithQMaxBits(HALF_AWAY, &symQc, 12);
     quantization_t symQ = {.type = SYM_INT32, .qConfig = &symQc};
@@ -1887,12 +1907,62 @@ void testTableInitRefusesASymInt32CrossEntropySeedIntoAnAdd(void) {
     f.m = graphFinish(&f.g);
     dagTensor_t xs;
     tensor_t *x = dagInput(&xs, 1, 2);
-    rematWireTable_t *t = NULL;
-    ASSERT_EXITS_WITH_OUTPUT(1, "non-FLOAT32 merge or accumulate: wire GRAD 3 has dtype 2",
-                             rematWireTableInit(&t, &f.m, defaultLossConfig(CROSS_ENTROPY), x));
+    assertAdmittedAndTrains(&f.m, defaultLossConfig(CROSS_ENTROPY), x);
     freeLinearLayer(f.layers[0]);
     freeAddLayer(f.layers[1]);
     freeSoftmaxLayer(f.layers[2]);
+}
+
+/* x -> Quantization SYM_INT32 = b1, x -> Quantization BFP = b2; ADD(b1, b2): no ADD kernel reads
+ * both classes. */
+void testTableInitRefusesAMergeMixingSymInt32AndBfp(void) {
+    symInt32QConfig_t symQc;
+    initSymInt32QConfigWithQMaxBits(HALF_AWAY, &symQc, 12);
+    quantization_t symQ = {.type = SYM_INT32, .qConfig = &symQc};
+    quantization_t *bfpQ = quantizationInitBfp(8, 8, HALF_AWAY);
+    dagFixture_t f;
+    dagBegin(&f);
+    uint16_t b1 = graphNode(&f.g, makeQuant(&symQ, &g_floatQ), GRAPH_INPUT);
+    uint16_t b2 = graphNode(&f.g, makeQuant(bfpQ, &g_floatQ), GRAPH_INPUT);
+    (void)graphMerge(&f.g, addLayerInit(NULL), b1, b2);
+    f.m = graphFinish(&f.g);
+    dagTensor_t xs;
+    tensor_t *x = dagInput(&xs, 1, 2);
+    rematWireTable_t *t = NULL;
+    ASSERT_EXITS_WITH_OUTPUT(
+        1,
+        "rematWireTableInit: merge or accumulate mixes SYM_INT32 and BFP: wire "
+        "ACT 1 has dtype 2, wire ACT 2 has dtype 6",
+        rematWireTableInit(&t, &f.m, defaultLossConfig(MSE), x));
+    freeQuantLayer(f.layers[0]);
+    freeQuantLayer(f.layers[1]);
+    freeAddLayer(f.layers[2]);
+    freeQuantization(bfpQ);
+}
+
+/* x -> Quantization BFP = b1; ADD(b1, b0) under ARITH_BFP: its FLOAT32 input has no BFP grid, and
+ * the integer forward stages nothing. */
+void testTableInitRefusesBfpAddWithAFloat32Input(void) {
+    quantization_t *bfpQ = quantizationInitBfp(8, 8, HALF_AWAY);
+    const arithmetic_t bfp = {ARITH_BFP, HALF_AWAY};
+    dagFixture_t f;
+    dagBegin(&f);
+    uint16_t b1 = graphNode(&f.g, makeQuant(bfpQ, &g_floatQ), GRAPH_INPUT);
+    (void)graphMerge(
+        &f.g,
+        addLayerInit(&(layerQuant_t){
+            .forwardMath = bfp, .propLossMath = bfp, .outputQ = bfpQ, .propLossQ = bfpQ}),
+        b1, GRAPH_INPUT);
+    f.m = graphFinish(&f.g);
+    dagTensor_t xs;
+    tensor_t *x = dagInput(&xs, 1, 2);
+    rematWireTable_t *t = NULL;
+    ASSERT_EXITS_WITH_OUTPUT(
+        1, "rematWireTableInit: ADD node 1 runs ARITH_BFP but its input wire ACT 0 is not BFP",
+        rematWireTableInit(&t, &f.m, defaultLossConfig(MSE), x));
+    freeQuantLayer(f.layers[0]);
+    freeAddLayer(f.layers[1]);
+    freeQuantization(bfpQ);
 }
 
 void testUnbindClearsTheBorrowedInputOnly(void) {
@@ -5905,13 +5975,15 @@ int main(void) {
     RUN_TEST(testSkipFromTheInputGetsNoDx);
     RUN_TEST(testFlattenActTakesTheTemplateOfItsWiredInput);
     RUN_TEST(testAPartAFlattenWritesInheritsItsInputsTemplate);
-    RUN_TEST(testTableInitRefusesASymInt32WireIntoAnAdd);
-    RUN_TEST(testEvalOnlyTableInitRefusesASymInt32WireIntoAnAdd);
-    RUN_TEST(testTableInitRefusesASymInt32Part);
-    RUN_TEST(testTableInitRefusesASymInt32GradASumAddsInto);
-    RUN_TEST(testTableInitRefusesASymInt32GradAnAddAccumulatesInto);
-    RUN_TEST(testTableInitRefusesASymInt32DyOfAnAdd);
-    RUN_TEST(testTableInitRefusesASymInt32CrossEntropySeedIntoAnAdd);
+    RUN_TEST(testTableInitAdmitsASymInt32WireIntoAnAdd);
+    RUN_TEST(testEvalOnlyTableInitAdmitsASymInt32WireIntoAnAdd);
+    RUN_TEST(testTableInitAdmitsASymInt32Part);
+    RUN_TEST(testTableInitAdmitsASymInt32GradASumAddsInto);
+    RUN_TEST(testTableInitAdmitsASymInt32GradAnAddAccumulatesInto);
+    RUN_TEST(testTableInitAdmitsASymInt32DyOfAnAdd);
+    RUN_TEST(testTableInitAdmitsASymInt32CrossEntropySeedIntoAnAdd);
+    RUN_TEST(testTableInitRefusesAMergeMixingSymInt32AndBfp);
+    RUN_TEST(testTableInitRefusesBfpAddWithAFloat32Input);
     RUN_TEST(testUnbindClearsTheBorrowedInputOnly);
 #ifdef ODT_TEST_ASAN
     RUN_TEST(testAsanDeathCallbackExitsWithADistinctCode);

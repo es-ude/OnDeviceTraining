@@ -587,14 +587,6 @@ static void deserializeOptionalBias(parameter_t *skeletonBias, const char *layer
     }
 }
 
-/* The FLOAT32 merge gate trusts addLayerInit, so the reader refuses what the factory refuses. */
-static void requireAddFloat32Math(arithmetic_t a, const char *field) {
-    if (a.type != ARITH_FLOAT32) {
-        PRINT_ERROR("deserializeModel: ADD %s must be ARITH_FLOAT32 (got %d)", field, (int)a.type);
-        exit(1);
-    }
-}
-
 /* The record tail most layers share, in wire order. */
 static void deserializeLayerTail(arithmetic_t *forwardMath, arithmetic_t *propLossMath,
                                  quantization_t *outputQ, quantization_t *propLossQ, FILE *f) {
@@ -632,12 +624,9 @@ static void deserializeLayer(layer_t *layer, FILE *f) {
         addConfig_t *addConfig = layer->config->add;
         deserializeArithmetic(&addConfig->forwardMath, f);
         deserializeArithmetic(&addConfig->propLossMath, f);
-        /* outputQ/propLossQ need no check: deserializeQuantization refuses a dtype that differs
-         * from the FLOAT32 skeleton's. */
-        requireAddFloat32Math(addConfig->forwardMath, "forwardMath");
-        requireAddFloat32Math(addConfig->propLossMath, "propLossMath");
         deserializeQuantization(addConfig->outputQ, f, 0);
         deserializeQuantization(addConfig->propLossQ, f, 0);
+        addValidateConfig(addConfig, "deserializeModel: ADD");
         break;
     }
     case CONV1D: {

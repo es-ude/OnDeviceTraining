@@ -3,6 +3,7 @@
 #include <stddef.h>
 
 #include "AddApi.h"
+#include "AddLayer.h"
 #include "ArithmeticType.h"
 #include "DeathTest.h"
 #include "Layer.h"
@@ -44,28 +45,58 @@ void testAddLayerInitBorrowsTheCallersWires(void) {
     freeQuantization(grad);
 }
 
-void testAddLayerInitRefusesANonFloat32OutputQ(void) {
-    quantization_t *f = quantizationInitFloat(),
-                   *s = quantizationInitSymInt32WithBits(HALF_AWAY, 12);
-    ASSERT_EXITS_WITH_OUTPUT(1, "addLayerInit: layerQuant.outputQ is not FLOAT32",
-                             addLayerInit(&(layerQuant_t){.outputQ = s, .propLossQ = f}));
-    freeQuantization(f);
+/* Every profile a residual block runs on: SYM_INT32 math on SYM_INT32, SYM and ASYM wires, and
+ * BFP math on a BFP wire or a FLOAT32 export wire. */
+void testAddLayerInitAdmitsSymInt32AndBfpProfiles(void) {
+    quantization_t *s = quantizationInitSymInt32WithBits(HALF_AWAY, 8),
+                   *p = quantizationInitSym(8, HALF_AWAY), *a = quantizationInitAsym(8, HALF_AWAY),
+                   *b = quantizationInitBfp(8, 8, HALF_AWAY), *f = quantizationInitFloat();
+    const arithmetic_t sym = {ARITH_SYM_INT32, SR_HALF_AWAY}, bfp = {ARITH_BFP, HALF_AWAY};
+    const layerQuant_t profiles[] = {
+        {.forwardMath = sym, .propLossMath = sym, .outputQ = s, .propLossQ = s},
+        {.forwardMath = sym, .propLossMath = sym, .outputQ = p, .propLossQ = a},
+        {.forwardMath = bfp, .propLossMath = bfp, .outputQ = b, .propLossQ = b},
+        {.forwardMath = bfp, .propLossMath = bfp, .outputQ = f, .propLossQ = b},
+    };
+    for (size_t i = 0; i < sizeof(profiles) / sizeof(profiles[0]); i++) {
+        layerQuant_t lq = profiles[i];
+        layer_t *layer = addLayerInit(&lq);
+        TEST_ASSERT_EQUAL_INT(lq.forwardMath.type, layerForwardMath(layer).type);
+        TEST_ASSERT_EQUAL_INT(lq.propLossMath.roundingMode,
+                              layer->config->add->propLossMath.roundingMode);
+        TEST_ASSERT_EQUAL_PTR(lq.outputQ, layerOutputQ(layer));
+        TEST_ASSERT_NOT_NULL(layerNonFloat32Field(layer));
+        freeAddLayer(layer);
+    }
     freeQuantization(s);
+    freeQuantization(p);
+    freeQuantization(a);
+    freeQuantization(b);
+    freeQuantization(f);
 }
 
-void testAddLayerInitRefusesEveryOtherNonFloat32Slot(void) {
-    quantization_t *f = quantizationInitFloat(),
-                   *s = quantizationInitSymInt32WithBits(HALF_AWAY, 12);
-    const arithmetic_t sym = {ARITH_SYM_INT32, HALF_AWAY};
-    ASSERT_EXITS_WITH_OUTPUT(1, "addLayerInit: layerQuant.propLossQ is not FLOAT32",
-                             addLayerInit(&(layerQuant_t){.outputQ = f, .propLossQ = s}));
-    ASSERT_EXITS_WITH_OUTPUT(
-        1, "addLayerInit: layerQuant.forwardMath is not FLOAT32",
-        addLayerInit(&(layerQuant_t){.forwardMath = sym, .outputQ = f, .propLossQ = f}));
-    ASSERT_EXITS_WITH_OUTPUT(
-        1, "addLayerInit: layerQuant.propLossMath is not FLOAT32",
-        addLayerInit(&(layerQuant_t){.propLossMath = sym, .outputQ = f, .propLossQ = f}));
+void testAddLayerInitRejectsABoolWire(void) {
+    quantization_t *f = quantizationInitFloat(), *bit = quantizationInitBool();
+    ASSERT_EXITS_WITH_OUTPUT(1, "addLayerInit: ADD wires are FLOAT32, SYM_INT32, SYM, ASYM or BFP",
+                             addLayerInit(&(layerQuant_t){.outputQ = f, .propLossQ = bit}));
+    ASSERT_EXITS_WITH_OUTPUT(1, "addLayerInit: outputQ must be set",
+                             addLayerInit(&(layerQuant_t){.propLossQ = f}));
     freeQuantization(f);
+    freeQuantization(bit);
+}
+
+/* ARITH_BFP emits a BFP raw, which has an epilogue into a BFP or FLOAT32 wire only. */
+void testAddLayerInitRejectsBfpMathIntoASymInt32Wire(void) {
+    quantization_t *b = quantizationInitBfp(8, 8, HALF_AWAY),
+                   *s = quantizationInitSymInt32WithBits(HALF_AWAY, 8);
+    const arithmetic_t bfp = {ARITH_BFP, HALF_AWAY};
+    ASSERT_EXITS_WITH_OUTPUT(
+        1, "addLayerInit: ARITH_BFP forwardMath writes outputQ, which must be BFP or FLOAT32",
+        addLayerInit(&(layerQuant_t){.forwardMath = bfp, .outputQ = s, .propLossQ = b}));
+    ASSERT_EXITS_WITH_OUTPUT(
+        1, "addLayerInit: ARITH_BFP propLossMath writes propLossQ, which must be BFP or FLOAT32",
+        addLayerInit(&(layerQuant_t){.propLossMath = bfp, .outputQ = b, .propLossQ = s}));
+    freeQuantization(b);
     freeQuantization(s);
 }
 
@@ -73,7 +104,8 @@ int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testAddLayerInitDefaultsToFloat32);
     RUN_TEST(testAddLayerInitBorrowsTheCallersWires);
-    RUN_TEST(testAddLayerInitRefusesANonFloat32OutputQ);
-    RUN_TEST(testAddLayerInitRefusesEveryOtherNonFloat32Slot);
+    RUN_TEST(testAddLayerInitAdmitsSymInt32AndBfpProfiles);
+    RUN_TEST(testAddLayerInitRejectsABoolWire);
+    RUN_TEST(testAddLayerInitRejectsBfpMathIntoASymInt32Wire);
     return UNITY_END();
 }

@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "AddLayer.h"
 #include "ArithmeticType.h"
 #include "BatchNorm1d.h"
 #include "BatchNorm1dApi.h"
@@ -3343,9 +3344,9 @@ static void testDeserializeRejectsATruncatedWiringRecord(void) {
     dagFree(&r);
 }
 
-/* The FLOAT32 merge gate trusts addLayerInit, so a file must not install what the factory refuses.
- * R's ADD record starts at byte 32: tag, forwardMath type, rounding, propLossMath type. */
-static void testDeserializeAddRejectsNonFloat32Math(void) {
+/* The reader admits what addLayerInit admits: SYM_INT32 math on R's FLOAT32 wires loads. R's ADD
+ * record starts at byte 32: tag, forwardMath type, rounding, propLossMath type, rounding. */
+static void testDeserializeAddAdmitsSymInt32Math(void) {
     dagFixture_t r;
     dagBuildR(&r);
     uint8_t bytes[64];
@@ -3353,19 +3354,43 @@ static void testDeserializeAddRejectsNonFloat32Math(void) {
     TEST_ASSERT_EQUAL_HEX8((uint8_t)ADD, bytes[32]);
 
     bytes[33] = (uint8_t)ARITH_SYM_INT32;
+    bytes[34] = (uint8_t)SR_HALF_AWAY;
+    bytes[35] = (uint8_t)ARITH_SYM_INT32;
     FILE *f = streamOf(bytes, length);
-    ASSERT_EXITS_WITH_OUTPUT(1, "deserializeModel: ADD forwardMath must be ARITH_FLOAT32 (got 1)",
-                             deserializeModel(&r.m, f));
+    deserializeModel(&r.m, f);
     fclose(f);
+    const addConfig_t *cfg = r.m.layers[1]->config->add;
+    TEST_ASSERT_EQUAL_INT(ARITH_SYM_INT32, cfg->forwardMath.type);
+    TEST_ASSERT_EQUAL_INT(SR_HALF_AWAY, cfg->forwardMath.roundingMode);
+    TEST_ASSERT_EQUAL_INT(ARITH_SYM_INT32, cfg->propLossMath.type);
 
-    bytes[33] = (uint8_t)ARITH_FLOAT32;
-    bytes[35] = (uint8_t)ARITH_BFP;
-    f = streamOf(bytes, length);
-    ASSERT_EXITS_WITH_OUTPUT(1, "deserializeModel: ADD propLossMath must be ARITH_FLOAT32 (got 2)",
-                             deserializeModel(&r.m, f));
+    dagFree(&r);
+}
+
+/* R with SYM_INT32 ADD wires: a file whose ADD math reads ARITH_BFP has no epilogue into them, so
+ * the reader refuses what addLayerInit refuses. */
+static void testDeserializeAddRejectsBfpMathIntoSymInt32Wires(void) {
+    quantization_t *sym = quantizationInitSymInt32WithBits(HALF_AWAY, 8);
+    dagFixture_t r;
+    dagBegin(&r);
+    uint16_t b1 = graphNode(&r.g, dagRelu(), GRAPH_INPUT);
+    (void)graphMerge(&r.g, addLayerInit(&(layerQuant_t){.outputQ = sym, .propLossQ = sym}), b1,
+                     GRAPH_INPUT);
+    r.m = graphFinish(&r.g);
+    uint8_t bytes[128];
+    size_t length = serializeToBuffer(&r.m, bytes, sizeof(bytes));
+    TEST_ASSERT_EQUAL_HEX8((uint8_t)ADD, bytes[32]);
+
+    bytes[33] = (uint8_t)ARITH_BFP;
+    FILE *f = streamOf(bytes, length);
+    ASSERT_EXITS_WITH_OUTPUT(
+        1,
+        "deserializeModel: ADD: ARITH_BFP forwardMath writes outputQ, which must be BFP or FLOAT32",
+        deserializeModel(&r.m, f));
     fclose(f);
 
     dagFree(&r);
+    freeQuantization(sym);
 }
 
 /* A complete rank-1, one-element SYM_INT32 record whose scale field is
@@ -3516,7 +3541,8 @@ int main(void) {
     RUN_TEST(testDeserializeRejectsADifferentlyWiredSkeleton);
     RUN_TEST(testDeserializeRejectsADifferentInputStart);
     RUN_TEST(testDeserializeRejectsATruncatedWiringRecord);
-    RUN_TEST(testDeserializeAddRejectsNonFloat32Math);
+    RUN_TEST(testDeserializeAddAdmitsSymInt32Math);
+    RUN_TEST(testDeserializeAddRejectsBfpMathIntoSymInt32Wires);
     RUN_TEST(testDeserializeRejectsInvalidDyadicScale);
     return UNITY_END();
 }

@@ -317,6 +317,9 @@ target_link_libraries(AddLayer PRIVATE
         Quantization
         ArithmeticType
         ExecuteOp
+        SymGroupFold
+        DyadicScale
+        Rounding
         Common
 )
 

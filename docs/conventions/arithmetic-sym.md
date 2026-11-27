@@ -617,6 +617,38 @@ ceiling 5.9375). When `c6` exceeds the wire's qMax, the ceiling never fires and
 the layer acts as Relu. It copies codes verbatim, so it joins the
 transparent-copy width rule (`requireTransparentCopyWidth`, named "Relu6").
 
+## ADD SYM_INT32: both inputs on one power-of-two scale
+
+The residual merge (`addSymInt32Kernel`, `AddLayer.c`) sums two codes with
+different scales in int32 only.
+
+- **Fold:** `F = ODT_GROUP_FOLD_FRAC_BITS_MAX` (8) and
+  `A = 2^(⌈log2 max(s0, s1)⌉ − F)`, a canonical power of two. Each code folds
+  once, `x_i' = symMulShiftRound(x_i, m_i, ⌈log2 max⌉ − F − e_i, mode, rs)`,
+  which is `x_i · s_i / A` rounded by the op's mode. `s_i <= 2^⌈log2 max⌉` makes
+  `|x_i'| <= |x_i| · 2^F`, and the shift is at least `14 − F > 0`.
+- **Raw:** `x0' + x1'` at scale `A`, `qMaxBits = max(b0, b1) + F + 1`. The
+  `OUT_WRITE` epilogue requantizes it onto the declared wire.
+- **Limits:** an input wider than 16 bits, or an `A` outside the canonical
+  exponent range, exits. Under SR each input draws once per element, input 0
+  first.
+- **Error:** each fold rounds by at most `A / 2` (HALF_AWAY), so the raw is
+  off by at most `A <= 2^(1−F) · max(s0, s1)`, i.e. 1/128 of one code of the
+  coarser input, before the epilogue's own requant. Fine-input codes that fold
+  below `A / 2` vanish: the coarse input dominates the sum.
+- **Anchor:** TFLite's integer ADD (`tensorflow/lite/kernels/add.cc`,
+  `reference/add.h`): both inputs rescaled onto one shared scale derived from
+  `2 · max(s0, s1)`, added in int32, requantized once. The multiplier form is
+  `M = M0 · 2^-n` of Jacob et al., CVPR 2018, Eq. (6), the one
+  `SymGroupFold.h` already uses.
+- **Deviation (research, intentional):** TFLite shifts every input left by a
+  fixed 20 bits (15 for int16) and applies a fixed-point multiplier
+  (`MultiplyByQuantizedMultiplierSmallerThanOneExp`); it then requantizes with
+  its own output multiplier. ODT uses `F = 8` extra bits and a power-of-two
+  shared scale, so the fold is one `symMulShiftRound` per code and stays in
+  int32 without a wide high multiply, and the output requant is the funnel's
+  usual dynamic `OUT_WRITE`.
+
 ## Grouped backward & update — error analysis and path choice
 
 Group-quantized weights (group-quant epic PR2/PR3; decision register in
@@ -696,7 +728,7 @@ Tracked as a separate research task (#218). This note is intentionally public
 (not buried in a private spec) so contributors hitting accuracy issues in
 quantized training know this is a known, expected limitation rather than a bug.
 
-### Two accumulation schemes in-tree (both intentional)
+### Three accumulation schemes in-tree (all intentional)
 
 - **Strategy A (dynamic-rescale)** — Linear SYM weight grads and LayerNorm
   gamma/beta grads: per-microbatch `addSymInt32TensorsInplace` (dequantize
@@ -707,8 +739,13 @@ quantized training know this is a known, expected limitation rather than a bug.
   grad's EXISTING scale and added in integer arithmetic; the scale is never
   re-derived during accumulation. The coarser resolution (LSB pinned by the
   running scale, which inits to 1.0) is inherent to the scheme.
+- **Merge accumulate** — a quantized gradient wire that a fan-out adds into
+  (ADD's ACC slot, the remat SUM step; `addAccumulate`): the ADD fold above on
+  `{target, src}`, integer, `OUT_WRITE` into the target, whose scale the
+  dynamic requant re-fits. Always HALF_AWAY and without an RNG key, so every
+  remat plan produces the same bits. It is not an epilogue mode.
 
-The two schemes are now the named funnel epilogue modes chosen per call in layer
+The first two schemes are now the named funnel epilogue modes chosen per call in layer
 code: `OUT_ACC_DYNAMIC_RESCALE` (Strategy A) and `OUT_ACC_FIXED_SCALE` (Linear
 SYM bias). On FLOAT32 targets, both collapse to the exact float add (no
 quantization). A SYM_INT32 raw increment is dequantized as

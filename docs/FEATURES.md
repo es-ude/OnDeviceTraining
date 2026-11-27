@@ -59,7 +59,7 @@ only) and grouped grad/optimizer-state templates (SYM/ASYM/BFP) are unsupported.
 | `ADAPTIVE_AVGPOOL1D` | – | ✓ | ✓ native (fwd+bwd) | ✓ native (fwd+bwd) | n/a | n/a | ✓ |
 | `GLOBAL_AVGPOOL2D` | – | ✓ | ✓ native (fwd+bwd, AvgPool1d over H·W) | ✓ native (fwd+bwd; H·W a power of two) | n/a | n/a | ✓ |
 | `QUANTIZATION` | – | converter node | converter node | converter node | n/a | n/a | ✓ |
-| `ADD` | – | ✓ (merge node, two inputs) | – FLOAT32 only | – FLOAT32 only | n/a | n/a | ✓ |
+| `ADD` | – | ✓ (merge node, two inputs) | ✓ native (fold onto a shared 2^k scale) | ✓ native (integer block alignment) | n/a | n/a | ✓ |
 
 Notes on the qualified cells:
 
@@ -208,15 +208,20 @@ Notes on the qualified cells:
   `graphFinish`) records each node's input wires as a CSR table and returns a `model_t`
   that points into the caller's storage. A graph that only spells a chain is normalised
   back to a chain. Invalid wiring fails at `graphFinish`.
-- **`ADD`** — the merge node (`addLayerInit`): sums its two inputs, no parameters,
-  FLOAT32 only (any other arithmetic or storage is refused at init and at deserialize).
+- **`ADD`** — the merge node (`addLayerInit`): sums its two inputs, no parameters, in
+  FLOAT32, SYM_INT32 (both inputs folded onto one power-of-two scale, int32 only) or BFP
+  (integer block alignment). The config admits FLOAT32, SYM_INT32, SYM, ASYM or BFP wires
+  (an `ARITH_BFP` slot writes a BFP or FLOAT32 wire); training today runs FLOAT32,
+  SYM_INT32 and BFP wires, since the remat wire table does not yet take packed SYM/ASYM. The fan-out accumulate into a quantized
+  gradient runs the same kernel under HALF_AWAY, so every remat plan gives the same bits.
 - **Training** — a wire read by more than one node (fan-out) gets one gradient from
   each reader; the backward writes the first and sums the rest into it, so the
   gradient is complete before it flows past the fork.
 - **Remat on DAGs** — `REMAT_PLAN_STORE_ALL` and `REMAT_PLAN_LIVENESS` on `REMAT_HEAP`
   and `REMAT_ARENA`. The planner and scheduler treat a wire's lifetime as ending at its
   last reader. Refused by name on a DAG: `REMAT_PLAN_SEQUENCE`,
-  `REMAT_PLAN_RETAIN_LIST`, `inPlaceDx`, and any non-FLOAT32 merge or accumulate.
+  `REMAT_PLAN_RETAIN_LIST`, `inPlaceDx`, a merge or accumulate that mixes SYM-class and
+  BFP wires, and an `ARITH_BFP` ADD with a non-BFP input.
 - **Example** — `examples/har_classifier/train_c_residual.c`
   (`train_c_har_residual`): HAR with one skip connection, bit-parity checked against
   PyTorch in CI; its memory numbers are in `examples/har_classifier/README.md`.

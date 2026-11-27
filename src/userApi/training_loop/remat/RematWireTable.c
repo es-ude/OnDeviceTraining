@@ -187,57 +187,93 @@ static bool isMerge(const model_t *m, size_t j) {
     return opFunctions[m->layers[j]->type].arity > 1u;
 }
 
-static void requireFloat32MergeWire(const rematWireFact_t *f, const char *caller) {
-    if (f->dtype != FLOAT32) {
-        PRINT_ERROR("%s: non-FLOAT32 merge or accumulate: wire %s %u has dtype %u", caller,
-                    rematWireKindName(f->kind), (unsigned)f->index, (unsigned)f->dtype);
-        exit(1);
+/* The ADD kernels take the SYM class (SYM_INT32, SYM, ASYM) or BFP, never both in one call;
+ * FLOAT32 goes with either. */
+static bool isSymClassWire(uint8_t dtype) {
+    return dtype == SYM_INT32 || dtype == SYM || dtype == ASYM;
+}
+
+/* Exits when the k wires one merge or accumulate touches hold both a SYM-class and a BFP wire,
+ * naming the first wire of either class and the first of the other one. */
+static void requireNoSymBfpMix(const rematWireFact_t *facts, const uint16_t *ids, size_t k,
+                               const char *caller) {
+    const rematWireFact_t *first = NULL;
+    for (size_t i = 0; i < k; i++) {
+        const rematWireFact_t *f = &facts[ids[i]];
+        if (!isSymClassWire(f->dtype) && f->dtype != BFP) {
+            continue;
+        }
+        if (first == NULL) {
+            first = f;
+        } else if ((f->dtype == BFP) != (first->dtype == BFP)) {
+            PRINT_ERROR("%s: merge or accumulate mixes SYM_INT32 and BFP: wire %s %u has dtype %u, "
+                        "wire %s %u has dtype %u",
+                        caller, rematWireKindName(first->kind), (unsigned)first->index,
+                        (unsigned)first->dtype, rematWireKindName(f->kind), (unsigned)f->index,
+                        (unsigned)f->dtype);
+            exit(1);
+        }
     }
 }
 
-/* Merge numerics are FLOAT32 only (addAccumulate trusts this check), so a
- * non-chain model is refused at init, before any block holds its wires, when a merge-touched wire
- * is not FLOAT32: every ACT an ADD reads (addLayerInit already makes its output FLOAT32), every
- * GRAD an ADD's backward reads as dy, every GRAD something accumulates into (an ADD's ACC slot or
- * a SUM step) and every PART. Needs the facts and the dx slots numbered. Never called on a chain,
- * which has no merge, so a chain's SYM_INT32 / BFP wires stay admitted. */
-static void requireFloat32MergeWires(const rematWireFact_t *facts, size_t numWires,
-                                     const model_t *m, lossFuncType_t lt, const uint16_t *dxWire,
-                                     const uint8_t *dxMode, const char *caller) {
+/* Merge numerics follow the wires (addAccumulate dispatches on its target and trusts this check),
+ * so a non-chain model is refused at init, before any block holds its wires, when
+ *   - one merge or accumulate mixes SYM-class and BFP wires. The groups: an ADD's input ACTs and
+ *     its output ACT; an ADD's dy GRAD and its dx wires (its ACC slots are the only ones: no
+ *     other op accumulates dx); a PART and the GRAD its SUM step adds it into;
+ *   - an ARITH_BFP ADD reads a non-BFP ACT: the integer forward stages nothing.
+ * Needs the facts and the dx slots numbered. Never called on a chain, which has no merge. */
+static void requireCompatibleMergeWires(const rematWireFact_t *facts, size_t numWires,
+                                        const model_t *m, lossFuncType_t lt, const uint16_t *dxWire,
+                                        const char *caller) {
     size_t n = m->numLayers;
     for (size_t j = 0; j < n; j++) {
         if (!isMerge(m, j)) {
             continue;
         }
-        uint16_t ids[MODEL_MAX_ARITY];
+        uint16_t ids[MODEL_MAX_ARITY + 1u];
         uint8_t k = modelNodeInputs(m, j, ids);
+        ids[k] = (uint16_t)(j + 1u);
+        requireNoSymBfpMix(facts, ids, k + 1u, caller);
+        if (layerForwardMath(m->layers[j]).type != ARITH_BFP) {
+            continue;
+        }
         for (uint8_t i = 0; i < k; i++) {
-            requireFloat32MergeWire(&facts[ids[i]], caller);
+            const rematWireFact_t *f = &facts[ids[i]];
+            if (f->dtype != BFP) {
+                PRINT_ERROR("%s: ADD node %zu runs ARITH_BFP but its input wire %s %u is not BFP",
+                            caller, j, rematWireKindName(f->kind), (unsigned)f->index);
+                exit(1);
+            }
         }
     }
     for (size_t id = n + 1u; id < numWires; id++) {
         const rematWireFact_t *f = &facts[id];
         if (f->kind == REMAT_WIRE_PART) {
-            requireFloat32MergeWire(f, caller);
             /* Its SUM target: the GRAD an earlier contribution opened, so numbered before it. */
             size_t open = id - 1u;
             while (facts[open].kind != REMAT_WIRE_GRAD || facts[open].index != f->index) {
                 open--;
             }
-            requireFloat32MergeWire(&facts[open], caller);
+            const uint16_t pair[2] = {(uint16_t)open, (uint16_t)id};
+            requireNoSymBfpMix(facts, pair, 2u, caller);
             continue;
         }
         /* GRAD b is node b - 1's dy; under CROSS_ENTROPY the seed GRAD n is the Softmax input's
          * gradient, so node n - 2's dy. */
         size_t b = (lt == CROSS_ENTROPY && f->index == n) ? n - 1u : f->index;
-        if (b > 0u && isMerge(m, b - 1u)) {
-            requireFloat32MergeWire(f, caller);
+        if (b == 0u || !isMerge(m, b - 1u)) {
+            continue;
         }
-    }
-    for (size_t slot = 0; slot < n * MODEL_MAX_ARITY; slot++) {
-        if (dxMode[slot] == OP_MODE_ACC) {
-            requireFloat32MergeWire(&facts[dxWire[slot]], caller);
+        uint16_t ids[MODEL_MAX_ARITY + 1u] = {(uint16_t)id};
+        size_t k = 1u;
+        for (size_t s = 0; s < MODEL_MAX_ARITY; s++) {
+            uint16_t w = dxWire[(b - 1u) * MODEL_MAX_ARITY + s];
+            if (w != REMAT_NONE) {
+                ids[k++] = w;
+            }
         }
+        requireNoSymBfpMix(facts, ids, k, caller);
     }
 }
 
@@ -397,7 +433,7 @@ static rematWireTable_t *layoutTable(slabLayout_t *layout, const rematWireFact_t
 
 /* evalOnly: every gradient flag stays 0 (reserveMemory zeroes the flag block), so the derivation
  * numbers no GRAD or PART wire and fills every dx slot with NONE, and the merge gate is left with
- * the ACTs the ADDs read. */
+ * the ACTs the ADDs read and write. */
 static void tableInit(rematWireTable_t **out, const model_t *m, lossFuncType_t lt, bool evalOnly,
                       const tensor_t *inputLike, const char *caller) {
     size_t n = m->numLayers;
@@ -475,7 +511,7 @@ static void tableInit(rematWireTable_t **out, const model_t *m, lossFuncType_t l
         totalBytes = addSize(totalBytes, f->bytes, f, "total wire bytes");
     }
     if (!isChain) {
-        requireFloat32MergeWires(facts, numWires, m, lt, dxWire, dxMode, caller);
+        requireCompatibleMergeWires(facts, numWires, m, lt, dxWire, caller);
     }
 
     slabLayout_t sizing = {.base = NULL, .cursor = 0};

@@ -1,13 +1,19 @@
 #define SOURCE_FILE "ADD_LAYER"
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "AddLayer.h"
+#include "BfpKernelSupport.h"
 #include "Common.h"
+#include "DyadicScale.h"
 #include "ExecuteOp.h"
 #include "Layer.h"
 #include "LayerExec.h"
+#include "Quantization.h"
+#include "SymGroupFold.h"
 
 /* OP(k) of each funnel op of this layer, for layerExecOpKey. Part of the
  * value contract: append, never renumber. */
@@ -15,6 +21,46 @@ enum {
     ADD_OP_FORWARD = 0,
     ADD_OP_DX = 1,
 };
+
+static bool isAddMath(arithmeticType_t t) {
+    return t == ARITH_FLOAT32 || t == ARITH_SYM_INT32 || t == ARITH_BFP;
+}
+
+static void requireAddWire(const quantization_t *q, arithmetic_t math, const char *mathField,
+                           const char *field, const char *who) {
+    if (q == NULL) {
+        PRINT_ERROR("%s: %s must be set", who, field);
+        exit(1);
+    }
+    switch (q->type) {
+    case FLOAT32:
+    case SYM_INT32:
+    case SYM:
+    case ASYM:
+    case BFP:
+        break;
+    default:
+        PRINT_ERROR("%s: ADD wires are FLOAT32, SYM_INT32, SYM, ASYM or BFP (%s has dtype %d)", who,
+                    field, (int)q->type);
+        exit(1);
+    }
+    if (math.type == ARITH_BFP && q->type != BFP && q->type != FLOAT32) {
+        PRINT_ERROR("%s: ARITH_BFP %s writes %s, which must be BFP or FLOAT32 (got dtype %d)", who,
+                    mathField, field, (int)q->type);
+        exit(1);
+    }
+}
+
+void addValidateConfig(const addConfig_t *cfg, const char *who) {
+    if (!isAddMath(cfg->forwardMath.type) || !isAddMath(cfg->propLossMath.type)) {
+        PRINT_ERROR("%s: forwardMath and propLossMath must be ARITH_FLOAT32, ARITH_SYM_INT32 or "
+                    "ARITH_BFP (got %d, %d)",
+                    who, (int)cfg->forwardMath.type, (int)cfg->propLossMath.type);
+        exit(1);
+    }
+    requireAddWire(cfg->outputQ, cfg->forwardMath, "forwardMath", "outputQ", who);
+    requireAddWire(cfg->propLossQ, cfg->propLossMath, "propLossMath", "propLossQ", who);
+}
 
 static void addFloatKernel(tensor_t **ops, size_t n, tensor_t *rawOut, tensor_t *auxOut,
                            const void *ctx, rngStream_t *rs) {
@@ -31,43 +77,221 @@ static void addFloatKernel(tensor_t **ops, size_t n, tensor_t *rawOut, tensor_t 
     }
 }
 
+void addSymInt32Kernel(tensor_t **ops, size_t n, tensor_t *rawOut, tensor_t *auxOut,
+                       const void *ctx, rngStream_t *rs) {
+    (void)n;
+    (void)auxOut;
+    (void)ctx;
+    symInt32QConfig_t *rawQC = rawOut->quantization->qConfig;
+    const roundingMode_t mode = rawQC->roundingMode; /* the raw carries the op's mode */
+    odtScale_t s[2];
+    uint8_t bits = 0;
+    for (size_t i = 0; i < 2; i++) {
+        const symInt32QConfig_t *qc = ops[i]->quantization->qConfig;
+        if (qc->qMaxBits > ODT_GROUP_FOLD_MAX_X_BITS) {
+            PRINT_ERROR("addSymInt32Kernel: input %zu is %u bits wide; the ADD fold caps operands "
+                        "at %d bits (docs/conventions/arithmetic-sym.md)",
+                        i, (unsigned)qc->qMaxBits, ODT_GROUP_FOLD_MAX_X_BITS);
+            exit(1);
+        }
+        s[i] = odtScaleLoad(&qc->scale);
+        bits = qc->qMaxBits > bits ? qc->qMaxBits : bits;
+    }
+    /* A = 2^(ceil(log2 max(s0, s1)) - F): canonical m in [2^14, 2^15), so the ceiling is
+     * e + 14 for m = 2^14 (an exact power of two) and e + 15 otherwise. */
+    const odtScale_t top = odtScaleCmp(s[1], s[0]) > 0 ? s[1] : s[0];
+    const int32_t ceilLog2 = (int32_t)top.e + 14 + (top.m != ODT_SCALE_M_MIN ? 1 : 0);
+    const int32_t accE = ceilLog2 - ODT_GROUP_FOLD_FRAC_BITS_MAX - 14;
+    if (accE < ODT_SCALE_E_MIN || accE > ODT_SCALE_E_MAX) {
+        PRINT_ERROR("addSymInt32Kernel: the shared scale 2^%d is outside the canonical range",
+                    (int)(ceilLog2 - ODT_GROUP_FOLD_FRAC_BITS_MAX));
+        exit(1);
+    }
+    /* x * s_i / A = x * m_i * 2^-(ceilLog2 - F - e_i); s_i <= 2^ceilLog2 with m_i >= 2^14 makes
+     * the shift >= 14 - F > 0, so |x'| <= |x| * 2^F (< 2^23 at 16 bits). */
+    uint32_t shift[2];
+    for (size_t i = 0; i < 2; i++) {
+        shift[i] = (uint32_t)(ceilLog2 - ODT_GROUP_FOLD_FRAC_BITS_MAX - (int32_t)s[i].e);
+    }
+    const int32_t *x0 = (const int32_t *)ops[0]->data;
+    const int32_t *x1 = (const int32_t *)ops[1]->data;
+    int32_t *raw = (int32_t *)rawOut->data;
+    size_t count = calcNumberOfElementsByTensor(rawOut);
+    for (size_t k = 0; k < count; k++) {
+        const int32_t a = symMulShiftRound(x0[k], s[0].m, shift[0], mode, rs);
+        raw[k] = a + symMulShiftRound(x1[k], s[1].m, shift[1], mode, rs);
+    }
+    odtScaleStore(&rawQC->scale, (odtScale_t){.m = ODT_SCALE_M_MIN, .e = (int16_t)accE});
+    rawQC->qMaxBits = (uint8_t)(bits + ODT_GROUP_FOLD_FRAC_BITS_MAX + 1);
+}
+
+/* Unbiased exponent of a NONZERO code at idx; the caches keep the division off same-group runs. */
+static int bfpCodeExponent(bfpGroupRange_t *r, const bfpQConfig_t *qc, int32_t bias, size_t idx) {
+    return (int)qc->exponents[bfpGroupAt(r, qc, idx)] - (int)bias;
+}
+
+void addBfpRawKernel(tensor_t **ops, size_t n, tensor_t *rawOut, tensor_t *auxOut, const void *ctx,
+                     rngStream_t *rs) {
+    (void)n;
+    (void)auxOut;
+    (void)ctx;
+    (void)rs;
+    const bfpQConfig_t *qa = ops[0]->quantization->qConfig;
+    const bfpQConfig_t *qb = ops[1]->quantization->qConfig;
+    bfpRawQConfig_t *rawQC = rawOut->quantization->qConfig;
+    size_t count = calcNumberOfElementsByTensor(rawOut);
+    size_t groupLen = bfpRawRequireOutput(rawQC, count, "addBfpRawKernel");
+    if (count == 0) {
+        return;
+    }
+    const int32_t biasA = bfpExponentBias(qa);
+    const int32_t biasB = bfpExponentBias(qb);
+    const uint8_t mMax = qa->mantissaBits > qb->mantissaBits ? qa->mantissaBits : qb->mantissaBits;
+    const int headroom = 30 - (int)mMax;
+    const int32_t *a = (const int32_t *)ops[0]->data;
+    const int32_t *b = (const int32_t *)ops[1]->data;
+    int32_t *raw = (int32_t *)rawOut->data;
+    bfpGroupRange_t ra = {0}, rb = {0};
+    for (size_t g = 0, start = 0; start < count; g++, start += groupLen) {
+        size_t end = start + groupLen < count ? start + groupLen : count;
+        int top = BFP_NO_LIVE_EXP;
+        for (size_t i = start; i < end; i++) {
+            if (a[i] != 0) {
+                int e = bfpCodeExponent(&ra, qa, biasA, i);
+                top = e > top ? e : top;
+            }
+            if (b[i] != 0) {
+                int e = bfpCodeExponent(&rb, qb, biasB, i);
+                top = e > top ? e : top;
+            }
+        }
+        /* Every |code| <= 2^(m-1) sits at most `headroom` binades above E_t, so each term is
+         * < 2^30 and the sum < 2^31. A zero code adds 0 whatever its exponent. */
+        const int eT = bfpLiveTopOrZero(top) - headroom;
+        for (size_t i = start; i < end; i++) {
+            int32_t ta =
+                a[i] == 0 ? 0 : bfpAlignPartial(a[i], eT - bfpCodeExponent(&ra, qa, biasA, i));
+            int32_t tb =
+                b[i] == 0 ? 0 : bfpAlignPartial(b[i], eT - bfpCodeExponent(&rb, qb, biasB, i));
+            raw[i] = ta + tb;
+        }
+        rawQC->exponents[g] = (int16_t)eT;
+    }
+}
+
+/* dy -> BFP_RAW on the dx geometry, the Quantization layer's BFP -> BFP dx rule
+ * (bfpRawEmitFromGroupExponents): every code shifted exactly onto its raw group's 2^E_t, so the
+ * funnel's re-block rounds once, onto the dx grid, by the op's mode. */
+static void addBfpDxCopyKernel(tensor_t **ops, size_t n, tensor_t *rawOut, tensor_t *auxOut,
+                               const void *ctx, rngStream_t *rs) {
+    (void)n;
+    (void)auxOut;
+    (void)ctx;
+    (void)rs;
+    tensor_t *dy = ops[0];
+    size_t count = calcNumberOfElementsByTensor(dy);
+    const bfpQConfig_t *qC = dy->quantization->qConfig;
+    bfpRawQConfig_t *rawQC = rawOut->quantization->qConfig;
+    bfpRawRequireOutput(rawQC, count, "ADD backward BFP");
+    if (count == 0) {
+        return;
+    }
+    int32_t *mant = (int32_t *)rawOut->data;
+    memcpy(mant, dy->data, count * sizeof(int32_t));
+    bfpRawEmitFromGroupExponents(mant, count, qC->exponents, bfpExponentBias(qC),
+                                 qC->groupSize == 0 ? count : qC->groupSize, rawQC,
+                                 "ADD backward BFP");
+}
+
 void addForward(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *out,
                 const layerExec_t *exec) {
     (void)k;
     addConfig_t *cfg = layer->config->add;
     tensor_t *ops[2] = {in[0], in[1]};
+    opKernelFn_t kernel = addFloatKernel;
+    bfpRawContract_t raw = BFP_RAW_NONE;
+    switch (cfg->forwardMath.type) {
+    case ARITH_FLOAT32:
+        break;
+    case ARITH_SYM_INT32:
+        kernel = addSymInt32Kernel;
+        break;
+    case ARITH_BFP:
+        /* Both inputs BFP-stored: the remat wire table refuses any other input at init. */
+        kernel = addBfpRawKernel;
+        raw = BFP_RAW_FORWARD;
+        break;
+    }
     rngKey_t opKey;
     executeOp(
         &(opSpec_t){
-            .kernel = addFloatKernel,
+            .kernel = kernel,
             .inputs = ops,
             .nInputs = 2,
             .arithmetic = cfg->forwardMath,
             .key = layerExecOpKey(exec, RNG_TAG_FORWARD, ADD_OP_FORWARD, &opKey),
             .mode = OUT_WRITE,
+            .bfpRawOut = raw,
         },
         out);
 }
 
 void addAccumulate(tensor_t *src, tensor_t *target) {
-    tensor_t *ops[1] = {src};
-    /* FLOAT32 accumulate draws nothing, so no RNG key. */
-    executeOp(
-        &(opSpec_t){
-            .kernel = executeOpIdentityKernel,
-            .inputs = ops,
-            .nInputs = 1,
-            .arithmetic = {ARITH_FLOAT32, HALF_AWAY},
-            .key = NULL,
-            .mode = OUT_ACC_DYNAMIC_RESCALE,
-        },
-        target);
+    switch (target->quantization->type) {
+    case FLOAT32: {
+        tensor_t *ops[1] = {src};
+        executeOp(
+            &(opSpec_t){
+                .kernel = executeOpIdentityKernel,
+                .inputs = ops,
+                .nInputs = 1,
+                .arithmetic = {ARITH_FLOAT32, HALF_AWAY},
+                .mode = OUT_ACC_DYNAMIC_RESCALE,
+            },
+            target);
+        return;
+    }
+    case BFP: {
+        /* BFP_RAW_BACKWARD_DX, not _FORWARD: a FLOAT32 src stages at the target's widths. The
+         * target is input 0, unpacked into scratch before the epilogue writes it. */
+        tensor_t *ops[2] = {target, src};
+        executeOp(
+            &(opSpec_t){
+                .kernel = addBfpRawKernel,
+                .inputs = ops,
+                .nInputs = 2,
+                .arithmetic = {ARITH_BFP, HALF_AWAY},
+                .mode = OUT_WRITE,
+                .bfpStage = {NULL,
+                             src->quantization->type == FLOAT32 ? target->quantization->qConfig
+                                                                : NULL,
+                             NULL},
+                .bfpRawOut = BFP_RAW_BACKWARD_DX,
+            },
+            target);
+        return;
+    }
+    default: {
+        /* SYM_INT32, SYM, ASYM: the SYM fold; the OUT_WRITE requant re-fits the target's scale. */
+        tensor_t *ops[2] = {target, src};
+        executeOp(
+            &(opSpec_t){
+                .kernel = addSymInt32Kernel,
+                .inputs = ops,
+                .nInputs = 2,
+                .arithmetic = {ARITH_SYM_INT32, HALF_AWAY},
+                .mode = OUT_WRITE,
+            },
+            target);
+        return;
+    }
+    }
 }
 
 void addBackward(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *dy, tensor_t *const *dx,
                  const uint8_t *dxMode, const layerExec_t *exec) {
-    (void)layer;
     (void)in;
+    const addConfig_t *cfg = layer->config->add;
     tensor_t *ops[1] = {dy};
     rngKey_t opKey;
     for (uint8_t i = 0; i < k; i++) {
@@ -78,15 +302,37 @@ void addBackward(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *dy, t
             addAccumulate(dy, dx[i]);
             continue;
         }
-        /* Not cfg->propLossMath: addLayerInit admits only ARITH_FLOAT32 there. */
+        if (cfg->propLossMath.type != ARITH_BFP) {
+            executeOp(
+                &(opSpec_t){
+                    .kernel = executeOpIdentityKernel,
+                    .inputs = ops,
+                    .nInputs = 1,
+                    .arithmetic = cfg->propLossMath,
+                    .key = layerExecOpKey(exec, RNG_TAG_BACKWARD, ADD_OP_DX, &opKey),
+                    .mode = OUT_WRITE,
+                },
+                dx[i]);
+            continue;
+        }
+        /* The identity kernel cannot read unpacked BFP. A FLOAT32 dy stages on dx's own grid, or
+         * on propLossQ's widths when dx is FLOAT32 too. */
+        const bfpQConfig_t *stage = NULL;
+        if (dy->quantization->type == FLOAT32) {
+            stage = dx[i]->quantization->type == BFP
+                        ? dx[i]->quantization->qConfig
+                        : bfpWireAnchor(cfg->propLossQ, "ADD backward");
+        }
         executeOp(
             &(opSpec_t){
-                .kernel = executeOpIdentityKernel,
+                .kernel = addBfpDxCopyKernel,
                 .inputs = ops,
                 .nInputs = 1,
-                .arithmetic = {ARITH_FLOAT32, HALF_AWAY},
+                .arithmetic = cfg->propLossMath,
                 .key = layerExecOpKey(exec, RNG_TAG_BACKWARD, ADD_OP_DX, &opKey),
                 .mode = OUT_WRITE,
+                .bfpStage = {stage, NULL, NULL},
+                .bfpRawOut = BFP_RAW_BACKWARD_DX,
             },
             dx[i]);
     }

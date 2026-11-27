@@ -657,6 +657,8 @@ add_elastic_ai_unit_test(
         TensorApi
         Quantization
         QuantizationApi
+        DyadicScale
+        TensorConversion
         ExecuteOp
         ArithmeticType
         LayerExec
@@ -665,6 +667,7 @@ add_elastic_ai_unit_test(
         Common
         odt_test_death
         odt_test_assert
+        odt_test_bfp_raw_fixture
         m
 )
 

@@ -290,7 +290,7 @@ static const float LABEL_VALS[4] = {1.f, -1.f, 0.5f, 2.f};
 /* Linear SYM bias grads accumulate at fixed scale (init 1.0); one SGD step
  * moves them in whole LSBs of size lr, so the worst-case deviation from the
  * float twin is lr * 0.5 = 0.1 * 0.5 = 0.05. This is the documented Deutel-
- * style fixed-scale scheme (docs/CONVENTIONS.md "Two accumulation schemes";
+ * style fixed-scale scheme (arithmetic-sym.md "Three accumulation schemes";
  * scheme choice tracked in #218), NOT a Quantization-layer error — all
  * weight/gamma/beta paths through both requant hops stay <= CHAIN_TOL. */
 #define BIAS_TOL 5e-2f

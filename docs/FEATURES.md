@@ -45,7 +45,7 @@ only) and grouped grad/optimizer-state templates (SYM/ASYM/BFP) are unsupported.
 | `LINEAR` | ✓ | ✓ | ✓ native (all 4 ops) | ✓ native (all 4 ops) | ~ requantize path (#270) | ✓ SYM/ASYM/BFP | ✓ |
 | `CONV1D` | ✓ | ✓ | ✓ native (all 4 ops) | ✓ native (all 4 ops) | ~ requantize path (#270) | ✓ SYM/ASYM/BFP | ✓ |
 | `CONV1D_TRANSPOSED` | ✓ | ✓ | ✓ native (all 4 ops) | ✓ native (all 4 ops) | ~ requantize path (#270) | ✓ SYM/ASYM/BFP | ✓ |
-| `CONV2D` | ✓ | ✓ | – | – | – | – | ✓ |
+| `CONV2D` | ✓ | ✓ | ✓ native (all 4 ops) | – | – | – | ✓ |
 | `LAYERNORM` | ✓ | ✓ | ✓ native fwd, ~ float-core bwd | ✓ native (fwd+bwd) | ~ SYM_INT32/BFP | ~ SYM/ASYM/BFP (SYM_INT32/BFP bwd only) | ✓ |
 | `GROUPNORM` | ✓ | ✓ | ✓ native fwd, ~ float-core bwd | ✓ native (fwd+bwd) | ~ SYM_INT32/BFP | ~ SYM/ASYM/BFP (SYM_INT32/BFP bwd only) | ✓ |
 | `BATCHNORM1D` | ✓ (affine) | ✓ | – FLOAT32 only | – FLOAT32 only | – | – | ✓ |

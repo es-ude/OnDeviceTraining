@@ -4,7 +4,12 @@
 #include <stdlib.h>
 
 #include "Kernel.h"
+#include "SymGroupedWeight.h"
 #include "Tensor.h"
+
+/* Pointer-only use: the identical typedef lives in RNG.h (C11 allows the
+ * repetition). */
+typedef struct rngStream rngStream_t;
 
 /* Shared contract of the Conv2d kernels (also Conv2dGradKernel.h): these are
  * executeOp kernels, so they trust the shapes and dtypes the layer validated at
@@ -21,5 +26,26 @@
 /*! FLOAT32 forward; the twin is conv1dKernelFloat32. */
 void conv2dKernelFloat32(tensor_t const *input, tensor_t const *weight, tensor_t const *bias,
                          kernel2d_t const *kernel, size_t groups, tensor_t *output);
+
+/*! SYM_INT32 forward; the twin is conv1dKernelSymInt32 and the contract is
+ *  its own: int32 accumulator, per-output-channel bias seed rescaled into the
+ *  product scale s_in*s_w (one draw per channel under SR), raw accumulator
+ *  codes out with qMaxBits = the proven width of N = (Cin/g)*kH*kW products
+ *  plus the seeds. The funnel epilogue restores the declared wire width. */
+void conv2dKernelSymInt32(tensor_t const *input, tensor_t const *weight, tensor_t const *bias,
+                          kernel2d_t const *kernel, size_t groups, tensor_t *output,
+                          rngStream_t *rs);
+
+/*! Grouped-weight SYM_INT32 forward; the twin and its contract are
+ *  conv1dKernelSymInt32Grouped's (per-group integer combine at the
+ *  accumulator scale A, legacy float rescale for inputs wider than 16 bits),
+ *  with N = (Cin/g)*kH*kW and the groups bound to the flat
+ *  ((oc*Cin/g + ic)*kH + kh)*kW + kw storage the walk visits in increasing
+ *  order. `weight` is the funnel's unpacked scratch; scales and the code domain
+ *  come from `groupedWeight`. */
+void conv2dKernelSymInt32Grouped(tensor_t const *input, tensor_t const *weight,
+                                 tensor_t const *bias, kernel2d_t const *kernel, size_t groups,
+                                 tensor_t *output, const symGroupedWeight_t *groupedWeight,
+                                 rngStream_t *rs);
 
 #endif // ODT_CONV2D_KERNEL_H

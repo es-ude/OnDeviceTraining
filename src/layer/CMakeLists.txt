@@ -35,6 +35,7 @@ target_link_libraries(Conv2d PRIVATE
         Kernel
         SlidingWindow1d
         SlidingWindow2d
+        SymGroupedWeight
         Conv2dKernel
 )
 

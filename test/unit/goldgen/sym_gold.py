@@ -953,6 +953,249 @@ def convT1d_dx_grouped_fold_ref(loss_mantissas, loss_scale: float, loss_bits: in
     return r
 
 
+# ---- Conv2d grouped references. Each is its 1D twin with the length walk
+# split into (h, then w) and the tap walk into (kh, then kw): the weight index
+# ((oc*inPer + icOffset)*kH + kh)*kW + kw is visited in increasing order, so
+# the group binding g = w_idx // group_size and the combine points carry over
+# from the 1D refs unchanged. Tensors are NCHW contiguous, flat lists. ----
+
+
+def _conv2d_geometry(in_h, in_w, kh, kw, stride, padding_type, padding):
+    """Per-axis window_geometry_1d (dilation 1), as windowGeometry2dCalc."""
+    return (window_geometry_1d(in_h, kh, stride[0], 1, padding_type, padding[0]),
+            window_geometry_1d(in_w, kw, stride[1], 1, padding_type, padding[1]))
+
+
+def _conv2d_gather_walk(geom_h, geom_w, w_base, kh, kw, in_per, x_base, in_h, in_w, oh, ow):
+    """The visited (w_idx, x_idx) pairs of one output, in the kernel's order."""
+    fh, fkh, vh = window_slice_1d_full(geom_h, oh)
+    fw, fkw, vw = window_slice_1d_full(geom_w, ow)
+    for ic_off in range(in_per):
+        for i in range(vh):
+            for j in range(vw):
+                w_idx = w_base + (ic_off * kh + fkh + i) * kw + fkw + j
+                x_idx = x_base + (ic_off * in_h + fh + i) * in_w + fw + j
+                yield w_idx, x_idx
+
+
+def conv2d_grouped_ref(x_mantissas, in_scale: float, w_mantissas, w_scales, group_size: int,
+                       batch: int, in_channels: int, out_channels: int, kh: int, kw: int,
+                       in_h: int, in_w: int, stride=(1, 1), padding_type: str = "VALID",
+                       padding=(0, 0), bias_mantissas=None, bias_scale=None,
+                       conv_groups: int = 1):
+    """conv2dKernelSymInt32Grouped's legacy float path (conv1d_grouped_ref in
+    2D): exact int partials per group run, a rescale_f32 (HALF_AWAY) combine
+    into s_acc = product_scale(in_scale, max(w_scales), CEIL) at every group
+    change and at the end of each reduction; bias seeded at s_acc.
+    Returns (out flat [batch, out_channels, out_h, out_w], s_acc, out_h, out_w)."""
+    in_per, out_per = in_channels // conv_groups, out_channels // conv_groups
+    geom_h, geom_w = _conv2d_geometry(in_h, in_w, kh, kw, stride, padding_type, padding)
+    s_acc = product_scale(in_scale, max(w_scales), CEIL)
+    param_scales = [(torch.tensor(in_scale, dtype=torch.float32) *
+                     torch.tensor(s, dtype=torch.float32)).item() for s in w_scales]
+    out = []
+    for b in range(batch):
+        for oc in range(out_channels):
+            x_base = (b * in_channels + (oc // out_per) * in_per) * in_h * in_w
+            w_base = oc * in_per * kh * kw
+            seed = 0 if bias_mantissas is None else rescale_f32(bias_mantissas[oc], bias_scale,
+                                                                s_acc)
+            for oh in range(geom_h["out_len"]):
+                for ow in range(geom_w["out_len"]):
+                    acc, partial, current = seed, 0, None
+                    for w_idx, x_idx in _conv2d_gather_walk(geom_h, geom_w, w_base, kh, kw,
+                                                            in_per, x_base, in_h, in_w, oh, ow):
+                        g = w_idx // group_size
+                        if g != current:
+                            if current is not None:
+                                acc += rescale_f32(partial, param_scales[current], s_acc)
+                            partial, current = 0, g
+                        partial += x_mantissas[x_idx] * w_mantissas[w_idx]
+                    if current is not None:
+                        acc += rescale_f32(partial, param_scales[current], s_acc)
+                    out.append(acc)
+    return out, s_acc, geom_h["out_len"], geom_w["out_len"]
+
+
+def conv2d_grouped_fold_ref(x_mantissas, in_scale: float, x_bits: int, w_mantissas, w_scales,
+                            group_size: int, w_min: int, w_max: int, batch: int,
+                            in_channels: int, out_channels: int, kh: int, kw: int, in_h: int,
+                            in_w: int, stride=(1, 1), padding_type: str = "VALID",
+                            padding=(0, 0), bias_mantissas=None, bias_scale=None,
+                            conv_groups: int = 1, self_check: bool = True):
+    """conv2dKernelSymInt32Grouped's fold path (conv1d_grouped_fold_ref in 2D),
+    HALF_AWAY, Python ints: F = fold_frac_bits(x_bits, (Cin/g)*kH*kW, ...),
+    A = {in.m, in.e + E + 15 - F}, one integer combine per group run.
+    self_check: |(out - seed)*A - exact| <= 0.5*A*combines per element.
+    Returns conv1d_grouped_fold_ref's dict with out_h/out_w for out_len."""
+    in_per, out_per = in_channels // conv_groups, out_channels // conv_groups
+    geom_h, geom_w = _conv2d_geometry(in_h, in_w, kh, kw, stride, padding_type, padding)
+    in_m, in_e = decompose(in_scale)
+    ws = [decompose(s) for s in w_scales]
+    e_max = max(e for _, e in ws)
+    seed_at_max = fold_bias_seed_at_max(bias_mantissas, bias_scale, in_m, in_e, e_max)
+    frac = fold_frac_bits(x_bits, in_per * kh * kw, w_min, w_max, in_e, e_max, seed_at_max)
+    assert frac is not None, "conv2d_grouped_fold_ref: fixture lands on the legacy path"
+    acc_e = in_e + e_max + 15 - frac
+    acc = Fraction(in_m) * Fraction(2) ** acc_e
+    acc_float = float(acc)
+    seeds = [0] * out_channels
+    if bias_mantissas is not None:
+        seeds = [rescale_f32(b, bias_scale, acc_float) for b in bias_mantissas]
+
+    def combine(partial, g):
+        m_g, e_g = ws[g]
+        t = mul_shift_round_half_away(partial, m_g, e_max - e_g + 15 - frac)
+        assert abs(t) <= abs(partial) * 2 ** frac
+        return t
+
+    out, combines = [], []
+    for b in range(batch):
+        for oc in range(out_channels):
+            x_base = (b * in_channels + (oc // out_per) * in_per) * in_h * in_w
+            w_base = oc * in_per * kh * kw
+            for oh in range(geom_h["out_len"]):
+                for ow in range(geom_w["out_len"]):
+                    total, exact = seeds[oc], Fraction(0)
+                    partial, current, n_comb = 0, None, 0
+                    for w_idx, x_idx in _conv2d_gather_walk(geom_h, geom_w, w_base, kh, kw,
+                                                            in_per, x_base, in_h, in_w, oh, ow):
+                        g = w_idx // group_size
+                        if g != current:
+                            if current is not None:
+                                total += combine(partial, current)
+                                n_comb += 1
+                                assert abs(total) <= _INT32_MAX
+                            partial, current = 0, g
+                        x, w = x_mantissas[x_idx], w_mantissas[w_idx]
+                        partial += x * w
+                        m_g, e_g = ws[g]
+                        exact += Fraction(x * w * in_m * m_g) * Fraction(2) ** (in_e + e_g)
+                    if current is not None:
+                        total += combine(partial, current)
+                        n_comb += 1
+                        assert abs(total) <= _INT32_MAX
+                    if self_check:
+                        err = abs((total - seeds[oc]) * acc - exact)
+                        assert err <= Fraction(n_comb, 2) * acc, (
+                            f"conv2d_grouped_fold_ref: ({b}, {oc}, {oh}, {ow}) misses the "
+                            f"0.5*A*combines bound")
+                    out.append(total)
+                    combines.append(n_comb)
+    return {"out": out, "acc_scale": acc_float, "acc_m": in_m, "acc_e": acc_e,
+            "frac_bits": frac, "out_h": geom_h["out_len"], "out_w": geom_w["out_len"],
+            "combines": combines, "seeds": seeds}
+
+
+def _convt2d_scatter_walk(x_mantissas, batch, in_channels, out_channels, kh, kw, in_h, in_w,
+                          stride, pad, out_h, out_w, conv_groups):
+    """Every (x, w_idx, flat out index) product of the 2D transposed-conv
+    scatter: x [batch, in, in_h, in_w], weight [in, out/g, kh, kw], output
+    position i*stride + k - pad per axis, clipped to [0, out)."""
+    in_per, out_per = in_channels // conv_groups, out_channels // conv_groups
+    for b in range(batch):
+        for ic in range(in_channels):
+            for ih in range(in_h):
+                for iw in range(in_w):
+                    x = x_mantissas[((b * in_channels + ic) * in_h + ih) * in_w + iw]
+                    for oc_off in range(out_per):
+                        oc = (ic // in_per) * out_per + oc_off
+                        for a in range(kh):
+                            oh = ih * stride[0] + a - pad[0]
+                            if oh < 0 or oh >= out_h:
+                                continue
+                            for c in range(kw):
+                                ow = iw * stride[1] + c - pad[1]
+                                if ow < 0 or ow >= out_w:
+                                    continue
+                                w_idx = ((ic * out_per + oc_off) * kh + a) * kw + c
+                                yield x, w_idx, ((b * out_channels + oc) * out_h + oh) * out_w + ow
+
+
+def convT2d_grouped_ref(x_mantissas, in_scale: float, w_mantissas, w_scales, group_size: int,
+                        batch: int, in_channels: int, out_channels: int, kh: int, kw: int,
+                        in_h: int, in_w: int, stride=(1, 1), pad=(0, 0), out_h=None,
+                        out_w=None, conv_groups: int = 1):
+    """The grouped 2D scatter's legacy float path (convT1d_grouped_ref in 2D):
+    one rescale_f32 (HALF_AWAY) per product into s_acc =
+    product_scale(in_scale, max(w_scales), CEIL). No bias (the Conv2d dx role).
+    Returns (out flat [batch, out_channels, out_h, out_w], s_acc)."""
+    s_acc = product_scale(in_scale, max(w_scales), CEIL)
+    param_scales = [(torch.tensor(in_scale, dtype=torch.float32) *
+                     torch.tensor(s, dtype=torch.float32)).item() for s in w_scales]
+    out = [0] * (batch * out_channels * out_h * out_w)
+    for x, w_idx, o in _convt2d_scatter_walk(x_mantissas, batch, in_channels, out_channels, kh,
+                                             kw, in_h, in_w, stride, pad, out_h, out_w,
+                                             conv_groups):
+        out[o] += rescale_f32(x * w_mantissas[w_idx], param_scales[w_idx // group_size], s_acc)
+    return out, s_acc
+
+
+def convt2d_grouped_fold_ref(x_mantissas, in_scale: float, x_bits: int, w_mantissas, w_scales,
+                             group_size: int, w_min: int, w_max: int, batch: int,
+                             in_channels: int, out_channels: int, kh: int, kw: int, in_h: int,
+                             in_w: int, stride=(1, 1), pad=(0, 0), out_h=None, out_w=None,
+                             conv_groups: int = 1, self_check: bool = True):
+    """The grouped 2D scatter's fold path (convt_grouped_fold_ref in 2D),
+    HALF_AWAY, no bias: F = fold_frac_bits(x_bits, (in/g)*kh*kw, ...), each
+    input code folded per group, x_g * w accumulated exactly at A.
+    self_check: within 0.5*A*sum|w| of the exact rational result.
+    Returns a dict: out, acc_scale, acc_m, acc_e, frac_bits."""
+    in_m, in_e = decompose(in_scale)
+    ws = [decompose(s) for s in w_scales]
+    e_max = max(e for _, e in ws)
+    frac = fold_frac_bits(x_bits, (in_channels // conv_groups) * kh * kw, w_min, w_max, in_e,
+                          e_max)
+    assert frac is not None, "convt2d_grouped_fold_ref: fixture lands on the legacy path"
+    acc_e = in_e + e_max + 15 - frac
+    acc = Fraction(in_m) * Fraction(2) ** acc_e
+    n_out = batch * out_channels * out_h * out_w
+    out = [0] * n_out
+    exact = [Fraction(0)] * n_out
+    w_abs_sum = [0] * n_out
+    for x, w_idx, o in _convt2d_scatter_walk(x_mantissas, batch, in_channels, out_channels, kh,
+                                             kw, in_h, in_w, stride, pad, out_h, out_w,
+                                             conv_groups):
+        if x == 0:
+            continue
+        m_g, e_g = ws[w_idx // group_size]
+        w = w_mantissas[w_idx]
+        out[o] += mul_shift_round_half_away(x, m_g, e_max - e_g + 15 - frac) * w
+        assert abs(out[o]) <= _INT32_MAX
+        exact[o] += Fraction(x * w * in_m * m_g) * Fraction(2) ** (in_e + e_g)
+        w_abs_sum[o] += abs(w)
+    if self_check:
+        for i in range(n_out):
+            assert abs(out[i] * acc - exact[i]) <= Fraction(w_abs_sum[i], 2) * acc, (
+                f"convt2d_grouped_fold_ref: element {i} misses the 0.5*A*sum|w| bound")
+    return {"out": out, "acc_scale": float(acc), "acc_m": in_m, "acc_e": acc_e,
+            "frac_bits": frac}
+
+
+def conv2d_dx_geometry(in_h, in_w, kh, kw, stride, padding_type, padding):
+    """(pad_top, pad_left, out_h, out_w) of the forward Conv2d whose dx is taken."""
+    geom_h, geom_w = _conv2d_geometry(in_h, in_w, kh, kw, stride, padding_type, padding)
+    return geom_h["pad_left"], geom_w["pad_left"], geom_h["out_len"], geom_w["out_len"]
+
+
+def conv2d_dx_grouped_fold_ref(loss_mantissas, loss_scale: float, loss_bits: int, w_mantissas,
+                               w_scales, group_size: int, w_min: int, w_max: int, batch: int,
+                               in_channels: int, out_channels: int, kh: int, kw: int, in_h: int,
+                               in_w: int, stride=(1, 1), padding_type: str = "VALID",
+                               padding=(0, 0), conv_groups: int = 1):
+    """Conv2d dx through the grouped 2D scatter's fold path
+    (conv1d_dx_grouped_fold_ref in 2D): lossGrad [batch, out_channels, Ho, Wo]
+    scattered into dx [batch, in_channels, in_h, in_w] through the forward
+    padding. The scatter's weight index is Conv2d's own [out, in/g, kh, kw]
+    storage index, so w_mantissas go in that order. No bias."""
+    pad_h, pad_w, out_h, out_w = conv2d_dx_geometry(in_h, in_w, kh, kw, stride, padding_type,
+                                                    padding)
+    return convt2d_grouped_fold_ref(loss_mantissas, loss_scale, loss_bits, w_mantissas,
+                                    w_scales, group_size, w_min, w_max, batch, out_channels,
+                                    in_channels, kh, kw, out_h, out_w, stride, (pad_h, pad_w),
+                                    in_h, in_w, conv_groups)
+
+
 # ---- Group-quant PR3 Task 4: optimizer enablement on grouped params. The
 # update opSpecs declare the param's groupedSymOperandPos, so the existing
 # funnel machinery does the requant -- no new C-side conversion code, just

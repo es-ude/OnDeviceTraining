@@ -449,12 +449,32 @@ add_custom_command(
 add_custom_target(generate_expected_conv2d_kernel
         DEPENDS ${GEN_CONV2D_KERNEL_HEADER})
 
+set(GEN_CONV2D_SYM_HEADER ${CMAKE_CURRENT_BINARY_DIR}/expected_conv2d_sym.h)
+add_custom_command(
+        OUTPUT ${GEN_CONV2D_SYM_HEADER}
+        COMMAND uv run ${CMAKE_CURRENT_SOURCE_DIR}/generate_expected_conv2d_sym.py
+                --out ${GEN_CONV2D_SYM_HEADER}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/generate_expected_conv2d_sym.py
+                ${CMAKE_CURRENT_SOURCE_DIR}/generate_expected_conv2d_kernel.py
+                ${CMAKE_CURRENT_SOURCE_DIR}/../goldgen/sym_gold.py
+                ${CMAKE_CURRENT_SOURCE_DIR}/../goldgen/dyadic_scale.py
+        COMMENT "Generating expected_conv2d_sym.h"
+        VERBATIM
+)
+add_custom_target(generate_expected_conv2d_sym
+        DEPENDS ${GEN_CONV2D_SYM_HEADER})
+
 add_elastic_ai_unit_test(
         LIB_UNDER_TEST
         Conv2dKernel
         MORE_LIBS
+        odt_test_scale
+        odt_test_death
+        DyadicScale
         SlidingWindow2d
         SlidingWindow1d
+        SymAccumGuard
+        SymGroupedWeight
         Kernel
         Tensor
         TensorApi
@@ -462,5 +482,5 @@ add_elastic_ai_unit_test(
         QuantizationApi
         StorageApi
 )
-add_dependencies(UnitTestConv2dKernel generate_expected_conv2d_kernel)
+add_dependencies(UnitTestConv2dKernel generate_expected_conv2d_kernel generate_expected_conv2d_sym)
 target_include_directories(UnitTestConv2dKernel PRIVATE ${CMAKE_CURRENT_BINARY_DIR})

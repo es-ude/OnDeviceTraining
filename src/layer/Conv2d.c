@@ -10,6 +10,7 @@
 #include "LayerExec.h"
 #include "LayerWireGuards.h"
 #include "SlidingWindow2d.h"
+#include "SymGroupedWeight.h"
 #include "Tensor.h"
 
 void conv2dValidateConfig(const conv2dConfig_t *cfg, const char *who) {
@@ -67,15 +68,41 @@ void initConv2dConfigWithWeightsAndBias(conv2dConfig_t *cfg, kernel2d_t *kernel,
     conv2dValidateConfig(cfg, "Conv2d");
 }
 
+/* The forward and dx ctx: the geometry plus, for a grouped SYM/ASYM weight,
+ * the stored weight's group metadata, which executeOp's unpacked scratch does
+ * not keep. Pair a non-NULL groupedWeight with groupedSymOperandPos = 2 (the
+ * weight is inputs[1]) on every arm, FLOAT32 included: the funnel's
+ * group-aware dequantization is gated on that field. dx reads the weight in
+ * its stored layout, so the same groups apply. */
+typedef struct conv2dForwardCtx {
+    const conv2dConfig_t *cfg;
+    const symGroupedWeight_t *groupedWeight; /* NULL unless grouped SYM or ASYM (then STACK
+                                                storage of the frame, symGroupedWeightOrNull) */
+} conv2dForwardCtx_t;
+
 /* Forward operands are {input, weights} or {input, weights, bias}; a missing
- * bias is omitted, not NULL-padded. ctx = conv2dConfig_t* for the geometry. */
+ * bias is omitted, not NULL-padded. */
 static void forwardKernelFloat(tensor_t **ops, size_t n, tensor_t *rawOut, tensor_t *auxOut,
                                const void *ctx, rngStream_t *rs) {
     (void)auxOut;
     (void)rs;
-    const conv2dConfig_t *cfg = ctx;
+    const conv2dConfig_t *cfg = ((const conv2dForwardCtx_t *)ctx)->cfg;
     tensor_t *bias = (n > 2) ? ops[2] : NULL;
     conv2dKernelFloat32(ops[0], ops[1], bias, cfg->kernel, cfg->groups, rawOut);
+}
+
+static void forwardKernelSym(tensor_t **ops, size_t n, tensor_t *rawOut, tensor_t *auxOut,
+                             const void *ctx, rngStream_t *rs) {
+    (void)auxOut;
+    const conv2dForwardCtx_t *fctx = ctx;
+    const conv2dConfig_t *cfg = fctx->cfg;
+    tensor_t *bias = (n > 2) ? ops[2] : NULL;
+    if (fctx->groupedWeight != NULL) {
+        conv2dKernelSymInt32Grouped(ops[0], ops[1], bias, cfg->kernel, cfg->groups, rawOut,
+                                    fctx->groupedWeight, rs);
+    } else {
+        conv2dKernelSymInt32(ops[0], ops[1], bias, cfg->kernel, cfg->groups, rawOut, rs);
+    }
 }
 
 /* OP(k) of each funnel op of this layer, for layerExecOpKey. Part of the
@@ -94,6 +121,13 @@ void conv2dForward(layer_t *layer, tensor_t *input, tensor_t *output, const laye
     tensor_t *weightTensor = cfg->weights->param;
     tensor_t *biasTensor = cfg->bias ? cfg->bias->param : NULL;
 
+    symQConfig_t asymWeightView; /* lifetime: this frame (SymGroupedWeight.h view doc) */
+    symGroupedWeight_t groupedWeightCtx;
+    const symGroupedWeight_t *groupedWeight =
+        symGroupedWeightOrNull(weightTensor, &asymWeightView, &groupedWeightCtx);
+    bool grouped = groupedWeight != NULL;
+    conv2dForwardCtx_t fctx = {.cfg = cfg, .groupedWeight = groupedWeight};
+
     size_t outDims[4];
     size_t outOrder[4];
     shape_t outExpected = {.dimensions = outDims, .orderOfDimensions = outOrder};
@@ -102,16 +136,19 @@ void conv2dForward(layer_t *layer, tensor_t *input, tensor_t *output, const laye
 
     switch (cfg->forwardMath.type) {
     case ARITH_FLOAT32:
+    case ARITH_SYM_INT32:
         executeOp(
             &(opSpec_t){
-                .kernel = forwardKernelFloat,
-                .ctx = cfg,
+                .kernel =
+                    cfg->forwardMath.type == ARITH_FLOAT32 ? forwardKernelFloat : forwardKernelSym,
+                .ctx = &fctx,
                 .inputs = biasTensor != NULL ? (tensor_t *[]){input, weightTensor, biasTensor}
                                              : (tensor_t *[]){input, weightTensor},
                 .nInputs = biasTensor != NULL ? 3 : 2,
                 .arithmetic = cfg->forwardMath,
                 .key = layerExecOpKey(exec, RNG_TAG_FORWARD, CONV2D_OP_FORWARD, &opKey),
                 .mode = OUT_WRITE,
+                .groupedSymOperandPos = grouped ? 2 : 0,
             },
             output);
         break;
@@ -121,9 +158,11 @@ void conv2dForward(layer_t *layer, tensor_t *input, tensor_t *output, const laye
     }
 }
 
-/* Gradient and dx adapters take ctx = conv2dConfig_t* for the geometry. The
- * kernels overwrite rawOut; the accumulate into the grad happens in the
- * executeOp epilogue under the layer's accumulate modes. */
+/* Gradient adapters take ctx = conv2dConfig_t*, dx adapters the
+ * conv2dForwardCtx_t. The kernels overwrite rawOut; the accumulate into the
+ * grad happens in the executeOp epilogue under the layer's accumulate modes
+ * (SYM: the weight grad at s_in*s_loss, dynamic rescale; the bias grad at the
+ * loss scale, refolded by the fixed-scale epilogue). */
 static void weightGradKernelFloat(tensor_t **ops, size_t n, tensor_t *rawOut, tensor_t *auxOut,
                                   const void *ctx, rngStream_t *rs) {
     (void)n;
@@ -131,6 +170,24 @@ static void weightGradKernelFloat(tensor_t **ops, size_t n, tensor_t *rawOut, te
     (void)rs;
     const conv2dConfig_t *cfg = ctx;
     conv2dWeightGradKernelFloat32(ops[0], ops[1], cfg->kernel, cfg->groups, rawOut);
+}
+
+static void weightGradKernelSym(tensor_t **ops, size_t n, tensor_t *rawOut, tensor_t *auxOut,
+                                const void *ctx, rngStream_t *rs) {
+    (void)n;
+    (void)auxOut;
+    (void)rs;
+    const conv2dConfig_t *cfg = ctx;
+    conv2dWeightGradKernelSymInt32(ops[0], ops[1], cfg->kernel, cfg->groups, rawOut);
+}
+
+static void biasGradKernelSym(tensor_t **ops, size_t n, tensor_t *rawOut, tensor_t *auxOut,
+                              const void *ctx, rngStream_t *rs) {
+    (void)n;
+    (void)auxOut;
+    (void)ctx;
+    (void)rs;
+    conv2dBiasGradKernelSymInt32(ops[0], rawOut);
 }
 
 static void biasGradKernelFloat(tensor_t **ops, size_t n, tensor_t *rawOut, tensor_t *auxOut,
@@ -147,8 +204,22 @@ static void propLossKernelFloat(tensor_t **ops, size_t n, tensor_t *rawOut, tens
     (void)n;
     (void)auxOut;
     (void)rs;
-    const conv2dConfig_t *cfg = ctx;
+    const conv2dConfig_t *cfg = ((const conv2dForwardCtx_t *)ctx)->cfg;
     conv2dDxKernelFloat32(ops[0], ops[1], cfg->kernel, cfg->groups, rawOut);
+}
+
+static void propLossKernelSym(tensor_t **ops, size_t n, tensor_t *rawOut, tensor_t *auxOut,
+                              const void *ctx, rngStream_t *rs) {
+    (void)n;
+    (void)auxOut;
+    const conv2dForwardCtx_t *fctx = ctx;
+    const conv2dConfig_t *cfg = fctx->cfg;
+    if (fctx->groupedWeight != NULL) {
+        conv2dDxKernelSymInt32Grouped(ops[0], ops[1], cfg->kernel, cfg->groups, rawOut,
+                                      fctx->groupedWeight, rs);
+    } else {
+        conv2dDxKernelSymInt32(ops[0], ops[1], cfg->kernel, cfg->groups, rawOut, rs);
+    }
 }
 
 void conv2dBackward(layer_t *layer, tensor_t *forwardInput, tensor_t *lossGrad, tensor_t *propLoss,
@@ -173,9 +244,11 @@ void conv2dBackward(layer_t *layer, tensor_t *forwardInput, tensor_t *lossGrad, 
     if (!cfg->frozen) {
         switch (cfg->weightGradMath.type) {
         case ARITH_FLOAT32:
+        case ARITH_SYM_INT32:
             executeOp(
                 &(opSpec_t){
-                    .kernel = weightGradKernelFloat,
+                    .kernel = cfg->weightGradMath.type == ARITH_FLOAT32 ? weightGradKernelFloat
+                                                                        : weightGradKernelSym,
                     .ctx = cfg,
                     .inputs = (tensor_t *[]){forwardInput, lossGrad},
                     .nInputs = 2,
@@ -193,9 +266,11 @@ void conv2dBackward(layer_t *layer, tensor_t *forwardInput, tensor_t *lossGrad, 
         if (cfg->bias != NULL) {
             switch (cfg->biasGradMath.type) {
             case ARITH_FLOAT32:
+            case ARITH_SYM_INT32:
                 executeOp(
                     &(opSpec_t){
-                        .kernel = biasGradKernelFloat,
+                        .kernel = cfg->biasGradMath.type == ARITH_FLOAT32 ? biasGradKernelFloat
+                                                                          : biasGradKernelSym,
                         .ctx = cfg,
                         .inputs = (tensor_t *[]){lossGrad},
                         .nInputs = 1,
@@ -213,17 +288,28 @@ void conv2dBackward(layer_t *layer, tensor_t *forwardInput, tensor_t *lossGrad, 
     }
 
     if (propLoss != NULL) {
+        /* Same grouped-weight wiring as conv2dForward. */
+        symQConfig_t asymWeightView; /* lifetime: this frame (SymGroupedWeight.h view doc) */
+        symGroupedWeight_t groupedWeightCtx;
+        const symGroupedWeight_t *groupedWeight =
+            symGroupedWeightOrNull(weightTensor, &asymWeightView, &groupedWeightCtx);
+        bool grouped = groupedWeight != NULL;
+        conv2dForwardCtx_t fctx = {.cfg = cfg, .groupedWeight = groupedWeight};
+
         switch (cfg->propLossMath.type) {
         case ARITH_FLOAT32:
+        case ARITH_SYM_INT32:
             executeOp(
                 &(opSpec_t){
-                    .kernel = propLossKernelFloat,
-                    .ctx = cfg,
+                    .kernel = cfg->propLossMath.type == ARITH_FLOAT32 ? propLossKernelFloat
+                                                                      : propLossKernelSym,
+                    .ctx = &fctx,
                     .inputs = (tensor_t *[]){lossGrad, weightTensor},
                     .nInputs = 2,
                     .arithmetic = cfg->propLossMath,
                     .key = layerExecOpKey(exec, RNG_TAG_BACKWARD, CONV2D_OP_PROP_LOSS, &opKey),
                     .mode = OUT_WRITE,
+                    .groupedSymOperandPos = grouped ? 2 : 0,
                 },
                 propLoss);
             break;

@@ -172,6 +172,8 @@ add_elastic_ai_unit_test(
         LIB_UNDER_TEST
         Conv2d
         MORE_LIBS
+        odt_test_scale
+        DyadicScale
         CommonLayerLibs
         Conv2dApi
         Conv2dKernel
@@ -193,7 +195,7 @@ add_elastic_ai_unit_test(
         odt_test_layer_builders
 )
 # The layer test reuses the kernel golds of the arithmetic test (one generator, one header).
-add_dependencies(UnitTestConv2d generate_expected_conv2d_kernel)
+add_dependencies(UnitTestConv2d generate_expected_conv2d_kernel generate_expected_conv2d_sym)
 target_include_directories(UnitTestConv2d PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/../arithmetic)
 
 add_elastic_ai_unit_test(

@@ -200,11 +200,19 @@ target_link_libraries(Conv1dKernel PRIVATE
 add_library(Conv2dKernel Conv2dKernel.c Conv2dGradKernel.c)
 target_include_directories(Conv2dKernel PUBLIC include)
 target_link_libraries(Conv2dKernel PRIVATE
+        DyadicScale
+        SymAccumGuard
+        SymGroupFold
+        SymGroupedWeight
         Tensor
+        Kernel
         SlidingWindow2d
         SlidingWindow1d
+        Mul
         Rounding
+        Quantization
         Common
+        m
 )
 
 add_library(ConvTranspose1dKernel ConvTranspose1dKernel.c)

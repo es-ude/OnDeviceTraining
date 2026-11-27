@@ -420,6 +420,38 @@ dtype) — #221.
 Uniform chains behave exactly as before. The Conv→Quant→…→MSE chain
 wiring + FLOAT32-twin convergence check is PR3.
 
+### Conv2d SYM_INT32
+
+Conv2d has the same contract as Conv1d. It ships one kernel per op in
+`Conv2dKernel.h` and `Conv2dGradKernel.h`, and the weight-grad and bias-grad
+kernels are exported too. Each kernel is its Conv1d twin's loop nest with
+every length loop split into (h, then w) and every tap loop split into
+(kh, then kw), so at H = 1, kH = 1 the outputs, grads, scales, widths and SR
+draws are Conv1d's bit for bit (`testConv2dMatchesConv1dWhenHeightIsOneSymInt32`).
+
+The ops and their guard terms N:
+
+- **forward**: a gather. N = (Cin/g)·kH·kW, plus the bias seed refolded onto
+  `s_in·s_w`.
+- **dx**: a scatter through the forward windows. N = (Cout/g)·kH·kW and there
+  is no seed.
+- **weightGrad**: an exact scatter at `s_in·s_loss`. N = B·Ho·Wo, at site
+  `conv2dCalcWeightGradsSymInt32 (batch*outH*outW)`. This count is far larger
+  than any 1D length (4096 at 64×64), so with int12 operands real feature maps
+  run the checked loop.
+- **biasGrad**: a value sum over `checkedMulSize(B, Ho·Wo)` codes at the loss
+  scale, followed by the fixed-scale epilogue.
+
+Grouped weights (both directions) bind to the flat
+`((oc·Cin/g + ic)·kH + kh)·kW + kw` storage, which the walk visits in
+increasing order. The combine and fold rules and the legacy float path for
+operands wider than 16 bits are the 1D grouped kernels' (see "Grouped
+backward & update" below). When the groups do not line up with a weight row,
+the segment walk treats the row as (Cin/g)·kH sub-rows of kW taps. A sub-row
+whose kh misses the window's valid rows contributes no tap, and a piece with
+no tap takes no SR draw. The layer sets `groupedSymOperandPos = 2` for a
+grouped SYM or ASYM weight on every forward and dx arm, FLOAT32 included.
+
 ### Conv1dTransposed SYM_INT32 (PR3)
 
 Conv1dTransposed is Conv1d's adjoint with roles swapped, so it reuses BOTH PR2

@@ -38,6 +38,7 @@
 #include "StorageApi.h"
 #include "Tensor.h"
 #include "TensorApi.h"
+#include "TensorConversion.h"
 #include "TraceApi.h"
 #include "TrainingBatchDefault.h"
 #include "TrainingLoopApi.h"
@@ -203,6 +204,17 @@ static const dagCell_t kCells[4] = {
 #define DAG_MAX_GRADS 128
 #define DAG_MAX_OUT 8
 
+/* The first numOut output values as floats. A quantized head (the BFP residual's packed
+ * mantissas) is dequantized, so the copy reads only its own bytes and also carries its scale or
+ * exponents into the plan compare. */
+static void copyOutputAsFloat(tensor_t *out, size_t numOut, float *dst) {
+    TEST_ASSERT_TRUE_MESSAGE(numOut <= calcNumberOfElementsByTensor(out), "numOut > output");
+    tensor_t *f = initTensor(getShapeLike(out->shape), quantizationInitFloat(), NULL);
+    convertTensor(out, f, NULL);
+    memcpy(dst, f->data, numOut * sizeof(float));
+    freeTensor(f);
+}
+
 /* One parity run: the NULL-call reference (loss, output, grads), then the same call on each
  * caller-owned cell scheduler, compared byte for byte against the reference (loss and output
  * asserted here, grads left in cellDiff), then loss-free inference. Everything it builds is freed
@@ -222,7 +234,7 @@ static void runParity(const model_t *m, lossConfig_t loss, tensor_t *x, tensor_t
     zeroGrads(m);
     trainingStats_t *st = calculateGradsSequential(m, loss, REDUCTION_MEAN, x, y, NULL);
     r->loss = st->loss;
-    memcpy(r->out, st->output->data, numOut * sizeof(float));
+    copyOutputAsFloat(st->output, numOut, r->out);
     freeTrainingStats(st);
     r->count = snapshotGrads(m, 1.0f, r->ref, DAG_MAX_GRADS);
 
@@ -240,7 +252,7 @@ static void runParity(const model_t *m, lossConfig_t loss, tensor_t *x, tensor_t
             calculateGradsSequential(m, loss, REDUCTION_MEAN, x, y, &(trainingCall_t){.remat = &s});
         float cellLoss = cellSt->loss;
         float cellOut[DAG_MAX_OUT];
-        memcpy(cellOut, cellSt->output->data, numOut * sizeof(float));
+        copyOutputAsFloat(cellSt->output, numOut, cellOut);
         freeTrainingStats(cellSt);
         rematSchedulerDeinit(&s);
         TEST_ASSERT_EQUAL_MEMORY_MESSAGE(&r->loss, &cellLoss, sizeof(float), kCells[c].name);
@@ -250,7 +262,7 @@ static void runParity(const model_t *m, lossConfig_t loss, tensor_t *x, tensor_t
     }
 
     tensor_t *inf = inference(m, x);
-    memcpy(r->outInf, inf->data, numOut * sizeof(float));
+    copyOutputAsFloat(inf, numOut, r->outInf);
     freeTensor(inf);
 }
 

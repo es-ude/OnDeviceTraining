@@ -768,6 +768,7 @@ target_link_libraries(UnitTestDagTraining PRIVATE
         Quantization
         QuantizationApi
         TensorApi
+        TensorConversion
         Tensor
         Rounding
         StorageApi

@@ -16,6 +16,7 @@
 #include "BfpKernelSupport.h"
 #include "Common.h"
 #include "DTypes.h"
+#include "GemmFloat32.h"
 #include "Matmul.h"
 #ifdef ODT_MATMUL_REFERENCE
 #include "MatmulReference.h"
@@ -128,15 +129,22 @@ static uint8_t matmulIntCore(tensor_t *aTensor, tensor_t *bTensor, tensor_t *out
     return symAccumResultBits(&site);
 }
 
+/* A rank-1 operand is a row of A or a column of B; a rank-2 one is plain or a {1,0} view. In both
+ * orientations dimensions[1] is the stored row length. */
+static gemmOperand_t gemmOperandOf(tensor_t *tensor) {
+    shape_t *shape = tensor->shape;
+    if (shape->numberOfDimensions < 2) {
+        return (gemmOperand_t){.data = (const float *)tensor->data, .ld = 1, .transposed = false};
+    }
+    return (gemmOperand_t){.data = (const float *)tensor->data,
+                           .ld = shape->dimensions[1],
+                           .transposed = shape->orderOfDimensions[0] == 1};
+}
+
 static void matmulFloatCore(tensor_t *aTensor, tensor_t *bTensor, tensor_t *outputTensor,
                             const uint8_t *biasSeed) {
-    size_t aNumberOfDims = aTensor->shape->numberOfDimensions;
-    size_t *aDims = aTensor->shape->dimensions;
-    size_t bNumberOfDims = bTensor->shape->numberOfDimensions;
-    size_t *bDims = bTensor->shape->dimensions;
-
     size_t aRows, aColumns = 0;
-    if (aNumberOfDims < 2) {
+    if (aTensor->shape->numberOfDimensions < 2) {
         aRows = 1;
         aColumns = getDimensionsByIndex(aTensor, 0);
     } else {
@@ -145,7 +153,7 @@ static void matmulFloatCore(tensor_t *aTensor, tensor_t *bTensor, tensor_t *outp
     }
 
     size_t bRows, bColumns = 0;
-    if (bNumberOfDims < 2) {
+    if (bTensor->shape->numberOfDimensions < 2) {
         bRows = getDimensionsByIndex(bTensor, 0);
         bColumns = 1;
     } else {
@@ -153,49 +161,14 @@ static void matmulFloatCore(tensor_t *aTensor, tensor_t *bTensor, tensor_t *outp
         bColumns = getDimensionsByIndex(bTensor, 1);
     }
 
-    size_t resultCounter = 0;
-
     if (aColumns != bRows) {
         PRINT_ERROR("Rows dont match Columns");
         PRINT_DEBUG("aColumns: %zu, bRows: %zu", aColumns, bRows);
         exit(1);
     }
 
-    for (size_t rowIndex = 0; rowIndex < aRows; rowIndex++) {
-        for (size_t columnIndex = 0; columnIndex < bColumns; columnIndex++) {
-            float result = biasSeed
-                               ? readBytesAsFloat((uint8_t *)&biasSeed[columnIndex * sizeof(float)])
-                               : 0.0f;
-            for (size_t i = 0; i < aColumns; i++) {
-                size_t aByteIndex = 0;
-                if (aNumberOfDims == 1) {
-                    aByteIndex = i * sizeof(float);
-                } else {
-                    size_t aIndices[] = {rowIndex, i};
-                    size_t aValueIndex = calcElementIndexByIndices(
-                        aNumberOfDims, aDims, aIndices, aTensor->shape->orderOfDimensions);
-                    aByteIndex = aValueIndex * sizeof(float);
-                }
-                float aValue = readBytesAsFloat(&aTensor->data[aByteIndex]);
-
-                size_t bByteIndex = 0;
-                if (bNumberOfDims == 1) {
-                    bByteIndex = i * sizeof(float);
-                } else {
-                    size_t bIndices[] = {i, columnIndex};
-                    size_t bValueIndex = calcElementIndexByIndices(
-                        bNumberOfDims, bDims, bIndices, bTensor->shape->orderOfDimensions);
-                    bByteIndex = bValueIndex * sizeof(float);
-                }
-                float bValue = readBytesAsFloat(&bTensor->data[bByteIndex]);
-                result += mulFloat32s(aValue, bValue);
-            }
-
-            size_t outputByteIndex = resultCounter * sizeof(float);
-            writeFloatToByteArray(result, &outputTensor->data[outputByteIndex]);
-            resultCounter++;
-        }
-    }
+    gemmFloat32(gemmOperandOf(aTensor), gemmOperandOf(bTensor), (float *)outputTensor->data,
+                bColumns, aRows, bColumns, aColumns, (const float *)biasSeed);
 }
 
 /* ODT_MATMUL_REFERENCE sends every FLOAT32 entry to the frozen naive kernel, so an end-to-end

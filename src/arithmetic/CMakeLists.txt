@@ -94,9 +94,16 @@ target_link_libraries(Kernel PRIVATE
         Layer
 )
 
+add_library(GemmFloat32 GemmFloat32.c)
+target_include_directories(GemmFloat32 PUBLIC include)
+# The bit-identity to matmulFloat32Reference needs separate rounding of a*b: a host preset's
+# -ffp-contract=fast would fuse acc += a*b into an FMA on arm64 hosts (x86-64 has no FMA by default).
+set_source_files_properties(GemmFloat32.c PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+
 add_library(Matmul Matmul.c)
 target_include_directories(Matmul PUBLIC include)
 target_link_libraries(Matmul PRIVATE
+        GemmFloat32
         DyadicScale
         SymAccumGuard
         SymGroupedWeight

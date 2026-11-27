@@ -97,6 +97,8 @@ target_link_libraries(Kernel PRIVATE
 add_library(GemmFloat32 GemmFloat32.c)
 target_include_directories(GemmFloat32 PUBLIC include)
 target_link_libraries(GemmFloat32 PRIVATE StorageApi)
+# Off 64-bit hosts only: the 4 x 4 scalar tile instead of the direct loop.
+target_compile_definitions(GemmFloat32 PRIVATE $<$<BOOL:${ODT_GEMM_SCALAR_TILE}>:ODT_GEMM_SCALAR_TILE>)
 # The bit-identity to matmulFloat32Reference needs separate rounding of a*b: a host preset's
 # -ffp-contract=fast would fuse acc += a*b into an FMA on arm64 hosts (x86-64 has no FMA by default).
 # ODT_GEMM_FP_CONTRACT (examples_release_v3 only) allows the fusion and gives up the bit identity.

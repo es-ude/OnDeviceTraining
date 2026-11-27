@@ -19,6 +19,8 @@ option(ODT_MATMUL_REFERENCE
         "Route every FLOAT32 matmul to the frozen naive kernel (end-to-end baseline timing)" OFF)
 option(ODT_GEMM_FP_CONTRACT
         "Let the compiler fuse multiply-adds (FMA) in GemmFloat32.c; FLOAT32 matmul bits then differ from the naive kernel" OFF)
+option(ODT_GEMM_SCALAR_TILE
+        "MCU (non-64-bit-host) builds: FLOAT32 GEMM in 4x4 scalar tiles instead of the direct loop; same bits" OFF)
 
 option(ODT_REMAT_VERIFY "Poison remat wire bytes at bind and release (test builds)" OFF)
 option(ODT_REMAT_CHECK "Validate every remat step before the driver runs it; OFF saves flash" ON)

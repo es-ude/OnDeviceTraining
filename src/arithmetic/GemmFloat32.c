@@ -25,8 +25,78 @@ void gemmFloat32Direct(gemmOperand_t a, gemmOperand_t b, float *c, size_t ldc, s
     }
 }
 
+/* The rows [row0, row0 + rows) x columns [col0, col0 + cols) of C by the direct loop. */
+static void gemmDirectBlock(gemmOperand_t a, gemmOperand_t b, float *c, size_t ldc, size_t row0,
+                            size_t rows, size_t col0, size_t cols, size_t k,
+                            const float *biasSeed) {
+    a.data += row0 * (a.transposed ? 1 : a.ld);
+    b.data += col0 * (b.transposed ? b.ld : 1);
+    gemmFloat32Direct(a, b, c + row0 * ldc + col0, ldc, rows, cols, k,
+                      biasSeed != NULL ? biasSeed + col0 : NULL);
+}
+
+void gemmFloat32Scalar4x4(gemmOperand_t a, gemmOperand_t b, float *c, size_t ldc, size_t m,
+                          size_t n, size_t k, const float *biasSeed) {
+    size_t aRowStep = a.transposed ? 1 : a.ld;
+    size_t aDepthStep = a.transposed ? a.ld : 1;
+    size_t bDepthStep = b.transposed ? 1 : b.ld;
+    size_t bColumnStep = b.transposed ? b.ld : 1;
+    size_t mTiles = m - m % 4;
+    size_t nTiles = n - n % 4;
+
+    for (size_t row = 0; row < mTiles; row += 4) {
+        for (size_t column = 0; column < nTiles; column += 4) {
+            /* The unroll pragmas let gcc keep acc in 16 FP registers; without them arm-gcc 10 at
+             * -O2 keeps it in memory and loads and stores it per multiply-add. */
+            float acc[4][4];
+#pragma GCC unroll 4
+            for (size_t i = 0; i < 4; i++) {
+#pragma GCC unroll 4
+                for (size_t j = 0; j < 4; j++) {
+                    acc[i][j] = biasSeed != NULL ? biasSeed[column + j] : 0.0f;
+                }
+            }
+            const float *aTile = a.data + row * aRowStep;
+            const float *bTile = b.data + column * bColumnStep;
+            for (size_t depth = 0; depth < k; depth++) {
+                const float *aDepth = aTile + depth * aDepthStep;
+                const float *bDepth = bTile + depth * bDepthStep;
+                float aValues[4];
+                float bValues[4];
+#pragma GCC unroll 4
+                for (size_t i = 0; i < 4; i++) {
+                    aValues[i] = aDepth[i * aRowStep];
+                    bValues[i] = bDepth[i * bColumnStep];
+                }
+#pragma GCC unroll 4
+                for (size_t i = 0; i < 4; i++) {
+#pragma GCC unroll 4
+                    for (size_t j = 0; j < 4; j++) {
+                        acc[i][j] += aValues[i] * bValues[j];
+                    }
+                }
+            }
+#pragma GCC unroll 4
+            for (size_t i = 0; i < 4; i++) {
+#pragma GCC unroll 4
+                for (size_t j = 0; j < 4; j++) {
+                    c[(row + i) * ldc + column + j] = acc[i][j];
+                }
+            }
+        }
+        if (nTiles < n) {
+            gemmDirectBlock(a, b, c, ldc, row, 4, nTiles, n - nTiles, k, biasSeed);
+        }
+    }
+    if (mTiles < m) {
+        gemmDirectBlock(a, b, c, ldc, mTiles, m - mTiles, 0, n, k, biasSeed);
+    }
+}
+
 /* Packed panels, the lane broadcast and the vector tile are tuned and measured on 64-bit hosts
- * only; MCUs (no SIMD, small RAM) keep the direct loop until their own tile is measured. */
+ * only. Every other target (MCUs: no SIMD, small RAM, no scratch) runs the direct loop, or the
+ * 4 x 4 scalar tile with ODT_GEMM_SCALAR_TILE; which one is faster on a Cortex-M core is not yet
+ * measured. */
 #if defined(__x86_64__) || defined(__aarch64__)
 
 /* Four floats (eight under AVX2) operated on lane by lane: each lane rounds exactly like the scalar
@@ -209,6 +279,13 @@ void gemmFloat32(gemmOperand_t a, gemmOperand_t b, float *c, size_t ldc, size_t 
         }
     }
     freeReservedMemory(packedB);
+}
+
+#elif defined(ODT_GEMM_SCALAR_TILE)
+
+void gemmFloat32(gemmOperand_t a, gemmOperand_t b, float *c, size_t ldc, size_t m, size_t n,
+                 size_t k, const float *biasSeed) {
+    gemmFloat32Scalar4x4(a, b, c, ldc, m, n, k, biasSeed);
 }
 
 #else

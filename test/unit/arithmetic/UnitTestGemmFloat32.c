@@ -257,6 +257,21 @@ void testGemmFloat32DirectMatchesReference() {
     }
 }
 
+/* The 4 x 4 scalar tile an MCU build may pick instead of the direct loop: whole tiles, an edge
+ * row and column, and the k lengths of the KWT products. Called directly so CI pins it. */
+void testGemmFloat32Scalar4x4MatchesReference() {
+    const size_t sizes[][3] = {{1, 1, 1}, {4, 4, 9}, {5, 7, 3}, {99, 99, 64}, {13, 192, 64}};
+    lcgState = 3141u;
+    for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); s++) {
+        for (int combo = 0; combo < 4; combo++) {
+            for (int withBias = 0; withBias < 2; withBias++) {
+                assertKernelMatchesReference(gemmFloat32Scalar4x4, sizes[s][0], sizes[s][1],
+                                             sizes[s][2], combo & 1, (combo >> 1) & 1, withBias);
+            }
+        }
+    }
+}
+
 #define DW_BATCH 37
 #define DW_IN 19
 #define DW_OUT 11
@@ -316,6 +331,7 @@ int main() {
     RUN_TEST(testGemmFloat32EdgeTilesMatchReference);
     RUN_TEST(testGemmFloat32AcrossKBlocksMatchesReference);
     RUN_TEST(testGemmFloat32DirectMatchesReference);
+    RUN_TEST(testGemmFloat32Scalar4x4MatchesReference);
     RUN_TEST(testMatmulFloat32TensorsRoutesTransposedViewsThroughGemm);
     return UNITY_END();
 }

@@ -209,6 +209,99 @@ void testGlobalAvgPool2dRejectsRank3Input(void) {
     ASSERT_EXITS_WITH_OUTPUT(1, "GlobalAvgPool2d expects 4D input", gapRank3Forward());
 }
 
+/* SYM_INT32 backward: every pixel of a plane gets dy / (H * W). The scatter is exact and the
+ * divisor folds into the scale, so the only error is the rounding onto the declared 8-bit dx
+ * wire: at most half its LSB from dy_deq / (H * W) in double. */
+static void assertSymBackwardSpreadsWithinHalfLsb(size_t c, size_t h, size_t w) {
+    size_t area = h * w;
+    float dy[4];
+    TEST_ASSERT_TRUE(c <= 4);
+    for (size_t k = 0; k < c; k++) {
+        dy[k] = (float)((int)(k * 5u % 7u) - 3) * 0.731f + 0.113f;
+    }
+    tensor_t *lossGrad =
+        makeTensor((size_t[]){1, c, 1, 1}, 4, quantizationInitSymInt32WithBits(HALF_AWAY, 12), dy);
+    tensor_t *propLoss =
+        makeTensor((size_t[]){1, c, h, w}, 4, quantizationInitSymInt32WithBits(HALF_AWAY, 8), NULL);
+    quantization_t *wireQ = quantizationInitSymInt32WithBits(HALF_AWAY, 8);
+    layer_t *layer = makeLayer(wireQ, ARITH_SYM_INT32);
+
+    globalAvgPool2dBackward(layer, NULL, lossGrad, propLoss, NULL);
+
+    const int32_t *gy = (const int32_t *)lossGrad->data;
+    double sGy = loadCanonScale(&((symInt32QConfig_t *)lossGrad->quantization->qConfig)->scale);
+    const int32_t *gx = (const int32_t *)propLoss->data;
+    double sDx = loadCanonScale(&((symInt32QConfig_t *)propLoss->quantization->qConfig)->scale);
+    for (size_t k = 0; k < c; k++) {
+        TEST_ASSERT_NOT_EQUAL_MESSAGE(0, gy[k], "vacuous: a zero dy spreads to zero anywhere");
+        double want = (double)gy[k] * sGy / (double)area;
+        for (size_t i = 0; i < area; i++) {
+            double got = (double)gx[k * area + i] * sDx;
+            TEST_ASSERT_TRUE_MESSAGE(fabs(got - want) <= 0.5 * sDx * (1.0 + 1e-6),
+                                     "dx more than half an LSB from dy / (H * W)");
+        }
+    }
+    freeGlobalAvgPool2dLayer(layer);
+    freeQuantization(wireQ);
+    freeTensor(propLoss);
+    freeTensor(lossGrad);
+}
+
+/* The MobileNetV2-0.35 final map at 128 px. */
+void testGlobalAvgPool2dSymInt32Backward4x4SpreadsDyOver16(void) {
+    assertSymBackwardSpreadsWithinHalfLsb(3, 4, 4);
+}
+
+/* K = 49 is not a power of two: SYM takes it (only BFP needs a shift). */
+void testGlobalAvgPool2dSymInt32Backward7x7SpreadsDyOver49(void) {
+    assertSymBackwardSpreadsWithinHalfLsb(2, 7, 7);
+}
+
+/* BFP backward at 4x4: each dy code enters every pixel of its plane and the exponent drops by
+ * log2 16 = 4, so the FLOAT32 dx holds code * 2^(E - 4) bit for bit. */
+void testGlobalAvgPool2dBfpBackward4x4IsAnExactShift(void) {
+    const int32_t codes[2] = {-77, 45};
+    const uint8_t exponents[2] = {126, 123}; /* 2^-1 and 2^-4 with bias 127 */
+    quantization_t *gyQ = quantizationInitBfpGrouped(8, 8, HALF_AWAY, 2, 1);
+    tensor_t *lossGrad = initTensor(buildOwnedShape((size_t[]){1, 2, 1, 1}, 4), gyQ, NULL);
+    byteConversion((uint8_t *)codes, 32, lossGrad->data, 8, 2);
+    memcpy(((bfpQConfig_t *)gyQ->qConfig)->exponents, exponents, 2);
+    tensor_t *propLoss = makeTensor((size_t[]){1, 2, 4, 4}, 4, quantizationInitFloat(), NULL);
+    quantization_t *wireQ = quantizationInitBfp(8, 8, HALF_AWAY);
+    layer_t *layer = makeLayer(wireQ, ARITH_BFP);
+
+    globalAvgPool2dBackward(layer, NULL, lossGrad, propLoss, NULL);
+
+    const float *dx = (const float *)propLoss->data;
+    for (size_t k = 0; k < 2; k++) {
+        float want = ldexpf((float)codes[k], (int)exponents[k] - 127 - 4);
+        for (size_t i = 0; i < 16; i++) {
+            TEST_ASSERT_TRUE_MESSAGE(dx[k * 16 + i] == want,
+                                     "BFP dx must be the exact shifted dy code");
+        }
+    }
+    freeGlobalAvgPool2dLayer(layer);
+    freeQuantization(wireQ);
+    freeTensor(propLoss);
+    freeTensor(lossGrad);
+}
+
+static void gapPermutedInputForward(void) {
+    tensor_t *input = makeTensor((size_t[]){1, 2, 4, 4}, 4, quantizationInitFloat(), NULL);
+    input->shape->orderOfDimensions[2] = 3; /* a zero-copy H/W transpose */
+    input->shape->orderOfDimensions[3] = 2;
+    tensor_t *output = makeTensor((size_t[]){1, 2, 1, 1}, 4, quantizationInitFloat(), NULL);
+    quantization_t *q = quantizationInitFloat();
+    globalAvgPool2dForward(makeLayer(q, ARITH_FLOAT32), input, output, NULL);
+}
+
+/* The rank-3 view reads physical bytes and drops orderOfDimensions, so a transposed input would
+ * be averaged in the wrong order without a word: it must die at the dense-wire guard. */
+void testGlobalAvgPool2dRejectsAPermutedInputWire(void) {
+    ASSERT_EXITS_WITH_OUTPUT(1, "GlobalAvgPool2d forward: input order 2 must be 2, got 3",
+                             gapPermutedInputForward());
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testGlobalAvgPool2dForwardFloat32MeansEachPlane);
@@ -218,5 +311,9 @@ int main(void) {
     RUN_TEST(testGlobalAvgPool2dBfpArea16IsAnExactShift);
     RUN_TEST(testGlobalAvgPool2dBfpRejectsNonPowerOfTwoArea);
     RUN_TEST(testGlobalAvgPool2dRejectsRank3Input);
+    RUN_TEST(testGlobalAvgPool2dSymInt32Backward4x4SpreadsDyOver16);
+    RUN_TEST(testGlobalAvgPool2dSymInt32Backward7x7SpreadsDyOver49);
+    RUN_TEST(testGlobalAvgPool2dBfpBackward4x4IsAnExactShift);
+    RUN_TEST(testGlobalAvgPool2dRejectsAPermutedInputWire);
     return UNITY_END();
 }

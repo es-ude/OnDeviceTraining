@@ -74,6 +74,7 @@ text. Projects that only `add_subdirectory(OnDeviceTraining/src)` get the same o
 | `ODT_MEM_PROFILE` | `OFF` | Track heap use of the framework's allocations to measure peak RAM. Adds overhead; leave `OFF` in firmware. |
 | `ODT_TRACK_INSTRUCTIONS` | `OFF` | Count arithmetic operations in the kernels. Adds overhead; profiling only. |
 | `ODT_MATMUL_REFERENCE` | `OFF` | Run every FLOAT32 matmul on the frozen naive kernel (`MatmulReference.h`), to time a whole training run against the naive baseline at any commit. Benchmarking only. |
+| `ODT_GEMM_FP_CONTRACT` | `OFF` | Let the compiler fuse multiply-adds (FMA) in the FLOAT32 GEMM (`GemmFloat32.c`), whose bits then differ from the naive kernel (held to a relative 1e-5 instead). Only the `examples_release_v3` preset sets it; that preset's `CMAKE_C_FLAGS` (`-ffp-contract=fast -march=x86-64-v3`) also change FLOAT32 bits across the whole framework, not only in the matmul. |
 | `ODT_REMAT_VERIFY` | `OFF` | Overwrite rematerialized buffers with poison bytes to catch stale reads. Test builds only. |
 | `ODT_REMAT_CHECK` | `ON` | Validate every rematerialization step before running it. Set `OFF` on MCUs to save flash (about 5 KB) once your model is known to be valid. |
 | `ODT_SCALE_STRICT` | `OFF` | Exit when a stored SYM/SYM_INT32/ASYM scale is not an exact 15-bit dyadic value. Test builds only. |

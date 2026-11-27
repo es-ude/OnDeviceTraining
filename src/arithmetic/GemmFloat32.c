@@ -29,15 +29,20 @@ void gemmFloat32Direct(gemmOperand_t a, gemmOperand_t b, float *c, size_t ldc, s
  * only; MCUs (no SIMD, small RAM) keep the direct loop until their own tile is measured. */
 #if defined(__x86_64__) || defined(__aarch64__)
 
-/* Four floats operated on lane by lane: each lane rounds exactly like the scalar `+=` and `*`, so
- * a vector accumulator keeps the per-element bits. GNU vector extension (gcc and clang; the
- * framework already needs a GNU-compatible compiler); a target without SIMD lowers it to scalar
- * code. Plain C left gcc vectorising the k loop instead of the tile's columns. gemmLanesU_t is the
- * unaligned, aliasing view for loads and stores; memcpy kept the accumulators on the stack. */
-typedef float gemmLanes_t __attribute__((vector_size(4 * sizeof(float))));
-typedef float gemmLanesU_t
-    __attribute__((vector_size(4 * sizeof(float)), aligned(sizeof(float)), may_alias));
+/* Four floats (eight under AVX2) operated on lane by lane: each lane rounds exactly like the scalar
+ * `+=` and `*`, so a vector accumulator keeps the per-element bits. GNU vector extension (gcc and
+ * clang; the framework already needs a GNU-compatible compiler); a target without SIMD lowers it to
+ * scalar code. Plain C left gcc vectorising the k loop instead of the tile's columns. gemmLanesU_t
+ * is the unaligned, aliasing view for loads and stores; memcpy kept the accumulators on the stack.
+ */
+#if defined(__AVX2__)
+#define GEMM_FLOAT32_LANES 8
+#else
 #define GEMM_FLOAT32_LANES 4
+#endif
+typedef float gemmLanes_t __attribute__((vector_size(GEMM_FLOAT32_LANES * sizeof(float))));
+typedef float gemmLanesU_t __attribute__((vector_size(GEMM_FLOAT32_LANES * sizeof(float)),
+                                          aligned(sizeof(float)), may_alias));
 #define GEMM_FLOAT32_VECTORS (GEMM_FLOAT32_NR / GEMM_FLOAT32_LANES)
 _Static_assert(GEMM_FLOAT32_NR % GEMM_FLOAT32_LANES == 0, "NR must be a multiple of the lanes");
 _Static_assert(GEMM_FLOAT32_NC % GEMM_FLOAT32_NR == 0, "a column block must be whole panels");
@@ -64,7 +69,7 @@ static inline void gemmTile(const float *aPanel, const float *bPanel, size_t kc,
                 acc[i][v] =
                     *(const gemmLanesU_t *)(init + i * initRowStep + GEMM_FLOAT32_LANES * v);
             } else {
-                acc[i][v] = (gemmLanes_t){0.0f, 0.0f, 0.0f, 0.0f};
+                acc[i][v] = (gemmLanes_t){0.0f};
             }
         }
     }
@@ -149,8 +154,11 @@ static void packAPanel(gemmOperand_t a, size_t row0, size_t rows, size_t k0, siz
         float *dst = panel + depth * GEMM_FLOAT32_MR * GEMM_FLOAT32_LANES;
         for (size_t i = 0; i < rows; i++) {
             float value = src[i * rowStep];
-            *(gemmLanesU_t *)(dst + GEMM_FLOAT32_LANES * i) =
-                (gemmLanes_t){value, value, value, value};
+            gemmLanes_t lanes = {0.0f};
+            for (size_t l = 0; l < GEMM_FLOAT32_LANES; l++) {
+                lanes[l] = value;
+            }
+            *(gemmLanesU_t *)(dst + GEMM_FLOAT32_LANES * i) = lanes;
         }
     }
 }

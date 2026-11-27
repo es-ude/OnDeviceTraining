@@ -4,6 +4,7 @@
  * matmulFloat32Tensors* entry on the KWT shape set, with the operands in the layouts Linear and
  * attention pass. Single-threaded; pin it (taskset) for stable numbers. */
 
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -134,7 +135,22 @@ typedef struct {
     double referenceSeconds;
     double currentSeconds;
     bool bitIdentical;
+    double maxRelError;
 } benchResult_t;
+
+/* max |cur - ref| / max |ref| over the output: the norm-wise relative error a build that may fuse
+ * (FMA) is held to, where bit identity is not the contract. */
+static double maxRelativeError(const float *ref, const float *cur, size_t count) {
+    double maxDiff = 0.0;
+    double maxRef = 0.0;
+    for (size_t i = 0; i < count; i++) {
+        double diff = fabs((double)cur[i] - (double)ref[i]);
+        double mag = fabs((double)ref[i]);
+        maxDiff = diff > maxDiff ? diff : maxDiff;
+        maxRef = mag > maxRef ? mag : maxRef;
+    }
+    return maxRef > 0.0 ? maxDiff / maxRef : maxDiff;
+}
 
 /* Reference and current alternate inside each repetition, so drift from a loaded machine hits
  * both and their ratio stays meaningful. */
@@ -173,6 +189,8 @@ static benchResult_t benchShape(const benchShape_t *s, size_t warmups, size_t re
         .currentSeconds = median(curTimes, reps),
         .bitIdentical =
             memcmp(refOut.tensor.data, curOut.tensor.data, s->m * s->n * sizeof(float)) == 0,
+        .maxRelError = maxRelativeError((const float *)refOut.tensor.data,
+                                        (const float *)curOut.tensor.data, s->m * s->n),
     };
     free(refTimes);
     free(curTimes);
@@ -249,18 +267,19 @@ int main(int argc, char **argv) {
                 shapeSet, reps, warmups, __VERSION__);
     }
 
-    printf("%-10s %6s %6s %6s %3s %3s %4s %12s %9s %12s %9s %8s %4s\n", "shape", "M", "K", "N",
-           "aT", "bT", "bias", "ref_s", "ref_GMAC", "cur_s", "cur_GMAC", "cur/ref", "bits");
+    printf("%-10s %6s %6s %6s %3s %3s %4s %12s %9s %12s %9s %8s %4s %9s\n", "shape", "M", "K", "N",
+           "aT", "bT", "bias", "ref_s", "ref_GMAC", "cur_s", "cur_GMAC", "cur/ref", "bits",
+           "relErr");
     for (size_t i = 0; i < shapeCount; i++) {
         const benchShape_t *s = &shapes[i];
         benchResult_t r = benchShape(s, warmups, reps);
         double gmac = (double)s->m * (double)s->k * (double)s->n * 1e-9;
         double refGmacs = gmac / r.referenceSeconds;
         double curGmacs = gmac / r.currentSeconds;
-        printf("%-10s %6zu %6zu %6zu %3d %3d %4d %12.6f %9.4f %12.6f %9.4f %8.4f %4s\n", s->name,
-               s->m, s->k, s->n, s->aTransposed, s->bTransposed, s->bias, r.referenceSeconds,
-               refGmacs, r.currentSeconds, curGmacs, curGmacs / refGmacs,
-               r.bitIdentical ? "same" : "DIFF");
+        printf("%-10s %6zu %6zu %6zu %3d %3d %4d %12.6f %9.4f %12.6f %9.4f %8.4f %4s %9.2e\n",
+               s->name, s->m, s->k, s->n, s->aTransposed, s->bTransposed, s->bias,
+               r.referenceSeconds, refGmacs, r.currentSeconds, curGmacs, curGmacs / refGmacs,
+               r.bitIdentical ? "same" : "DIFF", r.maxRelError);
         fflush(stdout);
         if (json != NULL) {
             fprintf(json,
@@ -268,11 +287,12 @@ int main(int argc, char **argv) {
                     "\"aTransposed\": %s, \"bTransposed\": %s, \"bias\": %s, "
                     "\"reference\": {\"medianSeconds\": %.9g, \"gmacs\": %.6g}, "
                     "\"current\": {\"medianSeconds\": %.9g, \"gmacs\": %.6g}, "
-                    "\"bitIdentical\": %s}%s\n",
+                    "\"bitIdentical\": %s, \"maxRelError\": %.3g}%s\n",
                     s->name, s->m, s->k, s->n, s->aTransposed ? "true" : "false",
                     s->bTransposed ? "true" : "false", s->bias ? "true" : "false",
                     r.referenceSeconds, refGmacs, r.currentSeconds, curGmacs,
-                    r.bitIdentical ? "true" : "false", i + 1 < shapeCount ? "," : "");
+                    r.bitIdentical ? "true" : "false", r.maxRelError,
+                    i + 1 < shapeCount ? "," : "");
         }
     }
     if (json != NULL) {

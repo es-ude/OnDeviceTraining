@@ -17,6 +17,8 @@ option(ODT_MEM_PROFILE "Track heap usage of reserveMemory/freeReservedMemory (pe
 option(ODT_TRACK_INSTRUCTIONS "Count arithmetic instructions in the kernels (op-count profiling)" OFF)
 option(ODT_MATMUL_REFERENCE
         "Route every FLOAT32 matmul to the frozen naive kernel (end-to-end baseline timing)" OFF)
+option(ODT_GEMM_FP_CONTRACT
+        "Let the compiler fuse multiply-adds (FMA) in GemmFloat32.c; FLOAT32 matmul bits then differ from the naive kernel" OFF)
 
 option(ODT_REMAT_VERIFY "Poison remat wire bytes at bind and release (test builds)" OFF)
 option(ODT_REMAT_CHECK "Validate every remat step before the driver runs it; OFF saves flash" ON)

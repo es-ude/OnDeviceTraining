@@ -11,4 +11,5 @@ target_link_libraries(bench_matmul PRIVATE
         Rounding
         RNG
         Common
+        m
 )

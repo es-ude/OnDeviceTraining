@@ -900,6 +900,11 @@ checkpointing, limitations, literature).
   only), `LayerWeightsApi`, `ModelValidationApi` (near-stub after PR1b.2 retired the
   SYM-producer rule), `LayerQuant` uniform config, and `StorageApi` as the single
   allocation seam (alloc primitives only in `src/userApi/`).
+- **`examples_release_v3` preset** — workstation-only build for sweeps (not in CI, no unit
+  tests): `CMAKE_C_FLAGS = -ffp-contract=fast -march=x86-64-v3` plus `ODT_GEMM_FP_CONTRACT=ON`.
+  It changes FLOAT32 bits across the whole framework, not only in the matmul: every
+  file may fuse multiply-adds (FMA) and use AVX2. Its FLOAT32 matmul is held to a relative 1e-5
+  against the naive kernel instead of bit identity; the FLOAT32 GEMM tile widens to 8-float lanes.
 - **Memory profiling** — with `ODT_MEM_PROFILE` (ON in the `unit_test_debug`,
   `unit_test_asan`, `unit_test_ubsan` (inherited) and `examples_memprofile` presets)
   `StorageApi` counts live `reserveMemory` bytes (`memProfileReset`/`memProfileCurrentBytes`/

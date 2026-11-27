@@ -5,6 +5,7 @@ into a fresh build dir (deleted first). bench_matmul then runs pinned to one CPU
 The table gives, per shape, the current kernel's GMAC/s, the ratio vs the
 previous revision's kernel (with --prev) and the ratio vs the naive reference
 measured in the same run, plus the geometric means and the K5 gate line.
+--prev-preset compares one revision under two presets.
 
 Run it inside the dev shell on the timing machine:
 
@@ -59,8 +60,8 @@ def table(cur: dict, prev: dict | None, cur_id: str, prev_id: str | None) -> str
     lines = [f"cur: {cur_id} ({cur['compiler']})"]
     if prev is not None:
         lines.append(f"prev: {prev_id} ({prev['compiler']})")
-    lines += ["", "| shape | M×K×N | aT | bT | GMAC/s | vs prev | vs naive | bits = naive |"]
-    lines.append("|---|---|---|---|---|---|---|---|")
+    lines += ["", "| shape | M×K×N | aT | bT | GMAC/s | vs prev | vs naive | bits = naive | rel err |"]
+    lines.append("|---|---|---|---|---|---|---|---|---|")
     prev_by_name = {s["name"]: s for s in prev["shapes"]} if prev is not None else {}
     vs_prev, vs_naive = [], []
     for s in cur["shapes"]:
@@ -75,10 +76,10 @@ def table(cur: dict, prev: dict | None, cur_id: str, prev_id: str | None) -> str
         lines.append(
             f"| {s['name']} | {s['m']}×{s['k']}×{s['n']} | {'T' if s['aTransposed'] else 'N'} "
             f"| {'T' if s['bTransposed'] else 'N'} | {gmacs:.4f} | {prev_cell} | {naive:.3f} "
-            f"| {'yes' if s['bitIdentical'] else 'NO'} |"
+            f"| {'yes' if s['bitIdentical'] else 'NO'} | {s.get('maxRelError', 0.0):.1e} |"
         )
     prev_geo = f"{geomean(vs_prev):.3f}" if vs_prev else "-"
-    lines.append(f"| **geomean** | | | | | {prev_geo} | {geomean(vs_naive):.3f} | |")
+    lines.append(f"| **geomean** | | | | | {prev_geo} | {geomean(vs_naive):.3f} | | |")
     if vs_prev:
         lines += ["", f"K5: geomean vs prev {prev_geo}, worst shape {min(vs_prev):.3f} (gate: >= 0.95)"]
     return "\n".join(lines) + "\n"
@@ -92,6 +93,7 @@ def main() -> None:
     parser.add_argument("--work-root", type=Path, help="parent of the per-revision workspaces (default: repo's parent)")
     parser.add_argument("--fetch", metavar="REMOTE", help="jj git fetch from this remote first")
     parser.add_argument("--preset", default="examples_release")
+    parser.add_argument("--prev-preset", help="preset of the previous revision (default: --preset)")
     parser.add_argument("--cc", default="gcc", help="C compiler (the dev shell exports CC=clang; timings use gcc)")
     parser.add_argument("--shapes", default="kwt")
     parser.add_argument("--reps", type=int, default=10)
@@ -106,15 +108,16 @@ def main() -> None:
         run(["jj", "git", "fetch", "--remote", args.fetch], cwd=repo)
 
     results, ids = {}, {}
-    for role, rev in (("prev", args.prev), ("cur", args.cur)):
+    prev_preset = args.prev_preset or args.preset
+    for role, rev, preset in (("prev", args.prev, prev_preset), ("cur", args.cur, args.preset)):
         if rev is None:
             continue
         ids[role] = run(["jj", "log", "--no-graph", "-r", rev, "-T", "commit_id.short(12)"], cwd=repo).strip()
         ws = checkout(repo, work_root, ids[role])
-        results[role] = build_and_run(ws, args.preset, args, args.out / f"{role}-{ids[role]}.json")
+        results[role] = build_and_run(ws, preset, args, args.out / f"{role}-{ids[role]}.json")
 
     text = table(results["cur"], results.get("prev"), ids["cur"], ids.get("prev"))
-    text += f"\npreset {args.preset}, shapes {args.shapes}, reps {args.reps}, cpu {args.cpu}\n"
+    text += f"\npreset {args.preset} (prev {prev_preset}), shapes {args.shapes}, reps {args.reps}, cpu {args.cpu}\n"
     (args.out / "table.md").write_text(text)
     print(text)
 

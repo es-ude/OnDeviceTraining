@@ -115,6 +115,16 @@
       }
     },
     {
+      "name": "examples_release_v3",
+      "displayName": "Examples, optimized for x86-64-v3 (AVX2, FMA; FLOAT32 bits differ framework-wide, no unit tests) - workstation sweeps only, not in CI",
+      "inherits": "examples_release",
+      "cacheVariables": {
+        "CMAKE_C_FLAGS": "-ffp-contract=fast -march=x86-64-v3",
+        "ODT_GEMM_FP_CONTRACT": "ON",
+        "ODT_BUILD_TESTS": "OFF"
+      }
+    },
+    {
       "name": "examples_release_memprofile",
       "displayName": "Examples, optimized (Release) + memory profiling (ODT_MEM_PROFILE=ON)",
       "inherits": "examples_memprofile",
@@ -228,6 +238,10 @@
     {
       "name": "examples_release",
       "configurePreset": "examples_release"
+    },
+    {
+      "name": "examples_release_v3",
+      "configurePreset": "examples_release_v3"
     },
     {
       "name": "examples_release_memprofile",

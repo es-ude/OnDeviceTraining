@@ -99,7 +99,10 @@ target_include_directories(GemmFloat32 PUBLIC include)
 target_link_libraries(GemmFloat32 PRIVATE StorageApi)
 # The bit-identity to matmulFloat32Reference needs separate rounding of a*b: a host preset's
 # -ffp-contract=fast would fuse acc += a*b into an FMA on arm64 hosts (x86-64 has no FMA by default).
-set_source_files_properties(GemmFloat32.c PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+# ODT_GEMM_FP_CONTRACT (examples_release_v3 only) allows the fusion and gives up the bit identity.
+if(NOT ODT_GEMM_FP_CONTRACT)
+    set_source_files_properties(GemmFloat32.c PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+endif()
 
 add_library(Matmul Matmul.c)
 target_include_directories(Matmul PUBLIC include)

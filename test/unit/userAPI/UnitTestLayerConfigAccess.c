@@ -14,6 +14,7 @@
 #include "Conv1dApi.h"
 #include "Conv1dTransposed.h"
 #include "Conv1dTransposedApi.h"
+#include "Conv2d.h"
 #include "DeathTest.h"
 #include "Dropout.h"
 #include "DropoutApi.h"
@@ -827,6 +828,34 @@ void testLayerForwardCostTruthTable(void) {
     TEST_ASSERT_EQUAL_size_t_MESSAGE(0u, forwardCostOf(FLATTEN, NULL, 7u, 6u), "FLATTEN");
 }
 
+/* Conv2d weights [Cout, Cin/groups, kH, kW]: (Cin/groups) * kH * kW multiply-accumulates per
+ * output element. F_DW (4 channels, depthwise, k3) has Cin/groups = 1, so 9 per output element;
+ * kH = 3 and kW = 5 here keep a dropped axis visible. */
+void testLayerForwardCostConv2dCountsCinPerGroupTimesKhKw(void) {
+    size_t dwDims[4] = {4, 1, 3, 3};
+    size_t rectDims[4] = {4, 2, 3, 5};
+    shape_t dwShape = {.numberOfDimensions = 4, .dimensions = dwDims};
+    shape_t rectShape = {.numberOfDimensions = 4, .dimensions = rectDims};
+    tensor_t dwW = {.shape = &dwShape};
+    tensor_t rectW = {.shape = &rectShape};
+    parameter_t dwP = {.param = &dwW};
+    parameter_t rectP = {.param = &rectW};
+    conv2dConfig_t dw = {.weights = &dwP};
+    conv2dConfig_t rect = {.weights = &rectP};
+
+    TEST_ASSERT_EQUAL_size_t(36u * 1u * 9u,
+                             forwardCostOf(CONV2D, &(layerConfig_t){.conv2d = &dw}, 120u, 36u));
+    TEST_ASSERT_EQUAL_size_t(6u * 2u * 3u * 5u,
+                             forwardCostOf(CONV2D, &(layerConfig_t){.conv2d = &rect}, 7u, 6u));
+}
+
+void testLayerBackwardReadsInputConv2dIsFalseWhenFrozen(void) {
+    conv2dConfig_t trainable = {.frozen = false};
+    conv2dConfig_t frozen = {.frozen = true};
+    assertReadsInput(true, CONV2D, &(layerConfig_t){.conv2d = &trainable}, "CONV2D");
+    assertReadsInput(false, CONV2D, &(layerConfig_t){.conv2d = &frozen}, "frozen CONV2D");
+}
+
 /* SIZE_MAX outputs times an input width of 2 cannot be represented: the cost
  * exits by name instead of wrapping to a small number. */
 static void costOfAnOverflowingLinear(void) {
@@ -1008,6 +1037,8 @@ int main(void) {
     RUN_TEST(testLayerBackwardReadsInputTruthTable);
     RUN_TEST(testLayerForwardUpdatesStateTruthTable);
     RUN_TEST(testLayerForwardCostTruthTable);
+    RUN_TEST(testLayerForwardCostConv2dCountsCinPerGroupTimesKhKw);
+    RUN_TEST(testLayerBackwardReadsInputConv2dIsFalseWhenFrozen);
     RUN_TEST(testLayerForwardCostExitsOnAnOverflow);
     RUN_TEST(testLayerForwardCostExitsOnAConv1dOverflow);
     RUN_TEST(testLayerForwardCostExitsOnAConv1dTransposedOverflow);

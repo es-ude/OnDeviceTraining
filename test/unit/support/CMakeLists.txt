@@ -13,6 +13,9 @@ target_include_directories(odt_test_death INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/
 # previously inlined in those test files.
 add_library(odt_test_layer_builders INTERFACE)
 target_include_directories(odt_test_layer_builders INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# The Conv2d builder takes a layerQuant_t and calls the Conv2d config initialiser, which no
+# pre-Conv2d consumer links: the target carries both.
+target_link_libraries(odt_test_layer_builders INTERFACE Conv2d LayerQuant)
 
 # Per-element size_t array assert (OdtAssert.h). Header-only, like
 # odt_test_death: listing `odt_test_assert` in MORE_LIBS is all a test target

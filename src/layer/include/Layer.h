@@ -19,6 +19,7 @@ typedef struct layerNormConfig layerNormConfig_t;
 typedef struct groupNormConfig groupNormConfig_t;
 typedef struct batchNorm1dConfig batchNorm1dConfig_t;
 typedef struct addConfig addConfig_t;
+typedef struct conv2dConfig conv2dConfig_t;
 typedef struct quantizationConfig quantizationConfig_t;
 
 /* WIRE FORMAT -- append-only. The serialized layer record's uint8 tag is this
@@ -42,13 +43,14 @@ typedef enum layerType {
     LAYERNORM,
     GROUPNORM,
     BATCHNORM1D,
-    ADD
+    ADD,
+    CONV2D
 } layerType_t;
 
 /* The member count, outside the enum so exhaustive layer-type switches need no sentinel arm.
  * It bounds every table indexed by type: the tables' size asserts (Layer.c, OpTable.c) fail
  * when a row is added but this still names the old last member. */
-#define LAYER_TYPE_COUNT (ADD + 1)
+#define LAYER_TYPE_COUNT (CONV2D + 1)
 
 /* How a step touches one operand wire. WRITE opens a wire (a node's dx at its buffer's first
  * contribution); ACC adds into an already open one. READ also marks a slot that writes nothing. */
@@ -69,6 +71,7 @@ typedef union layerConfig {
     batchNorm1dConfig_t *batchNorm1d;
     addConfig_t *add;
     quantizationConfig_t *quantization;
+    conv2dConfig_t *conv2d;
 } layerConfig_t;
 
 typedef struct layer {
@@ -100,12 +103,12 @@ extern layerFunctions_t layerFunctions[];
 void initLayer(layer_t *layer, layerType_t layerType, layerConfig_t *config);
 
 /*! Whether `layer` was frozen at create time: true for LINEAR/CONV1D/
- *  CONV1D_TRANSPOSED/LAYERNORM/GROUPNORM/BATCHNORM1D configs with
+ *  CONV1D_TRANSPOSED/CONV2D/LAYERNORM/GROUPNORM/BATCHNORM1D configs with
  *  `frozen == true`, false for every other layer type. */
 bool layerIsFrozen(const layer_t *layer);
 
 /*! The two parameters of a param layer: weight/bias (Linear, Conv1d,
- *  Conv1dTransposed; bias may be NULL) or gamma/beta (LayerNorm, GroupNorm,
+ *  Conv1dTransposed, Conv2d; bias may be NULL) or gamma/beta (LayerNorm, GroupNorm,
  *  BatchNorm1d). Frozen layers still return theirs. Param-free layers return
  *  false and leave both outputs untouched -- including a non-affine
  *  BatchNorm1d, which is config-bearing but has no gamma/beta. */

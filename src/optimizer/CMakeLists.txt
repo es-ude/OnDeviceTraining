@@ -29,6 +29,7 @@ target_link_libraries(ParameterWalk PRIVATE
         Linear
         Conv1d
         Conv1dTransposed
+        Conv2d
         LayerNorm
         GroupNorm
         BatchNorm1d

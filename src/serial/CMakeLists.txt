@@ -25,6 +25,7 @@ target_link_libraries(Serialize PRIVATE
         BatchNorm1d
         Conv1d
         Conv1dTransposed
+        Conv2d
         Dropout
         GroupNorm
         Kernel
@@ -56,6 +57,7 @@ target_link_libraries(Deserialize PRIVATE
         BatchNorm1d
         Conv1d
         Conv1dTransposed
+        Conv2d
         Dropout
         GroupNorm
         Kernel

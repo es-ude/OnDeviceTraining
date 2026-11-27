@@ -5,6 +5,7 @@
 #include "Common.h"
 #include "Conv1d.h"
 #include "Conv1dTransposed.h"
+#include "Conv2d.h"
 #include "GroupNorm.h"
 #include "LayerNorm.h"
 #include "LayerWeightsInternal.h"
@@ -27,6 +28,10 @@ layerLoadTargets_t layerLoadTargets(layer_t *layer) {
     case CONV1D_TRANSPOSED:
         targets.weights = layer->config->conv1dTransposed->weights;
         targets.bias = layer->config->conv1dTransposed->bias;
+        break;
+    case CONV2D:
+        targets.weights = layer->config->conv2d->weights;
+        targets.bias = layer->config->conv2d->bias;
         break;
     case LAYERNORM:
         targets.weights = layer->config->layerNorm->gamma;

@@ -44,6 +44,7 @@ const opFunctions_t opFunctions[] = {
     [LINEAR] = UNARY(OP_READS_IF_TRAINABLE),
     [CONV1D] = UNARY(OP_READS_IF_TRAINABLE),
     [CONV1D_TRANSPOSED] = UNARY(OP_READS_IF_TRAINABLE),
+    [CONV2D] = UNARY(OP_READS_IF_TRAINABLE),
     /* Norms (LayerNorm/GroupNorm/BatchNorm1d) recompute x-hat from x, frozen or not; ReLU
      * masks dy by the sign of x; Softmax recomputes softmax(x) for its Jacobian. */
     [LAYERNORM] = UNARY(OP_READS_ALWAYS),

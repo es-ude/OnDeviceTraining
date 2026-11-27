@@ -40,6 +40,8 @@ add_elastic_ai_unit_test(
         Conv1dApi
         Conv1dTransposed
         Conv1dTransposedApi
+        Conv2d
+        Conv2dApi
         LayerQuant
         ArithmeticType
 
@@ -98,6 +100,8 @@ add_elastic_ai_unit_test(
         Conv1dApi
         Conv1dTransposed
         Conv1dTransposedApi
+        Conv2d
+        Conv2dApi
         MaxPool1d
         AvgPool1d
         Pool1dApi

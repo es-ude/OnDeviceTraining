@@ -9,6 +9,7 @@
 #include "Common.h"
 #include "Conv1d.h"
 #include "Conv1dTransposed.h"
+#include "Conv2d.h"
 #include "Dropout.h"
 #include "DyadicScale.h"
 #include "GroupNorm.h"
@@ -250,6 +251,21 @@ static void serializeLayer(layer_t *layer, FILE *f) {
         serializeArithmetic(&conv1dConfig->propLossMath, f);
         serializeQuantization(conv1dConfig->outputQ, f);
         serializeQuantization(conv1dConfig->propLossQ, f);
+        break;
+    }
+    case CONV2D: {
+        conv2dConfig_t *c = layer->config->conv2d;
+        serializeKernel(&c->kernel->h, f);
+        serializeKernel(&c->kernel->w, f);
+        serialWriteSizeAsU32LE(c->groups, f);
+        serializeParameter(c->weights, f);
+        serializeOptionalBias(c->bias, f);
+        serializeArithmetic(&c->forwardMath, f);
+        serializeArithmetic(&c->weightGradMath, f);
+        serializeArithmetic(&c->biasGradMath, f);
+        serializeArithmetic(&c->propLossMath, f);
+        serializeQuantization(c->outputQ, f);
+        serializeQuantization(c->propLossQ, f);
         break;
     }
     case CONV1D_TRANSPOSED: {

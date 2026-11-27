@@ -22,7 +22,9 @@
 
 #include "ArithmeticType.h"
 #include "Conv1d.h"
+#include "Conv2d.h"
 #include "Layer.h"
+#include "LayerQuant.h"
 #include "Linear.h"
 #include "StorageApi.h"
 
@@ -78,6 +80,29 @@ static inline layer_t *buildBorrowedConv1dLayerGrouped(parameter_t *weights, par
 static inline layer_t *buildBorrowedConv1dLayer(parameter_t *weights, parameter_t *bias,
                                                 kernel_t *kernel, quantization_t *q) {
     return buildBorrowedConv1dLayerGrouped(weights, bias, kernel, 1u, q);
+}
+
+/*! Conv2d at an explicit `groups` and a per-axis kernel (the factory is square only). Every
+ *  arithmetic slot, both wire configs and both accumulate modes come from `lq`; its storage
+ *  slots are ignored (the parameters are the caller's). The borrowed kernel must outlive the
+ *  layer; weights are [Cout, Cin/groups, kH, kW]. */
+static inline layer_t *buildBorrowedConv2dLayer(parameter_t *weights, parameter_t *bias,
+                                                kernel2d_t *kernel, size_t groups,
+                                                layerQuant_t *lq) {
+    conv2dConfig_t *cfg = reserveMemory(sizeof(conv2dConfig_t));
+    initConv2dConfigWithWeightsAndBias(cfg, kernel, weights, bias, groups, lq->outputQ, NULL, NULL,
+                                       lq->propLossQ);
+    cfg->forwardMath = lq->forwardMath;
+    cfg->weightGradMath = lq->weightGradMath;
+    cfg->biasGradMath = lq->biasGradMath;
+    cfg->propLossMath = lq->propLossMath;
+    cfg->weightGradAccMode = lq->weightGradAccMode;
+    cfg->biasGradAccMode = lq->biasGradAccMode;
+    layerConfig_t *layerCfg = reserveMemory(sizeof(layerConfig_t));
+    layerCfg->conv2d = cfg;
+    layer_t *layer = reserveMemory(sizeof(layer_t));
+    initLayer(layer, CONV2D, layerCfg);
+    return layer;
 }
 
 #endif /* ODT_TEST_BORROWED_LAYER_H */

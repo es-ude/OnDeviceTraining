@@ -14,6 +14,8 @@
 #include "Conv1dApi.h"
 #include "Conv1dTransposed.h"
 #include "Conv1dTransposedApi.h"
+#include "Conv2d.h"
+#include "Conv2dApi.h"
 #include "DagFixtures.h"
 #include "DeathTest.h"
 #include "Deserialize.h"
@@ -77,7 +79,8 @@ _Static_assert(GROUPNORM == 12, "layerType_t wire tag: GROUPNORM must stay 12 (a
 _Static_assert(BATCHNORM1D == 13,
                "layerType_t wire tag: BATCHNORM1D must stay 13 (append-only enum)");
 _Static_assert(ADD == 14, "layerType_t wire tag: ADD must stay 14 (append-only enum)");
-_Static_assert(LAYER_TYPE_COUNT == 15,
+_Static_assert(CONV2D == 15, "layerType_t wire tag: CONV2D must stay 15 (append-only enum)");
+_Static_assert(LAYER_TYPE_COUNT == 16,
                "new layerType_t member: append it after the last one, move LAYER_TYPE_COUNT to "
                "it and add its wire-tag pin above");
 
@@ -2157,7 +2160,7 @@ static void testSerializeTensorBoolRoundTripsPackedData(void) {
     }
 }
 
-/* Ties the golden fixtures below to ODTS format version 9 and tensor-record
+/* Ties the golden fixtures below to ODTS format version 10 and tensor-record
  * version 9, in both directions:
  * - bumping either constant without updating its pin here is a compile error;
  *   regenerate the goldens and move the pin in the same change.
@@ -2166,8 +2169,8 @@ static void testSerializeTensorBoolRoundTripsPackedData(void) {
  *   regeneration under the old version. The literal version bytes inside the
  *   model goldens stay literals on purpose: spelling them via the macro would
  *   let the goldens follow a bump unseen. */
-_Static_assert(SERIALIZE_FORMAT_VERSION == 9u,
-               "these golden fixtures are tied to ODTS format version 9: regenerate them and "
+_Static_assert(SERIALIZE_FORMAT_VERSION == 10u,
+               "these golden fixtures are tied to ODTS format version 10: regenerate them and "
                "update this pin when bumping SERIALIZE_FORMAT_VERSION");
 _Static_assert(ODTS_TENSOR_RECORD_VERSION == 9u,
                "these golden fixtures are tied to tensor-record version 9: regenerate them and "
@@ -2291,7 +2294,7 @@ static void testGoldenBytesModelReluV5(void) {
 
     static const uint8_t expected[] = {
         /* magic */ 'O', 'D', 'T', 'S',
-        /* version u32 LE */ 0x09, 0x00, 0x00, 0x00,
+        /* version u32 LE */ 0x0A, 0x00, 0x00, 0x00,
         /* layerCount u32 LE */ 0x01, 0x00, 0x00, 0x00,
         /* wiring: chain */ 0x00,
         /* tag RELU */ 0x01,
@@ -2346,7 +2349,7 @@ static void testSerializeScaleRecordIsDyadicV9(void) {
 
     static const uint8_t expected[] = {
         /* magic */ 'O', 'D', 'T', 'S',
-        /* version u32 LE */ 0x09, 0x00, 0x00, 0x00,
+        /* version u32 LE */ 0x0A, 0x00, 0x00, 0x00,
         /* layerCount u32 LE */ 0x01, 0x00, 0x00, 0x00,
         /* wiring: chain */ 0x00,
         /* tag RELU */ 0x01,
@@ -2430,7 +2433,7 @@ static void testGoldenBytesModelReluAsymGroupedPropLossV5(void) {
 
     static const uint8_t expected[] = {
         /* magic */ 'O', 'D', 'T', 'S',
-        /* version u32 LE */ 0x09, 0x00, 0x00, 0x00,
+        /* version u32 LE */ 0x0A, 0x00, 0x00, 0x00,
         /* layerCount u32 LE */ 0x01, 0x00, 0x00, 0x00,
         /* wiring: chain */ 0x00,
         /* tag RELU */ 0x01,
@@ -2488,7 +2491,7 @@ static void testGoldenBytesModelReluSymOutputV5(void) {
     freeQuantization(floatQ);
 
     static const uint8_t expected[] = {/* magic */ 'O', 'D', 'T', 'S',
-                                       /* version u32 LE */ 0x09, 0x00, 0x00, 0x00,
+                                       /* version u32 LE */ 0x0A, 0x00, 0x00, 0x00,
                                        /* layerCount u32 LE */ 0x01, 0x00, 0x00, 0x00,
                                        /* wiring: chain */ 0x00,
                                        /* tag RELU */ 0x01,
@@ -2540,7 +2543,7 @@ static void testGoldenBytesModelReluSymGroupedOutputV5(void) {
     freeQuantization(floatQ);
 
     static const uint8_t expected[] = {/* magic */ 'O', 'D', 'T', 'S',
-                                       /* version u32 LE */ 0x09, 0x00, 0x00, 0x00,
+                                       /* version u32 LE */ 0x0A, 0x00, 0x00, 0x00,
                                        /* layerCount u32 LE */ 0x01, 0x00, 0x00, 0x00,
                                        /* wiring: chain */ 0x00,
                                        /* tag RELU */ 0x01,
@@ -2587,7 +2590,7 @@ static void testGoldenBytesModelMaxPool1dV5(void) {
                                        'D',
                                        'T',
                                        'S',
-                                       /* version u32 LE */ 0x09,
+                                       /* version u32 LE */ 0x0A,
                                        0x00,
                                        0x00,
                                        0x00,
@@ -2668,7 +2671,7 @@ static void testGoldenBytesModelLinearFrozenV7(void) {
                                        'D',
                                        'T',
                                        'S',
-                                       /* version u32 LE */ 0x09,
+                                       /* version u32 LE */ 0x0A,
                                        0x00,
                                        0x00,
                                        0x00,
@@ -2775,7 +2778,7 @@ static void testGoldenBytesModelBatchNorm1dV6(void) {
     freeQuantization(floatQ);
 
     static const uint8_t expected[] = {
-        'O', 'D', 'T', 'S', /* version */ 0x09, 0x00, 0x00, 0x00,
+        'O', 'D', 'T', 'S', /* version */ 0x0A, 0x00, 0x00, 0x00,
         /* layerCount */ 0x01, 0x00, 0x00, 0x00,
         /* wiring: chain */ 0x00,
         /* tag BATCHNORM1D */ 0x0D,
@@ -3240,7 +3243,7 @@ void testGoldenBytesModelReluAddCsrV8(void) {
                                        'D',
                                        'T',
                                        'S',
-                                       /* version u32 LE */ 0x09,
+                                       /* version u32 LE */ 0x0A,
                                        0x00,
                                        0x00,
                                        0x00,
@@ -3311,6 +3314,97 @@ void testRoundTripF3(void) {
     TEST_ASSERT_EQUAL_FLOAT_ARRAY(((float[]){4.f, 10.f}), got, 2);
 }
 
+/* Both kernel axes, groups and a missing bias survive a round trip. The axes
+ * differ in padding rule, pad and stride, so serializing one axis twice or
+ * swapping them shows; the skeleton starts at the factory defaults. */
+void testConv2dRoundTripPreservesBothKernelAxesGroupsAndBiaslessness(void) {
+    quantization_t *floatQ = quantizationInitFloat();
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, floatQ);
+    const rngKey_t serialKey = rngFold(rngKeyFromSeed(1u), RNG_TAG_INIT, 0u);
+    const rngKey_t skeletonKey = rngFold(rngKeyFromSeed(2u), RNG_TAG_INIT, 0u);
+    layer_t *serial = conv2dLayerInitOwning(&(conv2dInit_t){.inChannels = 4,
+                                                            .outChannels = 4,
+                                                            .kernelSize = 3,
+                                                            .groups = 2,
+                                                            .bias = BIAS_FALSE,
+                                                            .weightInit.key = &serialKey},
+                                            &lq);
+    serial->config->conv2d->kernel->h =
+        (kernel_t){.size = 3, .paddingType = SAME, .stride = 1, .dilation = 1, .padding = 0};
+    serial->config->conv2d->kernel->w =
+        (kernel_t){.size = 3, .paddingType = EXPLICIT, .stride = 2, .dilation = 1, .padding = 1};
+    layer_t *skeleton = conv2dLayerInitOwning(&(conv2dInit_t){.inChannels = 2,
+                                                              .outChannels = 4,
+                                                              .kernelSize = 3,
+                                                              .bias = BIAS_FALSE,
+                                                              .weightInit.key = &skeletonKey},
+                                              &lq);
+    layer_t *serialModel[] = {serial};
+    layer_t *skeletonModel[] = {skeleton};
+
+    FILE *f = tmpfile();
+    TEST_ASSERT_NOT_NULL(f);
+    serializeModel(&MODEL_CHAIN(serialModel, 1), f);
+    rewind(f);
+    deserializeModel(&MODEL_CHAIN(skeletonModel, 1), f);
+    fclose(f);
+
+    const conv2dConfig_t *src = serial->config->conv2d;
+    const conv2dConfig_t *dst = skeleton->config->conv2d;
+    TEST_ASSERT_EQUAL_MEMORY(&src->kernel->h, &dst->kernel->h, sizeof(kernel_t));
+    TEST_ASSERT_EQUAL_MEMORY(&src->kernel->w, &dst->kernel->w, sizeof(kernel_t));
+    TEST_ASSERT_EQUAL_size_t(2, dst->groups);
+    TEST_ASSERT_NULL(dst->bias);
+    TEST_ASSERT_EQUAL_MEMORY(src->weights->param->data, dst->weights->param->data,
+                             sizeof(float) * 4 * 2 * 3 * 3);
+
+    freeConv2dLayer(skeleton);
+    freeConv2dLayer(serial);
+    freeQuantization(floatQ);
+}
+
+/* The CONV2D record opens with the h-kernel record, then the w-kernel record
+ * (u32 size, u8 paddingType, u32 stride, u32 dilation, u32 padding each), then
+ * u32 groups. A non-square kernel with per-axis stride and padding tells the
+ * two records apart. */
+void testConv2dRecordGoldenBytes(void) {
+    quantization_t *floatQ = quantizationInitFloat();
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, floatQ);
+    tensor_t *wParam =
+        initTensor(buildOwnedShape((size_t[]){1, 1, 3, 5}, 4), getQLike(floatQ), NULL);
+    parameter_t *weights = parameterInit(wParam, NULL);
+    kernel2d_t kernel = {
+        .h = {.size = 3, .paddingType = SAME, .stride = 1, .dilation = 1, .padding = 0},
+        .w = {.size = 5, .paddingType = EXPLICIT, .stride = 2, .dilation = 1, .padding = 2}};
+    layer_t *layer = buildBorrowedConv2dLayer(weights, NULL, &kernel, 1u, &lq);
+    uint8_t got[256];
+    size_t length =
+        serializeModelToBuffer(&MODEL_CHAIN(((layer_t *[]){layer}), 1), got, sizeof(got));
+
+    static const uint8_t expected[] = {/* magic */ 'O', 'D', 'T', 'S',
+                                       /* version u32 LE */ 0x0A, 0x00, 0x00, 0x00,
+                                       /* layerCount u32 LE */ 0x01, 0x00, 0x00, 0x00,
+                                       /* wiring: chain */ 0x00,
+                                       /* tag CONV2D */ 0x0F,
+                                       /* h: size 3, SAME, stride 1, dilation 1, padding 0 */
+                                       0x03, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x01,
+                                       0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                                       /* w: size 5, EXPLICIT, stride 2, dilation 1, padding 2 */
+                                       0x05, 0x00, 0x00, 0x00, 0x02, 0x02, 0x00, 0x00, 0x00, 0x01,
+                                       0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
+                                       /* groups u32 LE */ 0x01, 0x00, 0x00, 0x00};
+    TEST_ASSERT_TRUE(length > sizeof(expected));
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(expected, got, sizeof(expected));
+
+    freeParameter(weights);
+    freeReservedMemory(layer->config->conv2d);
+    freeReservedMemory(layer->config);
+    freeReservedMemory(layer);
+    freeQuantization(floatQ);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testRoundTripLinear);
@@ -3360,5 +3454,7 @@ int main(void) {
     RUN_TEST(testSerializeWritesKindZeroForABuilderMadeChain);
     RUN_TEST(testGoldenBytesModelReluAddCsrV8);
     RUN_TEST(testRoundTripF3);
+    RUN_TEST(testConv2dRoundTripPreservesBothKernelAxesGroupsAndBiaslessness);
+    RUN_TEST(testConv2dRecordGoldenBytes);
     return UNITY_END();
 }

@@ -17,6 +17,26 @@ target_link_libraries(Conv1dApi PRIVATE
         TensorApi
 )
 
+add_library(Conv2dApi Conv2dApi.c)
+target_include_directories(Conv2dApi PUBLIC include)
+target_link_libraries(Conv2dApi PRIVATE
+        ArithmeticType
+        Common
+        Conv2d
+        Distributions
+        ExecuteOp
+        Kernel
+        Layer
+        LayerCommon
+        LayerQuant
+        Quantization
+        QuantizationApi
+        Rounding
+        StorageApi
+        Tensor
+        TensorApi
+)
+
 add_library(LinearApi LinearApi.c)
 target_include_directories(LinearApi PUBLIC include)
 target_link_libraries(LinearApi PRIVATE

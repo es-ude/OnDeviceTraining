@@ -13,6 +13,7 @@
 #include "Conv1d.h"
 #include "Conv1dApi.h"
 #include "Conv1dTransposed.h"
+#include "Conv2d.h"
 #include "DagFixtures.h"
 #include "DeathTest.h"
 #include "Deserialize.h"
@@ -3459,8 +3460,12 @@ void testTrainableParameterLayersReadTheirInputInBackward(void) {
     conv1dTransposedConfig_t convT[2] = {{.frozen = false}, {.frozen = true}};
     layerNormConfig_t layerNorm[2] = {{.frozen = false}, {.frozen = true}};
     groupNormConfig_t groupNorm[2] = {{.frozen = false}, {.frozen = true}};
+    conv2dConfig_t conv2d[2] = {{.frozen = false}, {.frozen = true}};
     size_t trainableParamLayers = 0;
-    for (int type = LINEAR; type <= GROUPNORM; type++) {
+    for (int type = LINEAR; type <= CONV2D; type++) {
+        if (type > GROUPNORM && type < CONV2D) {
+            continue; /* BatchNorm1d reads its config; ADD has none */
+        }
         for (size_t f = 0; f < 2; f++) {
             layerConfig_t cfg = {.linear = NULL};
             switch (type) {
@@ -3479,6 +3484,9 @@ void testTrainableParameterLayersReadTheirInputInBackward(void) {
             case GROUPNORM:
                 cfg.groupNorm = &groupNorm[f];
                 break;
+            case CONV2D:
+                cfg.conv2d = &conv2d[f];
+                break;
             default:
                 break;
             }
@@ -3492,7 +3500,7 @@ void testTrainableParameterLayersReadTheirInputInBackward(void) {
             }
         }
     }
-    TEST_ASSERT_EQUAL_size_t(5, trainableParamLayers); /* the loop covered all five */
+    TEST_ASSERT_EQUAL_size_t(6, trainableParamLayers); /* the loop covered all six */
 }
 
 void testEveryStepsOperandsAreCoLiveOnTheZoo(void) {

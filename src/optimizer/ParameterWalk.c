@@ -6,6 +6,7 @@
 #include "Common.h"
 #include "Conv1d.h"
 #include "Conv1dTransposed.h"
+#include "Conv2d.h"
 #include "GroupNorm.h"
 #include "Layer.h"
 #include "LayerNorm.h"
@@ -51,6 +52,9 @@ void forEachTrainableParameter(const model_t *m, paramVisitFn_t visit, void *ctx
         case CONV1D_TRANSPOSED:
             visitWeightAndBias(i, layer, cfg->conv1dTransposed->weights,
                                cfg->conv1dTransposed->bias, visit, ctx);
+            break;
+        case CONV2D:
+            visitWeightAndBias(i, layer, cfg->conv2d->weights, cfg->conv2d->bias, visit, ctx);
             break;
         case LAYERNORM:
             visitScaleAndShift(i, layer, cfg->layerNorm->gamma, cfg->layerNorm->beta, visit, ctx);

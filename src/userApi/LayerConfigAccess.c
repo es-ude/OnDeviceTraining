@@ -11,6 +11,7 @@
 #include "Common.h"
 #include "Conv1d.h"
 #include "Conv1dTransposed.h"
+#include "Conv2d.h"
 #include "Dropout.h"
 #include "GroupNorm.h"
 #include "LayerConfigAccess.h"
@@ -48,6 +49,8 @@ quantization_t *layerOutputQ(layer_t *layer) {
         return layer->config->conv1d->outputQ;
     case CONV1D_TRANSPOSED:
         return layer->config->conv1dTransposed->outputQ;
+    case CONV2D:
+        return layer->config->conv2d->outputQ;
     case MAXPOOL1D:
         return layer->config->maxPool1d->outputQ;
     case AVGPOOL1D:
@@ -139,6 +142,8 @@ quantization_t *backwardWireQ(layer_t *layer) {
         return layer->config->conv1d->propLossQ;
     case CONV1D_TRANSPOSED:
         return layer->config->conv1dTransposed->propLossQ;
+    case CONV2D:
+        return layer->config->conv2d->propLossQ;
     case MAXPOOL1D:
         return layer->config->maxPool1d->propLossQ;
     case AVGPOOL1D:
@@ -181,6 +186,8 @@ arithmetic_t layerForwardMath(layer_t *layer) {
         return layer->config->conv1d->forwardMath;
     case CONV1D_TRANSPOSED:
         return layer->config->conv1dTransposed->forwardMath;
+    case CONV2D:
+        return layer->config->conv2d->forwardMath;
     case MAXPOOL1D:
         return layer->config->maxPool1d->forwardMath;
     case AVGPOOL1D:
@@ -254,7 +261,7 @@ static const char *paramNonFloat32(const parameter_t *p, const char *paramField,
     return NULL;
 }
 
-/* Linear / Conv1d / Conv1dTransposed: the GEMM family declares per-op grad
+/* Linear / Conv1d / Conv1dTransposed / Conv2d: the GEMM family declares per-op grad
  * arithmetic on top of the wire slots. */
 static const char *gemmNonFloat32(arithmetic_t forwardMath, arithmetic_t weightGradMath,
                                   arithmetic_t biasGradMath, arithmetic_t propLossMath,
@@ -308,6 +315,11 @@ static const char *nonFloat32Field(layer_t *layer, bool forwardOnly) {
     }
     case CONV1D_TRANSPOSED: {
         const conv1dTransposedConfig_t *c = layer->config->conv1dTransposed;
+        return gemmNonFloat32(c->forwardMath, c->weightGradMath, c->biasGradMath, c->propLossMath,
+                              c->outputQ, c->propLossQ, c->weights, c->bias, forwardOnly);
+    }
+    case CONV2D: {
+        const conv2dConfig_t *c = layer->config->conv2d;
         return gemmNonFloat32(c->forwardMath, c->weightGradMath, c->biasGradMath, c->propLossMath,
                               c->outputQ, c->propLossQ, c->weights, c->bias, forwardOnly);
     }
@@ -407,6 +419,7 @@ bool layerForwardUpdatesState(const layer_t *layer) {
     case LINEAR:
     case CONV1D:
     case CONV1D_TRANSPOSED:
+    case CONV2D:
     case LAYERNORM:
     case GROUPNORM:
     case RELU:
@@ -448,6 +461,15 @@ size_t layerForwardCost(const layer_t *layer, size_t inElements, size_t outEleme
         const shape_t *w = layer->config->conv1d->weights->param->shape;
         return forwardCostProduct(layer, forwardCostProduct(layer, outElements, w->dimensions[1]),
                                   w->dimensions[2]);
+    }
+    /* Weights [Cout, Cin/groups, kH, kW]: (Cin/groups) * kH * kW per output element. */
+    case CONV2D: {
+        const shape_t *w = layer->config->conv2d->weights->param->shape;
+        return forwardCostProduct(
+            layer,
+            forwardCostProduct(layer, forwardCostProduct(layer, outElements, w->dimensions[1]),
+                               w->dimensions[2]),
+            w->dimensions[3]);
     }
     /* Weights [Cin, Cout/groups, K]: each input element scatters into
      * (Cout/groups) * K outputs. */

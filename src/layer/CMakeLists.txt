@@ -20,6 +20,24 @@ target_link_libraries(Conv1d PRIVATE
         ConvTranspose1dKernel
 )
 
+add_library(Conv2d Conv2d.c)
+target_include_directories(Conv2d PUBLIC include)
+target_link_libraries(Conv2d PRIVATE
+        LayerExec
+        RNG
+        DTypes
+        Tensor
+        Arithmetic
+        ArithmeticType
+        ExecuteOp
+        Quantization
+        Common
+        Kernel
+        SlidingWindow1d
+        SlidingWindow2d
+        Conv2dKernel
+)
+
 add_library(Conv1dTransposed Conv1dTransposed.c)
 target_include_directories(Conv1dTransposed PUBLIC include)
 target_link_libraries(Conv1dTransposed PRIVATE
@@ -202,6 +220,7 @@ target_link_libraries(Layer PRIVATE
         Relu
         Conv1d
         Conv1dTransposed
+        Conv2d
         MaxPool1d
         AvgPool1d
         AdaptiveAvgPool1d
@@ -337,6 +356,7 @@ target_link_libraries(CommonLayerLibs INTERFACE
         Relu
         Conv1d
         Conv1dTransposed
+        Conv2d
         MaxPool1d
         AvgPool1d
         AdaptiveAvgPool1d

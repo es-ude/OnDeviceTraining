@@ -8,6 +8,7 @@
 #include "Common.h"
 #include "Conv1d.h"
 #include "Conv1dTransposed.h"
+#include "Conv2d.h"
 #include "Dropout.h"
 #include "Flatten.h"
 #include "GroupNorm.h"
@@ -71,7 +72,8 @@ layerFunctions_t layerFunctions[] = {
     [LAYERNORM] = {layerNormForward, layerNormBackward, layerNormCalcOutputShape},
     [GROUPNORM] = {groupNormForward, groupNormBackward, groupNormCalcOutputShape},
     [BATCHNORM1D] = {batchNorm1dForward, batchNorm1dBackward, batchNorm1dCalcOutputShape},
-    [ADD] = {addChainForwardStub, addChainBackwardStub, addChainShapeStub}};
+    [ADD] = {addChainForwardStub, addChainBackwardStub, addChainShapeStub},
+    [CONV2D] = {conv2dForward, conv2dBackward, conv2dCalcOutputShape}};
 
 _Static_assert(sizeof layerFunctions / sizeof layerFunctions[0] == LAYER_TYPE_COUNT,
                "one layerFunctions row per layerType_t member: LAYER_TYPE_COUNT must follow the "
@@ -90,6 +92,8 @@ bool layerIsFrozen(const layer_t *layer) {
         return layer->config->conv1d->frozen;
     case CONV1D_TRANSPOSED:
         return layer->config->conv1dTransposed->frozen;
+    case CONV2D:
+        return layer->config->conv2d->frozen;
     case LAYERNORM:
         return layer->config->layerNorm->frozen;
     case GROUPNORM:
@@ -114,6 +118,10 @@ bool layerParameters(const layer_t *layer, parameter_t **weightOut, parameter_t 
     case CONV1D_TRANSPOSED:
         *weightOut = layer->config->conv1dTransposed->weights;
         *biasOut = layer->config->conv1dTransposed->bias;
+        return true;
+    case CONV2D:
+        *weightOut = layer->config->conv2d->weights;
+        *biasOut = layer->config->conv2d->bias; /* may be NULL */
         return true;
     case LAYERNORM:
         *weightOut = layer->config->layerNorm->gamma;

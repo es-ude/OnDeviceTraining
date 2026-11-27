@@ -13,6 +13,7 @@
 #include "Common.h"
 #include "Conv1d.h"
 #include "Conv1dTransposed.h"
+#include "Conv2d.h"
 #include "Deserialize.h"
 #include "DeserializeInternal.h"
 #include "Dropout.h"
@@ -649,6 +650,22 @@ static void deserializeLayer(layer_t *layer, FILE *f) {
         deserializeQuantization(conv1dConfig->outputQ, f, 0);
         deserializeQuantization(conv1dConfig->propLossQ, f, 0);
         conv1dValidateConfig(conv1dConfig, "deserializeModel: CONV1D");
+        break;
+    }
+    case CONV2D: {
+        conv2dConfig_t *c = layer->config->conv2d;
+        deserializeKernel(&c->kernel->h, f);
+        deserializeKernel(&c->kernel->w, f);
+        c->groups = (size_t)serialReadU32LE(f);
+        deserializeParameter(c->weights, f);
+        deserializeOptionalBias(c->bias, "CONV2D", f);
+        deserializeArithmetic(&c->forwardMath, f);
+        deserializeArithmetic(&c->weightGradMath, f);
+        deserializeArithmetic(&c->biasGradMath, f);
+        deserializeArithmetic(&c->propLossMath, f);
+        deserializeQuantization(c->outputQ, f, 0);
+        deserializeQuantization(c->propLossQ, f, 0);
+        conv2dValidateConfig(c, "deserializeModel: CONV2D");
         break;
     }
     case CONV1D_TRANSPOSED: {

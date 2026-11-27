@@ -165,6 +165,31 @@ add_elastic_ai_unit_test(
 
 add_elastic_ai_unit_test(
         LIB_UNDER_TEST
+        Conv2dApi
+        MORE_LIBS
+        ArithmeticType
+        Common
+        CommonLayerLibs
+        Conv2d
+        LayerQuant
+        LayerCommon
+        LossType
+        Model
+        Optimizer
+        OptimizerApi
+        QuantizationApi
+        Quantization
+        Rounding
+        Distributions
+        RNG
+        Kernel
+        Tensor
+        TensorApi
+        odt_test_death
+)
+
+add_elastic_ai_unit_test(
+        LIB_UNDER_TEST
         Conv1dTransposedApi
         MORE_LIBS
         ArithmeticType

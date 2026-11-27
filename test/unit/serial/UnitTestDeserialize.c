@@ -11,6 +11,8 @@
 #include "Conv1dApi.h"
 #include "Conv1dTransposed.h"
 #include "Conv1dTransposedApi.h"
+#include "Conv2d.h"
+#include "Conv2dApi.h"
 #include "DagFixtures.h"
 #include "DeathTest.h"
 #include "Deserialize.h"
@@ -51,7 +53,7 @@
 /* Current ODTS format version for hand-crafted fixtures. Bump together with
  * SERIALIZE_FORMAT_VERSION: a stale value makes every fixture below die at
  * the version check instead of at the guard it targets (a vacuous pass). */
-#define ODTS_VERSION 9u
+#define ODTS_VERSION 10u
 
 /* Fixture writer for hand-crafted files: explicit little-endian bytes, so
  * the fixtures stay valid even on a big-endian test host. */
@@ -222,7 +224,7 @@ static void testDeserializeRejectsV7Version(void) {
     layer_t *model[] = {layer};
 
     f = fopen(FILE_PATH, "rb");
-    ASSERT_EXITS_WITH_OUTPUT(1, "unsupported format version 7 (expected 9)",
+    ASSERT_EXITS_WITH_OUTPUT(1, "unsupported format version 7 (expected 10)",
                              deserializeModel(&MODEL_CHAIN(model, 1), f));
     fclose(f);
 
@@ -245,11 +247,65 @@ static void testDeserializeRejectsV8Version(void) {
     layer_t *model[] = {layer};
 
     f = fopen(FILE_PATH, "rb");
-    ASSERT_EXITS_WITH_OUTPUT(1, "unsupported format version 8 (expected 9)",
+    ASSERT_EXITS_WITH_OUTPUT(1, "unsupported format version 8 (expected 10)",
                              deserializeModel(&MODEL_CHAIN(model, 1), f));
     fclose(f);
 
     freeFlattenLayer(layer);
+}
+
+/*! v9 = the format before the CONV2D record. No v9 compatibility shim: a v9
+ *  file fails at the version check. */
+static void testDeserializeRejectsAVersion9File(void) {
+    FILE *f = fopen(FILE_PATH, "wb");
+    fwrite("ODTS", 1, 4, f);
+    writeU32LE(f, 9);
+    writeU32LE(f, 1); /* layerCount */
+    writeU8(f, 0);    /* wiring: chain */
+    writeU8(f, (uint8_t)FLATTEN);
+    fclose(f);
+
+    layer_t *layer = flattenLayerInit();
+    layer_t *model[] = {layer};
+
+    f = fopen(FILE_PATH, "rb");
+    ASSERT_EXITS_WITH_OUTPUT(1, "unsupported format version 9 (expected 10)",
+                             deserializeModel(&MODEL_CHAIN(model, 1), f));
+    fclose(f);
+
+    freeFlattenLayer(layer);
+}
+
+/*! The Conv2d kernels have no dilation: a loaded record with dilation 2 on
+ *  either axis must stop at the config check, not run a dense window. */
+static void testDeserializeConv2dRejectsDilationOtherThanOne(void) {
+    quantization_t *floatQ = quantizationInitFloat();
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, floatQ);
+    const rngKey_t key = rngFold(rngKeyFromSeed(1u), RNG_TAG_INIT, 0u);
+    conv2dInit_t init = {
+        .inChannels = 2, .outChannels = 3, .kernelSize = 3, .weightInit.key = &key};
+    for (size_t axis = 0; axis < 2; axis++) {
+        layer_t *serialLayer = conv2dLayerInitOwning(&init, &lq);
+        layer_t *skeletonLayer = conv2dLayerInitOwning(&init, &lq);
+        kernel2d_t *k = serialLayer->config->conv2d->kernel;
+        (axis == 0 ? &k->h : &k->w)->dilation = 2;
+        layer_t *serialModel[] = {serialLayer};
+        layer_t *skeletonModel[] = {skeletonLayer};
+
+        FILE *f = fopen(FILE_PATH, "wb");
+        serializeModel(&MODEL_CHAIN(serialModel, 1), f);
+        fclose(f);
+
+        f = fopen(FILE_PATH, "rb");
+        ASSERT_EXITS_WITH_OUTPUT(1, "deserializeModel: CONV2D: dilation",
+                                 deserializeModel(&MODEL_CHAIN(skeletonModel, 1), f));
+        fclose(f);
+
+        freeConv2dLayer(skeletonLayer);
+        freeConv2dLayer(serialLayer);
+    }
+    freeQuantization(floatQ);
 }
 
 /*! A file wired as a graph cannot load into a chain skeleton: the layers would
@@ -3366,6 +3422,8 @@ int main(void) {
     RUN_TEST(testDeserializeRejectsUnsupportedVersions);
     RUN_TEST(testDeserializeRejectsV7Version);
     RUN_TEST(testDeserializeRejectsV8Version);
+    RUN_TEST(testDeserializeRejectsAVersion9File);
+    RUN_TEST(testDeserializeConv2dRejectsDilationOtherThanOne);
     RUN_TEST(testDeserializeRejectsWiringKindMismatch);
     RUN_TEST(testDeserializeRejectsLayerCountMismatch);
     RUN_TEST(testDeserializeRejectsTagMismatch);

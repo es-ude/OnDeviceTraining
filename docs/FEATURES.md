@@ -38,13 +38,14 @@ end to end, plus BFP native forward+backward; packed SYM/ASYM serve as param (GE
 family, requantize route), grad and optimizer-state storage. BOOL storage (masks
 only) and grouped grad/optimizer-state templates (SYM/ASYM/BFP) are unsupported.
 
-## Layers (`layerType_t`, 15 total)
+## Layers (`layerType_t`, 16 total)
 
 | Layer | Trainable | FLOAT32 arith | SYM_INT32 arith | BFP arith | Quant params | Quant grads | (De)serialize |
 |---|:--:|:--:|:--:|:--:|:--:|:--:|:--:|
 | `LINEAR` | ✓ | ✓ | ✓ native (all 4 ops) | ✓ native (all 4 ops) | ~ requantize path (#270) | ✓ SYM/ASYM/BFP | ✓ |
 | `CONV1D` | ✓ | ✓ | ✓ native (all 4 ops) | ✓ native (all 4 ops) | ~ requantize path (#270) | ✓ SYM/ASYM/BFP | ✓ |
 | `CONV1D_TRANSPOSED` | ✓ | ✓ | ✓ native (all 4 ops) | ✓ native (all 4 ops) | ~ requantize path (#270) | ✓ SYM/ASYM/BFP | ✓ |
+| `CONV2D` | ✓ | ✓ | – | – | – | – | ✓ |
 | `LAYERNORM` | ✓ | ✓ | ✓ native fwd, ~ float-core bwd | ✓ native (fwd+bwd) | ~ SYM_INT32/BFP | ~ SYM/ASYM/BFP (SYM_INT32/BFP bwd only) | ✓ |
 | `GROUPNORM` | ✓ | ✓ | ✓ native fwd, ~ float-core bwd | ✓ native (fwd+bwd) | ~ SYM_INT32/BFP | ~ SYM/ASYM/BFP (SYM_INT32/BFP bwd only) | ✓ |
 | `BATCHNORM1D` | ✓ (affine) | ✓ | – FLOAT32 only | – FLOAT32 only | – | – | ✓ |
@@ -165,8 +166,8 @@ Notes on the qualified cells:
   `testBfpGradStorageTrainingAccumulatesAndSteps`,
   `test/unit/userAPI/UnitTestMultiLayerTraining.c`. Full contract:
   `docs/conventions/arithmetic-bfp.md` §5.6.
-- **Trainable / freezing** — the six ✓-parameter layer types (Linear/Conv1d/
-  Conv1dTransposed/LayerNorm/GroupNorm/BatchNorm1d) support create-time **freezing**
+- **Trainable / freezing** — the seven ✓-parameter layer types (Linear/Conv1d/
+  Conv1dTransposed/Conv2d/LayerNorm/GroupNorm/BatchNorm1d) support create-time **freezing**
   via the `trainable_t` tri-state (`TRAINABLE_FALSE`) on their init structs (#380 PR1,
   BatchNorm1d added #460): a frozen layer allocates no grad buffers, is invisible to
   the optimizer (skipped by count/collection/state allocation, see Optimizer below),
@@ -288,7 +289,7 @@ Notes on the qualified cells:
   term is rescaled by `lr_t/lr_{t-1}`, exactly as in `torch.optim.SGD`),
   optimizer state per trainable parameter (SGD_M: 1 momentum buffer, 0 when
   `momentumFactor == 0`; AdamW: 2, `m`/`v`) over the collected parameter slots
-  (Linear/Conv1d/Conv1dTransposed: 2, or 1 when bias-less; LayerNorm/GroupNorm: 2;
+  (Linear/Conv1d/Conv1dTransposed/Conv2d: 2, or 1 when bias-less; LayerNorm/GroupNorm: 2;
   BatchNorm1d: 2 if `affine`, else 0; every other layer and every frozen layer: 0),
   dtype-aware `scaleOptimizerGradients` (O(1) scale fold for SYM_INT32/SYM/ASYM grads;
   O(n) value-domain repack for BFP via `scaleBfpTensorInPlace` — a non-finite factor
@@ -443,7 +444,7 @@ Notes on the qualified cells:
   `exponentBits` + rounding (v5) — see Model format below). Packed tensor data
   (SYM/ASYM sub-byte, BFP sub-byte mantissas, BOOL 1-bit) is byte-tight via
   `calcNumberOfBytesForData` and round-trips exactly.
-- **Model format** — `"ODTS"` magic + `version` (=9) + `layerCount` + `u8` wiring kind (0 = chain,
+- **Model format** — `"ODTS"` magic + `version` (=10) + `layerCount` + `u8` wiring kind (0 = chain,
   also for a chain the graph builder spelled as a CSR; 1 = graph) + for kind 1 the CSR record
   (`u16 inputStart[layerCount + 1]`, then `u16 inputIds[inputStart[layerCount]]`, LE) +
   per-layer type tag. Deserialize fail-fasts on magic / version / count / wiring kind /
@@ -508,7 +509,13 @@ Notes on the qualified cells:
   reader accepts only the canonical form (`m` in [16384, 32767], `e` in
   [`ODT_SCALE_E_MIN`, `ODT_SCALE_E_MAX`]) and the writer fails fast on a
   non-canonical in-memory scale. Tensor-record version 9; v8 files fail at the
-  version check (no v8 compatibility shim).
+  version check (no v8 compatibility shim). Since v10: the CONV2D record (tag 15):
+  `kernel h, kernel w` (each the kernel record `u32 size, u8 paddingType, u32 stride,
+  u32 dilation, u32 padding`), `u32 groups`, the weight parameter record, `u8 hasBias` +
+  bias record, `arithmetic forwardMath, weightGradMath, biasGradMath, propLossMath`,
+  `quantization outputQ, propLossQ`; the reader re-checks the record with
+  `conv2dValidateConfig` (dilation 1 on both axes, groups dividing outChannels, kernel
+  sizes equal to the weight's). v9 files fail at the version check (no shim).
 - **Contract** — deserialize **fills a pre-constructed model in place** (no
   model/tensor allocation in the serial path — only a qconfig's group arrays,
   `scales[]`/`zeroPoints[]`/`exponents[]`, are freed and re-reserved on a

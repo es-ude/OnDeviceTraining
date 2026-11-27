@@ -170,6 +170,34 @@ target_include_directories(UnitTestConv1d PRIVATE ${CMAKE_CURRENT_BINARY_DIR}
 
 add_elastic_ai_unit_test(
         LIB_UNDER_TEST
+        Conv2d
+        MORE_LIBS
+        CommonLayerLibs
+        Conv2dApi
+        Conv2dKernel
+        SlidingWindow2d
+        Conv1dKernel
+        ConvTranspose1dKernel
+        SlidingWindow1d
+        Kernel
+        LayerQuant
+        LayerCommon
+        LayerWeightsApi
+        TensorApi
+        Tensor
+        QuantizationApi
+        Quantization
+        StorageApi
+        RNG
+        odt_test_death
+        odt_test_layer_builders
+)
+# The layer test reuses the kernel golds of the arithmetic test (one generator, one header).
+add_dependencies(UnitTestConv2d generate_expected_conv2d_kernel)
+target_include_directories(UnitTestConv2d PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/../arithmetic)
+
+add_elastic_ai_unit_test(
+        LIB_UNDER_TEST
         Linear
         MORE_LIBS
         odt_test_scale

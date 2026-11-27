@@ -86,6 +86,7 @@ target_link_libraries(LayerWeightsApi PRIVATE
         Common
         Conv1d
         Conv1dTransposed
+        Conv2d
         GroupNorm
         Layer
         LayerNorm

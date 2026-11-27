@@ -161,6 +161,13 @@ void testUnaryShapePresetsRankTwoForFlatten(void) {
     TEST_ASSERT_EQUAL_size_t(2, g_rankSeen);
 }
 
+/* x feeds only Conv2d's weight grad, as for the 1D GEMM family; a wrong NEVER would let the
+ * remat plan free an input a trainable Conv2d backward still reads. */
+void testOpTableConv2dReadsInputsIfTrainable(void) {
+    TEST_ASSERT_EQUAL_UINT8(OP_READS_IF_TRAINABLE, opFunctions[CONV2D].readsInputs);
+    TEST_ASSERT_EQUAL_UINT8(1u, opFunctions[CONV2D].arity);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testEveryLayerRowIsAUnaryRowWithAllThreeFunctions);
@@ -168,5 +175,6 @@ int main(void) {
     RUN_TEST(testUnaryBackwardHandsANullDxThroughAsAGradsOnlyCall);
     RUN_TEST(testUnaryShapePresetsTheInputRank);
     RUN_TEST(testUnaryShapePresetsRankTwoForFlatten);
+    RUN_TEST(testOpTableConv2dReadsInputsIfTrainable);
     return UNITY_END();
 }

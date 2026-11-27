@@ -38,7 +38,7 @@ end to end, plus BFP native forward+backward; packed SYM/ASYM serve as param (GE
 family, requantize route), grad and optimizer-state storage. BOOL storage (masks
 only) and grouped grad/optimizer-state templates (SYM/ASYM/BFP) are unsupported.
 
-## Layers (`layerType_t`, 17 total)
+## Layers (`layerType_t`, 18 total)
 
 | Layer | Trainable | FLOAT32 arith | SYM_INT32 arith | BFP arith | Quant params | Quant grads | (De)serialize |
 |---|:--:|:--:|:--:|:--:|:--:|:--:|:--:|
@@ -57,6 +57,7 @@ only) and grouped grad/optimizer-state templates (SYM/ASYM/BFP) are unsupported.
 | `MAXPOOL1D` | – | ✓ | ✓ native (fwd+bwd) | ✓ native (fwd+bwd) | n/a | n/a | ✓ |
 | `AVGPOOL1D` | – | ✓ | ✓ native (fwd+bwd) | ✓ native (fwd+bwd) | n/a | n/a | ✓ |
 | `ADAPTIVE_AVGPOOL1D` | – | ✓ | ✓ native (fwd+bwd) | ✓ native (fwd+bwd) | n/a | n/a | ✓ |
+| `GLOBAL_AVGPOOL2D` | – | ✓ | ✓ native (fwd+bwd, AvgPool1d over H·W) | ✓ native (fwd+bwd; H·W a power of two) | n/a | n/a | ✓ |
 | `QUANTIZATION` | – | converter node | converter node | converter node | n/a | n/a | ✓ |
 | `ADD` | – | ✓ (merge node, two inputs) | – FLOAT32 only | – FLOAT32 only | n/a | n/a | ✓ |
 
@@ -517,7 +518,8 @@ Notes on the qualified cells:
   `quantization outputQ, propLossQ`; the reader re-checks the record with
   `conv2dValidateConfig` (dilation 1 on both axes, groups dividing outChannels, kernel
   sizes equal to the weight's). v9 files fail at the version check (no shim). The
-  RELU6 record (tag 16) is the RELU record under its own tag.
+  RELU6 record (tag 16) is the RELU record under its own tag. The GLOBAL_AVGPOOL2D
+  record (tag 17) is the layer tail only (the area comes from the input at run time).
 - **Contract** — deserialize **fills a pre-constructed model in place** (no
   model/tensor allocation in the serial path — only a qconfig's group arrays,
   `scales[]`/`zeroPoints[]`/`exponents[]`, are freed and re-reserved on a

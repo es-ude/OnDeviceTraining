@@ -165,6 +165,21 @@ target_link_libraries(AdaptivePool1dApi PRIVATE
         TensorApi
 )
 
+add_library(GlobalPool2dApi GlobalPool2dApi.c)
+target_include_directories(GlobalPool2dApi PUBLIC include)
+target_link_libraries(GlobalPool2dApi PRIVATE
+        ArithmeticType
+        Common
+        GlobalAvgPool2d
+        Layer
+        LayerQuant
+        Quantization
+        QuantizationApi
+        StorageApi
+        Tensor
+        TensorApi
+)
+
 add_library(DropoutApi DropoutApi.c)
 target_include_directories(DropoutApi PUBLIC include)
 target_link_libraries(DropoutApi PRIVATE

@@ -175,6 +175,13 @@ void testOpTableRelu6ReadsInputsAlways(void) {
     TEST_ASSERT_EQUAL_UINT8(1u, opFunctions[RELU6].arity);
 }
 
+/* The global pool's dx is dy / (H*W) on every pixel, its geometry taken from dx's own shape:
+ * the backward never reads x, so the remat plan may free it right after the forward. */
+void testOpTableGlobalAvgPool2dReadsInputsNever(void) {
+    TEST_ASSERT_EQUAL_UINT8(OP_READS_NEVER, opFunctions[GLOBAL_AVGPOOL2D].readsInputs);
+    TEST_ASSERT_EQUAL_UINT8(1u, opFunctions[GLOBAL_AVGPOOL2D].arity);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testEveryLayerRowIsAUnaryRowWithAllThreeFunctions);
@@ -184,5 +191,6 @@ int main(void) {
     RUN_TEST(testUnaryShapePresetsRankTwoForFlatten);
     RUN_TEST(testOpTableConv2dReadsInputsIfTrainable);
     RUN_TEST(testOpTableRelu6ReadsInputsAlways);
+    RUN_TEST(testOpTableGlobalAvgPool2dReadsInputsNever);
     return UNITY_END();
 }

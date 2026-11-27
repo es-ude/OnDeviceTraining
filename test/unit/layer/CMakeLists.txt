@@ -433,6 +433,22 @@ target_include_directories(UnitTestAdaptiveAvgPool1d PRIVATE ${CMAKE_CURRENT_BIN
 
 add_elastic_ai_unit_test(
         LIB_UNDER_TEST
+        GlobalAvgPool2d
+        MORE_LIBS
+        CommonLayerLibs
+        GlobalPool2dApi
+        LayerQuant
+        Quantization
+        QuantizationApi
+        TensorApi
+        StorageApi
+        DyadicScale
+        Common
+        odt_test_death
+)
+
+add_elastic_ai_unit_test(
+        LIB_UNDER_TEST
         Dropout
         MORE_LIBS
         odt_test_scale

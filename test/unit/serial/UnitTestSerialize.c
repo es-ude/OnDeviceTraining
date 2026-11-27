@@ -23,6 +23,8 @@
 #include "DropoutApi.h"
 #include "Flatten.h"
 #include "FlattenApi.h"
+#include "GlobalAvgPool2d.h"
+#include "GlobalPool2dApi.h"
 #include "GroupNorm.h"
 #include "GroupNormApi.h"
 #include "InferenceApi.h"
@@ -81,7 +83,9 @@ _Static_assert(BATCHNORM1D == 13,
 _Static_assert(ADD == 14, "layerType_t wire tag: ADD must stay 14 (append-only enum)");
 _Static_assert(CONV2D == 15, "layerType_t wire tag: CONV2D must stay 15 (append-only enum)");
 _Static_assert(RELU6 == 16, "layerType_t wire tag: RELU6 must stay 16 (append-only enum)");
-_Static_assert(LAYER_TYPE_COUNT == 17,
+_Static_assert(GLOBAL_AVGPOOL2D == 17,
+               "layerType_t wire tag: GLOBAL_AVGPOOL2D must stay 17 (append-only enum)");
+_Static_assert(LAYER_TYPE_COUNT == 18,
                "new layerType_t member: append it after the last one, move LAYER_TYPE_COUNT to "
                "it and add its wire-tag pin above");
 
@@ -1325,6 +1329,48 @@ static void testRoundTripAvgPool1d(void) {
 
     TEST_ASSERT_EQUAL(capturedSerialOutputQ, capturedDeserialOutputQ);
     TEST_ASSERT_EQUAL(capturedSerialPropLossQ, capturedDeserialPropLossQ);
+}
+
+/*! GLOBAL_AVGPOOL2D writes only the layer tail (the area comes from the input at run time):
+ *  both arithmetic slots, including their rounding modes, and the wire configs come back. */
+static void testGlobalAvgPool2dRoundTrips(void) {
+    quantization_t *floatQ = quantizationInitFloat();
+    quantization_t *symQ = quantizationInitSymInt32WithBits(HALF_AWAY, 8);
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, floatQ);
+    lq.forwardMath = (arithmetic_t){.type = ARITH_SYM_INT32, .roundingMode = SR_HALF_AWAY};
+    lq.propLossMath = (arithmetic_t){.type = ARITH_SYM_INT32, .roundingMode = HALF_AWAY};
+    lq.outputQ = symQ;
+    layer_t *serialLayer = globalAvgPool2dLayerInitOwning(&lq);
+    layerQuantInitUniform(&lq, floatQ);
+    lq.outputQ = symQ;
+    layer_t *deserialLayer = globalAvgPool2dLayerInitOwning(&lq);
+    layer_t *serialModel[] = {serialLayer};
+    layer_t *deserialModel[] = {deserialLayer};
+
+    FILE *f = fopen(FILE_PATH, "wb");
+    serializeModel(&MODEL_CHAIN(serialModel, 1), f);
+    fclose(f);
+    f = fopen(FILE_PATH, "rb");
+    deserializeModel(&MODEL_CHAIN(deserialModel, 1), f);
+    fclose(f);
+    globalAvgPool2dConfig_t got = *deserialLayer->config->globalAvgPool2d;
+    qtype_t gotOutputQ = got.outputQ->type;
+    uint8_t gotOutputBits = ((symInt32QConfig_t *)got.outputQ->qConfig)->qMaxBits;
+    qtype_t gotPropLossQ = got.propLossQ->type;
+
+    freeGlobalAvgPool2dLayer(deserialLayer);
+    freeGlobalAvgPool2dLayer(serialLayer);
+    freeQuantization(symQ);
+    freeQuantization(floatQ);
+
+    TEST_ASSERT_EQUAL(ARITH_SYM_INT32, got.forwardMath.type);
+    TEST_ASSERT_EQUAL(SR_HALF_AWAY, got.forwardMath.roundingMode);
+    TEST_ASSERT_EQUAL(ARITH_SYM_INT32, got.propLossMath.type);
+    TEST_ASSERT_EQUAL(HALF_AWAY, got.propLossMath.roundingMode);
+    TEST_ASSERT_EQUAL(SYM_INT32, gotOutputQ);
+    TEST_ASSERT_EQUAL_UINT8(8, gotOutputBits);
+    TEST_ASSERT_EQUAL(FLOAT32, gotPropLossQ);
 }
 
 /*! ADAPTIVE_AVGPOOL1D round trip: non-trivial outputSize (5, not the trivial
@@ -3458,6 +3504,7 @@ int main(void) {
     RUN_TEST(testRoundTripMaxPool1d);
     RUN_TEST(testRoundTripAvgPool1d);
     RUN_TEST(testRoundTripAdaptiveAvgPool1d);
+    RUN_TEST(testGlobalAvgPool2dRoundTrips);
     RUN_TEST(testRoundTripDropout);
     RUN_TEST(testRoundTripLayerNorm);
     RUN_TEST(testRoundTripGroupNorm);

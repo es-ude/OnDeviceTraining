@@ -107,6 +107,8 @@ add_elastic_ai_unit_test(
         Pool1dApi
         AdaptiveAvgPool1d
         AdaptivePool1dApi
+        GlobalAvgPool2d
+        GlobalPool2dApi
         Dropout
         DropoutApi
         LayerNorm

@@ -20,6 +20,7 @@ typedef struct groupNormConfig groupNormConfig_t;
 typedef struct batchNorm1dConfig batchNorm1dConfig_t;
 typedef struct addConfig addConfig_t;
 typedef struct conv2dConfig conv2dConfig_t;
+typedef struct globalAvgPool2dConfig globalAvgPool2dConfig_t;
 typedef struct quantizationConfig quantizationConfig_t;
 
 /* WIRE FORMAT -- append-only. The serialized layer record's uint8 tag is this
@@ -45,13 +46,14 @@ typedef enum layerType {
     BATCHNORM1D,
     ADD,
     CONV2D,
-    RELU6
+    RELU6,
+    GLOBAL_AVGPOOL2D
 } layerType_t;
 
 /* The member count, outside the enum so exhaustive layer-type switches need no sentinel arm.
  * It bounds every table indexed by type: the tables' size asserts (Layer.c, OpTable.c) fail
  * when a row is added but this still names the old last member. */
-#define LAYER_TYPE_COUNT (RELU6 + 1)
+#define LAYER_TYPE_COUNT (GLOBAL_AVGPOOL2D + 1)
 
 /* How a step touches one operand wire. WRITE opens a wire (a node's dx at its buffer's first
  * contribution); ACC adds into an already open one. READ also marks a slot that writes nothing. */
@@ -73,6 +75,7 @@ typedef union layerConfig {
     addConfig_t *add;
     quantizationConfig_t *quantization;
     conv2dConfig_t *conv2d;
+    globalAvgPool2dConfig_t *globalAvgPool2d;
 } layerConfig_t;
 
 typedef struct layer {

@@ -13,6 +13,7 @@
 #include "Conv1dTransposed.h"
 #include "Conv2d.h"
 #include "Dropout.h"
+#include "GlobalAvgPool2d.h"
 #include "GroupNorm.h"
 #include "LayerConfigAccess.h"
 #include "LayerNorm.h"
@@ -58,6 +59,8 @@ quantization_t *layerOutputQ(layer_t *layer) {
         return layer->config->avgPool1d->outputQ;
     case ADAPTIVE_AVGPOOL1D:
         return layer->config->adaptiveAvgPool1d->outputQ;
+    case GLOBAL_AVGPOOL2D:
+        return layer->config->globalAvgPool2d->outputQ;
     case DROPOUT:
         return layer->config->dropout->outputQ;
     case LAYERNORM:
@@ -151,6 +154,8 @@ quantization_t *backwardWireQ(layer_t *layer) {
         return layer->config->avgPool1d->propLossQ;
     case ADAPTIVE_AVGPOOL1D:
         return layer->config->adaptiveAvgPool1d->propLossQ;
+    case GLOBAL_AVGPOOL2D:
+        return layer->config->globalAvgPool2d->propLossQ;
     case RELU:
     case RELU6:
         return layer->config->relu->propLossQ;
@@ -197,6 +202,8 @@ arithmetic_t layerForwardMath(layer_t *layer) {
         return layer->config->avgPool1d->forwardMath;
     case ADAPTIVE_AVGPOOL1D:
         return layer->config->adaptiveAvgPool1d->forwardMath;
+    case GLOBAL_AVGPOOL2D:
+        return layer->config->globalAvgPool2d->forwardMath;
     case DROPOUT:
         return layer->config->dropout->forwardMath;
     case LAYERNORM:
@@ -365,6 +372,11 @@ static const char *nonFloat32Field(layer_t *layer, bool forwardOnly) {
         return wireNonFloat32(c->forwardMath, c->propLossMath, c->outputQ, c->propLossQ,
                               forwardOnly);
     }
+    case GLOBAL_AVGPOOL2D: {
+        const globalAvgPool2dConfig_t *c = layer->config->globalAvgPool2d;
+        return wireNonFloat32(c->forwardMath, c->propLossMath, c->outputQ, c->propLossQ,
+                              forwardOnly);
+    }
     case DROPOUT: {
         /* The BOOL mask is not a value wire -- not gated (its element count
          * is Dropout's own guard, which fails fast at m > 1). */
@@ -432,6 +444,7 @@ bool layerForwardUpdatesState(const layer_t *layer) {
     case MAXPOOL1D:
     case AVGPOOL1D:
     case ADAPTIVE_AVGPOOL1D:
+    case GLOBAL_AVGPOOL2D:
     case FLATTEN:
     case QUANTIZATION:
     case DROPOUT:
@@ -488,8 +501,10 @@ size_t layerForwardCost(const layer_t *layer, size_t inElements, size_t outEleme
     case AVGPOOL1D:
         return forwardCostProduct(layer, outElements, layer->config->avgPool1d->kernel->size);
     /* Its windows cover the input; where outputSize does not divide the
-     * length they overlap, which the class does not count. */
+     * length they overlap, which the class does not count. The global pool's
+     * one window per plane covers it exactly. */
     case ADAPTIVE_AVGPOOL1D:
+    case GLOBAL_AVGPOOL2D:
         return inElements;
     case LAYERNORM:
     case GROUPNORM:

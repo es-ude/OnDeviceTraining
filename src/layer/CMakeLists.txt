@@ -116,6 +116,20 @@ target_link_libraries(AdaptiveAvgPool1d PRIVATE
         m
 )
 
+add_library(GlobalAvgPool2d GlobalAvgPool2d.c)
+target_include_directories(GlobalAvgPool2d PUBLIC include)
+target_link_libraries(GlobalAvgPool2d PRIVATE
+        Arithmetic
+        ArithmeticType
+        AvgPool1d
+        Common
+        Kernel
+        Quantization
+        RNG
+        Rounding
+        Tensor
+)
+
 add_library(Dropout Dropout.c)
 target_include_directories(Dropout PUBLIC include)
 target_link_libraries(Dropout PRIVATE
@@ -225,6 +239,7 @@ target_link_libraries(Layer PRIVATE
         MaxPool1d
         AvgPool1d
         AdaptiveAvgPool1d
+        GlobalAvgPool2d
         Softmax
         Flatten
         QuantizationLayer
@@ -361,6 +376,7 @@ target_link_libraries(CommonLayerLibs INTERFACE
         MaxPool1d
         AvgPool1d
         AdaptiveAvgPool1d
+        GlobalAvgPool2d
         Softmax
         Flatten
         QuantizationLayer

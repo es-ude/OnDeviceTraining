@@ -18,6 +18,7 @@
 #include "DeserializeInternal.h"
 #include "Dropout.h"
 #include "DyadicScale.h"
+#include "GlobalAvgPool2d.h"
 #include "GroupNorm.h"
 #include "Kernel.h"
 #include "LayerNorm.h"
@@ -723,6 +724,12 @@ static void deserializeLayer(layer_t *layer, FILE *f) {
         deserializeLayerTail(
             &adaptiveAvgPool1dConfig->forwardMath, &adaptiveAvgPool1dConfig->propLossMath,
             adaptiveAvgPool1dConfig->outputQ, adaptiveAvgPool1dConfig->propLossQ, f);
+        break;
+    }
+    case GLOBAL_AVGPOOL2D: {
+        globalAvgPool2dConfig_t *c = layer->config->globalAvgPool2d;
+        deserializeLayerTail(&c->forwardMath, &c->propLossMath, c->outputQ, c->propLossQ, f);
+        globalAvgPool2dValidateConfig(c, "deserializeModel: GLOBAL_AVGPOOL2D");
         break;
     }
     case DROPOUT: {

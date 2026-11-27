@@ -719,6 +719,7 @@ void testLayerBackwardReadsInputTruthTable(void) {
     assertReadsInput(false, MAXPOOL1D, NULL, "MAXPOOL1D");
     assertReadsInput(false, AVGPOOL1D, NULL, "AVGPOOL1D");
     assertReadsInput(false, ADAPTIVE_AVGPOOL1D, NULL, "ADAPTIVE_AVGPOOL1D");
+    assertReadsInput(false, GLOBAL_AVGPOOL2D, NULL, "GLOBAL_AVGPOOL2D");
     assertReadsInput(false, FLATTEN, NULL, "FLATTEN");
     assertReadsInput(false, QUANTIZATION, NULL, "QUANTIZATION");
     assertReadsInput(false, DROPOUT, NULL, "DROPOUT");
@@ -764,6 +765,7 @@ void testLayerForwardUpdatesStateTruthTable(void) {
     assertUpdatesState(false, MAXPOOL1D, NULL, "MAXPOOL1D");
     assertUpdatesState(false, AVGPOOL1D, NULL, "AVGPOOL1D");
     assertUpdatesState(false, ADAPTIVE_AVGPOOL1D, NULL, "ADAPTIVE_AVGPOOL1D");
+    assertUpdatesState(false, GLOBAL_AVGPOOL2D, NULL, "GLOBAL_AVGPOOL2D");
     assertUpdatesState(false, FLATTEN, NULL, "FLATTEN");
     assertUpdatesState(false, QUANTIZATION, NULL, "QUANTIZATION");
     assertUpdatesState(false, DROPOUT, NULL, "DROPOUT");
@@ -818,6 +820,8 @@ void testLayerForwardCostTruthTable(void) {
         "AVGPOOL1D");
     TEST_ASSERT_EQUAL_size_t_MESSAGE(7u, forwardCostOf(ADAPTIVE_AVGPOOL1D, NULL, 7u, 6u),
                                      "ADAPTIVE_AVGPOOL1D");
+    TEST_ASSERT_EQUAL_size_t_MESSAGE(7u, forwardCostOf(GLOBAL_AVGPOOL2D, NULL, 7u, 6u),
+                                     "GLOBAL_AVGPOOL2D");
     /* One unit per output element. */
     TEST_ASSERT_EQUAL_size_t_MESSAGE(6u, forwardCostOf(LAYERNORM, NULL, 7u, 6u), "LAYERNORM");
     TEST_ASSERT_EQUAL_size_t_MESSAGE(6u, forwardCostOf(GROUPNORM, NULL, 7u, 6u), "GROUPNORM");

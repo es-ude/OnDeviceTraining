@@ -13,6 +13,13 @@ typedef struct kernel {
     size_t padding; /*! Symmetric pad per side; used only when paddingType == EXPLICIT. */
 } kernel_t;
 
+/*! Per-axis 2D window: each axis keeps its own size, stride, padding and
+ *  dilation, so SAME/EXPLICIT/VALID behave on each axis exactly as in 1D. */
+typedef struct kernel2d {
+    kernel_t h;
+    kernel_t w;
+} kernel2d_t;
+
 void initKernel(kernel_t *kernel, size_t size, paddingType_t paddingType, size_t dilation,
                 size_t stride);
 

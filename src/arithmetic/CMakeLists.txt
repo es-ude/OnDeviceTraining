@@ -167,6 +167,13 @@ target_link_libraries(SlidingWindow1d PRIVATE
         Common
 )
 
+add_library(SlidingWindow2d SlidingWindow2d.c)
+target_include_directories(SlidingWindow2d PUBLIC include)
+target_link_libraries(SlidingWindow2d PRIVATE
+        SlidingWindow1d
+        Common
+)
+
 add_library(AdaptiveWindow1d AdaptiveWindow1d.c)
 target_include_directories(AdaptiveWindow1d PUBLIC include)
 target_link_libraries(AdaptiveWindow1d PRIVATE
@@ -188,6 +195,16 @@ target_link_libraries(Conv1dKernel PRIVATE
         Quantization
         Common
         m
+)
+
+add_library(Conv2dKernel Conv2dKernel.c Conv2dGradKernel.c)
+target_include_directories(Conv2dKernel PUBLIC include)
+target_link_libraries(Conv2dKernel PRIVATE
+        Tensor
+        SlidingWindow2d
+        SlidingWindow1d
+        Rounding
+        Common
 )
 
 add_library(ConvTranspose1dKernel ConvTranspose1dKernel.c)

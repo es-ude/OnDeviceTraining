@@ -429,3 +429,38 @@ add_elastic_ai_unit_test(
         Common
         odt_test_death
 )
+
+add_elastic_ai_unit_test(
+        LIB_UNDER_TEST
+        SlidingWindow2d
+        MORE_LIBS
+        SlidingWindow1d
+)
+
+set(GEN_CONV2D_KERNEL_HEADER ${CMAKE_CURRENT_BINARY_DIR}/expected_conv2d_kernel.h)
+add_custom_command(
+        OUTPUT ${GEN_CONV2D_KERNEL_HEADER}
+        COMMAND uv run ${CMAKE_CURRENT_SOURCE_DIR}/generate_expected_conv2d_kernel.py
+                --out ${GEN_CONV2D_KERNEL_HEADER}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/generate_expected_conv2d_kernel.py
+        COMMENT "Generating expected_conv2d_kernel.h via PyTorch"
+        VERBATIM
+)
+add_custom_target(generate_expected_conv2d_kernel
+        DEPENDS ${GEN_CONV2D_KERNEL_HEADER})
+
+add_elastic_ai_unit_test(
+        LIB_UNDER_TEST
+        Conv2dKernel
+        MORE_LIBS
+        SlidingWindow2d
+        SlidingWindow1d
+        Kernel
+        Tensor
+        TensorApi
+        Quantization
+        QuantizationApi
+        StorageApi
+)
+add_dependencies(UnitTestConv2dKernel generate_expected_conv2d_kernel)
+target_include_directories(UnitTestConv2dKernel PRIVATE ${CMAKE_CURRENT_BINARY_DIR})

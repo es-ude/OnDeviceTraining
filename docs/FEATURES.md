@@ -625,10 +625,12 @@ checkpointing, limitations, literature).
   chain, the deepest trainable layer to the top; #380 PR2); when no
   layer trains, the whole backward pass (loss-grad seed + layer loop) is
   skipped, though the forward loss value is always computed.
-- **Data loading** — `.npy` (`<f4`/`<i4`) datasets, with a strictly validated header
+- **Data loading** — `.npy` (`<f4`/`<i4`/`|u1`) datasets, with a strictly validated header
   (format version 1-3, header length at most 10000 bytes, at most 32 dims, C order
   only, each key once, checked size math, payload exactly the shape's size; `npyLoad` also stops on
-  zero samples, #486) (plus a generic CSV row
+  zero samples, #486); `|u1` (uint8 image) files load widened to FLOAT32, and
+  `npyNormalizeChannels` applies torchvision `ToTensor` + `Normalize` bit-identically
+  (plus a generic CSV row
   reader/writer helper, `src/csv/include/CSVHelper.h`, not wired as a `DataLoader` source);
   `DataLoader` with batch + keyed shuffle: `dataLoaderShuffle(loader, key)` sets
   a `shuffle = true` loader's order (Fisher-Yates from the identity order, a

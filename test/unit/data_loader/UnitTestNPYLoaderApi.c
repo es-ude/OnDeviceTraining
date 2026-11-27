@@ -6,9 +6,11 @@
 #include <unistd.h>
 
 #include "DeathTest.h"
+#include "NPYLoader.h"
 #include "NPYLoaderApi.h"
 #include "Tensor.h"
 #include "TensorApi.h"
+#include "expected_npy_normalize.h"
 #include "unity.h"
 
 #define NPY_TEST_ALARM_SECONDS 5u
@@ -148,8 +150,10 @@ void testNpyRejectsKeyWithoutColon(void) {
 void testNpyRejectsUnsupportedDtype(void) {
     writeDict("{'descr': '<f8', 'fortran_order': False, 'shape': (3,), }", SIX_FLOATS,
               sizeof(SIX_FLOATS));
-    ASSERT_EXITS_WITH_OUTPUT(1, "unsupported dtype", loadUnderAlarm());
-    ASSERT_EXITS_WITH_OUTPUT(1, "unsupported dtype", loadFlatUnderAlarm());
+    ASSERT_EXITS_WITH_OUTPUT(1, "unsupported dtype (only '<f4', '<i4' and '|u1' are supported)",
+                             loadUnderAlarm());
+    ASSERT_EXITS_WITH_OUTPUT(1, "unsupported dtype (only '<f4', '<i4' and '|u1' are supported)",
+                             loadFlatUnderAlarm());
 }
 
 void testNpyRejectsFortranOrder(void) {
@@ -351,6 +355,101 @@ void testNpyLoadFlatAcceptsScalar(void) {
     TEST_ASSERT_EQUAL_FLOAT(SIX_FLOATS[0], value);
 }
 
+#define U8_COUNTING_PATH NPY_U8_FIXTURE_DIR "/u8_counting.npy"
+#define U8_COUNTING_SHORT_PATH NPY_U8_FIXTURE_DIR "/u8_counting_short.npy"
+#define U8_NORMALIZE_PATH NPY_U8_FIXTURE_DIR "/u8_normalize.npy"
+
+void testNpyReadHeaderAcceptsUint8Descr(void) {
+    FILE *f = fopen(U8_COUNTING_PATH, "rb");
+    TEST_ASSERT_NOT_NULL(f);
+    npyHeader_t header;
+    npyReadHeader(f, U8_COUNTING_PATH, &header);
+    TEST_ASSERT_EQUAL_INT(0, fclose(f));
+
+    TEST_ASSERT_EQUAL_INT(UINT_8, header.dtype);
+    TEST_ASSERT_EQUAL_size_t(24, header.numberOfElements);
+    TEST_ASSERT_EQUAL_size_t(header.numberOfElements, header.payloadBytes);
+}
+
+void testNpyLoadWidensUint8ToFloat32(void) {
+    float expected[24];
+    for (size_t i = 0; i < 24; i++) {
+        expected[i] = (float)i;
+    }
+
+    tensorArray_t *arr = npyLoad(U8_COUNTING_PATH);
+    size_t samples = arr->size;
+    qtype_t qtypes[2] = {arr->array[0]->quantization->type, arr->array[1]->quantization->type};
+    size_t dims[3] = {arr->array[1]->shape->dimensions[0], arr->array[1]->shape->dimensions[1],
+                      arr->array[1]->shape->dimensions[2]};
+    size_t rank = arr->array[1]->shape->numberOfDimensions;
+    float captured[24];
+    memcpy(&captured[0], arr->array[0]->data, 12 * sizeof(float));
+    memcpy(&captured[12], arr->array[1]->data, 12 * sizeof(float));
+    freeTensorArray(arr);
+
+    TEST_ASSERT_EQUAL_size_t(2, samples);
+    TEST_ASSERT_EQUAL_INT(FLOAT32, qtypes[0]);
+    TEST_ASSERT_EQUAL_INT(FLOAT32, qtypes[1]);
+    TEST_ASSERT_EQUAL_size_t(3, rank);
+    TEST_ASSERT_EQUAL_size_t(3, dims[0]);
+    TEST_ASSERT_EQUAL_size_t(2, dims[1]);
+    TEST_ASSERT_EQUAL_size_t(2, dims[2]);
+    TEST_ASSERT_EQUAL_MEMORY(expected, captured, sizeof(expected));
+
+    tensor_t *flat = npyLoadFlat(U8_COUNTING_PATH);
+    qtype_t flatQtype = flat->quantization->type;
+    size_t flatElements = calcNumberOfElementsByTensor(flat);
+    float flatCaptured[24];
+    memcpy(flatCaptured, flat->data, sizeof(flatCaptured));
+    freeTensor(flat);
+
+    TEST_ASSERT_EQUAL_INT(FLOAT32, flatQtype);
+    TEST_ASSERT_EQUAL_size_t(24, flatElements);
+    TEST_ASSERT_EQUAL_MEMORY(expected, flatCaptured, sizeof(expected));
+}
+
+static void loadU8ShortUnderAlarm(void) {
+    alarm(NPY_TEST_ALARM_SECONDS);
+    (void)npyLoad(U8_COUNTING_SHORT_PATH);
+}
+
+/* The exact byte count pins the 1-byte element size: a 4-byte assumption would
+ * still fail, but with "shape needs 96". */
+void testNpyRejectsUint8PayloadOneByteShort(void) {
+    ASSERT_EXITS_WITH_OUTPUT(1, "payload is 23 bytes, shape needs 24", loadU8ShortUnderAlarm());
+}
+
+/* Every byte value in every channel, ImageNet mean/std: C and the PyTorch twin must
+ * read the same image files as the same floats, so the comparison is bitwise. */
+void testNpyNormalizeChannelsIsBitIdenticalToTorchvision(void) {
+    tensorArray_t *items = npyLoad(U8_NORMALIZE_PATH);
+    TEST_ASSERT_EQUAL_size_t(NORM_SAMPLES, items->size);
+
+    npyNormalizeChannels(items, NORM_DIVISOR, NORM_MEAN, NORM_STD, NORM_CHANNELS);
+
+    static float captured[sizeof(NORM_EXPECTED) / sizeof(NORM_EXPECTED[0])];
+    for (size_t s = 0; s < NORM_SAMPLES; s++) {
+        memcpy(&captured[s * NORM_ELEMENTS_PER_SAMPLE], items->array[s]->data,
+               NORM_ELEMENTS_PER_SAMPLE * sizeof(float));
+    }
+    freeTensorArray(items);
+
+    TEST_ASSERT_EQUAL_MEMORY(NORM_EXPECTED, captured, sizeof(NORM_EXPECTED));
+}
+
+static void normalizeWithFourChannels(void) {
+    tensorArray_t *items = npyLoad(U8_NORMALIZE_PATH);
+    const float mean[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const float std[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    npyNormalizeChannels(items, 255.0f, mean, std, 4);
+}
+
+void testNpyNormalizeChannelsRejectsChannelMismatch(void) {
+    ASSERT_EXITS_WITH_OUTPUT(1, "npyNormalizeChannels: sample 0 has 3 channels, expected 4",
+                             normalizeWithFourChannels());
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testNpyRejectsBadMagic);
@@ -385,5 +484,10 @@ int main(void) {
     RUN_TEST(testNpyRejectsDuplicateDescrKey);
     RUN_TEST(testNpyRejectsDuplicateShapeKey);
     RUN_TEST(testNpyLoadsNumpyWrittenHeader);
+    RUN_TEST(testNpyReadHeaderAcceptsUint8Descr);
+    RUN_TEST(testNpyLoadWidensUint8ToFloat32);
+    RUN_TEST(testNpyRejectsUint8PayloadOneByteShort);
+    RUN_TEST(testNpyNormalizeChannelsIsBitIdenticalToTorchvision);
+    RUN_TEST(testNpyNormalizeChannelsRejectsChannelMismatch);
     return UNITY_END();
 }

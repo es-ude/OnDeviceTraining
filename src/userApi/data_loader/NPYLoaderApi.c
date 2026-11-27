@@ -1,8 +1,10 @@
 #define SOURCE_FILE "NPY_LOADER_API"
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 
+#include "CheckedSize.h"
 #include "Common.h"
 #include "Dataset.h"
 #include "NPYLoader.h"
@@ -12,9 +14,37 @@
 #include "Tensor.h"
 #include "TensorApi.h"
 
-/* Callers pass a dtype npyReadHeader accepted: FLOAT_32 or INT_32. */
+/* A '|u1' file has no UINT8 qtype to land in: its bytes are widened to FLOAT32. */
 static quantization_t *initQByDType(dtype_t dtype) {
-    return dtype == FLOAT_32 ? quantizationInitFloat() : quantizationInitInt32();
+    switch (dtype) {
+    case FLOAT_32:
+    case UINT_8:
+        return quantizationInitFloat();
+    case INT_32:
+        return quantizationInitInt32();
+    }
+    PRINT_ERROR("npyLoad: unknown dtype %d", (int)dtype);
+    exit(1);
+}
+
+/* Reads numberOfValues on-disk elements into t->data. A u1 payload is read into the
+ * front of the FLOAT32 buffer and widened back to front, so float i (bytes 4i..4i+3)
+ * only overwrites bytes that were already widened. */
+static void readValues(FILE *f, const char *path, dtype_t dtype, tensor_t *t,
+                       size_t numberOfValues) {
+    size_t onDiskBytes = dtype == UINT_8 ? 1u : calcBytesPerElement(t->quantization);
+    size_t n = fread(t->data, onDiskBytes, numberOfValues, f);
+    if (n != numberOfValues) {
+        PRINT_ERROR("npyLoad: fread read %zu of %zu values from %s", n, numberOfValues, path);
+        exit(1);
+    }
+    if (dtype == UINT_8) {
+        const uint8_t *bytes = (const uint8_t *)t->data;
+        float *values = (float *)t->data;
+        for (size_t i = numberOfValues; i-- > 0;) {
+            values[i] = (float)bytes[i];
+        }
+    }
 }
 
 tensorArray_t *npyLoad(char *path) {
@@ -42,15 +72,15 @@ tensorArray_t *npyLoad(char *path) {
 
     size_t numberOfTensors = header.dims[0];
     size_t sampleNumberOfDims = header.numberOfDims - 1;
-    size_t bytesPerValue = calcBytesPerElement(q);
     size_t numberOfValuesInRow = header.numberOfElements / numberOfTensors;
 
+    size_t arrayBytes;
+    if (!checkedMulSize(numberOfTensors, sizeof(tensor_t *), &arrayBytes)) {
+        PRINT_ERROR("npyLoad: %s: sample count overflows the tensor array size", path);
+        exit(1);
+    }
     tensorArray_t *tensorArr = reserveMemory(sizeof(tensorArray_t));
-    /* Cannot wrap, even with a 32-bit long: elements are 4 bytes for both supported
-     * dtypes and every sample holds at least one, so numberOfTensors <= numberOfElements
-     * and numberOfTensors * sizeof(tensor_t *) <= 2 * payloadBytes, where payloadBytes
-     * equals the file bytes after the header (an ftell difference, <= LONG_MAX). */
-    tensor_t **arr = reserveMemory(numberOfTensors * sizeof(tensor_t *));
+    tensor_t **arr = reserveMemory(arrayBytes);
     tensorArr->array = arr;
     tensorArr->size = numberOfTensors;
 
@@ -62,11 +92,7 @@ tensorArray_t *npyLoad(char *path) {
         tensor_t *t = initTensor(shape, rowQ, NULL);
         tensorArr->array[i] = t;
 
-        size_t n = fread(t->data, bytesPerValue, numberOfValuesInRow, f);
-        if (n != numberOfValuesInRow) {
-            PRINT_ERROR("fread did not read the correct number of bytes!");
-            exit(1);
-        }
+        readValues(f, path, header.dtype, t, numberOfValuesInRow);
     }
 
     freeQuantization(q);
@@ -91,17 +117,42 @@ tensor_t *npyLoadFlat(char *path) {
 
     tensor_t *t = initTensor(buildOwnedShape(header.dims, header.numberOfDims), q, NULL);
 
-    size_t bytesPerValue = calcBytesPerElement(q);
-    size_t numberOfValues = header.numberOfElements;
-    size_t n = fread(t->data, bytesPerValue, numberOfValues, f);
-    if (n != numberOfValues) {
-        PRINT_ERROR("npyLoadFlat: fread read %zu of %zu values from %s", n, numberOfValues, path);
-        exit(1);
-    }
+    readValues(f, path, header.dtype, t, header.numberOfElements);
 
     fclose(f);
 
     return t;
+}
+
+void npyNormalizeChannels(tensorArray_t *items, float divisor, const float *mean, const float *std,
+                          size_t numChannels) {
+    for (size_t s = 0; s < items->size; s++) {
+        tensor_t *t = items->array[s];
+        if (t->quantization->type != FLOAT32) {
+            PRINT_ERROR("npyNormalizeChannels: sample %zu is not FLOAT32", s);
+            exit(1);
+        }
+        if (t->shape->numberOfDimensions < 1 || t->shape->dimensions[0] != numChannels) {
+            PRINT_ERROR("npyNormalizeChannels: sample %zu has %zu channels, expected %zu", s,
+                        t->shape->numberOfDimensions < 1 ? (size_t)0 : t->shape->dimensions[0],
+                        numChannels);
+            exit(1);
+        }
+    }
+
+    for (size_t s = 0; s < items->size; s++) {
+        tensor_t *t = items->array[s];
+        float *x = (float *)t->data;
+        size_t perChannel = calcNumberOfElementsByTensor(t) / numChannels;
+        for (size_t c = 0; c < numChannels; c++) {
+            float *channel = x + c * perChannel;
+            for (size_t i = 0; i < perChannel; i++) {
+                /* Divide, do not multiply by 1/divisor: torchvision divides, and the
+                 * two differ in the last bit for some bytes. */
+                channel[i] = ((channel[i] / divisor) - mean[c]) / std[c];
+            }
+        }
+    }
 }
 
 sample_t *npyGetSample(dataset_t *dataset, size_t index) {

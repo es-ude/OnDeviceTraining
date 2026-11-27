@@ -3,7 +3,7 @@
 
 #include "Tensor.h"
 
-typedef enum { FLOAT_32, INT_32 } dtype_t;
+typedef enum { FLOAT_32, INT_32, UINT_8 } dtype_t;
 
 typedef struct sample {
     tensor_t *item;

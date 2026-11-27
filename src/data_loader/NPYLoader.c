@@ -121,9 +121,6 @@ static const char *findValue(const char *header, const char *key, const char *pa
     return skipSpaces(p + 1);
 }
 
-/* Both supported descrs, '<f4' and '<i4', are 4 bytes wide. */
-#define NPY_ELEMENT_BYTES 4u
-
 static dtype_t parseDescr(const char *p, const char *path) {
     if (strncmp(p, "'<f4'", 5) == 0) {
         return FLOAT_32;
@@ -131,7 +128,22 @@ static dtype_t parseDescr(const char *p, const char *path) {
     if (strncmp(p, "'<i4'", 5) == 0) {
         return INT_32;
     }
-    NPY_HEADER_FAIL(path, "unsupported dtype (only '<f4' and '<i4' are supported)");
+    if (strncmp(p, "'|u1'", 5) == 0) {
+        return UINT_8;
+    }
+    NPY_HEADER_FAIL(path, "unsupported dtype (only '<f4', '<i4' and '|u1' are supported)");
+}
+
+static size_t elementBytes(dtype_t dtype) {
+    switch (dtype) {
+    case FLOAT_32:
+    case INT_32:
+        return 4u;
+    case UINT_8:
+        return 1u;
+    }
+    PRINT_ERROR("npyReadHeader: unknown dtype %d", (int)dtype);
+    exit(1);
 }
 
 static void parseFortranOrder(const char *p, const char *path) {
@@ -197,7 +209,7 @@ void npyReadHeader(FILE *f, const char *path, npyHeader_t *out) {
         }
     }
     size_t payloadBytes;
-    if (!checkedMulSize(numberOfElements, NPY_ELEMENT_BYTES, &payloadBytes)) {
+    if (!checkedMulSize(numberOfElements, elementBytes(out->dtype), &payloadBytes)) {
         NPY_HEADER_FAIL(path, "payload size of the shape overflows size_t");
     }
     out->numberOfElements = numberOfElements;

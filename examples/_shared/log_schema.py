@@ -21,7 +21,7 @@ class TrainConfig(TypedDict):
     momentum: NotRequired[float]  # absent for optimizers without momentum (#328)
     seed: int
     shuffle_seed: NotRequired[int]  # the loader's own seed in older logs; absent = `seed` drives the order too
-    lr_schedule: NotRequired[str]  # "none" | "cosine" (#327) | "step" | "exp" (batch-size scheduler port); absent = constant LR
+    lr_schedule: NotRequired[str]  # "none" | "cosine" (#327) | "step" | "exp" (batch-size scheduler port) | "warmup_cosine" (kws_kwt); absent = constant LR
     lr_min: NotRequired[float]
     optimizer: NotRequired[str]  # "sgd" | "adamw" (#328); absent = sgd
     weight_decay: NotRequired[float]
@@ -75,6 +75,16 @@ class TrainConfig(TypedDict):
     width: NotRequired[str]  # "full" | "half"
     micro_batch: NotRequired[int]
     num_params: NotRequired[int]
+
+    # kws_kwt: the per-update warm-up x cosine schedule (lr_schedule "warmup_cosine"; update j
+    # runs at lr * min(1, j / warmup_steps) * (cos(pi * j / total_steps) + 1) / 2), the label
+    # smoothing of the target and the AdamW constants
+    total_steps: NotRequired[int]
+    warmup_steps: NotRequired[int]
+    label_smoothing: NotRequired[float]
+    adam_beta1: NotRequired[float]
+    adam_beta2: NotRequired[float]
+    adam_eps: NotRequired[float]
 
 
 class EpochLog(TypedDict):

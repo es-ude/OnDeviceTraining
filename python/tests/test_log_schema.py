@@ -216,3 +216,13 @@ def test_the_tcresnet8_keys_are_declared_optional():
     assert "train_heap_peak_b" in MemoryLog.__optional_keys__
     hints = get_type_hints(TrainConfig)
     assert (hints["width"], hints["micro_batch"], hints["num_params"]) == (str, int, int)
+
+
+def test_the_kwt_keys_are_declared_optional():
+    """kws_kwt logs its per-update schedule and AdamW constants in config; the C program and the
+    twin write the same keys, so compare.py can check they trained the same recipe."""
+    keys = {"total_steps", "warmup_steps", "label_smoothing", "adam_beta1", "adam_beta2",
+            "adam_eps"}
+    assert keys <= TrainConfig.__optional_keys__
+    hints = get_type_hints(TrainConfig)
+    assert (hints["total_steps"], hints["warmup_steps"], hints["adam_eps"]) == (int, int, float)

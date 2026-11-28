@@ -27,12 +27,24 @@
 #include "Relu.h"
 #include "RematCheck.h"
 #include "RematScheduler.h"
-#include "ScaleCanon.h"
 #include "Softmax.h"
 #include "StorageApi.h"
 #include "Tensor.h"
 #include "TensorApi.h"
 #include "TensorConversion.h"
+
+/* The per-tensor half of the remat wire rule (requireWireDtype in RematWireTable.c): a grouped
+ * SYM/ASYM template carries no geometry for this wire's element count. */
+static void requirePerTensorPackedWire(const quantization_t *wireQ, size_t layerIndex) {
+    size_t groups = wireQ->type == SYM ? ((const symQConfig_t *)wireQ->qConfig)->numGroups
+                                       : ((const asymQConfig_t *)wireQ->qConfig)->numGroups;
+    if (groups != 1u) {
+        PRINT_ERROR("initBufferOutput: layer %zu's output wire is a grouped %s template (%zu "
+                    "groups); SYM/ASYM activation wires are per-tensor",
+                    layerIndex, wireQ->type == SYM ? "SYM" : "ASYM", groups);
+        exit(1);
+    }
+}
 
 // Initializes buffer to match output; layerIndex names the layer in a setup exit
 static void initBufferOutput(tensor_t *buffer, layer_t *currentLayer, size_t layerIndex,
@@ -63,20 +75,19 @@ static void initBufferOutput(tensor_t *buffer, layer_t *currentLayer, size_t lay
     size_t sizeData = calcNumberOfBytesForData(currentQ, numValues);
     uint8_t *data = reserveMemory(sizeData);
 
-    quantization_t *q = reserveMemory(sizeof(quantization_t));
+    quantization_t *q;
     switch (currentQ->type) {
     case FLOAT32:
-        initFloat32Quantization(q);
+    case SYM_INT32:
+        q = getQLike(currentQ);
         break;
-    case SYM_INT32: {
-        symInt32QConfig_t *currentQC = currentQ->qConfig;
-        symInt32QConfig_t *symInt32QC = reserveMemory(sizeof(symInt32QConfig_t));
-
-        initSymInt32QConfigWithQMaxBits(currentQC->roundingMode, symInt32QC, currentQC->qMaxBits);
-        initSymInt32Quantization(symInt32QC, q);
+    case SYM:
+    case ASYM:
+        requirePerTensorPackedWire(currentQ, layerIndex);
+        q = getQLike(currentQ);
         break;
-    }
     case BFP: {
+        q = reserveMemory(sizeof(quantization_t));
         /* numGroups derives from this wire's element count; the exponents
          * start at the zero state. */
         bfpQConfig_t *currentBfpQC = currentQ->qConfig;
@@ -125,24 +136,19 @@ static void initBufferInput(tensor_t *input, tensor_t *buffer) {
     size_t sizeData = calcNumberOfBytesForData(currentQ, numValues);
     uint8_t *data = reserveMemory(sizeData);
 
-    quantization_t *q = reserveMemory(sizeof(quantization_t));
+    /* getQLike clones the geometry; copyTensor below writes the input's grid values into it. */
+    quantization_t *q;
     switch (currentQ->type) {
     case FLOAT32:
-        q->type = FLOAT32;
-        q->qConfig = NULL;
-        break;
     case SYM_INT32:
-        q->type = SYM_INT32;
-        symInt32QConfig_t *currentQC = currentQ->qConfig;
-        symInt32QConfig_t *symInt32QC = reserveMemory(sizeof(symInt32QConfig_t));
-        symInt32QC->roundingMode = currentQC->roundingMode;
-        storeCanonScale(&symInt32QC->scale, loadCanonScale(&currentQC->scale));
-        symInt32QC->qMaxBits = currentQC->qMaxBits;
-        q->qConfig = symInt32QC;
+    case SYM:
+    case ASYM:
+        q = getQLike(currentQ);
         break;
     case BFP: {
         /* Validate the input grouping before sizing the copy destination;
          * preserve its exponent values. */
+        q = reserveMemory(sizeof(quantization_t));
         bfpQConfig_t *currentBfpQC = currentQ->qConfig;
         validateBfpQConfigShape(currentBfpQC, numValues);
         bfpQConfig_t *bfpQC = reserveMemory(sizeof(bfpQConfig_t));

@@ -606,6 +606,144 @@ void testInitBufferOutputBfpGroupSizeMismatchDies(void) {
     freeQuantization(q);
 }
 
+/* A chain trained with packed hidden wires is evaluated by the chain allocator
+ * (no scheduler). Its output must equal the remat eval path's bit for bit, and the
+ * FLOAT32 model's within one 8-bit step per hidden value: the pre-activations are
+ * [3, -1, 2, 0.5] (step ~3/127) and the head sums four of them with unit weights. */
+typedef struct packedChain {
+    quantization_t *q;
+    layer_t *model[3];
+    tensor_t *input;
+    tensor_t *label;
+} packedChain_t;
+
+static void buildPackedChain(packedChain_t *c, quantization_t *hiddenQ) {
+    c->q = quantizationInitFloat();
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, c->q);
+    layerQuant_t packedLq = lq;
+    packedLq.outputQ = hiddenQ;
+    const rngKey_t initKey = rngFold(rngKeyFromSeed(1u), RNG_TAG_INIT, 0u);
+    c->model[0] = linearLayerInit(
+        &(linearInit_t){
+            .inFeatures = 2, .outFeatures = 4, .bias = BIAS_TRUE, .weightInit.key = &initKey},
+        &packedLq);
+    layerLoadWeights(c->model[0], (float[]){1.f, 1.f, -1.f, 0.f, 0.f, 1.f, 0.5f, 0.f},
+                     (float[]){0.f, 0.f, 0.f, 0.f});
+    c->model[1] = reluLayerInit(&packedLq);
+    c->model[2] = linearLayerInit(
+        &(linearInit_t){
+            .inFeatures = 4, .outFeatures = 2, .bias = BIAS_TRUE, .weightInit.key = &initKey},
+        &lq);
+    layerLoadWeights(c->model[2], (float[]){1.f, 1.f, 1.f, 1.f, 1.f, -1.f, 1.f, -1.f},
+                     (float[]){0.f, 0.f});
+    c->input = buildFloatTensor2DInf(1, 2, (float[]){1.f, 2.f});
+    c->label = buildFloatTensor2DInf(1, 2, (float[]){0.f, 0.f});
+}
+
+static void freePackedChain(packedChain_t *c) {
+    freeTensor(c->label);
+    freeTensor(c->input);
+    freeLinearLayer(c->model[2]);
+    freeReluLayer(c->model[1]);
+    freeLinearLayer(c->model[0]);
+    freeQuantization(c->q);
+}
+
+static void checkPackedChainMatchesSchedulerAndFloat(quantization_t *hiddenQ) {
+    packedChain_t c;
+    buildPackedChain(&c, hiddenQ);
+    const model_t *m = &MODEL_CHAIN(c.model, 3);
+
+    rematScheduler_t s;
+    rematHeapInitEval(&s, m, c.input);
+    const trainingCall_t call = {.remat = &s};
+    inferenceStats_t *ref = inferenceWithLoss(m, c.input, c.label, MSE, REDUCTION_MEAN, &call);
+
+    ASSERT_EXITS_WITH_OUTPUT(0, "", freeTensor(inference(m, c.input)));
+    ASSERT_EXITS_WITH_OUTPUT(
+        0, "",
+        freeInferenceStats(inferenceWithLoss(m, c.input, c.label, MSE, REDUCTION_MEAN, NULL)));
+    tensor_t *chain = inference(m, c.input);
+    inferenceStats_t *chainStats =
+        inferenceWithLoss(m, c.input, c.label, MSE, REDUCTION_MEAN, NULL);
+
+    TEST_ASSERT_EQUAL_MEMORY(ref->output->data, chain->data, 2 * sizeof(float));
+    TEST_ASSERT_EQUAL_MEMORY(ref->output->data, chainStats->output->data, 2 * sizeof(float));
+    TEST_ASSERT_EQUAL_MEMORY(&ref->loss, &chainStats->loss, sizeof(float));
+    /* FLOAT32 model: relu(h) = [3, 0, 2, 0.5] -> head [5.5, 4.5]. */
+    const float tol = 4.f * (3.f / 127.f);
+    TEST_ASSERT_FLOAT_WITHIN(tol, 5.5f, ((float *)chain->data)[0]);
+    TEST_ASSERT_FLOAT_WITHIN(tol, 4.5f, ((float *)chain->data)[1]);
+
+    freeInferenceStats(chainStats);
+    freeTensor(chain);
+    freeInferenceStats(ref);
+    rematSchedulerDeinit(&s);
+    freePackedChain(&c);
+}
+
+void testChainInferenceRunsSym8HiddenWires(void) {
+    quantization_t *sym8 = quantizationInitSym(8, HALF_AWAY);
+    checkPackedChainMatchesSchedulerAndFloat(sym8);
+    freeQuantization(sym8);
+}
+
+void testChainInferenceRunsAsym8HiddenWires(void) {
+    quantization_t *asym8 = quantizationInitAsym(8, HALF_AWAY);
+    checkPackedChainMatchesSchedulerAndFloat(asym8);
+    freeQuantization(asym8);
+}
+
+/* Training refuses a grouped SYM/ASYM activation template; the chain path refuses it too. */
+void testChainInferenceRefusesAGroupedSymHiddenWire(void) {
+    quantization_t *grouped = quantizationInitSymGrouped(8, HALF_AWAY, 2, 2);
+    packedChain_t c;
+    buildPackedChain(&c, grouped);
+    ASSERT_EXITS_WITH_OUTPUT(1, "activation wires are per-tensor",
+                             freeTensor(inference(&MODEL_CHAIN(c.model, 3), c.input)));
+    freePackedChain(&c);
+    freeQuantization(grouped);
+}
+
+/* A SYM8-stored input keeps its scale through the chain's entry buffer: an
+ * identity Linear returns the dequantized input, as on the scheduler path. */
+void testChainInferenceCarriesASym8InputScale(void) {
+    quantization_t *q = quantizationInitFloat();
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, q);
+    tensor_t *label = buildFloatTensor2DInf(1, 2, (float[]){0.f, 0.f});
+    tensor_t *symInput =
+        initTensor(getShapeLike(label->shape), quantizationInitSym(8, HALF_AWAY), NULL);
+    tensorFillFromFloatBuffer(symInput, (float[]){1.5f, -24.f}, 2);
+    const rngKey_t initKey = rngFold(rngKeyFromSeed(1u), RNG_TAG_INIT, 0u);
+    layer_t *linear = linearLayerInit(
+        &(linearInit_t){
+            .inFeatures = 2, .outFeatures = 2, .bias = BIAS_TRUE, .weightInit.key = &initKey},
+        &lq);
+    layerLoadWeights(linear, (float[]){1.f, 0.f, 0.f, 1.f}, (float[]){0.f, 0.f});
+    layer_t *model[] = {linear};
+    const model_t *m = &MODEL_CHAIN(model, 1);
+
+    rematScheduler_t s;
+    rematHeapInitEval(&s, m, symInput);
+    const trainingCall_t call = {.remat = &s};
+    inferenceStats_t *ref = inferenceWithLoss(m, symInput, label, MSE, REDUCTION_MEAN, &call);
+    ASSERT_EXITS_WITH_OUTPUT(0, "", freeTensor(inference(m, symInput)));
+    tensor_t *chain = inference(m, symInput);
+
+    TEST_ASSERT_EQUAL_MEMORY(ref->output->data, chain->data, 2 * sizeof(float));
+    TEST_ASSERT_FLOAT_WITHIN(24.f / 127.f, -24.f, ((float *)chain->data)[1]);
+
+    freeTensor(chain);
+    freeInferenceStats(ref);
+    rematSchedulerDeinit(&s);
+    freeLinearLayer(linear);
+    freeTensor(symInput);
+    freeTensor(label);
+    freeQuantization(q);
+}
+
 /* #152 PR1/PR3b -------------------------------------------------------------
  * maxPool1dLayerInit sizes the argmax [1, C, Lout], and both inference entry
  * points hand that config-owned buffer to the forward as auxOut. PR 1 made a
@@ -1272,6 +1410,10 @@ int main(void) {
     RUN_TEST(testInferenceBufferOutputCarriesBfpWire);
     RUN_TEST(testInferenceBufferInputCarriesBfpExponents);
     RUN_TEST(testInitBufferOutputBfpGroupSizeMismatchDies);
+    RUN_TEST(testChainInferenceRunsSym8HiddenWires);
+    RUN_TEST(testChainInferenceRunsAsym8HiddenWires);
+    RUN_TEST(testChainInferenceRefusesAGroupedSymHiddenWire);
+    RUN_TEST(testChainInferenceCarriesASym8InputScale);
     RUN_TEST(testInferenceBufferOutputBfpGroupSizeEqualToWireNormalizesToPerTensor);
 
     RUN_TEST(testInferenceFactoryMaxPoolGrowsToBatch2);

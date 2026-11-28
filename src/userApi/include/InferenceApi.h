@@ -20,7 +20,8 @@ void freeInferenceStats(inferenceStats_t *inferenceStats);
  *  a Dropout layer left in training mode) needs a key: run it through
  *  inferenceWithLoss with call->key; here it
  *  stops with a named error at its first draw. A non-chain model (an ADD merge)
- *  runs on an eval-only scheduler built and freed inside the call. */
+ *  runs on an eval-only scheduler built and freed inside the call. A chain's SYM/ASYM
+ *  activation template must be per-tensor, as in training, else it exits. */
 tensor_t *inference(const model_t *m, tensor_t *input);
 
 /*! Wraps each sample with batchViewOf before calling inference() -- see

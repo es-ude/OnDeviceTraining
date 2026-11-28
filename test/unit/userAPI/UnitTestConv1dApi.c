@@ -431,6 +431,43 @@ void testConv1dLayerInitRejectsAnUnknownInitScheme(void) {
     freeQuantization(q);
 }
 
+/* PyTorch's Xavier fans come from the weight shape alone ([Cout, Cin/groups, k]: fan_in =
+ * Cin/groups*k, fan_out = Cout*k), so a grouped conv draws exactly what the ungrouped conv with
+ * the same weight shape draws from the same key. */
+static layer_t *xavierConv1d(size_t inChannels, size_t groups, quantization_t *q) {
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, q);
+    const rngKey_t initKey = rngFold(rngKeyFromSeed(7u), RNG_TAG_INIT, 0u);
+    return conv1dLayerInit(&(conv1dInit_t){.inChannels = inChannels,
+                                           .outChannels = 8,
+                                           .kernelSize = 3,
+                                           .groups = groups,
+                                           .bias = BIAS_FALSE,
+                                           .weightInit = {INIT_XAVIER_UNIFORM, .key = &initKey}},
+                           &lq);
+}
+
+void testConv1dGroupedXavierFanOutCountsAllOutputChannels(void) {
+    quantization_t *q = quantizationInitFloat();
+    const size_t groupings[2] = {4, 8};
+    for (size_t i = 0; i < 2; i++) {
+        size_t groups = groupings[i];
+        layer_t *grouped = xavierConv1d(8, groups, q);
+        layer_t *ungrouped = xavierConv1d(8 / groups, 1, q);
+        const tensor_t *wg = grouped->config->conv1d->weights->param;
+        const tensor_t *wu = ungrouped->config->conv1d->weights->param;
+        size_t n = 8 * (8 / groups) * 3;
+        /* torch bound: sqrt(6 / (fan_in + fan_out)), fan_in = 8/groups*3, fan_out = 8*3. */
+        float torchBound = sqrtf(6.0f / (float)((8 / groups) * 3 + 24));
+        float maxAbs = maxAbsFloat(wg);
+        TEST_ASSERT_EQUAL_MEMORY(wu->data, wg->data, n * sizeof(float));
+        TEST_ASSERT_TRUE_MESSAGE(maxAbs <= torchBound * 1.001f, "exceeds the torch Xavier bound");
+        freeConv1dLayer(ungrouped);
+        freeConv1dLayer(grouped);
+    }
+    freeQuantization(q);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testConv1dLayerInitBorrowingBuildsLayerWithCorrectShape);
@@ -445,5 +482,6 @@ int main(void) {
     RUN_TEST(testConv1dLayerInitKaimingUniformOverrideUsesHeBound);
     RUN_TEST(testConv1dLayerInitRejectsInvalidWeightGradAccMode);
     RUN_TEST(testConv1dLayerInitRejectsAnUnknownInitScheme);
+    RUN_TEST(testConv1dGroupedXavierFanOutCountsAllOutputChannels);
     return UNITY_END();
 }

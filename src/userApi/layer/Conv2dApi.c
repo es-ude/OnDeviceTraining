@@ -94,9 +94,9 @@ static kernel2d_t *buildConv2dKernel(conv2dInit_t *init) {
     return kernel;
 }
 
-/* Weight [Cout, Cin/groups, k, k]. PyTorch's _calculate_fan_in_and_fan_out for that layout:
- * fan_in = Cin/groups * k * k, fan_out = Cout/groups * k * k; the bias bound uses the weight's
- * fan_in. */
+/* Weight [Cout, Cin/groups, k, k]. PyTorch's _calculate_fan_in_and_fan_out reads the weight
+ * shape: fan_in = Cin/groups * k * k, fan_out = Cout * k * k (no groups division); the bias
+ * bound uses the weight's fan_in. */
 static void allocateConv2dParameters(conv2dConfig_t *cfg, conv2dInit_t *init, layerQuant_t *lq,
                                      bool hasBias, bool trainable) {
     if (init->inChannels % cfg->groups != 0) {
@@ -107,7 +107,7 @@ static void allocateConv2dParameters(conv2dConfig_t *cfg, conv2dInit_t *init, la
     size_t k = init->kernelSize;
     size_t inPerGroup = init->inChannels / cfg->groups;
     size_t fanIn = inPerGroup * k * k;
-    size_t fanOut = (init->outChannels / cfg->groups) * k * k;
+    size_t fanOut = init->outChannels * k * k;
 
     /* Parameter gradients default to FLOAT32; explicit storage overrides take precedence. */
     quantization_t *floatGradQ = quantizationInitFloat();

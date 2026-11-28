@@ -184,6 +184,45 @@ void testSgdCollectsConv2dWeightAndBiasAndSkipsFrozen(void) {
     freeQuantization(q);
 }
 
+/* PyTorch's Xavier fans come from the weight shape alone ([Cout, Cin/groups, k, k]: fan_in =
+ * Cin/groups*k*k, fan_out = Cout*k*k), so a grouped conv draws exactly what the ungrouped conv
+ * with the same weight shape draws from the same key. */
+static layer_t *xavierConv2d(size_t inChannels, size_t groups, quantization_t *q) {
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, q);
+    layer_t *layer = conv2dLayerInit(
+        &(conv2dInit_t){.inChannels = inChannels,
+                        .outChannels = 8,
+                        .kernelSize = 3,
+                        .groups = groups,
+                        .bias = BIAS_FALSE,
+                        .weightInit = {.scheme = INIT_XAVIER_UNIFORM, .key = initKey()}},
+        &lq);
+    return layer;
+}
+
+void testConv2dGroupedXavierFanOutCountsAllOutputChannels(void) {
+    quantization_t *q = quantizationInitFloat();
+    const size_t groupings[2] = {4, 8};
+    for (size_t i = 0; i < 2; i++) {
+        size_t groups = groupings[i];
+        layer_t *grouped = xavierConv2d(8, groups, q);
+        layer_t *ungrouped = xavierConv2d(8 / groups, 1, q);
+        const tensor_t *wg = grouped->config->conv2d->weights->param;
+        const tensor_t *wu = ungrouped->config->conv2d->weights->param;
+        size_t n = calcNumberOfElementsByTensor((tensor_t *)wg);
+        /* torch bound: sqrt(6 / (fan_in + fan_out)), fan_in = 8/groups*9, fan_out = 8*9. */
+        float torchBound = sqrtf(6.0f / (float)((8 / groups) * 9 + 72));
+        float maxAbs = maxAbsFloat(wg);
+        TEST_ASSERT_EQUAL_size_t(calcNumberOfElementsByTensor((tensor_t *)wu), n);
+        TEST_ASSERT_EQUAL_MEMORY(wu->data, wg->data, n * sizeof(float));
+        TEST_ASSERT_TRUE_MESSAGE(maxAbs <= torchBound * 1.001f, "exceeds the torch Xavier bound");
+        freeConv2dLayer(ungrouped);
+        freeConv2dLayer(grouped);
+    }
+    freeQuantization(q);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testConv2dLayerInitDepthwiseWeightShapeIsCx1xKxK);
@@ -192,5 +231,6 @@ int main(void) {
     RUN_TEST(testConv2dLayerInitRejectsGroupsNotDividingChannels);
     RUN_TEST(testConv2dLayerInitOwningFreesAllAllocationsWithoutLeak);
     RUN_TEST(testSgdCollectsConv2dWeightAndBiasAndSkipsFrozen);
+    RUN_TEST(testConv2dGroupedXavierFanOutCountsAllOutputChannels);
     return UNITY_END();
 }

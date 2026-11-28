@@ -46,10 +46,10 @@ static parameter_t *allocateConv1dWeights(size_t outChannels, size_t inChannels,
     shape_t *shape = buildOwnedShape((size_t[]){outChannels, inPerGroup, kernelSize}, 3);
     tensor_t *paramTensor = initTensor(shape, getQLike(storageQ), NULL);
 
-    /* fan_in = inPerGroup*kernelSize; fan_out = outPerGroup*kernelSize
-     * (PyTorch _calculate_fan_in_and_fan_out for the Conv1d weight layout). */
+    /* PyTorch's _calculate_fan_in_and_fan_out reads the weight shape: fan_in =
+     * inPerGroup*kernelSize, fan_out = outChannels*kernelSize (no groups division). */
     size_t fanIn = inPerGroup * kernelSize;
-    size_t fanOut = (outChannels / groups) * kernelSize;
+    size_t fanOut = outChannels * kernelSize;
     initWeightTensor(paramTensor, weightInit, fanIn, fanOut);
 
     tensor_t *gradTensor = trainable ? gradInit(paramTensor, gradQ, NULL) : NULL;

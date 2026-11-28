@@ -14,13 +14,16 @@ _Static_assert(VALID == 0,
  *  Per-axis geometry goes through initConv2dConfigWithWeightsAndBias (Conv2d.h). Build via
  *  designated initializer:
  *
+ *      const rngKey_t key = rngFold(rngKeyFromSeed(seed), RNG_TAG_INIT, layerIndex);
  *      conv2dLayerInit(&(conv2dInit_t){
  *          .inChannels = 3, .outChannels = 16, .kernelSize = 3,
  *          .stride = 2, .padding = EXPLICIT, .paddingAmount = 1,
+ *          .weightInit.key = &key,
  *      }, lq);
  *
- *  REQUIRED fields fire PRINT_ERROR + exit(1) if zero. Defaults below are
- *  applied when the field is zero-init (compound-literal omission). */
+ *  REQUIRED fields fire PRINT_ERROR + exit(1) if zero, and weightInit.key must be set: the
+ *  random weight draw exits without a stream. Defaults below are applied when the field is
+ *  zero-init (compound-literal omission). */
 typedef struct conv2dInit {
     /* REQUIRED */
     size_t inChannels;

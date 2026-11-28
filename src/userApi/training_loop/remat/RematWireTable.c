@@ -268,6 +268,8 @@ static void requireAccumulateFoldWidths(const rematWireFact_t *facts, uint16_t t
  *     its output ACT; an ADD's dy GRAD and its dx wires (its ACC slots are the only ones: no
  *     other op accumulates dx); a PART and the GRAD its SUM step adds it into;
  *   - an ARITH_BFP ADD reads a non-BFP ACT: the integer forward stages nothing;
+ *   - an ARITH_SYM_INT32 ADD reads a BFP ACT: the funnel has no BFP operand under SYM_INT32 math
+ *     (an all-BFP merge into a FLOAT32 output passes the class-mix check);
  *   - a SYM-class wire enters the ADD fold over its width cap: the input ACTs of an
  *     ARITH_SYM_INT32 ADD, and both sides of an accumulate (an ACC dx slot, a PART's SUM) into a
  *     SYM-class target.
@@ -286,7 +288,14 @@ static void requireCompatibleMergeWires(const rematWireFact_t *facts, size_t num
         requireNoSymBfpMix(facts, ids, k + 1u, caller);
         if (layerForwardMath(m->layers[j]).type == ARITH_SYM_INT32) {
             for (uint8_t i = 0; i < k; i++) {
-                requireFoldWidth(&facts[ids[i]], caller);
+                const rematWireFact_t *f = &facts[ids[i]];
+                if (f->dtype == BFP) {
+                    PRINT_ERROR("%s: ADD node %zu runs ARITH_SYM_INT32 but its input wire %s %u is "
+                                "BFP",
+                                caller, j, rematWireKindName(f->kind), (unsigned)f->index);
+                    exit(1);
+                }
+                requireFoldWidth(f, caller);
             }
         }
         if (layerForwardMath(m->layers[j]).type != ARITH_BFP) {

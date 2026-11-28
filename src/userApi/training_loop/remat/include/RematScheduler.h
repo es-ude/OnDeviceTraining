@@ -155,7 +155,12 @@ struct rematScheduler {
 /* One init per row (the LrScheduler idiom). A model the table cannot describe,
  * or whose size arithmetic overflows, exits naming it. ARENA also exits on a
  * plan above ODT_REMAT_MAX_RANGES ranges. A successful init reserves exactly
- * its report's arenaBytes + metadataBytes. */
+ * its report's arenaBytes + metadataBytes.
+ * Every row (the eval one included) checks the layer configs' arithmetic and wire
+ * rules once, here. A bind re-checks the model and wire keys (size, loss, each
+ * wire's dtype, bytes and group capacity), not those rules: a changed arithmetic or
+ * grouping under an unchanged key goes unseen. After changing a layer's config,
+ * deinit and init the scheduler again before the next call. */
 void rematArenaInit(rematScheduler_t *s, const model_t *m, lossConfig_t loss,
                     const tensor_t *inputLike, const rematPlanSpec_t *spec);
 /* The peer row: table and plan only; one exactly-sized block per

@@ -469,7 +469,8 @@ Notes on the qualified cells:
   the RELU layout — `arithmetic forwardMath, arithmetic propLossMath, quantization outputQ,
   quantization propLossQ` — and the reader runs `addValidateConfig`, as `addLayerInit` does:
   each math ARITH_FLOAT32, ARITH_SYM_INT32 or ARITH_BFP, each wire FLOAT32, SYM_INT32, SYM,
-  ASYM or BFP, and an ARITH_BFP op's wire BFP or FLOAT32. Since v2
+  ASYM or BFP, an ARITH_BFP forward's outputQ BFP or FLOAT32, and an ARITH_BFP backward's
+  propLossQ BFP. Since v2
   (#370) every count/dim/kernel field is `u32` little-endian via the checked
   `SerialWire` primitives, so a 64-bit host writes files a
   32-bit MCU loads bit-identically; all short reads/writes fail fast. Since v3 (#380)

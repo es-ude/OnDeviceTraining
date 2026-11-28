@@ -85,7 +85,8 @@ void testAddLayerInitRejectsABoolWire(void) {
     freeQuantization(bit);
 }
 
-/* ARITH_BFP emits a BFP raw, which has an epilogue into a BFP or FLOAT32 wire only. */
+/* ARITH_BFP emits a BFP raw, which has an epilogue into a BFP or FLOAT32 wire only; its dx
+ * wire must be BFP. */
 void testAddLayerInitRejectsBfpMathIntoASymInt32Wire(void) {
     quantization_t *b = quantizationInitBfp(8, 8, HALF_AWAY),
                    *s = quantizationInitSymInt32WithBits(HALF_AWAY, 8);
@@ -94,10 +95,22 @@ void testAddLayerInitRejectsBfpMathIntoASymInt32Wire(void) {
         1, "addLayerInit: ARITH_BFP forwardMath writes outputQ, which must be BFP or FLOAT32",
         addLayerInit(&(layerQuant_t){.forwardMath = bfp, .outputQ = s, .propLossQ = b}));
     ASSERT_EXITS_WITH_OUTPUT(
-        1, "addLayerInit: ARITH_BFP propLossMath writes propLossQ, which must be BFP or FLOAT32",
+        1, "addLayerInit: ARITH_BFP propLossMath needs a BFP propLossQ",
         addLayerInit(&(layerQuant_t){.propLossMath = bfp, .outputQ = b, .propLossQ = s}));
     freeQuantization(b);
     freeQuantization(s);
+}
+
+/* A FLOAT32 dy into a FLOAT32 dx under ARITH_BFP has no BFP grid to stage on: refused at init,
+ * not at the first backward. */
+void testAddLayerInitRejectsBfpPropLossMathIntoAFloat32Wire(void) {
+    quantization_t *b = quantizationInitBfp(8, 8, HALF_AWAY), *f = quantizationInitFloat();
+    const arithmetic_t bfp = {ARITH_BFP, HALF_AWAY};
+    ASSERT_EXITS_WITH_OUTPUT(
+        1, "addLayerInit: ARITH_BFP propLossMath needs a BFP propLossQ",
+        addLayerInit(&(layerQuant_t){.propLossMath = bfp, .outputQ = b, .propLossQ = f}));
+    freeQuantization(b);
+    freeQuantization(f);
 }
 
 int main(void) {
@@ -107,5 +120,6 @@ int main(void) {
     RUN_TEST(testAddLayerInitAdmitsSymInt32AndBfpProfiles);
     RUN_TEST(testAddLayerInitRejectsABoolWire);
     RUN_TEST(testAddLayerInitRejectsBfpMathIntoASymInt32Wire);
+    RUN_TEST(testAddLayerInitRejectsBfpPropLossMathIntoAFloat32Wire);
     return UNITY_END();
 }

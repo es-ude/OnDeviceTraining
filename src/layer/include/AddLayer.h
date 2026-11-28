@@ -24,7 +24,8 @@ typedef struct addConfig {
 
 /* The one config check, shared by addLayerInit and the deserializer: both math slots in
  * {FLOAT32, SYM_INT32, BFP}; both wires set and FLOAT32, SYM_INT32, SYM, ASYM or BFP; an ARITH_BFP
- * slot's own wire BFP or FLOAT32 (its raw has an epilogue into nothing else). It checks declared
+ * forwardMath's outputQ BFP or FLOAT32 (its raw has an epilogue into nothing else), an ARITH_BFP
+ * propLossMath's propLossQ BFP (a FLOAT32 dy stages on its widths). It checks declared
  * wires only: the remat wire table checks the wires a model actually feeds in. */
 void addValidateConfig(const addConfig_t *cfg, const char *who);
 

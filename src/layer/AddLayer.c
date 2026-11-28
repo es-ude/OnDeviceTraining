@@ -26,8 +26,7 @@ static bool isAddMath(arithmeticType_t t) {
     return t == ARITH_FLOAT32 || t == ARITH_SYM_INT32 || t == ARITH_BFP;
 }
 
-static void requireAddWire(const quantization_t *q, arithmetic_t math, const char *mathField,
-                           const char *field, const char *who) {
+static void requireAddWire(const quantization_t *q, const char *field, const char *who) {
     if (q == NULL) {
         PRINT_ERROR("%s: %s must be set", who, field);
         exit(1);
@@ -44,11 +43,6 @@ static void requireAddWire(const quantization_t *q, arithmetic_t math, const cha
                     field, (int)q->type);
         exit(1);
     }
-    if (math.type == ARITH_BFP && q->type != BFP && q->type != FLOAT32) {
-        PRINT_ERROR("%s: ARITH_BFP %s writes %s, which must be BFP or FLOAT32 (got dtype %d)", who,
-                    mathField, field, (int)q->type);
-        exit(1);
-    }
 }
 
 void addValidateConfig(const addConfig_t *cfg, const char *who) {
@@ -58,8 +52,23 @@ void addValidateConfig(const addConfig_t *cfg, const char *who) {
                     who, (int)cfg->forwardMath.type, (int)cfg->propLossMath.type);
         exit(1);
     }
-    requireAddWire(cfg->outputQ, cfg->forwardMath, "forwardMath", "outputQ", who);
-    requireAddWire(cfg->propLossQ, cfg->propLossMath, "propLossMath", "propLossQ", who);
+    requireAddWire(cfg->outputQ, "outputQ", who);
+    requireAddWire(cfg->propLossQ, "propLossQ", who);
+    /* The BFP raw has an epilogue into a BFP or FLOAT32 wire only. */
+    if (cfg->forwardMath.type == ARITH_BFP && cfg->outputQ->type != BFP &&
+        cfg->outputQ->type != FLOAT32) {
+        PRINT_ERROR("%s: ARITH_BFP forwardMath writes outputQ, which must be BFP or FLOAT32 (got "
+                    "dtype %d)",
+                    who, (int)cfg->outputQ->type);
+        exit(1);
+    }
+    /* The backward WRITE also stages a FLOAT32 dy on propLossQ's BFP widths (bfpWireAnchor). */
+    if (cfg->propLossMath.type == ARITH_BFP && cfg->propLossQ->type != BFP) {
+        PRINT_ERROR("%s: ARITH_BFP propLossMath needs a BFP propLossQ (got dtype %d); use "
+                    "ARITH_FLOAT32 propLossMath for a FLOAT32 dx",
+                    who, (int)cfg->propLossQ->type);
+        exit(1);
+    }
 }
 
 static void addFloatKernel(tensor_t **ops, size_t n, tensor_t *rawOut, tensor_t *auxOut,

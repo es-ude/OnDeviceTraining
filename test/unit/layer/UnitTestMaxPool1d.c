@@ -1693,6 +1693,7 @@ void testMaxPool1dFloatBackwardConvertsPackedWires(void) {
     poolPackedWires(&dy, &dx);
     maxPool1dBackward(r.layer, NULL, &dy.t, &dx.t, NULL);
     assertPoolPackedDx(&dx, (const float[]){0.0f, 5.0f, -3.0f, 0.0f});
+    freeTensor(r.argmax);
     freeTensor(r.output);
     freeTensor(r.input);
     freeQuantization(r.q);

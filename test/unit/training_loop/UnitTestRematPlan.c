@@ -2545,6 +2545,35 @@ void testTableInitRefusesBfpAddWithAFloat32Input(void) {
     freeQuantization(bfpQ);
 }
 
+/* x -> Quantization BFP = b1, x -> Quantization BFP = b2; ADD(b1, b2) under ARITH_SYM_INT32 into
+ * FLOAT32: the funnel refuses BFP operands under SYM_INT32 math, so the eval table refuses the
+ * pairing at init, not at the first forward. */
+void testEvalTableInitRefusesASymInt32AddOverBfpInputs(void) {
+    quantization_t *bfpQ = quantizationInitBfp(8, 8, HALF_AWAY);
+    const arithmetic_t sym = {ARITH_SYM_INT32, HALF_AWAY};
+    dagFixture_t f;
+    dagBegin(&f);
+    uint16_t b1 = graphNode(&f.g, makeQuant(bfpQ, &g_floatQ), GRAPH_INPUT);
+    uint16_t b2 = graphNode(&f.g, makeQuant(bfpQ, &g_floatQ), GRAPH_INPUT);
+    (void)graphMerge(
+        &f.g,
+        addLayerInit(&(layerQuant_t){
+            .forwardMath = sym, .propLossMath = sym, .outputQ = &g_floatQ, .propLossQ = &g_floatQ}),
+        b1, b2);
+    f.m = graphFinish(&f.g);
+    dagTensor_t xs;
+    tensor_t *x = dagInput(&xs, 1, 2);
+    rematWireTable_t *t = NULL;
+    ASSERT_EXITS_WITH_OUTPUT(
+        1,
+        "rematWireTableInitEval: ADD node 2 runs ARITH_SYM_INT32 but its input wire ACT 1 is BFP",
+        rematWireTableInitEval(&t, &f.m, x));
+    freeQuantLayer(f.layers[0]);
+    freeQuantLayer(f.layers[1]);
+    freeAddLayer(f.layers[2]);
+    freeQuantization(bfpQ);
+}
+
 void testUnbindClearsTheBorrowedInputOnly(void) {
     layer_t *model[1] = {makeRelu(&g_floatQ)};
     inputLike_t in;
@@ -6653,6 +6682,7 @@ int main(void) {
     RUN_TEST(testPackedActivationsTrainWithFloat32Gradients);
     RUN_TEST(testAFlattenAtTheModelOutputTakesTheSeedsConfig);
     RUN_TEST(testTableInitRefusesBfpAddWithAFloat32Input);
+    RUN_TEST(testEvalTableInitRefusesASymInt32AddOverBfpInputs);
     RUN_TEST(testUnbindClearsTheBorrowedInputOnly);
 #ifdef ODT_TEST_ASAN
     RUN_TEST(testAsanDeathCallbackExitsWithADistinctCode);

@@ -17,8 +17,11 @@
  * Dropout) rewrite codes and carry the grid through these helpers, so a packed wire costs its
  * packed width and needs no element-sized scratch, while a SYM_INT32 wire is read and written in
  * place. Per-tensor wires only (codeWireRequire). Callers stream in chunks of
- * ODT_CONVERSION_CHUNK_ELEMS from offset 0, so every chunk starts on a byte; reading each index
- * before writing it keeps an in-place alias (dx over dy) safe. */
+ * ODT_CONVERSION_CHUNK_ELEMS from offset 0, so every chunk starts on a byte. An in-place alias (dx
+ * over dy) is safe only when both wires have one code width: each chunk then writes just the bytes
+ * it read. A wider destination overwrites source bytes no chunk has read yet, so the caller must
+ * not alias such a pair (the remat plan aliases only equal-dtype, equal-size FLOAT32 and SYM_INT32
+ * wires). */
 
 static inline bool codeWireIsSymClass(qtype_t type) {
     return type == SYM_INT32 || type == SYM || type == ASYM;

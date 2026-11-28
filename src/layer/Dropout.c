@@ -112,8 +112,8 @@ static void dropoutForwardFloat(dropoutConfig_t *cfg, tensor_t *input, tensor_t 
 
 /* The SYM-class rule of both directions: masking keeps the masked codes, writes the zero code for
  * dropped ones and folds 1/(1-p) into the scale (canonicalized NEAREST via canonCoeffScale); the
- * eval forward (mask false) copies codes and grid. The zero point is unchanged. Alias-capable (dx
- * over dy): each index is read before it is written, and each wire keeps its own qConfig. */
+ * eval forward (mask false) copies codes and grid. The zero point is unchanged. dx may alias dy
+ * only when both have one code width (see CodeWire.h); each wire keeps its own qConfig. */
 static void dropoutCodes(dropoutConfig_t *cfg, bool mask, tensor_t *src, tensor_t *dst) {
     size_t n = calcNumberOfElementsByTensor(src);
     int32_t zero = codeWireZero(src);

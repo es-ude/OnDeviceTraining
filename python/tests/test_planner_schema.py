@@ -226,6 +226,12 @@ def test_the_schema_holds_more_than_the_planner_accepts():
     assert p.layers[2].output_dtype.params == (("qBits", 4),)
 
 
+def test_a_relu6_chain_parses_as_a_schema_problem():
+    data = base()
+    data["layers"][1] = dict(data["layers"][1], type="RELU6")
+    assert parse_problem(json.dumps(data).encode()).layers[1].type == "RELU6"
+
+
 @pytest.mark.parametrize("dtype", [
     {"kind": "ASYM", "qBits": 1},
     {"kind": "ASYM", "qBits": 16},

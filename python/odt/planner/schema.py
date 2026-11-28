@@ -35,7 +35,7 @@ WIDTH_RANGE = {("SYM", "qBits"): (2, 31), ("ASYM", "qBits"): (1, 16),
                ("BFP", "mantissaBits"): (2, 16),
                ("BFP", "exponentBits"): (2, 8)}
 LOSSES = ("CROSS_ENTROPY", "MSE")
-LAYER_TYPES = ("LINEAR", "RELU", "CONV1D", "CONV1D_TRANSPOSED", "MAXPOOL1D", "AVGPOOL1D",
+LAYER_TYPES = ("LINEAR", "RELU", "RELU6", "CONV1D", "CONV1D_TRANSPOSED", "MAXPOOL1D", "AVGPOOL1D",
                "SOFTMAX", "FLATTEN", "QUANTIZATION", "ADAPTIVE_AVGPOOL1D", "DROPOUT",
                "LAYERNORM", "GROUPNORM", "BATCHNORM1D", "ADD")
 # Buffers a layer reads; every type not listed reads one.

@@ -145,8 +145,8 @@ void rematWireTableInit(rematWireTable_t **out, const model_t *m, lossConfig_t l
                         const tensor_t *inputLike);
 /* The loss-free table of an inference scheduler: the ACT wires alone, no loss head check.
  * The caller has passed the model through modelRequireValid (the inference entries do); it
- * refuses an ADD whose ACTs mix SYM-class and BFP wires, and an ARITH_BFP ADD reading a non-BFP
- * ACT.
+ * refuses an ADD whose ACTs mix SYM-class and BFP wires, an ARITH_BFP ADD reading a non-BFP ACT,
+ * and an ARITH_SYM_INT32 ADD reading a BFP ACT.
  * Its bind keys no loss type, and its plan comes from rematPlanBuildEval only. */
 void rematWireTableInitEval(rematWireTable_t **out, const model_t *m, const tensor_t *inputLike);
 /* NULL-safe. One freeReservedMemory; never freeTensor on a slab header. */

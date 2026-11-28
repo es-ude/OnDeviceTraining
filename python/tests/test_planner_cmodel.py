@@ -142,6 +142,16 @@ def test_in_place_dx_folds_the_relu_and_flatten_gradients_into_their_upstream_ra
     assert not {t.grad_id(l) for l in (9, 7, 4, 1)} & {r.wire for r in folded}
 
 
+def test_in_place_dx_folds_a_relu6_gradient_as_it_folds_a_relu_one():
+    # RELU6 is not accepted yet (no C reference run), so wire_table refuses it; this pins the
+    # copy of C's in-place rule (RematPlan.c) for when it is admitted.
+    t = table("har")
+    t6 = dataclasses.replace(t, layer_types=tuple("RELU6" if k == "RELU" else k
+                                                  for k in t.layer_types))
+    steps = derive_steps(t, retain_of(12, set(range(1, 13))))
+    assert scan_ranges(t6, steps, True) == scan_ranges(t, steps, True)
+
+
 @pytest.mark.parametrize("model", MODELS)
 def test_every_golden_dry_plan_line_matches_the_copy_of_c(model):
     t = table(model)

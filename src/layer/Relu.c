@@ -209,12 +209,12 @@ void relu6Forward(layer_t *layer, tensor_t *input, tensor_t *output, const layer
     }
 }
 
-/* Alias-capable: propLoss may share loss's bytes (same-index read-then-write). */
 /* ---- Relu-family backward ----------------------------------------------------------------
  * dx = dy where the forward input passes the mask, else dy's zero. The mask reads the forward
  * input in its own dtype; the copy runs in dy's, and dx carries dy's config (remat D63), so
- * neither follows propLossMath. Alias-capable for FLOAT32 and SYM-class pairs: dx may share dy's
- * bytes (same-index read-then-write). A BFP pair needs one geometry and disjoint storage. */
+ * neither follows propLossMath. dx may share dy's bytes when both have one code width (FLOAT32,
+ * or SYM-class codes of one width; see CodeWire.h); a wider dx must not alias dy. A BFP pair
+ * needs one geometry and disjoint storage. */
 
 typedef struct reluMask {
     const tensor_t *x;

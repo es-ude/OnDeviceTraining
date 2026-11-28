@@ -597,6 +597,12 @@ static tensor_t *bfpScratchOf(tensor_t *stored) {
     return t;
 }
 
+/* The shape and quantization stay with the stored tensor: never freeTensor a scratch view. */
+static void freeBfpScratch(tensor_t *scratch) {
+    freeReservedMemory(scratch->data);
+    freeReservedMemory(scratch);
+}
+
 /* Random positive 8-bit codes in [64, 127] and stored exponents spread over 4
  * binades: every product has one sign and sits near the top, so the sums
  * reach the guard's 2^30 with live low bits. */
@@ -655,8 +661,12 @@ static void runWgIntegerAccumulate(void) {
         initBfpRawQuantization(&rawQC, &rawQ);
         tensor_t raw;
         setTensorValues(&raw, (uint8_t *)rawMant, wT->shape, &rawQ, NULL);
-        conv2dWeightGradKernelBfpRaw(bfpScratchOf(x), bfpScratchOf(gy), k, 1, &raw);
+        tensor_t *xCodes = bfpScratchOf(x);
+        tensor_t *gyCodes = bfpScratchOf(gy);
+        conv2dWeightGradKernelBfpRaw(xCodes, gyCodes, k, 1, &raw);
         bfpAccRefAccumulate(ref, refE, rawMant, rawE, N, GS, GM, 8, HALF_AWAY, NULL);
+        freeBfpScratch(gyCodes);
+        freeBfpScratch(xCodes);
         freeTensor(gy);
         freeTensor(x);
     }
@@ -664,6 +674,7 @@ static void runWgIntegerAccumulate(void) {
     TEST_ASSERT_EQUAL_INT32_ARRAY(ref, got, N);
     TEST_ASSERT_EQUAL_UINT8_ARRAY(refE, ((bfpQConfig_t *)w->grad->quantization->qConfig)->exponents,
                                   N / GS);
+    freeConv2dLayer(layer);
     freeQuantization(q);
 }
 
@@ -729,6 +740,7 @@ void testConv2dWeightGradBfpIntoBfpGradAccumulatesTwoCallsInIntegers(void) {
         freeTensor(gy);
         freeTensor(x);
     }
+    freeConv2dLayer(layer);
     freeQuantization(q);
     runWgIntegerAccumulate();
 }

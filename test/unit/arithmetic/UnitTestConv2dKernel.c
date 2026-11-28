@@ -97,6 +97,11 @@ static tensor_t *runForward(const conv2dGold_t *f) {
     tensor_t *b = f->bData ? makeBiasTensor(f->w[0], f->bData) : NULL;
     tensor_t *y = makeFloatTensor(f->y, NULL);
     conv2dKernelFloat32(x, w, b, &kernel, f->groups, y);
+    freeTensor(x);
+    freeTensor(w);
+    if (b != NULL) {
+        freeTensor(b);
+    }
     return y;
 }
 
@@ -105,6 +110,7 @@ void testConv2dForwardFloat32MatchesTorchOnEveryFixture() {
         const conv2dGold_t *f = &conv2dGolds[i];
         tensor_t *y = runForward(f);
         assertClose(f->name, "y", f->yRef, (const float *)y->data, elems(f->y));
+        freeTensor(y);
     }
 }
 
@@ -115,6 +121,7 @@ void testConv2dForwardFloat32SameStride2DiffersFromExplicitOnEvenInput() {
 
     assertClose(same->name, "y", same->yRef, (const float *)y->data, elems(same->y));
     TEST_ASSERT_TRUE(maxAbsDiff(explicitPad->yRef, (const float *)y->data, elems(same->y)) > 1e-2f);
+    freeTensor(y);
 }
 
 void testConv2dDxFloat32MatchesTorchOnEveryFixture() {

@@ -191,7 +191,9 @@ def export_init(model: Kwt, out_dir: Path) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     def save(name: str, t: torch.Tensor) -> None:
-        np.save(out_dir / f"{name}.npy", t.detach().cpu().numpy().astype(np.float32))
+        # C order: np.save writes a transposed view as fortran_order, which the C loader refuses
+        np.save(out_dir / f"{name}.npy",
+                np.ascontiguousarray(t.detach().cpu().numpy(), dtype=np.float32))
 
     save("proj.weight", model.proj.weight.unsqueeze(-1))
     save("proj.bias", model.proj.bias)

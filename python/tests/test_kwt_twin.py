@@ -87,6 +87,20 @@ def test_export_init_writes_c_layouts_whose_products_equal_the_twin(tmp_path):
                                    att.out(h).numpy(), rtol=1e-5, atol=1e-6)
 
 
+def test_export_init_files_are_c_order(tmp_path):
+    """The C loader (npyLoadFlat) refuses fortran_order files, and np.save writes a transposed
+    view as Fortran order: every exported tensor must be C-contiguous on disk."""
+    kwt = _kwt()
+    kwt.export_init(kwt.Kwt(12), tmp_path)
+    fortran = []
+    for f in sorted(tmp_path.glob("*.npy")):
+        with open(f, "rb") as fp:
+            np.lib.format.read_magic(fp)
+            if np.lib.format.read_array_header_1_0(fp)[1]:
+                fortran.append(f.name)
+    assert fortran == []
+
+
 TRAIN_N = 512
 SEED = 3
 

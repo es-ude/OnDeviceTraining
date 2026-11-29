@@ -1,5 +1,7 @@
 #define SOURCE_FILE "UNIT_TEST_GELU"
 
+#include <float.h>
+#include <math.h>
 #include <stddef.h>
 
 #include "ArithmeticType.h"
@@ -13,9 +15,11 @@
 #include "expected_gelu.h"
 #include "unity.h"
 
-/* libm's erff and exp differ from torch's by an ulp or two, and in the negative tail 1 + erf
- * cancels, so the check is absolute. It sits far below the 4.7e-4 erf/tanh gap at the probe. */
-#define GELU_TOL 1e-6f
+/* libm's erff and exp differ from torch's by a few ulp, and each platform regenerates the gold
+ * with its own torch. The absolute part covers the negative tail, where 1 + erf cancels; the
+ * relative part (at most 4 ulp) covers |y| up to 6, where 1e-6 alone is only 2 ulp. Both stay
+ * far below the 4.7e-4 erf/tanh gap at the probe. */
+#define GELU_TOL(expected) (1e-6f + 4.0f * FLT_EPSILON * fabsf(expected))
 
 void setUp(void) {}
 void tearDown(void) {}
@@ -46,7 +50,7 @@ void testGeluForwardFloat32MatchesTorchExact(void) {
 
     const float *out = (const float *)y->data;
     for (size_t i = 0; i < geluX_len; i++) {
-        TEST_ASSERT_FLOAT_WITHIN(GELU_TOL, geluExpectedY[i], out[i]);
+        TEST_ASSERT_FLOAT_WITHIN(GELU_TOL(geluExpectedY[i]), geluExpectedY[i], out[i]);
     }
     freeTensor(y);
     freeTensor(x);
@@ -67,7 +71,7 @@ void testGeluBackwardFloat32MatchesTorch(void) {
 
     const float *out = (const float *)dx->data;
     for (size_t i = 0; i < geluX_len; i++) {
-        TEST_ASSERT_FLOAT_WITHIN(GELU_TOL, geluExpectedDx[i], out[i]);
+        TEST_ASSERT_FLOAT_WITHIN(GELU_TOL(geluExpectedDx[i]), geluExpectedDx[i], out[i]);
     }
     freeTensor(dx);
     freeTensor(dy);
@@ -86,7 +90,8 @@ void testGeluIsNotTheTanhApproximation(void) {
 
     geluForward(layer, x, y, NULL);
 
-    TEST_ASSERT_FLOAT_WITHIN(GELU_TOL, geluTanhProbeErfY, ((const float *)y->data)[0]);
+    TEST_ASSERT_FLOAT_WITHIN(GELU_TOL(geluTanhProbeErfY), geluTanhProbeErfY,
+                             ((const float *)y->data)[0]);
     freeTensor(y);
     freeTensor(x);
     freeGeluLayer(layer);

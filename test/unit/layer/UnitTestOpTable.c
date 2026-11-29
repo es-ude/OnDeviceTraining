@@ -182,6 +182,13 @@ void testOpTableGlobalAvgPool2dReadsInputsNever(void) {
     TEST_ASSERT_EQUAL_UINT8(1u, opFunctions[GLOBAL_AVGPOOL2D].arity);
 }
 
+/* GELU's dx = dy (Phi(x) + x phi(x)) is read off x, so its backward always reads the forward
+ * input; a wrong NEVER would let the remat plan free it. */
+void testOpTableGeluReadsInputsAlways(void) {
+    TEST_ASSERT_EQUAL_UINT8(OP_READS_ALWAYS, opFunctions[GELU].readsInputs);
+    TEST_ASSERT_EQUAL_UINT8(1u, opFunctions[GELU].arity);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testEveryLayerRowIsAUnaryRowWithAllThreeFunctions);
@@ -192,5 +199,6 @@ int main(void) {
     RUN_TEST(testOpTableConv2dReadsInputsIfTrainable);
     RUN_TEST(testOpTableRelu6ReadsInputsAlways);
     RUN_TEST(testOpTableGlobalAvgPool2dReadsInputsNever);
+    RUN_TEST(testOpTableGeluReadsInputsAlways);
     return UNITY_END();
 }

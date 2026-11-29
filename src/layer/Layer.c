@@ -11,6 +11,7 @@
 #include "Conv2d.h"
 #include "Dropout.h"
 #include "Flatten.h"
+#include "Gelu.h"
 #include "GlobalAvgPool2d.h"
 #include "GroupNorm.h"
 #include "Layer.h"
@@ -77,7 +78,8 @@ layerFunctions_t layerFunctions[] = {
     [CONV2D] = {conv2dForward, conv2dBackward, conv2dCalcOutputShape},
     [RELU6] = {relu6Forward, relu6Backward, reluCalcOutputShape},
     [GLOBAL_AVGPOOL2D] = {globalAvgPool2dForward, globalAvgPool2dBackward,
-                          globalAvgPool2dCalcOutputShape}};
+                          globalAvgPool2dCalcOutputShape},
+    [GELU] = {geluForward, geluBackward, reluCalcOutputShape}};
 
 _Static_assert(sizeof layerFunctions / sizeof layerFunctions[0] == LAYER_TYPE_COUNT,
                "one layerFunctions row per layerType_t member: LAYER_TYPE_COUNT must follow the "

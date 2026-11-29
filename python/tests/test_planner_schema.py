@@ -110,8 +110,8 @@ BAD = [
     ("bfp without group", with_change(
         ("layers", 2, "propLossDtype"), {"kind": "BFP", "mantissaBits": 8, "exponentBits": 8}),
      "layers[2].propLossDtype: BFP needs the integer field 'groupSize'"),
-    ("type", with_change(("layers", 1, "type"), "GELU"),
-     "layers[1].type: 'GELU' is not a layer type this schema knows"),
+    ("type", with_change(("layers", 1, "type"), "SWISH"),
+     "layers[1].type: 'SWISH' is not a layer type this schema knows"),
     ("frozen", with_change(("layers", 1, "frozen"), 0), "layers[1].frozen: expected true or false"),
     ("stats missing", with_change(("layers", 1, "trackRunningStats"), DELETE),
      "layers[1]: missing key 'trackRunningStats'"),
@@ -230,6 +230,12 @@ def test_a_relu6_chain_parses_as_a_schema_problem():
     data = base()
     data["layers"][1] = dict(data["layers"][1], type="RELU6")
     assert parse_problem(json.dumps(data).encode()).layers[1].type == "RELU6"
+
+
+def test_a_gelu_chain_parses_as_a_schema_problem():
+    data = base()
+    data["layers"][1] = dict(data["layers"][1], type="GELU")
+    assert parse_problem(json.dumps(data).encode()).layers[1].type == "GELU"
 
 
 @pytest.mark.parametrize("dtype", [

@@ -23,6 +23,8 @@
 #include "DropoutApi.h"
 #include "Flatten.h"
 #include "FlattenApi.h"
+#include "Gelu.h"
+#include "GeluApi.h"
 #include "GlobalAvgPool2d.h"
 #include "GlobalPool2dApi.h"
 #include "GroupNorm.h"
@@ -85,7 +87,8 @@ _Static_assert(CONV2D == 15, "layerType_t wire tag: CONV2D must stay 15 (append-
 _Static_assert(RELU6 == 16, "layerType_t wire tag: RELU6 must stay 16 (append-only enum)");
 _Static_assert(GLOBAL_AVGPOOL2D == 17,
                "layerType_t wire tag: GLOBAL_AVGPOOL2D must stay 17 (append-only enum)");
-_Static_assert(LAYER_TYPE_COUNT == 18,
+_Static_assert(GELU == 18, "layerType_t wire tag: GELU must stay 18 (append-only enum)");
+_Static_assert(LAYER_TYPE_COUNT == 19,
                "new layerType_t member: append it after the last one, move LAYER_TYPE_COUNT to "
                "it and add its wire-tag pin above");
 
@@ -1432,6 +1435,51 @@ static void testGlobalAvgPool2dRoundTrips(void) {
     TEST_ASSERT_EQUAL(FLOAT32, gotPropLossQ);
 }
 
+/*! GELU writes only the layer tail: both arithmetic slots with their rounding modes and both
+ *  wire configs come back into a GELU skeleton (whose SYM_INT32 outputQ starts at 12 bits, so
+ *  the 8 must come from the file). */
+static void testGeluRoundTrips(void) {
+    quantization_t *floatQ = quantizationInitFloat();
+    quantization_t *symQ = quantizationInitSymInt32WithBits(HALF_AWAY, 8);
+    quantization_t *skeletonSymQ = quantizationInitSymInt32WithBits(HALF_AWAY, 12);
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, floatQ);
+    lq.forwardMath = (arithmetic_t){.type = ARITH_SYM_INT32, .roundingMode = SR_HALF_AWAY};
+    lq.propLossMath = (arithmetic_t){.type = ARITH_BFP, .roundingMode = HALF_AWAY};
+    lq.outputQ = symQ;
+    layer_t *serialLayer = geluLayerInitOwning(&lq);
+    layerQuantInitUniform(&lq, floatQ);
+    lq.outputQ = skeletonSymQ;
+    layer_t *deserialLayer = geluLayerInitOwning(&lq);
+    layer_t *serialModel[] = {serialLayer};
+    layer_t *deserialModel[] = {deserialLayer};
+
+    FILE *f = fopen(FILE_PATH, "wb");
+    serializeModel(&MODEL_CHAIN(serialModel, 1), f);
+    fclose(f);
+    f = fopen(FILE_PATH, "rb");
+    deserializeModel(&MODEL_CHAIN(deserialModel, 1), f);
+    fclose(f);
+    geluConfig_t got = *deserialLayer->config->gelu;
+    qtype_t gotOutputQ = got.outputQ->type;
+    uint8_t gotOutputBits = ((symInt32QConfig_t *)got.outputQ->qConfig)->qMaxBits;
+    qtype_t gotPropLossQ = got.propLossQ->type;
+
+    freeGeluLayer(deserialLayer);
+    freeGeluLayer(serialLayer);
+    freeQuantization(skeletonSymQ);
+    freeQuantization(symQ);
+    freeQuantization(floatQ);
+
+    TEST_ASSERT_EQUAL(ARITH_SYM_INT32, got.forwardMath.type);
+    TEST_ASSERT_EQUAL(SR_HALF_AWAY, got.forwardMath.roundingMode);
+    TEST_ASSERT_EQUAL(ARITH_BFP, got.propLossMath.type);
+    TEST_ASSERT_EQUAL(HALF_AWAY, got.propLossMath.roundingMode);
+    TEST_ASSERT_EQUAL(SYM_INT32, gotOutputQ);
+    TEST_ASSERT_EQUAL_UINT8(8, gotOutputBits);
+    TEST_ASSERT_EQUAL(FLOAT32, gotPropLossQ);
+}
+
 /*! ADAPTIVE_AVGPOOL1D round trip: non-trivial outputSize (5, not the trivial
  *  default of 1). `propLossMath` bumped to SYM_INT32. */
 static void testRoundTripAdaptiveAvgPool1d(void) {
@@ -2306,7 +2354,7 @@ static void testSerializeTensorBoolRoundTripsPackedData(void) {
     }
 }
 
-/* Ties the golden fixtures below to ODTS format version 10 and tensor-record
+/* Ties the golden fixtures below to ODTS format version 11 and tensor-record
  * version 9, in both directions:
  * - bumping either constant without updating its pin here is a compile error;
  *   regenerate the goldens and move the pin in the same change.
@@ -2315,8 +2363,8 @@ static void testSerializeTensorBoolRoundTripsPackedData(void) {
  *   regeneration under the old version. The literal version bytes inside the
  *   model goldens stay literals on purpose: spelling them via the macro would
  *   let the goldens follow a bump unseen. */
-_Static_assert(SERIALIZE_FORMAT_VERSION == 10u,
-               "these golden fixtures are tied to ODTS format version 10: regenerate them and "
+_Static_assert(SERIALIZE_FORMAT_VERSION == 11u,
+               "these golden fixtures are tied to ODTS format version 11: regenerate them and "
                "update this pin when bumping SERIALIZE_FORMAT_VERSION");
 _Static_assert(ODTS_TENSOR_RECORD_VERSION == 9u,
                "these golden fixtures are tied to tensor-record version 9: regenerate them and "
@@ -2440,7 +2488,7 @@ static void testGoldenBytesModelReluV5(void) {
 
     static const uint8_t expected[] = {
         /* magic */ 'O', 'D', 'T', 'S',
-        /* version u32 LE */ 0x0A, 0x00, 0x00, 0x00,
+        /* version u32 LE */ 0x0B, 0x00, 0x00, 0x00,
         /* layerCount u32 LE */ 0x01, 0x00, 0x00, 0x00,
         /* wiring: chain */ 0x00,
         /* tag RELU */ 0x01,
@@ -2495,7 +2543,7 @@ static void testSerializeScaleRecordIsDyadicV9(void) {
 
     static const uint8_t expected[] = {
         /* magic */ 'O', 'D', 'T', 'S',
-        /* version u32 LE */ 0x0A, 0x00, 0x00, 0x00,
+        /* version u32 LE */ 0x0B, 0x00, 0x00, 0x00,
         /* layerCount u32 LE */ 0x01, 0x00, 0x00, 0x00,
         /* wiring: chain */ 0x00,
         /* tag RELU */ 0x01,
@@ -2580,7 +2628,7 @@ static void testGoldenBytesModelReluAsymGroupedPropLossV5(void) {
 
     static const uint8_t expected[] = {
         /* magic */ 'O', 'D', 'T', 'S',
-        /* version u32 LE */ 0x0A, 0x00, 0x00, 0x00,
+        /* version u32 LE */ 0x0B, 0x00, 0x00, 0x00,
         /* layerCount u32 LE */ 0x01, 0x00, 0x00, 0x00,
         /* wiring: chain */ 0x00,
         /* tag RELU */ 0x01,
@@ -2639,7 +2687,7 @@ static void testGoldenBytesModelReluSymOutputV5(void) {
 
     static const uint8_t expected[] = {
         /* magic */ 'O', 'D', 'T', 'S',
-        /* version u32 LE */ 0x0A, 0x00, 0x00, 0x00,
+        /* version u32 LE */ 0x0B, 0x00, 0x00, 0x00,
         /* layerCount u32 LE */ 0x01, 0x00, 0x00, 0x00,
         /* wiring: chain */ 0x00,
         /* tag RELU */ 0x01,
@@ -2691,7 +2739,7 @@ static void testGoldenBytesModelReluSymGroupedOutputV5(void) {
 
     static const uint8_t expected[] = {
         /* magic */ 'O', 'D', 'T', 'S',
-        /* version u32 LE */ 0x0A, 0x00, 0x00, 0x00,
+        /* version u32 LE */ 0x0B, 0x00, 0x00, 0x00,
         /* layerCount u32 LE */ 0x01, 0x00, 0x00, 0x00,
         /* wiring: chain */ 0x00,
         /* tag RELU */ 0x01,
@@ -2738,7 +2786,7 @@ static void testGoldenBytesModelMaxPool1dV5(void) {
                                        'D',
                                        'T',
                                        'S',
-                                       /* version u32 LE */ 0x0A,
+                                       /* version u32 LE */ 0x0B,
                                        0x00,
                                        0x00,
                                        0x00,
@@ -2819,7 +2867,7 @@ static void testGoldenBytesModelLinearFrozenV7(void) {
                                        'D',
                                        'T',
                                        'S',
-                                       /* version u32 LE */ 0x0A,
+                                       /* version u32 LE */ 0x0B,
                                        0x00,
                                        0x00,
                                        0x00,
@@ -2926,7 +2974,7 @@ static void testGoldenBytesModelBatchNorm1dV6(void) {
     freeQuantization(floatQ);
 
     static const uint8_t expected[] = {
-        'O', 'D', 'T', 'S', /* version */ 0x0A, 0x00, 0x00, 0x00,
+        'O', 'D', 'T', 'S', /* version */ 0x0B, 0x00, 0x00, 0x00,
         /* layerCount */ 0x01, 0x00, 0x00, 0x00,
         /* wiring: chain */ 0x00,
         /* tag BATCHNORM1D */ 0x0D,
@@ -3391,7 +3439,7 @@ void testGoldenBytesModelReluAddCsrV8(void) {
                                        'D',
                                        'T',
                                        'S',
-                                       /* version u32 LE */ 0x0A,
+                                       /* version u32 LE */ 0x0B,
                                        0x00,
                                        0x00,
                                        0x00,
@@ -3532,7 +3580,7 @@ void testConv2dRecordGoldenBytes(void) {
         serializeModelToBuffer(&MODEL_CHAIN(((layer_t *[]){layer}), 1), got, sizeof(got));
 
     static const uint8_t expected[] = {/* magic */ 'O', 'D', 'T', 'S',
-                                       /* version u32 LE */ 0x0A, 0x00, 0x00, 0x00,
+                                       /* version u32 LE */ 0x0B, 0x00, 0x00, 0x00,
                                        /* layerCount u32 LE */ 0x01, 0x00, 0x00, 0x00,
                                        /* wiring: chain */ 0x00,
                                        /* tag CONV2D */ 0x0F,
@@ -3550,6 +3598,45 @@ void testConv2dRecordGoldenBytes(void) {
     freeReservedMemory(layer->config->conv2d);
     freeReservedMemory(layer->config);
     freeReservedMemory(layer);
+    freeQuantization(floatQ);
+}
+
+/* The GELU record (tag 18) is the layer tail and nothing else: forwardMath, propLossMath,
+ * outputQ, propLossQ. The two rounding modes differ, so swapped math slots show. */
+void testGeluRecordGoldenBytes(void) {
+    quantization_t *floatQ = quantizationInitFloat();
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, floatQ);
+    lq.forwardMath = (arithmetic_t){.type = ARITH_FLOAT32, .roundingMode = SR_HALF_AWAY};
+    layer_t *layer = geluLayerInit(&lq);
+    uint8_t got[64];
+    size_t length =
+        serializeModelToBuffer(&MODEL_CHAIN(((layer_t *[]){layer}), 1), got, sizeof(got));
+
+    static const uint8_t expected[] = {/* magic */ 'O',
+                                       'D',
+                                       'T',
+                                       'S',
+                                       /* version u32 LE */ 0x0B,
+                                       0x00,
+                                       0x00,
+                                       0x00,
+                                       /* layerCount u32 LE */ 0x01,
+                                       0x00,
+                                       0x00,
+                                       0x00,
+                                       /* wiring: chain */ 0x00,
+                                       /* tag GELU */ 0x12,
+                                       /* forwardMath: ARITH_FLOAT32, SR_HALF_AWAY */ 0x00,
+                                       0x01,
+                                       /* propLossMath: ARITH_FLOAT32, HALF_AWAY */ 0x00,
+                                       0x00,
+                                       /* outputQ: FLOAT32 */ 0x01,
+                                       /* propLossQ: FLOAT32 */ 0x01};
+    TEST_ASSERT_EQUAL_size_t(sizeof(expected), length);
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(expected, got, sizeof(expected));
+
+    freeGeluLayer(layer);
     freeQuantization(floatQ);
 }
 
@@ -3608,5 +3695,7 @@ int main(void) {
     RUN_TEST(testRoundTripF3);
     RUN_TEST(testConv2dRoundTripPreservesBothKernelAxesGroupsAndBiaslessness);
     RUN_TEST(testConv2dRecordGoldenBytes);
+    RUN_TEST(testGeluRoundTrips);
+    RUN_TEST(testGeluRecordGoldenBytes);
     return UNITY_END();
 }

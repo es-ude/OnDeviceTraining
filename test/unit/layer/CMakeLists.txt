@@ -474,6 +474,34 @@ add_elastic_ai_unit_test(
         odt_test_death
 )
 
+set(GEN_GELU_HEADER ${CMAKE_CURRENT_BINARY_DIR}/expected_gelu.h)
+add_custom_command(
+        OUTPUT ${GEN_GELU_HEADER}
+        COMMAND uv run ${CMAKE_CURRENT_SOURCE_DIR}/generate_expected_gelu.py
+                --out ${GEN_GELU_HEADER}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/generate_expected_gelu.py
+        COMMENT "Generating expected_gelu.h via PyTorch"
+        VERBATIM
+)
+add_custom_target(generate_expected_gelu
+        DEPENDS ${GEN_GELU_HEADER})
+
+add_elastic_ai_unit_test(
+        LIB_UNDER_TEST
+        Gelu
+        MORE_LIBS
+        CommonLayerLibs
+        GeluApi
+        LayerQuant
+        Quantization
+        QuantizationApi
+        TensorApi
+        StorageApi
+        Common
+)
+add_dependencies(UnitTestGelu generate_expected_gelu)
+target_include_directories(UnitTestGelu PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+
 add_elastic_ai_unit_test(
         LIB_UNDER_TEST
         Dropout

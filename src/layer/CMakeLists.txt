@@ -132,6 +132,18 @@ target_link_libraries(GlobalAvgPool2d PRIVATE
         Tensor
 )
 
+add_library(Gelu Gelu.c)
+target_include_directories(Gelu PUBLIC include)
+target_link_libraries(Gelu PRIVATE
+        ArithmeticType
+        Common
+        ExecuteOp
+        LayerExec
+        RNG
+        Tensor
+        m
+)
+
 add_library(Dropout Dropout.c)
 target_include_directories(Dropout PUBLIC include)
 target_link_libraries(Dropout PRIVATE
@@ -245,6 +257,7 @@ target_link_libraries(Layer PRIVATE
         AvgPool1d
         AdaptiveAvgPool1d
         GlobalAvgPool2d
+        Gelu
         Softmax
         Flatten
         QuantizationLayer
@@ -387,6 +400,7 @@ target_link_libraries(CommonLayerLibs INTERFACE
         AvgPool1d
         AdaptiveAvgPool1d
         GlobalAvgPool2d
+        Gelu
         Softmax
         Flatten
         QuantizationLayer

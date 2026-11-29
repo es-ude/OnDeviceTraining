@@ -55,6 +55,7 @@ layerLoadTargets_t layerLoadTargets(layer_t *layer) {
     case AVGPOOL1D:
     case ADAPTIVE_AVGPOOL1D:
     case GLOBAL_AVGPOOL2D:
+    case GELU:
     case DROPOUT:
     case QUANTIZATION:
     case ADD:

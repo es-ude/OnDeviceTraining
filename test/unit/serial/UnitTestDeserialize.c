@@ -54,7 +54,7 @@
 /* Current ODTS format version for hand-crafted fixtures. Bump together with
  * SERIALIZE_FORMAT_VERSION: a stale value makes every fixture below die at
  * the version check instead of at the guard it targets (a vacuous pass). */
-#define ODTS_VERSION 10u
+#define ODTS_VERSION 11u
 
 /* Fixture writer for hand-crafted files: explicit little-endian bytes, so
  * the fixtures stay valid even on a big-endian test host. */
@@ -225,7 +225,7 @@ static void testDeserializeRejectsV7Version(void) {
     layer_t *model[] = {layer};
 
     f = fopen(FILE_PATH, "rb");
-    ASSERT_EXITS_WITH_OUTPUT(1, "unsupported format version 7 (expected 10)",
+    ASSERT_EXITS_WITH_OUTPUT(1, "unsupported format version 7 (expected 11)",
                              deserializeModel(&MODEL_CHAIN(model, 1), f));
     fclose(f);
 
@@ -248,7 +248,7 @@ static void testDeserializeRejectsV8Version(void) {
     layer_t *model[] = {layer};
 
     f = fopen(FILE_PATH, "rb");
-    ASSERT_EXITS_WITH_OUTPUT(1, "unsupported format version 8 (expected 10)",
+    ASSERT_EXITS_WITH_OUTPUT(1, "unsupported format version 8 (expected 11)",
                              deserializeModel(&MODEL_CHAIN(model, 1), f));
     fclose(f);
 
@@ -270,7 +270,29 @@ static void testDeserializeRejectsAVersion9File(void) {
     layer_t *model[] = {layer};
 
     f = fopen(FILE_PATH, "rb");
-    ASSERT_EXITS_WITH_OUTPUT(1, "unsupported format version 9 (expected 10)",
+    ASSERT_EXITS_WITH_OUTPUT(1, "unsupported format version 9 (expected 11)",
+                             deserializeModel(&MODEL_CHAIN(model, 1), f));
+    fclose(f);
+
+    freeFlattenLayer(layer);
+}
+
+/*! v10 = the format before the GELU record. No v10 compatibility shim: a v10
+ *  file fails at the version check. */
+static void testDeserializeRejectsAVersion10File(void) {
+    FILE *f = fopen(FILE_PATH, "wb");
+    fwrite("ODTS", 1, 4, f);
+    writeU32LE(f, 10);
+    writeU32LE(f, 1); /* layerCount */
+    writeU8(f, 0);    /* wiring: chain */
+    writeU8(f, (uint8_t)FLATTEN);
+    fclose(f);
+
+    layer_t *layer = flattenLayerInit();
+    layer_t *model[] = {layer};
+
+    f = fopen(FILE_PATH, "rb");
+    ASSERT_EXITS_WITH_OUTPUT(1, "unsupported format version 10 (expected 11)",
                              deserializeModel(&MODEL_CHAIN(model, 1), f));
     fclose(f);
 
@@ -3513,6 +3535,7 @@ int main(void) {
     RUN_TEST(testDeserializeRejectsV7Version);
     RUN_TEST(testDeserializeRejectsV8Version);
     RUN_TEST(testDeserializeRejectsAVersion9File);
+    RUN_TEST(testDeserializeRejectsAVersion10File);
     RUN_TEST(testDeserializeConv2dRejectsDilationOtherThanOne);
     RUN_TEST(testDeserializeConv2dRejectsCausalPadding);
     RUN_TEST(testDeserializeRejectsWiringKindMismatch);

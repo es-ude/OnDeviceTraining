@@ -76,6 +76,7 @@ void forEachTrainableParameter(const model_t *m, paramVisitFn_t visit, void *ctx
         case AVGPOOL1D:
         case ADAPTIVE_AVGPOOL1D:
         case GLOBAL_AVGPOOL2D:
+        case GELU:
         case DROPOUT:
         case QUANTIZATION:
         case ADD:

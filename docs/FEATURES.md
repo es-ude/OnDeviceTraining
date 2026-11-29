@@ -38,7 +38,7 @@ end to end, plus BFP native forward+backward; packed SYM/ASYM serve as param (GE
 family, requantize route), grad and optimizer-state storage. BOOL storage (masks
 only) and grouped grad/optimizer-state templates (SYM/ASYM/BFP) are unsupported.
 
-## Layers (`layerType_t`, 18 total)
+## Layers (`layerType_t`, 19 total)
 
 | Layer | Trainable | FLOAT32 arith | SYM_INT32 arith | BFP arith | Quant params | Quant grads | (De)serialize |
 |---|:--:|:--:|:--:|:--:|:--:|:--:|:--:|
@@ -52,6 +52,7 @@ only) and grouped grad/optimizer-state templates (SYM/ASYM/BFP) are unsupported.
 | `RELU` | – | ✓ | ✓ scale-transparent (SYM_INT32, packed SYM, ASYM: clamps at the zero point; the factories run a packed wire on codes) | ✓ packed-transparent | n/a | n/a | ✓ |
 | `RELU6` | – | ✓ | ✓ scale-transparent (ceiling code `round(6/s)`; packed SYM, ASYM: `[z, z + c6]`) | ✓ packed-transparent (per-block ceiling) | n/a | n/a | ✓ |
 | `SOFTMAX` | – | ✓ | ~ dequant-to-float | ✓ native (fwd+bwd, i-exp + shift knob) | n/a | n/a | ✓ |
+| `GELU` | – | ✓ (exact erf form, not tanh) | – not yet (fails fast) | – not yet (fails fast) | n/a | n/a | ✓ |
 | `FLATTEN` | – | ✓ | ✓ scale-transparent (packed SYM, ASYM: byte copy, equal dtype and width) | ✓ packed-transparent | n/a | n/a | ✓ |
 | `DROPOUT` | – | ✓ | ✓ scale-transparent (packed SYM, ASYM: dropped = zero point) | ~ float bridge (BFP D4) | n/a | n/a | ✓ |
 | `MAXPOOL1D` | – | ✓ | ✓ native (fwd+bwd) | ✓ native (fwd+bwd) | n/a | n/a | ✓ |
@@ -486,7 +487,7 @@ Notes on the qualified cells:
 
 ## Serialization (`src/serial/`)
 
-- **Layers** — all 18 `layerType_t` have matching `serialize` + `deserialize` arms,
+- **Layers** — all 19 `layerType_t` have matching `serialize` + `deserialize` arms,
   each round-trip tested under `test/unit/serial/`.
 - **Dtypes** — all 7 `qtype_t` qconfigs serialize/deserialize symmetrically (INT32/
   FLOAT32/BOOL = type byte only; SYM_INT32 carries scale + rounding + bits; SYM, ASYM,
@@ -496,7 +497,7 @@ Notes on the qualified cells:
   `exponentBits` + rounding (v5) — see Model format below). Packed tensor data
   (SYM/ASYM sub-byte, BFP sub-byte mantissas, BOOL 1-bit) is byte-tight via
   `calcNumberOfBytesForData` and round-trips exactly.
-- **Model format** — `"ODTS"` magic + `version` (=10) + `layerCount` + `u8` wiring kind (0 = chain,
+- **Model format** — `"ODTS"` magic + `version` (=11) + `layerCount` + `u8` wiring kind (0 = chain,
   also for a chain the graph builder spelled as a CSR; 1 = graph) + for kind 1 the CSR record
   (`u16 inputStart[layerCount + 1]`, then `u16 inputIds[inputStart[layerCount]]`, LE) +
   per-layer type tag. Deserialize fail-fasts on magic / version / count / wiring kind /
@@ -574,6 +575,9 @@ Notes on the qualified cells:
   record (tag 17) is the layer tail only (the area comes from the input at run time).
   The kernel record's `paddingType` tag 3 is `CAUSAL` (appended, same bytes, no bump);
   CONV2D and the pool records reject it at load.
+  Since v11: the GELU record (tag 18), the layer tail only (`arithmetic forwardMath,
+  propLossMath`, `quantization outputQ, propLossQ`); the reader re-checks it with
+  `geluValidateConfig`. v10 files fail at the version check (no shim).
 - **Contract** — deserialize **fills a pre-constructed model in place** (no
   model/tensor allocation in the serial path — only a qconfig's group arrays,
   `scales[]`/`zeroPoints[]`/`exponents[]`, are freed and re-reserved on a

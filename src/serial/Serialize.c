@@ -12,6 +12,7 @@
 #include "Conv2d.h"
 #include "Dropout.h"
 #include "DyadicScale.h"
+#include "Gelu.h"
 #include "GlobalAvgPool2d.h"
 #include "GroupNorm.h"
 #include "Kernel.h"
@@ -325,6 +326,11 @@ static void serializeLayer(layer_t *layer, FILE *f) {
     case GLOBAL_AVGPOOL2D: {
         /* No geometry: the area comes from the input at run time. */
         globalAvgPool2dConfig_t *c = layer->config->globalAvgPool2d;
+        serializeLayerTail(&c->forwardMath, &c->propLossMath, c->outputQ, c->propLossQ, f);
+        break;
+    }
+    case GELU: {
+        geluConfig_t *c = layer->config->gelu;
         serializeLayerTail(&c->forwardMath, &c->propLossMath, c->outputQ, c->propLossQ, f);
         break;
     }

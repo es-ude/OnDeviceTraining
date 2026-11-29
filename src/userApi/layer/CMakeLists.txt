@@ -165,6 +165,20 @@ target_link_libraries(AdaptivePool1dApi PRIVATE
         TensorApi
 )
 
+add_library(GeluApi GeluApi.c)
+target_include_directories(GeluApi PUBLIC include)
+target_link_libraries(GeluApi PRIVATE
+        ArithmeticType
+        Common
+        Gelu
+        Layer
+        LayerQuant
+        Quantization
+        StorageApi
+        Tensor
+        TensorApi
+)
+
 add_library(GlobalPool2dApi GlobalPool2dApi.c)
 target_include_directories(GlobalPool2dApi PUBLIC include)
 target_link_libraries(GlobalPool2dApi PRIVATE

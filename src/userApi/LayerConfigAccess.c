@@ -13,6 +13,7 @@
 #include "Conv1dTransposed.h"
 #include "Conv2d.h"
 #include "Dropout.h"
+#include "Gelu.h"
 #include "GlobalAvgPool2d.h"
 #include "GroupNorm.h"
 #include "LayerConfigAccess.h"
@@ -61,6 +62,8 @@ quantization_t *layerOutputQ(layer_t *layer) {
         return layer->config->adaptiveAvgPool1d->outputQ;
     case GLOBAL_AVGPOOL2D:
         return layer->config->globalAvgPool2d->outputQ;
+    case GELU:
+        return layer->config->gelu->outputQ;
     case DROPOUT:
         return layer->config->dropout->outputQ;
     case LAYERNORM:
@@ -156,6 +159,8 @@ quantization_t *backwardWireQ(layer_t *layer) {
         return layer->config->adaptiveAvgPool1d->propLossQ;
     case GLOBAL_AVGPOOL2D:
         return layer->config->globalAvgPool2d->propLossQ;
+    case GELU:
+        return layer->config->gelu->propLossQ;
     case RELU:
     case RELU6:
         return layer->config->relu->propLossQ;
@@ -204,6 +209,8 @@ arithmetic_t layerForwardMath(layer_t *layer) {
         return layer->config->adaptiveAvgPool1d->forwardMath;
     case GLOBAL_AVGPOOL2D:
         return layer->config->globalAvgPool2d->forwardMath;
+    case GELU:
+        return layer->config->gelu->forwardMath;
     case DROPOUT:
         return layer->config->dropout->forwardMath;
     case LAYERNORM:
@@ -377,6 +384,11 @@ static const char *nonFloat32Field(layer_t *layer, bool forwardOnly) {
         return wireNonFloat32(c->forwardMath, c->propLossMath, c->outputQ, c->propLossQ,
                               forwardOnly);
     }
+    case GELU: {
+        const geluConfig_t *c = layer->config->gelu;
+        return wireNonFloat32(c->forwardMath, c->propLossMath, c->outputQ, c->propLossQ,
+                              forwardOnly);
+    }
     case DROPOUT: {
         /* The BOOL mask is not a value wire -- not gated (its element count
          * is Dropout's own guard, which fails fast at m > 1). */
@@ -440,6 +452,7 @@ bool layerForwardUpdatesState(const layer_t *layer) {
     case GROUPNORM:
     case RELU:
     case RELU6:
+    case GELU:
     case SOFTMAX:
     case MAXPOOL1D:
     case AVGPOOL1D:
@@ -512,6 +525,7 @@ size_t layerForwardCost(const layer_t *layer, size_t inElements, size_t outEleme
     case SOFTMAX:
     case RELU:
     case RELU6:
+    case GELU:
     case DROPOUT:
     case QUANTIZATION:
     case ADD:

@@ -18,6 +18,7 @@
 #include "DeserializeInternal.h"
 #include "Dropout.h"
 #include "DyadicScale.h"
+#include "Gelu.h"
 #include "GlobalAvgPool2d.h"
 #include "GroupNorm.h"
 #include "Kernel.h"
@@ -729,6 +730,12 @@ static void deserializeLayer(layer_t *layer, FILE *f) {
         globalAvgPool2dConfig_t *c = layer->config->globalAvgPool2d;
         deserializeLayerTail(&c->forwardMath, &c->propLossMath, c->outputQ, c->propLossQ, f);
         globalAvgPool2dValidateConfig(c, "deserializeModel: GLOBAL_AVGPOOL2D");
+        break;
+    }
+    case GELU: {
+        geluConfig_t *c = layer->config->gelu;
+        deserializeLayerTail(&c->forwardMath, &c->propLossMath, c->outputQ, c->propLossQ, f);
+        geluValidateConfig(c, "deserializeModel: GELU");
         break;
     }
     case DROPOUT: {

@@ -78,7 +78,8 @@
 /* one input per node, plus the second input of each ADD */
 #define MAX_EDGES (MAX_NODES + 2 * NUM_BLOCKS)
 
-/* KWT_SAME_START_STEPS range: 1 for the one-update check, the default 100 for the loss curve */
+/* KWT_SAME_START_STEPS range: 1 for the one-update check, up to 100 for the loss curve; unset
+ * runs 100, or all of epoch 0 when it is shorter (72 on data A) */
 #define SAME_START_MAX_STEPS 100
 /* validation rows whose eval-mode probabilities the same-start mode writes */
 #define SAME_START_EVAL_ROWS 200
@@ -91,9 +92,9 @@ typedef struct runConfig {
     bool recomputeProbs;
     const char *outDir;
     const char *sameStartDir; /* NULL = the recipe's training run */
-    size_t sameStartSteps;
-    bool sameStartTrace;    /* the one update's first micro-batch through tracedGrads */
-    const char *specAugDir; /* NULL = no SpecAugment; else holds masks_seed<seed>.npy */
+    size_t sameStartSteps;    /* 0 = unset, resolved once the train split is loaded */
+    bool sameStartTrace;      /* the one update's first micro-batch through tracedGrads */
+    const char *specAugDir;   /* NULL = no SpecAugment; else holds masks_seed<seed>.npy */
 } runConfig_t;
 
 static dataset_t g_train;
@@ -147,8 +148,7 @@ static runConfig_t readConfig(void) {
     cfg.recomputeProbs = envLong("KWT_RECOMPUTE_PROBS", 0, 0, 1) == 1;
     cfg.outDir = envString("KWT_OUT") != NULL ? envString("KWT_OUT") : "examples/kws_kwt/logs";
     cfg.sameStartDir = envString("KWT_SAME_START");
-    cfg.sameStartSteps =
-        (size_t)envLong("KWT_SAME_START_STEPS", SAME_START_MAX_STEPS, 1, SAME_START_MAX_STEPS);
+    cfg.sameStartSteps = (size_t)envLong("KWT_SAME_START_STEPS", 0, 1, SAME_START_MAX_STEPS);
     cfg.sameStartTrace = envLong("KWT_SAME_START_TRACE", 0, 0, 1) == 1;
     if (cfg.sameStartTrace && (cfg.sameStartDir == NULL || cfg.sameStartSteps != 1)) {
         fprintf(stderr, "ERROR: KWT_SAME_START_TRACE=1 traces the one update of a same-start "
@@ -156,6 +156,11 @@ static runConfig_t readConfig(void) {
         exit(1);
     }
     cfg.specAugDir = envString("KWT_SPECAUG");
+    /* The check must cover the mask path the sweep trains on. */
+    if (cfg.sameStartDir != NULL && cfg.specAugDir == NULL) {
+        fprintf(stderr, "ERROR: KWT_SAME_START runs with SpecAugment on: set KWT_SPECAUG\n");
+        exit(1);
+    }
     return cfg;
 }
 
@@ -780,22 +785,29 @@ static void writeValProbs(const model_t *m, const char *dir) {
     freeReservedMemory(probs);
 }
 
-/* The first cfg->sameStartSteps steps of the training run's epoch 0 at the constant LR 1e-3
+/* The first KWT_SAME_START_STEPS steps of the training run's epoch 0 at the constant LR 1e-3
  * (spec: same-start runs without the schedule, whose update 0 runs at LR 0), from the twin's
- * --export-init start and with SpecAugment when KWT_SPECAUG is set. Writes
+ * --export-init start and with SpecAugment (KWT_SPECAUG is required). Writes
  * <outDir>/step_losses.npy, the training state after the last step to <outDir>/state/ and
  * <outDir>/val_probs.npy. With KWT_SAME_START_TRACE=1 the step's first micro-batch runs through
  * tracedGrads and writes its checkpoints to <outDir>/trace/. */
 static int runSameStart(const kwtModel_t *r, const runConfig_t *cfg, trainingRng_t *rng,
                         rematScheduler_t *remat) {
-    if (getTrainSize() / BATCH < cfg->sameStartSteps) {
+    const size_t epochSteps = getTrainSize() / BATCH;
+    size_t planned = cfg->sameStartSteps;
+    if (planned == 0) {
+        /* unset: 100, or all of epoch 0 when it is shorter; at least 1, so an empty epoch fails */
+        planned = epochSteps < SAME_START_MAX_STEPS ? epochSteps : SAME_START_MAX_STEPS;
+        planned = planned > 0 ? planned : 1;
+    }
+    if (epochSteps < planned) {
         fprintf(stderr, "ERROR: KWT_SAME_START: epoch 0 holds %zu steps, fewer than %zu\n",
-                getTrainSize() / BATCH, cfg->sameStartSteps);
+                epochSteps, planned);
         exit(1);
     }
     loadTwinState(&r->model, cfg->sameStartDir);
     dataLoader_t *trainLoader = trainLoaderInit();
-    dataLoader_t window = epochPrefix(trainLoader, rng, cfg->sameStartSteps);
+    dataLoader_t window = epochPrefix(trainLoader, rng, planned);
 
     optimizer_t *adamW = createAdamW(&r->model);
     const trainingCall_t call = {.remat = remat, .rng = rng};

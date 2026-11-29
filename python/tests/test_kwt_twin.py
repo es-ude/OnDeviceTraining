@@ -177,3 +177,63 @@ def test_a_stream_shorter_than_the_run_stops_the_twin(tmp_path, monkeypatch):
     _fixture(tmp_path)
     with pytest.raises(SystemExit, match="holds 2 epochs of 512 samples; the run needs >= 3 epochs of 512"):
         _run(tmp_path, monkeypatch, steps=3)
+
+
+# --- same-start: the twin's side of examples/kws_kwt/same_start.py ---
+
+def test_same_start_step_trains_the_runs_first_batch(tmp_path, monkeypatch):
+    """The same-start step's loss is the training run's step-1 loss (taken before the update,
+    so the run's LR 0 does not matter): same start, sample order, masks, smoothing and chunks."""
+    from examples._shared.log_schema import load_log
+
+    from examples._shared.spec_augment import write_mask_stream
+
+    kwt = _kwt()
+    _fixture(tmp_path)
+    # two batches, so the first one is a choice of the sample order
+    rng = np.random.default_rng(1)
+    np.save(tmp_path / "train_x.npy", rng.standard_normal((2 * TRAIN_N, 40, 98)).astype(np.float32))
+    np.save(tmp_path / "train_y.npy", rng.integers(0, 12, 2 * TRAIN_N).astype(np.int32))
+    write_mask_stream(SEED, 1, 2 * TRAIN_N, 98, 40, tmp_path / f"masks_seed{SEED}.npy")
+    _run(tmp_path, monkeypatch, steps=1)
+    run_loss = load_log(tmp_path / "out" / "pytorch.json")["epochs"][0]["train_loss"]
+    x, y = kwt.load_split(tmp_path, "train")
+    rows = np.load(tmp_path / f"masks_seed{SEED}.npy")[0]
+    model, opt = kwt.same_start_model(12, SEED)
+    loss = kwt.same_start_train(model, opt, x, y, SEED, 1, rows, micro_batch=128)
+    assert loss.shape == (1,)
+    assert loss[0] == pytest.approx(run_loss, rel=1e-6)
+
+
+def test_float64_twin_starts_from_the_exported_values(tmp_path):
+    kwt = _kwt()
+    model32, _ = kwt.same_start_model(12, SEED)
+    kwt.export_init(model32, tmp_path)
+    model64, _ = kwt.same_start_model(12, SEED, torch.float64)
+    for name, t in kwt.c_layout(model64):
+        assert t.dtype == torch.float64
+        assert np.array_equal(t.detach().numpy(), np.load(tmp_path / f"{name}.npy")), name
+
+
+def test_training_state_lists_every_kind_in_the_export_files_order_and_layout(tmp_path):
+    kwt = _kwt()
+    _fixture(tmp_path)
+    x, y = kwt.load_split(tmp_path, "train")
+    model, opt = kwt.same_start_model(12, SEED)
+    kwt.same_start_train(model, opt, x, y, SEED, 1, micro_batch=512)
+    kwt.export_init(model, tmp_path / "after")
+    names = [n for n, _ in kwt.c_layout(model)]
+    assert len(names) == 138  # the C program's trainable parameter tensors
+    state = kwt.training_state(model, opt)
+    assert set(state) == {"param", "adam_m", "adam_v"}
+    for kind in state:
+        assert [a.size for a in state[kind]] == [np.load(tmp_path / "after" / f"{n}.npy").size
+                                                 for n in names]
+    for n, a in zip(names, state["param"], strict=True):
+        assert np.array_equal(a, np.load(tmp_path / "after" / f"{n}.npy").ravel()), n
+    # the moments are fused like the weights: wQkv's Q columns hold the query weight's moments
+    att = model.blocks[0].att
+    w_qkv = names.index("block00.att.wQkv")
+    for kind, key in (("adam_m", "exp_avg"), ("adam_v", "exp_avg_sq")):
+        want = opt.state[att.query.weight][key].T.double().numpy()
+        assert np.array_equal(state[kind][w_qkv].reshape(64, 192)[:, :64], want)

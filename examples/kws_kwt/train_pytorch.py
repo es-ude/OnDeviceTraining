@@ -182,35 +182,35 @@ def run_check() -> None:
           f"{lr_last:.10g}")
 
 
-def export_init(model: Kwt, out_dir: Path) -> None:
-    """The initial parameters as float32 .npy, one file per tensor, in the C layouts:
-    proj.weight is the Conv1d k1 weight [64, 40, 1]; attention weights act as y = x @ W, so
-    block<i>.att.wQkv is [D, 3D] with columns Q | K | V and block<i>.att.wOut is [D, D] (both
-    the transposes of torch's [out, in]); the FFN and head Linears keep torch's [out, in], the C
-    Linear layout. class_token is [D], pos_emb [99, D]."""
-    out_dir.mkdir(parents=True, exist_ok=True)
+def c_layout(model: Kwt, of=lambda p: p) -> list[tuple[str, torch.Tensor]]:
+    """(export name, tensor) per parameter in the C program's walk order and layouts, where
+    of(p) maps each torch parameter to the tensor to lay out (the parameter itself, or a
+    same-shaped optimizer buffer). proj.weight is the Conv1d k1 weight [64, 40, 1]; attention
+    weights act as y = x @ W, so block<i>.att.wQkv is [D, 3D] with columns Q | K | V and
+    block<i>.att.wOut is [D, D] (both the transposes of torch's [out, in]); the FFN and head
+    Linears keep torch's [out, in], the C Linear layout. class_token is [D], pos_emb [99, D]."""
+    out = [("proj.weight", of(model.proj.weight).unsqueeze(-1)), ("proj.bias", of(model.proj.bias)),
+           ("embed.class_token", of(model.class_emb).reshape(-1)),
+           ("embed.pos_emb", of(model.pos_emb).reshape(FRAMES + 1, D_MODEL))]
+    for i, b in enumerate(model.blocks):
+        p = f"block{i:02d}"
+        out += [(f"{p}.att.wQkv", torch.cat([of(b.att.query.weight).T, of(b.att.key.weight).T,
+                                             of(b.att.value.weight).T], dim=1)),
+                (f"{p}.att.wOut", of(b.att.out.weight).T), (f"{p}.att.bOut", of(b.att.out.bias))]
+        for name in ("ln1", "ffn1", "ffn2", "ln2"):
+            layer = getattr(b, name)
+            out += [(f"{p}.{name}.weight", of(layer.weight)), (f"{p}.{name}.bias", of(layer.bias))]
+    return out + [("head.weight", of(model.head.weight)), ("head.bias", of(model.head.bias))]
 
-    def save(name: str, t: torch.Tensor) -> None:
+
+def export_init(model: Kwt, out_dir: Path) -> None:
+    """The parameters as float32 .npy, one <name>.npy per c_layout entry: the start the C
+    program's KWT_SAME_START loads."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for name, t in c_layout(model):
         # C order: np.save writes a transposed view as fortran_order, which the C loader refuses
         np.save(out_dir / f"{name}.npy",
                 np.ascontiguousarray(t.detach().cpu().numpy(), dtype=np.float32))
-
-    save("proj.weight", model.proj.weight.unsqueeze(-1))
-    save("proj.bias", model.proj.bias)
-    save("embed.class_token", model.class_emb.reshape(-1))
-    save("embed.pos_emb", model.pos_emb.reshape(FRAMES + 1, D_MODEL))
-    for i, b in enumerate(model.blocks):
-        p = f"block{i:02d}"
-        save(f"{p}.att.wQkv", torch.cat([b.att.query.weight.T, b.att.key.weight.T,
-                                         b.att.value.weight.T], dim=1))
-        save(f"{p}.att.wOut", b.att.out.weight.T)
-        save(f"{p}.att.bOut", b.att.out.bias)
-        for name in ("ln1", "ffn1", "ffn2", "ln2"):
-            layer = getattr(b, name)
-            save(f"{p}.{name}.weight", layer.weight)
-            save(f"{p}.{name}.bias", layer.bias)
-    save("head.weight", model.head.weight)
-    save("head.bias", model.head.bias)
 
 
 def mask_batch(xb: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
@@ -281,6 +281,58 @@ def load_split(data_dir: Path, split: str) -> tuple[torch.Tensor, torch.Tensor]:
         raise SystemExit(f"ERROR: {data_dir}/{split}: expected [N, {IN_CHANNELS}, {FRAMES}] items "
                          "and N labels")
     return x, y
+
+
+def same_start_model(classes: int, seed: int,
+                     dtype: torch.dtype = torch.float32) -> tuple[Kwt, torch.optim.AdamW]:
+    """The seeded start every same-start run shares (the training run's own init). Built and
+    initialised in float32 and only then cast, so a float64 twin starts from exactly the values
+    export_init writes."""
+    torch.manual_seed(seed)
+    model = Kwt(classes).to(dtype)
+    return model, make_optimizer(model)
+
+
+def same_start_train(model: Kwt, optimizer: torch.optim.Optimizer, x: torch.Tensor,
+                     y: torch.Tensor, seed: int, steps: int, mask_rows: np.ndarray | None = None,
+                     *, micro_batch: int) -> np.ndarray:
+    """The first `steps` updates of the training run's epoch 0 at the optimizer's constant LR
+    (no schedule), on the CPU; returns each update's loss. x: [N, 40, 98] float32; mask_rows:
+    epoch 0 of a SpecAugment stream, or None. Batches are masked in float32, then cast to the
+    model's dtype."""
+    dtype = next(model.parameters()).dtype
+    iters = len(x) // BATCH
+    if iters < steps:
+        raise SystemExit(f"ERROR: epoch 0 holds only {iters} of the {steps} same-start steps")
+    order = torch.tensor(list(iter(KeyedShuffleSampler(len(x), seed, reshuffle=True))))
+    rows = None if mask_rows is None else torch.from_numpy(np.asarray(mask_rows))
+    model.train()
+    losses = []
+    for b in range(steps):
+        ids = order[b * BATCH:(b + 1) * BATCH]
+        xb = x[ids] if rows is None else mask_batch(x[ids], rows[ids])
+        losses.append(train_step(model, optimizer, xb.transpose(1, 2).to(dtype), y[ids],
+                                 micro_batch).item())
+    return np.asarray(losses, dtype=np.float64)
+
+
+def training_state(model: Kwt, optimizer: torch.optim.AdamW) -> dict[str, list[np.ndarray]]:
+    """param, adam_m (exp_avg) and adam_v (exp_avg_sq) as flat float64 arrays in the C program's
+    walk order and layouts, the order its same-start state files take. Call after at least one
+    step (AdamW creates its moments on the first)."""
+    return {kind: [t.detach().double().numpy().ravel() for _, t in c_layout(model, of)]
+            for kind, of in (("param", lambda p: p),
+                             ("adam_m", lambda p: optimizer.state[p]["exp_avg"]),
+                             ("adam_v", lambda p: optimizer.state[p]["exp_avg_sq"]))}
+
+
+def eval_probs(model: Kwt, x: torch.Tensor) -> np.ndarray:
+    """Eval-mode softmax over [N, 40, 98] inputs, as float64 [N, classes]."""
+    model.eval()
+    with torch.no_grad():
+        logits = model(x.transpose(1, 2).to(next(model.parameters()).dtype))
+    model.train()
+    return torch.softmax(logits, dim=1).double().numpy()
 
 
 def _env_int(name: str, default: int, lo: int, hi: int) -> int:

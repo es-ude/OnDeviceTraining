@@ -14,6 +14,7 @@
 #include "Sub.h"
 
 #include <math.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 
@@ -60,17 +61,35 @@ static size_t reducePhysOffset(tensor_t *t, size_t k, size_t b, size_t j) {
     return calcElementIndexByIndices(rank, t->shape->dimensions, idx, t->shape->orderOfDimensions);
 }
 
+static bool reduceIsIdentityOrder(const tensor_t *t) {
+    for (size_t d = 0; d < t->shape->numberOfDimensions; d++) {
+        if (t->shape->orderOfDimensions[d] != d) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* reducePhysOffset for an input whose identity flag the caller computed once per call: an
+ * identity-order input is row-major, so (b, j) sits at b*N + j. Only the address changes,
+ * never which terms are summed or their order, so both branches give bit-identical sums. */
+static inline size_t reduceOffset(tensor_t *t, bool identity, size_t k, size_t N, size_t b,
+                                  size_t j) {
+    return identity ? b * N + j : reducePhysOffset(t, k, b, j);
+}
+
 void meanOverTrailingAxesFloat32(tensor_t *in, size_t k, tensor_t *meanOut) {
     size_t K;
     size_t N;
     blockGeom(in, k, &K, &N);
+    const bool identity = reduceIsIdentityOrder(in);
     float *x = (float *)in->data;
     float *m = (float *)meanOut->data;
     for (size_t b = 0; b < K; b++) {
         pairwiseSumFloat32_t acc;
         pairwiseSumInitFloat32(&acc);
         for (size_t j = 0; j < N; j++) {
-            pairwiseSumAddFloat32(&acc, x[reducePhysOffset(in, k, b, j)]);
+            pairwiseSumAddFloat32(&acc, x[reduceOffset(in, identity, k, N, b, j)]);
         }
         m[b] = divFloat32s(pairwiseSumResultFloat32(&acc), (float)N);
     }
@@ -81,6 +100,7 @@ void varianceBiasedOverTrailingAxesFloat32(tensor_t *in, size_t k, tensor_t *mea
     size_t K;
     size_t N;
     blockGeom(in, k, &K, &N);
+    const bool identity = reduceIsIdentityOrder(in);
     float *x = (float *)in->data;
     float *m = (float *)meanIn->data;
     float *v = (float *)varOut->data;
@@ -88,7 +108,7 @@ void varianceBiasedOverTrailingAxesFloat32(tensor_t *in, size_t k, tensor_t *mea
         pairwiseSumFloat32_t acc;
         pairwiseSumInitFloat32(&acc);
         for (size_t j = 0; j < N; j++) {
-            float d = subFloat32s(x[reducePhysOffset(in, k, b, j)], m[b]);
+            float d = subFloat32s(x[reduceOffset(in, identity, k, N, b, j)], m[b]);
             pairwiseSumAddFloat32(&acc, squareFloat32(d));
         }
         v[b] = divFloat32s(pairwiseSumResultFloat32(&acc), (float)N);
@@ -99,13 +119,14 @@ void sumSquaresOverTrailingAxesFloat32(tensor_t *in, size_t k, tensor_t *ssqOut)
     size_t K;
     size_t N;
     blockGeom(in, k, &K, &N);
+    const bool identity = reduceIsIdentityOrder(in);
     float *x = (float *)in->data;
     float *s = (float *)ssqOut->data;
     for (size_t b = 0; b < K; b++) {
         pairwiseSumFloat32_t acc;
         pairwiseSumInitFloat32(&acc);
         for (size_t j = 0; j < N; j++) {
-            float v = x[reducePhysOffset(in, k, b, j)];
+            float v = x[reduceOffset(in, identity, k, N, b, j)];
             pairwiseSumAddFloat32(&acc, squareFloat32(v));
         }
         s[b] = pairwiseSumResultFloat32(&acc);

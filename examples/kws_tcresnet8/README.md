@@ -159,8 +159,8 @@ The 100-step loss curve is printed and saved, with the first step where the two 
 more than 1e-4, but it never fails the check. Any two float32 implementations part within a few
 steps: a ReLU input near zero rounds to the other side, and LR 0.1 with momentum amplifies it.
 PyTorch float32 parts from its own float64 run at step 3 on A full. C parts earlier than PyTorch
-float32 mainly because its BatchNorm sums batch × time in one float32 accumulator. The
-training-level C-vs-PyTorch test is the 10-seed comparison in `compare.py`.
+float32 mainly because its BatchNorm summed batch × time in one float32 accumulator; with the
+pairwise sums C now uses, it parts at step 3–8 on the six runs below. The training-level C-vs-PyTorch test is the 10-seed comparison in `compare.py`.
 
 Measured (seed 42, `examples` preset), with the earlier rule (plain twins, checks 1, 2 and 5):
 
@@ -233,6 +233,10 @@ any ReLU and are not explained by this. The next section explains them.
 
 ## Same-start with C's ReLU decisions
 
+The BN experiment and the first 6-run table below were measured while C's BN, Reduce, LN, GN and
+bias-gradient sums still ran through one float32 accumulator. C's float32 sums are now pairwise;
+the rerun after that change is the last part of this section.
+
 **BN running statistics (masked seed 2, first batch).** For every BN layer, its step-1 input was
 replayed three ways: float64; float32 in C's order and formula (one sequential accumulator over
 batch, then time; two-pass biased variance; n/(n−1) and the 0.003 update in float32); and PyTorch
@@ -256,8 +260,8 @@ to 1.20e-5 and 1.68e-5.
 from up to 2.6e-2 to about 1e-5 on all six runs. Kill criterion: any run with a param or
 momentum d(C) above 1e-4 means ties are not the whole cause.
 
-Measured with commit 04326a36 (`feat(examples): same-start state check uses C's ReLU
-decisions`; A full, `examples` preset, gcc 15.2 on Linux x86-64, fresh build dir). d(C) / bound
+Before pairwise summation, measured with commit 04326a36 (`feat(examples): same-start state check
+uses C's ReLU decisions`; A full, `examples` preset, gcc 15.2 on Linux x86-64, fresh build dir). d(C) / bound
 per kind (FAIL marked); disputes = elements where C and the plain float64 twin decide
 differently, with the largest |t64 pre|:
 
@@ -290,11 +294,12 @@ Step-1 loss passes everywhere (relative error ≤ 3.1e-7). Only seed 0 unmasked 
 
   None is far from 0 against O(1) activations. Their source is not traced per element; the
   BN-statistics rounding above shifts normalised activations by about that much.
-- The fix is not chosen here. The candidates are pairwise summation in C's reductions, or a
-  floor derived from the sum length. Neither has been shown to close the param misses. The
-  factor, the floor and the 1e-5 limit are unchanged.
+- The candidate fixes were pairwise summation in C's reductions, or a floor derived from the sum
+  length. Pairwise summation was chosen; the factor, the floor and the 1e-5 limit stayed as
+  they are.
 
-**Mutations (seed 0 unmasked, each a temporary change to C, reverted; d(C) / bound):**
+**Mutations before pairwise summation (seed 0 unmasked, each a temporary change to C, reverted;
+d(C) / bound):**
 
 | break | param | momentum | running mean | running var | verdict |
 |---|---|---|---|---|---|
@@ -309,6 +314,61 @@ in the thousands. For a BN whose running variance stays near 1, the factor moves
 by 0.003/(n − 1) ≈ 6e-7, which is below the floor. A missing unbias factor would therefore go
 unseen in a model without such a layer. Mutation (iv) shows only in param: after one step the
 momentum buffer holds the gradient, whatever the LR.
+
+### After pairwise summation
+
+**Prediction, stated before the rerun.** With pairwise sums, BN running mean, running variance and
+param d(C) fall below the bound on all six runs, and the largest disputed |t64 pre| stays near
+1e-5 or below. Kill criterion: any run that still misses; the floor, factor and limit stay as they
+are either way.
+
+Measured with commit f59ea20d (the same check commit, now on top of the pairwise sums; A full,
+`examples` preset with no build type, gcc 15.2 on Linux x86-64, fresh build dir). d(C) / bound per
+kind:
+
+| seed | arm | param | momentum | running mean | running var | disputes | traced = untraced | eval |
+|---|---|---|---|---|---|---|---|---|
+| 0 | unmasked | 8.92e-7 / 1.46e-5 | 2.41e-6 / 1.83e-5 | 1.33e-7 / 1e-5 | 8.53e-8 / 1e-5 | 0 | yes | 200/200 |
+| 0 | masked | 1.13e-6 / 1.03e-5 | 6.13e-6 / 4.36e-5 | 1.19e-7 / 1e-5 | 6.34e-8 / 1e-5 | 2, 1.93e-6 | yes | 200/200 |
+| 1 | unmasked | 1.66e-6 / 1.31e-5 | 3.85e-6 / 5.24e-5 | 1.77e-7 / 1e-5 | 7.45e-8 / 1e-5 | 0 | yes | 200/200 |
+| 1 | masked | 1.62e-6 / 1.00e-5 | 7.64e-6 / 2.66e-5 | 1.35e-7 / 1e-5 | 9.81e-8 / 1e-5 | 1, 7.56e-7 | yes | 200/200 |
+| 2 | unmasked | 8.30e-7 / 1.00e-5 | 6.00e-6 / 3.38e-5 | 1.38e-7 / 1e-5 | 1.02e-7 / 1e-5 | 0 | yes | 200/200 |
+| 2 | masked | 1.12e-6 / 1.93e-5 | 8.38e-6 / 5.53e-5 | 1.20e-7 / 1e-5 | 8.03e-8 / 1e-5 | 0 | yes | 200/200 |
+
+All six pass every check. Step-1 loss is within a relative 3.2e-7. Largest d(C) / bound per kind,
+before and after:
+
+| | param | momentum | running mean | running var | largest disputed \|pre\| | runs passing |
+|---|---|---|---|---|---|---|
+| before (commit 04326a36) | 2.64 | 0.94 | 1.68 | 1.30 | 1.97e-5 | 1 of 6 |
+| after (commit f59ea20d) | 0.16 | 0.29 | 0.018 | 0.010 | 1.93e-6 | 6 of 6 |
+
+- The prediction holds. The single float32 accumulator was the cause of the running-statistics
+  misses, and pairwise summation fixed it: C's running buffers now sit at about the d(t32) level
+  (1e-7) instead of above the floor.
+- The param misses, untraced above, closed as well: param d(C) fell from 1.2e-5–2.9e-5 to
+  8.3e-7–1.7e-6. Pairwise summation also covers the BN and bias gradients, which is the likely
+  path; it was not traced per tensor.
+- The disputed ReLU elements fell from 15 on the masked runs to 3, and every one above 1e-5 is
+  gone. That supports the reading above that BN rounding moved them. What is left is the traced
+  tie of the SpecAugment section (1.93e-6, block 3 `relu_a`) and two below 1e-6.
+- The curve still parts within a few steps (first step above 1e-4: 3 to 8), as ties make it do.
+
+**Mutations after pairwise summation (seed 0 unmasked, commit f59ea20d, same breaks; d(C) /
+bound):**
+
+| break | param | momentum | running mean | running var | verdict |
+|---|---|---|---|---|---|
+| none | 8.92e-7 / 1.46e-5 (0.06×) | 2.41e-6 / 1.83e-5 (0.13×) | 1.33e-7 / 1e-5 | 8.53e-8 / 1e-5 | PASS |
+| (i) weight decay also on the BN group | 9.99e-5 / 1.46e-5 (6.9×) | 5.25e-2 / 1.83e-5 (2871×) | pass | pass | FAIL |
+| (ii) no weight decay on conv/fc | 1.00e-4 / 1.46e-5 (6.9×) | 1.10e-2 / 1.83e-5 (603×) | pass | pass | FAIL |
+| (iii) running variance without n/(n−1) | pass | pass | pass | 8.44e-5 / 1e-5 (8.4×) | FAIL |
+| (iv) BN group at 2× LR | 1.00 / 1.46e-5 (68721×) | pass | pass | pass | FAIL |
+
+All four still turn check 2 red, by about the same factors. The unbroken run now sits at 0.06× of
+the param bound instead of 0.85×, so the weakest param break ((i) and (ii), 6.9×) is now about
+110× above it instead of about 8×. The blind spot of (iii) is unchanged: the 6e-7 shift of a running
+variance near 1 is still below the 1e-5 floor.
 
 **What the check still does not cover:**
 - the momentum factor 0.9 (one step has no momentum history);

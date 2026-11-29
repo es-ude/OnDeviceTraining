@@ -173,6 +173,41 @@ void testConv1dLayerInitBorrowingPaddingDefaultIsValid(void) {
     freeQuantization(q);
 }
 
+/* The factory hands CAUSAL to the kernel: L_out = L, and output t sees only
+ * inputs <= t (an impulse at the last step leaves every earlier output at the
+ * bias). */
+void testConv1dLayerInitCausalKeepsLengthAndSeesOnlyThePast(void) {
+    quantization_t *q = quantizationInitFloat();
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, q);
+    const rngKey_t initKey = rngFold(rngKeyFromSeed(1u), RNG_TAG_INIT, 0u);
+    layer_t *layer = conv1dLayerInit(&(conv1dInit_t){.inChannels = 1,
+                                                     .outChannels = 1,
+                                                     .kernelSize = 3,
+                                                     .dilation = 2,
+                                                     .padding = CAUSAL,
+                                                     .weightInit.key = &initKey},
+                                     &lq);
+    size_t dims[] = {1, 1, 8};
+    tensor_t *input = initTensor(buildOwnedShape(dims, 3), quantizationInitFloat(), NULL);
+    ((float *)input->data)[7] = 1.0f;
+    tensor_t *output = initTensor(buildOwnedShape(dims, 3), quantizationInitFloat(), NULL);
+
+    conv1dForward(layer, input, output, NULL);
+
+    float bias = ((float *)layer->config->conv1d->bias->param->data)[0];
+    float lastTap = ((float *)layer->config->conv1d->weights->param->data)[2];
+    for (size_t t = 0; t < 7; t++) {
+        TEST_ASSERT_EQUAL_FLOAT(bias, ((float *)output->data)[t]);
+    }
+    TEST_ASSERT_EQUAL_FLOAT(bias + lastTap, ((float *)output->data)[7]);
+
+    freeTensor(output);
+    freeTensor(input);
+    freeConv1dLayer(layer);
+    freeQuantization(q);
+}
+
 void testConv1dLayerInitOwningDeepCopiesQuantizations(void) {
     quantization_t *q = quantizationInitFloat();
     layerQuant_t lq;
@@ -474,6 +509,7 @@ int main(void) {
     RUN_TEST(testConv1dLayerInitBorrowingBiasDefaultResolvesToTrue);
     RUN_TEST(testConv1dLayerInitBorrowingBiasFalseLeavesBiasNull);
     RUN_TEST(testConv1dLayerInitBorrowingPaddingDefaultIsValid);
+    RUN_TEST(testConv1dLayerInitCausalKeepsLengthAndSeesOnlyThePast);
     RUN_TEST(testConv1dLayerInitOwningDeepCopiesQuantizations);
     RUN_TEST(testConv1dLayerInitOwningFreesAllAllocationsWithoutLeak);
     RUN_TEST(testConv1dLayerInitKeepsFloat32GradEvenWithSymInt32BackwardMath);

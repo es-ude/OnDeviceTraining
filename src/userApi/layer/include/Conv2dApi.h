@@ -33,7 +33,8 @@ typedef struct conv2dInit {
     size_t stride; /* 0 → 1 */
     /* 0 → VALID. EXPLICIT with paddingAmount = kernelSize / 2 reproduces PyTorch's
      * padding=k//2. SAME is TF-minimal: at stride 2 on an even input it pads bottom/right only
-     * and reads other pixels than PyTorch, so torch weights need EXPLICIT. */
+     * and reads other pixels than PyTorch, so torch weights need EXPLICIT. CAUSAL is
+     * rejected (Conv1d only). */
     paddingType_t padding;
     size_t paddingAmount;    /* symmetric pad per side; used ONLY when padding == EXPLICIT */
     size_t groups;           /* 0 → 1; groups == inChannels == outChannels is depthwise */

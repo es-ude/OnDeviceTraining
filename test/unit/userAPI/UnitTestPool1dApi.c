@@ -235,6 +235,22 @@ void testAvgPool1dLayerInitOwningDeepCopiesTwoQuantizations(void) {
 
 #define POOL_INVALID_ARITH ((arithmeticType_t)7)
 
+void testPool1dLayerInitRejectsCausalPadding(void) {
+    quantization_t *q = quantizationInitFloat();
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, q);
+    ASSERT_EXITS_WITH_OUTPUT(1, "maxPool1dLayerInit: CAUSAL padding is Conv1d only",
+                             (void)maxPool1dLayerInit(&(maxPool1dInit_t){.kernelSize = 2,
+                                                                         .inputChannels = 2,
+                                                                         .inputLength = 8,
+                                                                         .padding = CAUSAL},
+                                                      &lq));
+    ASSERT_EXITS_WITH_OUTPUT(
+        1, "avgPool1dLayerInit: CAUSAL padding is Conv1d only",
+        (void)avgPool1dLayerInit(&(avgPool1dInit_t){.kernelSize = 2, .padding = CAUSAL}, &lq));
+    freeQuantization(q);
+}
+
 void testMaxPool1dLayerInitRejectsUnsupportedArithmetic(void) {
     quantization_t *q = quantizationInitFloat();
     layerQuant_t badForward;
@@ -584,6 +600,7 @@ int main(void) {
     RUN_TEST(testAvgPool1dLayerInitBorrowingStrideDefaultsToKernelSize);
     RUN_TEST(testAvgPool1dLayerInitOwningDeepCopiesTwoQuantizations);
     RUN_TEST(testMaxPool1dLayerInitRejectsUnsupportedArithmetic);
+    RUN_TEST(testPool1dLayerInitRejectsCausalPadding);
     RUN_TEST(testMaxPool1dLayerInitRejectsBfpMathWithoutBfpWire);
     RUN_TEST(testAvgPool1dLayerInitRejectsUnsupportedArithmetic);
     RUN_TEST(testAvgPool1dLayerInitRejectsBfpMathWithoutBfpWire);

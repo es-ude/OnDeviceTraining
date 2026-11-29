@@ -309,6 +309,38 @@ static void testDeserializeConv2dRejectsDilationOtherThanOne(void) {
     freeQuantization(floatQ);
 }
 
+/*! CAUSAL is Conv1d only: a loaded CONV2D record carrying it on either axis
+ *  stops at the config check. */
+static void testDeserializeConv2dRejectsCausalPadding(void) {
+    quantization_t *floatQ = quantizationInitFloat();
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, floatQ);
+    const rngKey_t key = rngFold(rngKeyFromSeed(1u), RNG_TAG_INIT, 0u);
+    conv2dInit_t init = {
+        .inChannels = 2, .outChannels = 3, .kernelSize = 3, .weightInit.key = &key};
+    for (size_t axis = 0; axis < 2; axis++) {
+        layer_t *serialLayer = conv2dLayerInitOwning(&init, &lq);
+        layer_t *skeletonLayer = conv2dLayerInitOwning(&init, &lq);
+        kernel2d_t *k = serialLayer->config->conv2d->kernel;
+        (axis == 0 ? &k->h : &k->w)->paddingType = CAUSAL;
+        layer_t *serialModel[] = {serialLayer};
+        layer_t *skeletonModel[] = {skeletonLayer};
+
+        FILE *f = fopen(FILE_PATH, "wb");
+        serializeModel(&MODEL_CHAIN(serialModel, 1), f);
+        fclose(f);
+
+        f = fopen(FILE_PATH, "rb");
+        ASSERT_EXITS_WITH_OUTPUT(1, "deserializeModel: CONV2D: CAUSAL padding is Conv1d only",
+                                 deserializeModel(&MODEL_CHAIN(skeletonModel, 1), f));
+        fclose(f);
+
+        freeConv2dLayer(skeletonLayer);
+        freeConv2dLayer(serialLayer);
+    }
+    freeQuantization(floatQ);
+}
+
 /*! A file wired as a graph cannot load into a chain skeleton: the layers would
  *  read the wrong buffers. */
 static void testDeserializeRejectsWiringKindMismatch(void) {
@@ -3032,6 +3064,39 @@ static void testDeserializeConv1dRejectsGroupsNotDividingOutChannels(void) {
     freeQuantization(floatQ);
 }
 
+/* A CAUSAL Conv1d record loads back as CAUSAL. */
+static void testDeserializeConv1dLoadsCausalPadding(void) {
+    quantization_t *floatQ = quantizationInitFloat();
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, floatQ);
+    const rngKey_t initKey = rngFold(rngKeyFromSeed(1u), RNG_TAG_INIT, 0u);
+    conv1dInit_t causalInit = {.inChannels = 2,
+                               .outChannels = 2,
+                               .kernelSize = 3,
+                               .dilation = 2,
+                               .padding = CAUSAL,
+                               .weightInit.key = &initKey};
+    conv1dInit_t validInit = {
+        .inChannels = 2, .outChannels = 2, .kernelSize = 3, .weightInit.key = &initKey};
+    layer_t *serialLayer = conv1dLayerInitOwning(&causalInit, &lq);
+    layer_t *skeletonLayer = conv1dLayerInitOwning(&validInit, &lq);
+    layer_t *serialModel[] = {serialLayer};
+    layer_t *skeletonModel[] = {skeletonLayer};
+
+    FILE *f = fopen(FILE_PATH, "wb");
+    serializeModel(&MODEL_CHAIN(serialModel, 1), f);
+    fclose(f);
+    f = fopen(FILE_PATH, "rb");
+    deserializeModel(&MODEL_CHAIN(skeletonModel, 1), f);
+    fclose(f);
+    TEST_ASSERT_EQUAL_INT(CAUSAL, skeletonLayer->config->conv1d->kernel->paddingType);
+    TEST_ASSERT_EQUAL_size_t(2, skeletonLayer->config->conv1d->kernel->dilation);
+
+    freeConv1dLayer(skeletonLayer);
+    freeConv1dLayer(serialLayer);
+    freeQuantization(floatQ);
+}
+
 /* The LINEAR record carries the weight dims, and forward reads one bias value per weight row:
  * a [3, 2] weight (and grad) keeps the element count of the skeleton's [2, 3] but its 2-element
  * bias is one row short. */
@@ -3449,6 +3514,7 @@ int main(void) {
     RUN_TEST(testDeserializeRejectsV8Version);
     RUN_TEST(testDeserializeRejectsAVersion9File);
     RUN_TEST(testDeserializeConv2dRejectsDilationOtherThanOne);
+    RUN_TEST(testDeserializeConv2dRejectsCausalPadding);
     RUN_TEST(testDeserializeRejectsWiringKindMismatch);
     RUN_TEST(testDeserializeRejectsLayerCountMismatch);
     RUN_TEST(testDeserializeRejectsTagMismatch);
@@ -3529,6 +3595,7 @@ int main(void) {
     RUN_TEST(testDeserializeDropoutRejectsAnOutOfRangeP);
     RUN_TEST(testDeserializeLinearRejectsBiasNotMatchingOutFeatures);
     RUN_TEST(testDeserializeConv1dRejectsGroupsNotDividingOutChannels);
+    RUN_TEST(testDeserializeConv1dLoadsCausalPadding);
     RUN_TEST(testDeserializeConv1dTransposedRejectsNonValidPadding);
     RUN_TEST(testDeserializeConv1dTransposedRejectsOutputPaddingAtStride);
     RUN_TEST(testDeserializeConv1dTransposedRejectsGroupsNotDividingInChannels);

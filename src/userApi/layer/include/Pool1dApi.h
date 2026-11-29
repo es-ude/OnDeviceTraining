@@ -31,7 +31,7 @@ typedef struct maxPool1dInit {
     size_t inputLength;
     /* OPTIONAL — zero-init defaults */
     size_t stride;         /* 0 → kernelSize (PyTorch pool convention) */
-    paddingType_t padding; /* 0 → VALID */
+    paddingType_t padding; /* 0 → VALID; CAUSAL is rejected (Conv1d only) */
     size_t dilation;       /* 0 → 1 */
 } maxPool1dInit_t;
 
@@ -42,7 +42,7 @@ typedef struct avgPool1dInit {
     size_t kernelSize;
     /* OPTIONAL */
     size_t stride;         /* 0 → kernelSize */
-    paddingType_t padding; /* 0 → VALID */
+    paddingType_t padding; /* 0 → VALID; CAUSAL is rejected (Conv1d only) */
 } avgPool1dInit_t;
 
 /*! Borrowing variant — allocates kernel and (for MaxPool) the argmax

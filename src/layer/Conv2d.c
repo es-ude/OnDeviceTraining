@@ -21,6 +21,10 @@ void conv2dValidateConfig(const conv2dConfig_t *cfg, const char *who) {
                     kernel->w.stride);
         exit(1);
     }
+    if (kernel->h.paddingType == CAUSAL || kernel->w.paddingType == CAUSAL) {
+        PRINT_ERROR("%s: CAUSAL padding is Conv1d only", who);
+        exit(1);
+    }
     if (kernel->h.dilation != 1 || kernel->w.dilation != 1) {
         PRINT_ERROR("%s: dilation (h %zu, w %zu) must be 1", who, kernel->h.dilation,
                     kernel->w.dilation);

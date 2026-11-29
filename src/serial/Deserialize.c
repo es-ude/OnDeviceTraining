@@ -264,12 +264,20 @@ static void deserializeArithmetic(arithmetic_t *arithmetic, FILE *f) {
     arithmetic->roundingMode = (roundingMode_t)roundingTag;
 }
 
+/* The pools have no config validator; CAUSAL is Conv1d only. */
+static void rejectCausalPoolKernel(const kernel_t *kernel, const char *who) {
+    if (kernel->paddingType == CAUSAL) {
+        PRINT_ERROR("%s: CAUSAL padding is Conv1d only", who);
+        exit(1);
+    }
+}
+
 static void deserializeKernel(kernel_t *kernel, FILE *f) {
     kernel->size = (size_t)serialReadU32LE(f);
     uint8_t paddingTag = serialReadU8(f);
-    if (paddingTag > (uint8_t)EXPLICIT) {
+    if (paddingTag > (uint8_t)CAUSAL) {
         PRINT_ERROR("deserializeKernel: paddingType %u is out of range (max %u)", paddingTag,
-                    (unsigned)EXPLICIT);
+                    (unsigned)CAUSAL);
         exit(1);
     }
     kernel->paddingType = (paddingType_t)paddingTag;
@@ -680,6 +688,7 @@ static void deserializeLayer(layer_t *layer, FILE *f) {
     case MAXPOOL1D: {
         maxPool1dConfig_t *maxPool1dConfig = layer->config->maxPool1d;
         deserializeKernel(maxPool1dConfig->kernel, f);
+        rejectCausalPoolKernel(maxPool1dConfig->kernel, "deserializeModel: MAXPOOL1D");
         deserializeLayerTail(&maxPool1dConfig->forwardMath, &maxPool1dConfig->propLossMath,
                              maxPool1dConfig->outputQ, maxPool1dConfig->propLossQ, f);
         break;
@@ -687,6 +696,7 @@ static void deserializeLayer(layer_t *layer, FILE *f) {
     case AVGPOOL1D: {
         avgPool1dConfig_t *avgPool1dConfig = layer->config->avgPool1d;
         deserializeKernel(avgPool1dConfig->kernel, f);
+        rejectCausalPoolKernel(avgPool1dConfig->kernel, "deserializeModel: AVGPOOL1D");
         deserializeLayerTail(&avgPool1dConfig->forwardMath, &avgPool1dConfig->propLossMath,
                              avgPool1dConfig->outputQ, avgPool1dConfig->propLossQ, f);
         break;

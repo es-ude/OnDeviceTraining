@@ -129,6 +129,20 @@ void testConv2dLayerInitRejectsGroupsNotDividingChannels(void) {
     freeQuantization(q);
 }
 
+void testConv2dLayerInitRejectsCausalPadding(void) {
+    quantization_t *q = quantizationInitFloat();
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, q);
+    ASSERT_EXITS_WITH_OUTPUT(1, "conv2dLayerInit: CAUSAL padding is Conv1d only",
+                             (void)conv2dLayerInit(&(conv2dInit_t){.inChannels = 2,
+                                                                   .outChannels = 2,
+                                                                   .kernelSize = 3,
+                                                                   .padding = CAUSAL,
+                                                                   .weightInit.key = initKey()},
+                                                   &lq));
+    freeQuantization(q);
+}
+
 void testConv2dLayerInitOwningFreesAllAllocationsWithoutLeak(void) {
     for (int i = 0; i < 5; i++) {
         quantization_t *q = quantizationInitFloat();
@@ -229,6 +243,7 @@ int main(void) {
     RUN_TEST(testConv2dLayerInitDefaultWeightsWithinPyTorchBound);
     RUN_TEST(testConv2dLayerInitPaddingDefaultIsValid);
     RUN_TEST(testConv2dLayerInitRejectsGroupsNotDividingChannels);
+    RUN_TEST(testConv2dLayerInitRejectsCausalPadding);
     RUN_TEST(testConv2dLayerInitOwningFreesAllAllocationsWithoutLeak);
     RUN_TEST(testSgdCollectsConv2dWeightAndBiasAndSkipsFrozen);
     RUN_TEST(testConv2dGroupedXavierFanOutCountsAllOutputChannels);

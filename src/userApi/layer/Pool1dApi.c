@@ -87,6 +87,10 @@ static void validateMaxPool1dInit(maxPool1dInit_t *init) {
         PRINT_ERROR("maxPool1dLayerInit: inputLength must be > 0");
         exit(1);
     }
+    if (init->padding == CAUSAL) {
+        PRINT_ERROR("maxPool1dLayerInit: CAUSAL padding is Conv1d only");
+        exit(1);
+    }
 }
 
 static void validateLayerQuantForMaxPool1d(layerQuant_t *lq) {
@@ -202,6 +206,10 @@ static void validateAvgPool1dInit(avgPool1dInit_t *init) {
     }
     if (init->kernelSize == 0) {
         PRINT_ERROR("avgPool1dLayerInit: kernelSize must be > 0");
+        exit(1);
+    }
+    if (init->padding == CAUSAL) {
+        PRINT_ERROR("avgPool1dLayerInit: CAUSAL padding is Conv1d only");
         exit(1);
     }
 }

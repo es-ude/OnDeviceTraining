@@ -33,6 +33,7 @@
 #include "LinearApi.h"
 #include "LossFunction.h"
 #include "Model.h"
+#include "MultiHeadAttentionApi.h"
 #include "OpTable.h"
 #include "Pool1dApi.h"
 #include "QuantLayerApi.h"
@@ -3979,6 +3980,32 @@ void testNullOrZeroedSpecMeansStoreAll(void) {
     freeModel(model, HAR_N);
 }
 
+/* MultiHeadAttention keeps its saved qkv, probs and context in its config, outside the plan's
+ * wires, so only the store-everything plan is admitted: any other policy stops at plan build,
+ * whatever the model's size. STORE_ALL still builds. */
+void testRematRefusesMhaUnderNonStoreAllPolicy(void) {
+    const rngKey_t key = rngFold(rngKeyFromSeed(3u), RNG_TAG_INIT, 0u);
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, &g_floatQ);
+    layer_t *mha = mhaLayerInit(
+        &(mhaInit_t){
+            .embedDim = 8, .numHeads = 2, .seqLen = 5, .maxRows = 2, .weightInit.key = &key},
+        &lq);
+    layer_t *model[1] = {mha};
+    inputLike_t in;
+    rematWireTable_t *t =
+        initTable(model, 1, MSE, makeInput(&in, (size_t[]){2, 5, 8}, 3, &g_floatQ));
+    rematPlan_t *p = NULL;
+
+    ASSERT_EXITS_WITH_OUTPUT(1, "remat: MULTI_HEAD_ATTENTION supports REMAT_PLAN_STORE_ALL only",
+                             rematPlanBuild(&p, t, &MODEL_CHAIN(model, 1),
+                                            &(rematPlanSpec_t){.policy = REMAT_PLAN_LIVENESS}));
+    rematPlan_t *storeAll = buildPlan(t, model, NULL);
+    rematPlanFree(storeAll);
+    rematWireTableFree(t);
+    freeMhaLayer(mha);
+}
+
 /* An uninitialised stack spec must not become a garbage plan. */
 void testPlanBuildExitsOnAnUnknownPolicy(void) {
     layer_t *model[1] = {makeRelu(&g_floatQ)};
@@ -6938,6 +6965,7 @@ int main(void) {
 #endif
     RUN_TEST(testNullOrZeroedSpecMeansStoreAll);
     RUN_TEST(testPlanBuildExitsOnAnUnknownPolicy);
+    RUN_TEST(testRematRefusesMhaUnderNonStoreAllPolicy);
     RUN_TEST(testSingleLinearUnderCrossEntropyDiesAtTheTable);
     RUN_TEST(testAllFrozenPlanHasNoBackwardPhase);
     RUN_TEST(testPlanFreeIsNullSafe);

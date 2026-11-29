@@ -48,6 +48,7 @@ add_elastic_ai_unit_test(
         LIB_UNDER_TEST
         RematPlan
         MORE_LIBS
+        MultiHeadAttentionApi
         odt_test_scale
         DyadicScale
         RematScheduler

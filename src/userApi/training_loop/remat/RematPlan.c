@@ -1083,6 +1083,22 @@ static void buildEvalProgram(rematPlan_t *p, uint8_t *block, const programLayout
     eval->peakLiveBytes = peakLiveBytesOf(eval, t);
 }
 
+/* MultiHeadAttention keeps the state its backward reads in its own config buffers, outside the
+ * plan's wires, where no plan policy accounts for it; until one does, its models run under
+ * STORE_ALL only. The training call's default plan is LIVENESS, so such a model must pass an
+ * explicit STORE_ALL spec. */
+static void requireStoreAllForAttention(rematPlanPolicy_t policy, const model_t *m) {
+    if (policy == REMAT_PLAN_STORE_ALL) {
+        return;
+    }
+    for (size_t j = 0; j < m->numLayers; j++) {
+        if (m->layers[j]->type == MULTI_HEAD_ATTENTION) {
+            PRINT_ERROR("remat: MULTI_HEAD_ATTENTION supports REMAT_PLAN_STORE_ALL only");
+            exit(1);
+        }
+    }
+}
+
 void rematPlanBuild(rematPlan_t **out, const rematWireTable_t *t, const model_t *m,
                     const rematPlanSpec_t *spec) {
     const rematPlanSpec_t storeAll = {.policy = REMAT_PLAN_STORE_ALL};
@@ -1095,6 +1111,7 @@ void rematPlanBuild(rematPlan_t **out, const rematWireTable_t *t, const model_t 
         PRINT_ERROR("rematPlanBuild: unknown policy %d", (int)policy);
         exit(1);
     }
+    requireStoreAllForAttention(policy, m);
     requireTheFieldsOfThePolicy(spec);
     requireAChainForInPlace(spec, t);
     if (policy == REMAT_PLAN_SEQUENCE) {

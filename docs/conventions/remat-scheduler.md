@@ -93,6 +93,10 @@ A scheduler binds against the model as it is at each call.
   recomputes a BatchNorm1d that tracks running statistics and is not frozen;
   untracked and frozen ones are recomputed. The re-check does not make a
   configuration change during a call safe.
+- **A model with a MULTI_HEAD_ATTENTION layer plans under `REMAT_PLAN_STORE_ALL` only**: its saved
+  state lives in the layer's config, outside the wires, so `rematPlanBuild` exits on any other
+  policy (`remat: MULTI_HEAD_ATTENTION supports REMAT_PLAN_STORE_ALL only`), the training call's
+  LIVENESS default included; pass an explicit STORE_ALL spec. Evaluation plans are unaffected.
 - **The report's recompute numbers are those of the init** (`refwdSteps`,
   `forwardCost`, `recomputeCost`): a later edit that changes a layer's forward
   cost but no key fact shows in them only after a fresh init.

@@ -19,7 +19,8 @@ all four checks hold:
    validation samples (unmasked), and C and PyTorch fp32 agree on the argmax of >= 199 of them.
 
 KWT has GELU and no ReLU, so there are no on/off decisions to force (unlike kws_tcresnet8's
-check). The 100-step loss curve is printed and saved for information only.
+check). The loss curve over the first 100 updates (all 72 of epoch 0 on data A) is printed and
+saved for information only.
 
 The mask stream exists for seeds 0-9 only, so pick --seed among them.
 
@@ -41,7 +42,7 @@ HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 from examples.kws_kwt.train_pytorch import (  # noqa: E402
-    c_layout, eval_probs, export_init, load_split, open_spec_aug, same_start_model,
+    BATCH, c_layout, eval_probs, export_init, load_split, open_spec_aug, same_start_model,
     same_start_train, spec_aug_path, training_state)
 
 KINDS = ("param", "adam_m", "adam_v")
@@ -54,9 +55,15 @@ STATE_FLOOR = 1e-6
 EVAL_ROWS = 200
 EVAL_MIN_AGREE = 199
 MICRO_BATCH = 64  # the sweep's; both sides sum the batch mean over the same 8 chunks
-CURVE_STEPS = 100
+CURVE_MAX_STEPS = 100
 CURVE_REL_TOL = 1e-4
 C_BINARY = REPO_ROOT / "build/examples/examples/kws_kwt/train_c_kws_kwt"
+
+
+def curve_steps(train_size: int) -> int:
+    """The curve's length: 100 updates, or all of epoch 0 when it is shorter (72 on data A); a
+    same-start never runs past epoch 0, on either side."""
+    return min(CURVE_MAX_STEPS, train_size // BATCH)
 
 
 def tensor_distances(x: list[np.ndarray], ref: list[np.ndarray]) -> np.ndarray:
@@ -201,7 +208,7 @@ def main() -> int:
     val_x = val_x[:EVAL_ROWS]
     classes = int(y.max()) + 1
     # the C program opens one epoch of the stream in same-start mode
-    rows = np.asarray(open_spec_aug(spec_aug_path(args.specaug, args.seed), 1, len(x))[0])
+    rows = np.array(open_spec_aug(spec_aug_path(args.specaug, args.seed), 1, len(x))[0])
 
     def twin(dtype: torch.dtype, steps: int):
         model, opt = same_start_model(classes, args.seed, dtype)
@@ -215,19 +222,20 @@ def main() -> int:
     for name, dtype in (("t32", torch.float32), ("t64", torch.float64)):
         model, opt, losses = twin(dtype, 1)
         one[name] = (losses[0], training_state(model, opt), eval_probs(model, val_x))
-    curve_py = twin(torch.float32, CURVE_STEPS)[2]
+    steps = curve_steps(len(x))
+    curve_py = twin(torch.float32, steps)[2]
 
     run_c(args.c_binary, args.data_dir, args.specaug, args.seed, init_dir, 1, out / "one_step")
     run_c(args.c_binary, args.data_dir, args.specaug, args.seed, init_dir, 1,
           out / "one_step_traced", trace=True)
-    run_c(args.c_binary, args.data_dir, args.specaug, args.seed, init_dir, CURVE_STEPS, out / "curve")
+    run_c(args.c_binary, args.data_dir, args.specaug, args.seed, init_dir, steps, out / "curve")
     c_loss = float(np.load(out / "one_step" / "step_losses.npy")[0])
     c_state = load_c_state(out / "one_step" / "state", [a.size for a in one["t32"][1]["param"]])
     c_probs = np.load(out / "one_step" / "val_probs.npy").astype(np.float64)
     curve_c = np.load(out / "curve" / "step_losses.npy").astype(np.float64)
 
     rel = np.abs(curve_c - curve_py) / np.abs(curve_py)
-    for step in range(CURVE_STEPS):
+    for step in range(steps):
         print(f"step {step + 1:3d}: pytorch {curve_py[step]:.7f}  c {curve_c[step]:.7f}  rel {rel[step]:.2e}")
     departed = np.flatnonzero(rel > CURVE_REL_TOL)
     first_departure = int(departed[0]) + 1 if departed.size else None
@@ -239,7 +247,7 @@ def main() -> int:
         traced=traced_check(c_output_files(out / "one_step"),
                             c_output_files(out / "one_step_traced")))
     print_verdict(verdict)
-    verdict["curve"] = {"steps": CURVE_STEPS, "rel_tol": CURVE_REL_TOL,
+    verdict["curve"] = {"steps": steps, "rel_tol": CURVE_REL_TOL,
                         "first_departure_step": first_departure, "max_rel": float(rel.max()),
                         "argmax_step": int(rel.argmax()) + 1,
                         "pytorch": curve_py.tolist(), "c": curve_c.tolist()}

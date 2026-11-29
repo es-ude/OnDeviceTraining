@@ -185,3 +185,11 @@ def test_an_infinite_twin_distance_does_not_widen_the_bound_to_infinity():
     v = _verdict(state_t32=t32)
     assert v["state"]["adam_m"]["pass"] is False
     assert v["pass"] is False
+
+
+@pytest.mark.parametrize(("train", "steps"), [(36_923, 72), (100 * 512, 100), (200 * 512, 100)])
+def test_the_curve_stays_inside_epoch_0(train, steps):
+    # neither side runs a same-start past epoch 0, which holds 72 updates on data A
+    from examples.kws_kwt.same_start import curve_steps
+
+    assert curve_steps(train) == steps

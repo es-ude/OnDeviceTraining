@@ -191,8 +191,10 @@ TC-ResNet8 rule, adapted to AdamW):
    validation samples (unmasked).
 
 KWT has GELU and no ReLU, so there are no on/off decisions to force, unlike the TC-ResNet8
-check. The 100-step loss curve is printed and saved with the first step where the two sides
-differ by more than 1e-4, but it never fails the check.
+check. The loss curve is printed and saved with the first step where the two sides differ by
+more than 1e-4, but it never fails the check. It covers the first 100 updates or, when epoch 0
+is shorter, all of epoch 0: 72 updates on data A, since neither side runs a same-start past
+epoch 0.
 
 `python/tests/test_kwt_c_program.py` runs the C binary on a tiny fixture: `c.json` follows
 `examples/_shared/log_schema.py`, same-start refuses to run without masks, and a traced and an

@@ -133,6 +133,23 @@ static size_t layerNormPhysOffset(tensor_t *t, size_t numNormDims, size_t g, siz
     return calcElementIndexByIndices(rank, t->shape->dimensions, idx, t->shape->orderOfDimensions);
 }
 
+static bool layerNormIsIdentityOrder(const tensor_t *t) {
+    for (size_t d = 0; d < t->shape->numberOfDimensions; d++) {
+        if (t->shape->orderOfDimensions[d] != d) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* layerNormPhysOffset for a wire whose identity flag the caller computed once per kernel call:
+ * an identity-order wire is row-major, so (g, j) sits at g*N + j. Only the address changes,
+ * never which terms a loop visits or their order, so both branches give bit-identical sums. */
+static inline size_t layerNormOffset(tensor_t *t, bool identity, size_t numNormDims, size_t N,
+                                     size_t g, size_t j) {
+    return identity ? g * N + j : layerNormPhysOffset(t, numNormDims, g, j);
+}
+
 /* All-groups stats via the Reduce arithmetic module: fills mean[G] and
  * invSigma[G] (caller stack scratch) for the WHOLE tensor with one pass each of
  * meanOverTrailingAxes* + varianceBiasedOverTrailingAxes* (k = numNormDims
@@ -428,15 +445,17 @@ static void layerNormForwardFloat(layerNormConfig_t *cfg, tensor_t *gamma, tenso
         return; /* nothing to normalize (empty group geometry) */
     }
 
+    const bool inId = layerNormIsIdentityOrder(input);
+    const bool outId = layerNormIsIdentityOrder(output);
     float mean[G];
     float invSigma[G];
     layerNormAllGroupStats(input, cfg->numNormDims, G, cfg->eps, mean, invSigma);
 
     for (size_t grp = 0; grp < G; grp++) {
         for (size_t j = 0; j < N; j++) {
-            size_t off = layerNormPhysOffset(input, cfg->numNormDims, grp, j);
+            size_t off = layerNormOffset(input, inId, cfg->numNormDims, N, grp, j);
             float nval = mulFloat32s(subFloat32s(in[off], mean[grp]), invSigma[grp]);
-            size_t outOff = layerNormPhysOffset(output, cfg->numNormDims, grp, j);
+            size_t outOff = layerNormOffset(output, outId, cfg->numNormDims, N, grp, j);
             out[outOff] = addFloat32s(mulFloat32s(g[j], nval), b[j]);
         }
     }
@@ -549,6 +568,10 @@ static void layerNormBackwardFloat(layerNormConfig_t *cfg, tensor_t *forwardInpu
         return; /* empty group geometry: no grad increments, nothing to scatter */
     }
 
+    const bool xId = layerNormIsIdentityOrder(forwardInput);
+    const bool dyId = layerNormIsIdentityOrder(loss);
+    const bool dxId = (propLoss != NULL) && layerNormIsIdentityOrder(propLoss);
+
     /* Stats from the forward's helper feed both the grad pass and the dx scatter,
      * so neither can desync from the forward. */
     float mean[G];
@@ -563,8 +586,8 @@ static void layerNormBackwardFloat(layerNormConfig_t *cfg, tensor_t *forwardInpu
         pairwiseSumInitFloat32(&accDb);
         pairwiseSumInitFloat32(&accDg);
         for (size_t g = 0; g < G; g++) {
-            size_t xoff = layerNormPhysOffset(forwardInput, cfg->numNormDims, g, j);
-            size_t dyoff = layerNormPhysOffset(loss, cfg->numNormDims, g, j);
+            size_t xoff = layerNormOffset(forwardInput, xId, cfg->numNormDims, N, g, j);
+            size_t dyoff = layerNormOffset(loss, dyId, cfg->numNormDims, N, g, j);
             float nval = (x[xoff] - mean[g]) * invSigma[g];
             float dyv = dy[dyoff];
             pairwiseSumAddFloat32(&accDb, dyv);
@@ -581,8 +604,8 @@ static void layerNormBackwardFloat(layerNormConfig_t *cfg, tensor_t *forwardInpu
         pairwiseSumInitFloat32(&accDn);
         pairwiseSumInitFloat32(&accDnN);
         for (size_t j = 0; j < N; j++) {
-            size_t xoff = layerNormPhysOffset(forwardInput, cfg->numNormDims, g, j);
-            size_t dyoff = layerNormPhysOffset(loss, cfg->numNormDims, g, j);
+            size_t xoff = layerNormOffset(forwardInput, xId, cfg->numNormDims, N, g, j);
+            size_t dyoff = layerNormOffset(loss, dyId, cfg->numNormDims, N, g, j);
             float nval = (x[xoff] - mean[g]) * invSigma[g];
             float dn = dy[dyoff] * gamma[j];
             pairwiseSumAddFloat32(&accDn, dn);
@@ -594,12 +617,12 @@ static void layerNormBackwardFloat(layerNormConfig_t *cfg, tensor_t *forwardInpu
         /* dx overwrites the same physical offset its x came from. */
         if (dx != NULL) {
             for (size_t j = 0; j < N; j++) {
-                size_t xoff = layerNormPhysOffset(forwardInput, cfg->numNormDims, g, j);
-                size_t dyoff = layerNormPhysOffset(loss, cfg->numNormDims, g, j);
+                size_t xoff = layerNormOffset(forwardInput, xId, cfg->numNormDims, N, g, j);
+                size_t dyoff = layerNormOffset(loss, dyId, cfg->numNormDims, N, g, j);
                 float nval = (x[xoff] - mean[g]) * invSigma[g];
                 float dn = dy[dyoff] * gamma[j];
                 float dxv = invSigma[g] * (dn - meanDn - nval * meanDnN);
-                size_t dxoff = layerNormPhysOffset(propLoss, cfg->numNormDims, g, j);
+                size_t dxoff = layerNormOffset(propLoss, dxId, cfg->numNormDims, N, g, j);
                 dx[dxoff] = dxv;
             }
         }

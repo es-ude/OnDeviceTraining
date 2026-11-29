@@ -557,6 +557,112 @@ void testBackwardFloatDivergentLayouts(void) {
     }
 }
 
+/* Identity-order wires take flat offsets, permuted views the general index map; both must
+ * feed the reductions the same terms in the same order, so the results are bit-identical.
+ * G = 21 groups and N = 20 features both exceed the pairwise block (16), and the values
+ * span 2^-6..2^6, so a changed summation order flips low bits. */
+#define LN_PAR_B 3
+#define LN_PAR_T 7
+#define LN_PAR_N 20
+#define LN_PAR_COUNT (LN_PAR_B * LN_PAR_T * LN_PAR_N)
+
+static float lnParityValue(uint32_t *state) {
+    *state = *state * 1664525u + 1013904223u;
+    float unit = (float)(*state >> 8) / 16777216.0f - 0.5f;
+    return ldexpf(unit, (int)((*state >> 4) % 13u) - 6);
+}
+
+/* Logical [3, 7, 20]; permuted = physical [20, 7, 3] with dims 0 and 2 swapped. */
+static tensor_t *buildLnParityWire(bool permuted, const float *logicalVals) {
+    size_t logicalDims[] = {LN_PAR_B, LN_PAR_T, LN_PAR_N};
+    if (!permuted) {
+        return buildFloatTensorND(3, logicalDims, logicalVals);
+    }
+    tensor_t *t = buildFloatTensorND(3, (size_t[]){LN_PAR_N, LN_PAR_T, LN_PAR_B}, NULL);
+    transposeTensor(t, 0, 2);
+    if (logicalVals != NULL) {
+        float *d = (float *)t->data;
+        for (size_t i = 0; i < LN_PAR_COUNT; i++) {
+            size_t idx[3];
+            calcIndicesByRawIndex(3, logicalDims, i, idx);
+            d[calcElementIndexByIndices(3, t->shape->dimensions, idx,
+                                        t->shape->orderOfDimensions)] = logicalVals[i];
+        }
+    }
+    return t;
+}
+
+static void readLnParityWire(tensor_t *t, float *logicalOut) {
+    size_t logicalDims[] = {LN_PAR_B, LN_PAR_T, LN_PAR_N};
+    for (size_t i = 0; i < LN_PAR_COUNT; i++) {
+        size_t idx[3];
+        calcIndicesByRawIndex(3, logicalDims, i, idx);
+        logicalOut[i] = ((float *)t->data)[calcElementIndexByIndices(3, t->shape->dimensions, idx,
+                                                                     t->shape->orderOfDimensions)];
+    }
+}
+
+static void runLnParity(bool permuted, const float *x, const float *dy, const float *gammaVals,
+                        const float *betaVals, float *y, float *dx, float *dgamma, float *dbeta) {
+    tensor_t *in = buildLnParityWire(permuted, x);
+    tensor_t *out = buildLnParityWire(permuted, NULL);
+    tensor_t *loss = buildLnParityWire(permuted, dy);
+    tensor_t *propLoss = buildLnParityWire(permuted, NULL);
+    size_t ns[] = {LN_PAR_N};
+    parameter_t *gamma = buildFloatParam(1, ns, gammaVals);
+    parameter_t *beta = buildFloatParam(1, ns, betaVals);
+    size_t *normShape = reserveMemory(sizeof(size_t));
+    normShape[0] = LN_PAR_N;
+    quantization_t *fq = quantizationInitFloat();
+    quantization_t *bq = quantizationInitFloat();
+    layerNormConfig_t cfg;
+    initLayerNormConfig(&cfg, gamma, beta, normShape, 1, 1e-5f, fq, bq);
+    layerConfig_t lcfg;
+    layer_t layer = makeLayerNormLayer(&cfg, &lcfg);
+
+    layerNormForward(&layer, in, out, NULL);
+    layerNormBackward(&layer, in, loss, propLoss, NULL);
+
+    readLnParityWire(out, y);
+    readLnParityWire(propLoss, dx);
+    memcpy(dgamma, gamma->grad->data, LN_PAR_N * sizeof(float));
+    memcpy(dbeta, beta->grad->data, LN_PAR_N * sizeof(float));
+
+    freeQuantization(bq);
+    freeQuantization(fq);
+    freeReservedMemory(normShape);
+    freeParameter(beta);
+    freeParameter(gamma);
+    freeTensor(propLoss);
+    freeTensor(loss);
+    freeTensor(out);
+    freeTensor(in);
+}
+
+void testFloatIdentityOrderBitIdenticalToPermutedView(void) {
+    static float x[LN_PAR_COUNT], dy[LN_PAR_COUNT];
+    float gammaVals[LN_PAR_N], betaVals[LN_PAR_N];
+    uint32_t state = 12345u;
+    for (size_t i = 0; i < LN_PAR_COUNT; i++) {
+        x[i] = lnParityValue(&state);
+        dy[i] = lnParityValue(&state);
+    }
+    for (size_t j = 0; j < LN_PAR_N; j++) {
+        gammaVals[j] = lnParityValue(&state);
+        betaVals[j] = lnParityValue(&state);
+    }
+
+    static float yA[LN_PAR_COUNT], dxA[LN_PAR_COUNT], yB[LN_PAR_COUNT], dxB[LN_PAR_COUNT];
+    float dgA[LN_PAR_N], dbA[LN_PAR_N], dgB[LN_PAR_N], dbB[LN_PAR_N];
+    runLnParity(false, x, dy, gammaVals, betaVals, yA, dxA, dgA, dbA);
+    runLnParity(true, x, dy, gammaVals, betaVals, yB, dxB, dgB, dbB);
+
+    TEST_ASSERT_EQUAL_HEX32_ARRAY((uint32_t *)yB, (uint32_t *)yA, LN_PAR_COUNT);
+    TEST_ASSERT_EQUAL_HEX32_ARRAY((uint32_t *)dxB, (uint32_t *)dxA, LN_PAR_COUNT);
+    TEST_ASSERT_EQUAL_HEX32_ARRAY((uint32_t *)dgB, (uint32_t *)dgA, LN_PAR_N);
+    TEST_ASSERT_EQUAL_HEX32_ARRAY((uint32_t *)dbB, (uint32_t *)dbA, LN_PAR_N);
+}
+
 /* #380 PR1 Task 6: a frozen twin's backward must skip the dgamma/dbeta
  * accumulate lines entirely (buffers stay all-zero) while still producing a
  * dx byte-identical to its trainable twin. Duplicates the
@@ -3962,6 +4068,7 @@ int main(void) {
     RUN_TEST(testBackwardFloatMultiGroupAccumulatesGradients);
     RUN_TEST(testBackwardFloatLongGroupAxisGradsStayWithinLogBound);
     RUN_TEST(testBackwardFloatDivergentLayouts);
+    RUN_TEST(testFloatIdentityOrderBitIdenticalToPermutedView);
     RUN_TEST(testBackwardFloatFrozenTwinDxIdenticalGradsZero);
     RUN_TEST(testFactoryBuildsGammaOnesBetaZerosAndForwards);
     RUN_TEST(testFactoryOwningDeepCopiesQuantizations);

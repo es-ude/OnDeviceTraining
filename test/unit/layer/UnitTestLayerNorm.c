@@ -15,6 +15,7 @@
 #include "Quantization.h"
 #include "QuantizationApi.h"
 #include "StorageApi.h"
+#include "SumErrorBound.h"
 #include "Tensor.h"
 #include "TensorApi.h"
 #include "TensorConversion.h"
@@ -441,6 +442,52 @@ void testBackwardFloatMultiGroupAccumulatesGradients(void) {
     for (size_t i = 0; i < 4; i++) {
         TEST_ASSERT_FLOAT_WITHIN(1e-4f, 0.f, dx[i]);
     }
+}
+
+/* KWT-like geometry: 9800 groups (batch x tokens) of 2 features. Every row is
+ * x = {1, -1} (mean 0, variance 1 exact, so n = {invSigma, -invSigma}) with
+ * dy = {0.1, -0.1}: dbeta[0] sums 9800 copies of 0.1 and dgamma[1] 9800 copies
+ * of 0.1 * invSigma, the worst case for a running sum. */
+#define LN_LONG_G 9800u
+static float lnLongX[LN_LONG_G * 2];
+static float lnLongDy[LN_LONG_G * 2];
+
+void testBackwardFloatLongGroupAxisGradsStayWithinLogBound(void) {
+    for (size_t g = 0; g < LN_LONG_G; g++) {
+        lnLongX[2 * g] = 1.0f;
+        lnLongX[2 * g + 1] = -1.0f;
+        lnLongDy[2 * g] = 0.1f;
+        lnLongDy[2 * g + 1] = -0.1f;
+    }
+    size_t dims[] = {LN_LONG_G, 2};
+    tensor_t *fwdIn = buildFloatTensorND(2, dims, lnLongX);
+    tensor_t *loss = buildFloatTensorND(2, dims, lnLongDy);
+    size_t ns[] = {2};
+    parameter_t *gamma = buildFloatParam(1, ns, (float[]){1.f, 1.f});
+    parameter_t *beta = buildFloatParam(1, ns, NULL);
+    size_t *normShape = reserveMemory(sizeof(size_t));
+    normShape[0] = 2;
+    quantization_t *fq = quantizationInitFloat();
+    quantization_t *bq = quantizationInitFloat();
+    layerNormConfig_t cfg;
+    initLayerNormConfig(&cfg, gamma, beta, normShape, 1, 1e-5f, fq, bq);
+    layerConfig_t lcfg;
+    layer_t layer = makeLayerNormLayer(&cfg, &lcfg);
+
+    layerNormBackward(&layer, fwdIn, loss, NULL, NULL);
+    float dbeta0 = ((float *)beta->grad->data)[0];
+    float dgamma1 = ((float *)gamma->grad->data)[1];
+
+    freeQuantization(bq);
+    freeQuantization(fq);
+    freeReservedMemory(normShape);
+    freeParameter(beta);
+    freeParameter(gamma);
+    freeTensor(loss);
+    freeTensor(fwdIn);
+    float invSigma = 1.0f / sqrtf(1.0f + 1e-5f);
+    assertSumWithinLogBound((double)0.1f * LN_LONG_G, dbeta0, LN_LONG_G);
+    assertSumWithinLogBound((double)(0.1f * invSigma) * LN_LONG_G, dgamma1, LN_LONG_G);
 }
 
 /* Divergent layouts: forwardInput is TRANSPOSED (physical [3,2] buffer
@@ -3913,6 +3960,7 @@ int main(void) {
     RUN_TEST(testForwardFloatTransposedInput);
     RUN_TEST(testBackwardFloatSingleGroup);
     RUN_TEST(testBackwardFloatMultiGroupAccumulatesGradients);
+    RUN_TEST(testBackwardFloatLongGroupAxisGradsStayWithinLogBound);
     RUN_TEST(testBackwardFloatDivergentLayouts);
     RUN_TEST(testBackwardFloatFrozenTwinDxIdenticalGradsZero);
     RUN_TEST(testFactoryBuildsGammaOnesBetaZerosAndForwards);

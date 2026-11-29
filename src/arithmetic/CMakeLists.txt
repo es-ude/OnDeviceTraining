@@ -131,7 +131,7 @@ target_link_libraries(MinMax PRIVATE
 
 add_library(Reduce Reduce.c)
 target_include_directories(Reduce PUBLIC include)
-target_link_libraries(Reduce PRIVATE m Common DyadicScale Div Sub Add Mul Square Arithmetic Tensor DTypes Quantization Rounding)
+target_link_libraries(Reduce PRIVATE m Common DyadicScale Div Sub Add Mul Square Arithmetic PairwiseSum Tensor DTypes Quantization Rounding)
 
 add_library(RowBroadcast RowBroadcast.c)
 target_include_directories(RowBroadcast PUBLIC include)
@@ -200,6 +200,7 @@ target_link_libraries(Conv1dKernel PRIVATE
 add_library(Conv2dKernel Conv2dKernel.c Conv2dGradKernel.c)
 target_include_directories(Conv2dKernel PUBLIC include)
 target_link_libraries(Conv2dKernel PRIVATE
+        Reduce
         DyadicScale
         SymAccumGuard
         SymGroupFold
@@ -265,6 +266,10 @@ target_compile_options(PointwiseFused PRIVATE -ffp-contract=off)
 # guarded test TUs inherit it through the link edge.
 target_compile_definitions(PointwiseFused PUBLIC
         $<$<BOOL:${ODT_TRACK_INSTRUCTIONS}>:TRACK_INSTRUCTIONS>)
+
+# Header-only cascade (pairwise) float32 sum of the FLOAT32 reductions.
+add_library(PairwiseSum INTERFACE)
+target_include_directories(PairwiseSum INTERFACE include)
 
 # Header-only SYM int32 accumulator guard (static bound + checked accumulate).
 add_library(SymAccumGuard INTERFACE)

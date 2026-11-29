@@ -75,3 +75,8 @@ target_include_directories(odt_test_scale INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/
 # DyadicScale and unity.
 add_library(odt_test_packed_wire INTERFACE)
 target_include_directories(odt_test_packed_wire INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+
+# Log-bound accuracy assert of the FLOAT32 reductions (SumErrorBound.h). Header-only; a
+# consumer also links unity and m.
+add_library(odt_test_sum_bound INTERFACE)
+target_include_directories(odt_test_sum_bound INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)

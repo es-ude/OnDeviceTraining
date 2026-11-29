@@ -10,7 +10,9 @@ as the toolchain that produced the C side: FMA contraction
 step, and libm implementations differ across compiler/libc versions. See
 the kernel comments in `src/layer/LayerNorm.c` (forward absmax pre-check,
 backward pass-A/pass-B expression matching) for concrete places where this
-already mattered enough to work around in code.
+already mattered enough to work around in code. The float32 reductions
+sum in a fixed cascade order (`src/arithmetic/include/PairwiseSum.h`), so
+their association is part of the value contract, not the compiler's choice.
 
 ## The pins
 

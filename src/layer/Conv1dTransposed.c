@@ -16,6 +16,7 @@
 #include "LayerWireGuards.h"
 #include "Mul.h"
 #include "Quantization.h"
+#include "Reduce.h"
 #include "ScaleCanon.h"
 #include "SlidingWindow1d.h"
 #include "SymAccumGuard.h"
@@ -329,18 +330,8 @@ static void biasGradKernelFloat(tensor_t **ops, size_t n, tensor_t *rawOut, tens
     size_t outChannels = lossGrad->shape->dimensions[1];
     size_t outputLength = lossGrad->shape->dimensions[2];
 
-    float const *gyArr = (float const *)lossGrad->data;
-    float *rawArr = (float *)rawOut->data;
-
-    for (size_t oc = 0; oc < outChannels; oc++) {
-        float sum = 0.0f;
-        for (size_t b = 0; b < batch; b++) {
-            for (size_t outPos = 0; outPos < outputLength; outPos++) {
-                sum += gyArr[(b * outChannels + oc) * outputLength + outPos];
-            }
-        }
-        rawArr[oc] = sum;
-    }
+    channelSumFloat32((const float *)lossGrad->data, batch, outChannels, outputLength,
+                      (float *)rawOut->data);
 }
 
 static void conv1dTransposedCalcBiasGradsFloat32(conv1dTransposedConfig_t *cfg, tensor_t *lossGrad,

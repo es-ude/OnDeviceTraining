@@ -1,6 +1,7 @@
 add_library(Conv1d Conv1d.c)
 target_include_directories(Conv1d PUBLIC include)
 target_link_libraries(Conv1d PRIVATE
+        Reduce
         DyadicScale
         SymAccumGuard
         SymGroupedWeight
@@ -42,6 +43,7 @@ target_link_libraries(Conv2d PRIVATE
 add_library(Conv1dTransposed Conv1dTransposed.c)
 target_include_directories(Conv1dTransposed PUBLIC include)
 target_link_libraries(Conv1dTransposed PRIVATE
+        Reduce
         DyadicScale
         SymAccumGuard
         SymGroupedWeight
@@ -151,6 +153,7 @@ target_link_libraries(Dropout PRIVATE
 add_library(LayerNorm LayerNorm.c)
 target_include_directories(LayerNorm PUBLIC include)
 target_link_libraries(LayerNorm PRIVATE
+        PairwiseSum
         DyadicScale
         LayerExec
         RNG
@@ -174,6 +177,7 @@ target_link_libraries(LayerNorm PRIVATE
 add_library(GroupNorm GroupNorm.c)
 target_include_directories(GroupNorm PUBLIC include)
 target_link_libraries(GroupNorm PRIVATE
+        PairwiseSum
         DyadicScale
         LayerExec
         RNG
@@ -198,6 +202,7 @@ add_library(BatchNorm1d BatchNorm1d.c)
 target_include_directories(BatchNorm1d PUBLIC include)
 target_link_libraries(BatchNorm1d PRIVATE
         LayerExec
+        PairwiseSum
         RNG
         DTypes
         Tensor
@@ -277,6 +282,7 @@ target_link_libraries(OpTable PRIVATE
 add_library(Linear Linear.c)
 target_include_directories(Linear PUBLIC include)
 target_link_libraries(Linear PRIVATE
+        Reduce
         DyadicScale
         Matmul
         SymAccumGuard

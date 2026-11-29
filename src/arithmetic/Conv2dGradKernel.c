@@ -8,6 +8,7 @@
 #include "CheckedSize.h"
 #include "Common.h"
 #include "Mul.h"
+#include "Reduce.h"
 #include "Rounding.h"
 #include "ScaleCanon.h"
 #include "SlidingWindow2d.h"
@@ -144,21 +145,8 @@ void conv2dBiasGradKernelFloat32(tensor_t const *lossGrad, tensor_t *gradOut) {
     size_t const outH = lossGrad->shape->dimensions[2];
     size_t const outW = lossGrad->shape->dimensions[3];
 
-    float const *gyArr = (float const *)lossGrad->data;
-    float *gbArr = (float *)gradOut->data;
-
-    for (size_t oc = 0; oc < outChannels; oc++) {
-        float sum = 0.0f;
-        for (size_t b = 0; b < batch; b++) {
-            float const *gyPlane = gyArr + (b * outChannels + oc) * outH * outW;
-            for (size_t oh = 0; oh < outH; oh++) {
-                for (size_t ow = 0; ow < outW; ow++) {
-                    sum += gyPlane[oh * outW + ow];
-                }
-            }
-        }
-        gbArr[oc] = sum;
-    }
+    channelSumFloat32((const float *)lossGrad->data, batch, outChannels, outH * outW,
+                      (float *)gradOut->data);
 }
 
 /* Shape and operand views of the SYM dx scatter: gy [batch, outChannels, outH,

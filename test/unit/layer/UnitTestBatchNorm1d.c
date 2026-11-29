@@ -12,6 +12,7 @@
 #include "Quantization.h"
 #include "QuantizationApi.h"
 #include "StorageApi.h"
+#include "SumErrorBound.h"
 #include "Tensor.h"
 #include "TensorApi.h"
 #include "unity.h"
@@ -777,6 +778,47 @@ void testGradsOnlyBackwardMatchesFullAndAccumulates(void) {
     }
 }
 
+/* TC-ResNet8 stem geometry: batch 100 x time 98 = 9800 terms per channel. */
+#define BN_LONG_B 100u
+#define BN_LONG_T 98u
+#define BN_LONG_TERMS (BN_LONG_B * BN_LONG_T)
+
+static float bnLongX[BN_LONG_B * 2 * BN_LONG_T];
+static float bnLongDy[BN_LONG_B * 2 * BN_LONG_T];
+
+/* Both channels see x = +-1 alternating over (b, t): mean 0 and variance 1 are
+ * exact, so xhat = +-invStd. Channel 0 has dy = 0.1 (dbeta sums 9800 equal
+ * terms), channel 1 has dy = 0.1*x (dgamma sums 9800 equal terms 0.1*invStd). */
+void testBackwardLongBatchTimeGradsStayWithinLogBound(void) {
+    for (size_t b = 0; b < BN_LONG_B; b++) {
+        for (size_t c = 0; c < 2; c++) {
+            for (size_t t = 0; t < BN_LONG_T; t++) {
+                size_t i = (b * 2 + c) * BN_LONG_T + t;
+                float x = ((b * BN_LONG_T + t) % 2 == 0) ? 1.0f : -1.0f;
+                bnLongX[i] = x;
+                bnLongDy[i] = (c == 0) ? 0.1f : 0.1f * x;
+            }
+        }
+    }
+    bnFixture_t f;
+    bnFixtureInit(&f, 2, true, true, (float[]){1.0f, 1.0f}, (float[]){0.0f, 0.0f}, NULL, NULL,
+                  BN_MOMENTUM_DEFAULT, 0.0f);
+    f.cfg.training = true;
+    size_t dims[3] = {BN_LONG_B, 2, BN_LONG_T};
+    tensor_t *in = buildFloatTensorND(3, dims, bnLongX);
+    tensor_t *loss = buildFloatTensorND(3, dims, bnLongDy);
+    layerFunctions[BATCHNORM1D].backward(&f.layer, in, loss, NULL, NULL);
+    float dbeta0 = ((float *)f.beta->grad->data)[0];
+    float dgamma1 = ((float *)f.gamma->grad->data)[1];
+    freeTensor(loss);
+    freeTensor(in);
+    bnFixtureFree(&f);
+
+    float invStd = 1.0f / sqrtf(1.0f + 1e-5f);
+    assertSumWithinLogBound((double)0.1f * BN_LONG_TERMS, dbeta0, BN_LONG_TERMS);
+    assertSumWithinLogBound((double)(0.1f * invStd) * BN_LONG_TERMS, dgamma1, BN_LONG_TERMS);
+}
+
 static void backwardOnSingleRow(bnFixture_t *f) {
     size_t dims[] = {1, 3};
     tensor_t *in = buildFloatTensorND(2, dims, (float[]){1.f, 2.f, 3.f});
@@ -1009,6 +1051,7 @@ int main(void) {
     RUN_TEST(testGoldEvalBackward);
     RUN_TEST(testFrozenBackwardUsesRunningStatsAndNoGrads);
     RUN_TEST(testGradsOnlyBackwardMatchesFullAndAccumulates);
+    RUN_TEST(testBackwardLongBatchTimeGradsStayWithinLogBound);
     RUN_TEST(testBackwardTrainingRejectsSingleRow);
     RUN_TEST(testBackwardRejectsLossShapeMismatch);
     RUN_TEST(testBackwardRejectsBadWires);

@@ -8,6 +8,7 @@
 #include "Common.h"
 #include "Div.h"
 #include "Mul.h"
+#include "PairwiseSum.h"
 #include "ScaleCanon.h"
 #include "Square.h"
 #include "Sub.h"
@@ -66,11 +67,12 @@ void meanOverTrailingAxesFloat32(tensor_t *in, size_t k, tensor_t *meanOut) {
     float *x = (float *)in->data;
     float *m = (float *)meanOut->data;
     for (size_t b = 0; b < K; b++) {
-        float acc = 0.0f;
+        pairwiseSumFloat32_t acc;
+        pairwiseSumInitFloat32(&acc);
         for (size_t j = 0; j < N; j++) {
-            acc = addFloat32s(acc, x[reducePhysOffset(in, k, b, j)]);
+            pairwiseSumAddFloat32(&acc, x[reducePhysOffset(in, k, b, j)]);
         }
-        m[b] = divFloat32s(acc, (float)N);
+        m[b] = divFloat32s(pairwiseSumResultFloat32(&acc), (float)N);
     }
 }
 
@@ -83,12 +85,13 @@ void varianceBiasedOverTrailingAxesFloat32(tensor_t *in, size_t k, tensor_t *mea
     float *m = (float *)meanIn->data;
     float *v = (float *)varOut->data;
     for (size_t b = 0; b < K; b++) {
-        float acc = 0.0f;
+        pairwiseSumFloat32_t acc;
+        pairwiseSumInitFloat32(&acc);
         for (size_t j = 0; j < N; j++) {
             float d = subFloat32s(x[reducePhysOffset(in, k, b, j)], m[b]);
-            acc = addFloat32s(acc, squareFloat32(d));
+            pairwiseSumAddFloat32(&acc, squareFloat32(d));
         }
-        v[b] = divFloat32s(acc, (float)N);
+        v[b] = divFloat32s(pairwiseSumResultFloat32(&acc), (float)N);
     }
 }
 
@@ -99,12 +102,27 @@ void sumSquaresOverTrailingAxesFloat32(tensor_t *in, size_t k, tensor_t *ssqOut)
     float *x = (float *)in->data;
     float *s = (float *)ssqOut->data;
     for (size_t b = 0; b < K; b++) {
-        float acc = 0.0f;
+        pairwiseSumFloat32_t acc;
+        pairwiseSumInitFloat32(&acc);
         for (size_t j = 0; j < N; j++) {
             float v = x[reducePhysOffset(in, k, b, j)];
-            acc = addFloat32s(acc, squareFloat32(v));
+            pairwiseSumAddFloat32(&acc, squareFloat32(v));
         }
-        s[b] = acc;
+        s[b] = pairwiseSumResultFloat32(&acc);
+    }
+}
+
+void channelSumFloat32(const float *x, size_t batch, size_t channels, size_t inner, float *out) {
+    for (size_t c = 0; c < channels; c++) {
+        pairwiseSumFloat32_t acc;
+        pairwiseSumInitFloat32(&acc);
+        for (size_t b = 0; b < batch; b++) {
+            const float *row = x + (b * channels + c) * inner;
+            for (size_t i = 0; i < inner; i++) {
+                pairwiseSumAddFloat32(&acc, row[i]);
+            }
+        }
+        out[c] = pairwiseSumResultFloat32(&acc);
     }
 }
 
@@ -165,12 +183,13 @@ void varianceBiasedOverTrailingAxesSymInt32(tensor_t *in, size_t k, tensor_t *me
     float *v = (float *)varOut->data;
     float s = loadCanonScale(&((symInt32QConfig_t *)in->quantization->qConfig)->scale);
     for (size_t b = 0; b < K; b++) {
-        float acc = 0.0f;
+        pairwiseSumFloat32_t acc;
+        pairwiseSumInitFloat32(&acc);
         for (size_t j = 0; j < N; j++) {
             float d = subFloat32s(mulFloat32s((float)q[reducePhysOffset(in, k, b, j)], s), m[b]);
-            acc = addFloat32s(acc, squareFloat32(d));
+            pairwiseSumAddFloat32(&acc, squareFloat32(d));
         }
-        v[b] = divFloat32s(acc, (float)N);
+        v[b] = divFloat32s(pairwiseSumResultFloat32(&acc), (float)N);
     }
 }
 
@@ -215,13 +234,14 @@ void varianceBiasedOverTrailingAxesBfp(tensor_t *in, size_t k, tensor_t *meanIn,
     float *m = (float *)meanIn->data;
     float *v = (float *)varOut->data;
     for (size_t b = 0; b < K; b++) {
-        float acc = 0.0f;
+        pairwiseSumFloat32_t acc;
+        pairwiseSumInitFloat32(&acc);
         for (size_t j = 0; j < N; j++) {
             size_t off = reducePhysOffset(in, k, b, j);
             float x = ldexpf((float)q[off], (int)qC->exponents[bfpGroupOf(qC, off)] - expBias);
             float d = subFloat32s(x, m[b]);
-            acc = addFloat32s(acc, squareFloat32(d));
+            pairwiseSumAddFloat32(&acc, squareFloat32(d));
         }
-        v[b] = divFloat32s(acc, (float)N);
+        v[b] = divFloat32s(pairwiseSumResultFloat32(&acc), (float)N);
     }
 }

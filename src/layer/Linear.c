@@ -15,6 +15,7 @@
 #include "LayerWireGuards.h"
 #include "Linear.h"
 #include "Matmul.h"
+#include "Reduce.h"
 #include "Rounding.h"
 #include "ScaleCanon.h"
 #include "SymAccumGuard.h"
@@ -193,15 +194,7 @@ void linearCalcBiasGradsFloat32(tensor_t *loss, tensor_t *biasGrad) {
     size_t numFeatures = calcNumberOfElementsByTensor(biasGrad);
     size_t numLoss = calcNumberOfElementsByTensor(loss);
     size_t batch = numLoss / numFeatures;
-    float *bg = (float *)biasGrad->data;
-    float *l = (float *)loss->data;
-    for (size_t f = 0; f < numFeatures; f++) {
-        float sum = 0.0f;
-        for (size_t n = 0; n < batch; n++) {
-            sum += l[n * numFeatures + f];
-        }
-        bg[f] = sum;
-    }
+    channelSumFloat32((const float *)loss->data, batch, numFeatures, 1, (float *)biasGrad->data);
 }
 
 void linearCalcPropLossFloat32(tensor_t *loss, tensor_t *weights, tensor_t *propLoss) {

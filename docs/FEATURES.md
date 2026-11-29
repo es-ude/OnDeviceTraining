@@ -63,6 +63,11 @@ only) and grouped grad/optimizer-state templates (SYM/ASYM/BFP) are unsupported.
 
 Notes on the qualified cells:
 
+- **FLOAT32 reductions** — batch/time/spatial float32 sums (Reduce mean/variance/sum of
+  squares, incl. the float accumulation of the SYM/BFP variance; BatchNorm1d, LayerNorm and
+  GroupNorm FLOAT32 backward sums; Linear/Conv1d/Conv1dTransposed/Conv2d FLOAT32 bias grads)
+  use a fixed-order cascade sum (`PairwiseSum.h`: runs of 16, combined pairwise), error
+  ~log2(N)·u instead of ~N·u, same addition count. GEMM inner products stay sequential.
 - **`BATCHNORM1D`** (#460) — `[m, C]` / `[m, C, T]`, PyTorch `nn.BatchNorm1d`
   surface (affine, track_running_stats, momentum incl. None, eps; eps = 0 not
   representable). Statistics over the micro-batch `m` (Ghost-BN;

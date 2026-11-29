@@ -21,6 +21,7 @@
 #include "MinMax.h"
 #include "Mul.h"
 #include "NormConfigGuard.h"
+#include "PairwiseSum.h"
 #include "Quantization.h"
 #include "Reduce.h"
 #include "Rounding.h"
@@ -571,31 +572,48 @@ static void groupNormBackwardFloat(groupNormConfig_t *cfg, tensor_t *forwardInpu
     groupNormAllGroupStats(forwardInput, cfg, B, cpg, T, K, cfg->eps, mean, invSigma);
 
     size_t G = cfg->numGroups;
+    size_t C = cfg->numChannels;
+    /* dgamma/dbeta per CHANNEL, summed over batch and spatial steps: one
+     * pairwise sum per channel, so the channel pass runs before the block passes. */
+    for (size_t c = 0; !frozen && c < C; c++) {
+        size_t grp = c / cpg;
+        pairwiseSumFloat32_t accDb;
+        pairwiseSumFloat32_t accDg;
+        pairwiseSumInitFloat32(&accDb);
+        pairwiseSumInitFloat32(&accDg);
+        for (size_t b = 0; b < B; b++) {
+            size_t k = b * G + grp;
+            size_t base = (b * C + c) * T;
+            for (size_t t = 0; t < T; t++) {
+                float nval = mulFloat32s(subFloat32s(x[base + t], mean[k]), invSigma[k]);
+                pairwiseSumAddFloat32(&accDb, dy[base + t]);
+                pairwiseSumAddFloat32(&accDg, mulFloat32s(dy[base + t], nval));
+            }
+        }
+        dbeta[c] = addFloat32s(dbeta[c], pairwiseSumResultFloat32(&accDb));
+        dgamma[c] = addFloat32s(dgamma[c], pairwiseSumResultFloat32(&accDg));
+    }
+
     for (size_t b = 0; b < B; b++) {
         for (size_t grp = 0; grp < G; grp++) {
             size_t k = b * G + grp;
-            size_t base = (b * cfg->numChannels + grp * cpg) * T;
+            size_t base = (b * C + grp * cpg) * T;
 
-            /* Pass over the block: accumulate dgamma/dbeta per CHANNEL (c, not
-             * j — summed over batch and spatial steps) and the two block
-             * reductions meanDn, meanDnN. */
-            float meanDn = 0.0f;
-            float meanDnN = 0.0f;
+            /* Pass over the block: the two block reductions meanDn, meanDnN. */
+            pairwiseSumFloat32_t accDn;
+            pairwiseSumFloat32_t accDnN;
+            pairwiseSumInitFloat32(&accDn);
+            pairwiseSumInitFloat32(&accDnN);
             for (size_t j = 0; j < N; j++) {
                 size_t c = grp * cpg + j / T;
                 size_t off = base + j;
                 float nval = mulFloat32s(subFloat32s(x[off], mean[k]), invSigma[k]);
-                float dyv = dy[off];
-                if (!frozen) {
-                    dbeta[c] = addFloat32s(dbeta[c], dyv);                      /* SUM over b,t */
-                    dgamma[c] = addFloat32s(dgamma[c], mulFloat32s(dyv, nval)); /* SUM over b,t */
-                }
-                float dn = mulFloat32s(dyv, gamma[c]);
-                meanDn = addFloat32s(meanDn, dn);
-                meanDnN = addFloat32s(meanDnN, mulFloat32s(dn, nval));
+                float dn = mulFloat32s(dy[off], gamma[c]);
+                pairwiseSumAddFloat32(&accDn, dn);
+                pairwiseSumAddFloat32(&accDnN, mulFloat32s(dn, nval));
             }
-            meanDn = divFloat32s(meanDn, (float)N);
-            meanDnN = divFloat32s(meanDnN, (float)N);
+            float meanDn = divFloat32s(pairwiseSumResultFloat32(&accDn), (float)N);
+            float meanDnN = divFloat32s(pairwiseSumResultFloat32(&accDnN), (float)N);
 
             /* dx overwrites the same physical offset its x came from. */
             if (dx != NULL) {

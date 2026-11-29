@@ -17,6 +17,7 @@
 #include "Quantization.h"
 #include "QuantizationApi.h"
 #include "StorageApi.h"
+#include "SumErrorBound.h"
 #include "Tensor.h"
 #include "TensorApi.h"
 #include "TensorConversion.h"
@@ -318,6 +319,55 @@ void testBackwardAccumulatesGradsOverwritesDx(void) {
  * twins that differ only in cfg.frozen -- forwardInput/loss are read-only in
  * backward, so a single shared instance of each is safe to reuse across both
  * calls. */
+/* TC-ResNet8-like geometry: [100, 2, 98], one channel per group, so every
+ * channel's grads sum 9800 terms over batch x time. x = +-1 alternating over
+ * t (each block has mean 0, variance 1 exact, so n = +-invSigma). Channel 0
+ * has dy = 0.1 (dbeta sums 9800 equal terms), channel 1 has dy = 0.1*x
+ * (dgamma sums 9800 copies of 0.1 * invSigma). */
+#define GN_LONG_B 100u
+#define GN_LONG_T 98u
+static float gnLongX[GN_LONG_B * 2 * GN_LONG_T];
+static float gnLongDy[GN_LONG_B * 2 * GN_LONG_T];
+
+void testBackwardFloatLongBatchTimeGradsStayWithinLogBound(void) {
+    for (size_t b = 0; b < GN_LONG_B; b++) {
+        for (size_t c = 0; c < 2; c++) {
+            for (size_t t = 0; t < GN_LONG_T; t++) {
+                size_t i = (b * 2 + c) * GN_LONG_T + t;
+                float x = (t % 2 == 0) ? 1.0f : -1.0f;
+                gnLongX[i] = x;
+                gnLongDy[i] = (c == 0) ? 0.1f : 0.1f * x;
+            }
+        }
+    }
+    size_t dims[] = {GN_LONG_B, 2, GN_LONG_T};
+    tensor_t *fwdIn = buildFloatTensorND(3, dims, gnLongX);
+    tensor_t *loss = buildFloatTensorND(3, dims, gnLongDy);
+    parameter_t *gamma = buildFloatParam(2, (float[]){1.0f, 1.0f});
+    parameter_t *beta = buildFloatParam(2, NULL);
+    quantization_t *fq = quantizationInitFloat();
+    quantization_t *bq = quantizationInitFloat();
+    groupNormConfig_t cfg;
+    initGroupNormConfig(&cfg, gamma, beta, 2, 2, 1e-5f, fq, bq);
+    layerConfig_t lcfg;
+    layer_t layer = makeGroupNormLayer(&cfg, &lcfg);
+
+    layerFunctions[GROUPNORM].backward(&layer, fwdIn, loss, NULL, NULL);
+    float dbeta0 = ((float *)beta->grad->data)[0];
+    float dgamma1 = ((float *)gamma->grad->data)[1];
+
+    freeQuantization(bq);
+    freeQuantization(fq);
+    freeParameter(beta);
+    freeParameter(gamma);
+    freeTensor(loss);
+    freeTensor(fwdIn);
+    size_t terms = GN_LONG_B * GN_LONG_T;
+    float invSigma = 1.0f / sqrtf(1.0f + 1e-5f);
+    assertSumWithinLogBound((double)0.1f * (double)terms, dbeta0, terms);
+    assertSumWithinLogBound((double)(0.1f * invSigma) * (double)terms, dgamma1, terms);
+}
+
 void testBackwardFloatFrozenTwinDxIdenticalGradsZero(void) {
     size_t B = 1;
     size_t C = 8;
@@ -2871,6 +2921,7 @@ int main(void) {
     RUN_TEST(testGoldBackwardBatch2ThreeGroups);
     RUN_TEST(testGoldBackwardGroupEqualsChannels);
     RUN_TEST(testBackwardAccumulatesGradsOverwritesDx);
+    RUN_TEST(testBackwardFloatLongBatchTimeGradsStayWithinLogBound);
     RUN_TEST(testBackwardFloatFrozenTwinDxIdenticalGradsZero);
     RUN_TEST(testBackwardFloatGuardsSymForwardInput);
     RUN_TEST(testBackwardFloatGuardsSymLoss);

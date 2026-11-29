@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "BfpKernelSupport.h"
 #include "DeathTest.h"
@@ -11,6 +12,7 @@
 #include "QuantizationApi.h"
 #include "Reduce.h"
 #include "StorageApi.h"
+#include "SumErrorBound.h"
 #include "Tensor.h"
 #include "TensorApi.h"
 #include "unity.h"
@@ -553,6 +555,191 @@ void testSumSquaresPermutationAware(void) {
     TEST_ASSERT_EQUAL_FLOAT(45.0f, s2);
 }
 
+/* ---- summation order of the FLOAT32 reductions ---- */
+
+/* Batch x time of a TC-ResNet8 stem BN: 100 samples x 98 steps. Not a
+ * multiple of the summation block, so the trailing partial block is exercised. */
+#define LONG_N 9800u
+
+static float longBuf[LONG_N];
+
+void testMeanFloat32LongConstantStaysWithinLogBound(void) {
+    for (size_t i = 0; i < LONG_N; i++) {
+        longBuf[i] = 0.1f;
+    }
+    tensor_t *in = buildFloatTensorND(1, (size_t[]){LONG_N}, longBuf);
+    tensor_t *meanOut = buildFloatTensorND(1, (size_t[]){1}, NULL);
+
+    meanOverTrailingAxesFloat32(in, 1, meanOut);
+    float m = ((float *)meanOut->data)[0];
+
+    freeTensor(meanOut);
+    freeTensor(in);
+    assertSumWithinLogBound((double)0.1f, m, LONG_N);
+}
+
+void testVarianceFloat32LongConstantDeviationStaysWithinLogBound(void) {
+    // x alternates 1.1f / 0.9f around meanIn = 1: every squared deviation is
+    // (nearly) the same term, the worst case for a running sum.
+    double ref = 0.0;
+    for (size_t i = 0; i < LONG_N; i++) {
+        longBuf[i] = (i % 2 == 0) ? 1.1f : 0.9f;
+        float d = longBuf[i] - 1.0f;
+        ref += (double)(d * d);
+    }
+    ref /= (double)LONG_N;
+    tensor_t *in = buildFloatTensorND(1, (size_t[]){LONG_N}, longBuf);
+    tensor_t *meanIn = buildFloatTensorND(1, (size_t[]){1}, (float[]){1.0f});
+    tensor_t *varOut = buildFloatTensorND(1, (size_t[]){1}, NULL);
+
+    varianceBiasedOverTrailingAxesFloat32(in, 1, meanIn, varOut);
+    float v = ((float *)varOut->data)[0];
+
+    freeTensor(varOut);
+    freeTensor(meanIn);
+    freeTensor(in);
+    assertSumWithinLogBound(ref, v, LONG_N);
+}
+
+void testSumSquaresFloat32LongConstantStaysWithinLogBound(void) {
+    for (size_t i = 0; i < LONG_N; i++) {
+        longBuf[i] = 0.3f;
+    }
+    float sq = 0.3f * 0.3f;
+    tensor_t *in = buildFloatTensorND(1, (size_t[]){LONG_N}, longBuf);
+    tensor_t *ssq = buildFloatTensorND(1, (size_t[]){1}, NULL);
+
+    sumSquaresOverTrailingAxesFloat32(in, 1, ssq);
+    float s = ((float *)ssq->data)[0];
+
+    freeTensor(ssq);
+    freeTensor(in);
+    assertSumWithinLogBound((double)sq * (double)LONG_N, s, LONG_N);
+}
+
+void testVarianceSymInt32LongConstantDeviationStaysWithinLogBound(void) {
+    // x = +-0.1 alternating around meanIn = 0: every dequantized squared
+    // deviation is the same term; the float accumulation must stay pairwise.
+    for (size_t i = 0; i < LONG_N; i++) {
+        longBuf[i] = (i % 2 == 0) ? 0.1f : -0.1f;
+    }
+    tensor_t *in = buildSymInt32TensorND(1, (size_t[]){LONG_N}, longBuf);
+    tensor_t *meanIn = buildFloatTensorND(1, (size_t[]){1}, (float[]){0.0f});
+    tensor_t *varOut = buildFloatTensorND(1, (size_t[]){1}, NULL);
+    float s = symScaleOf(in);
+    double ref = 0.0;
+    for (size_t i = 0; i < LONG_N; i++) {
+        float d = (float)((int32_t *)in->data)[i] * s;
+        ref += (double)(d * d);
+    }
+    ref /= (double)LONG_N;
+
+    varianceBiasedOverTrailingAxesSymInt32(in, 1, meanIn, varOut);
+    float v = ((float *)varOut->data)[0];
+
+    freeTensor(varOut);
+    freeTensor(meanIn);
+    freeTensor(in);
+    assertSumWithinLogBound(ref, v, LONG_N);
+}
+
+static int32_t longCodes[LONG_N];
+
+void testVarianceBfpLongConstantDeviationStaysWithinLogBound(void) {
+    // One shared exponent, codes +-77 alternating around meanIn = 0: every
+    // squared deviation is the same term.
+    for (size_t i = 0; i < LONG_N; i++) {
+        longCodes[i] = (i % 2 == 0) ? 77 : -77;
+    }
+    uint8_t exponent = 120;
+    size_t dims[1] = {LONG_N};
+    size_t order[1] = {0};
+    shape_t shape;
+    setShape(&shape, dims, 1, order);
+    bfpQConfig_t qc = {.exponents = &exponent,
+                       .numGroups = 1,
+                       .groupSize = LONG_N,
+                       .roundingMode = HALF_AWAY,
+                       .mantissaBits = 8,
+                       .exponentBits = 8};
+    quantization_t q;
+    initBfpQuantization(&qc, &q);
+    tensor_t t;
+    setTensorValues(&t, (uint8_t *)longCodes, &shape, &q, NULL);
+    tensor_t *meanIn = buildFloatTensorND(1, (size_t[]){1}, (float[]){0.0f});
+    tensor_t *varOut = buildFloatTensorND(1, (size_t[]){1}, NULL);
+    float d = ldexpf(77.0f, (int)exponent - bfpExponentBias(&qc));
+
+    varianceBiasedOverTrailingAxesBfp(&t, 1, meanIn, varOut);
+    float v = ((float *)varOut->data)[0];
+
+    freeTensor(varOut);
+    freeTensor(meanIn);
+    assertSumWithinLogBound((double)(d * d), v, LONG_N);
+}
+
+static uint32_t floatBits(float f) {
+    uint32_t u;
+    memcpy(&u, &f, sizeof u);
+    return u;
+}
+
+void testMeanFloat32SumsBlocksOf16PairwiseOnPermutedView(void) {
+    // Logical row 0 = {1, 15 x 2^-24 | 16 x 2^-24}. A running sum rounds every
+    // 1 + 2^-24 back to 1 (ties-to-even) and returns exactly 1/32. Summing
+    // blocks of 16 first gives block 2 = 2^-20 exactly, and 1 + 2^-20 is
+    // representable: the mean is (1 + 2^-20)/32, bit for bit. Row 1 = 32 x 1.
+    // Physical [32, 2] transposed to logical [2, 32], so the summed axis is strided.
+    float phys[64];
+    const float tiny = ldexpf(1.0f, -24);
+    for (size_t j = 0; j < 32; j++) {
+        phys[j * 2 + 0] = (j == 0) ? 1.0f : tiny;
+        phys[j * 2 + 1] = 1.0f;
+    }
+    tensor_t *in = buildFloatTensorND(2, (size_t[]){32, 2}, phys);
+    transposeTensor(in, 0, 1);
+    tensor_t *meanOut = buildFloatTensorND(1, (size_t[]){2}, NULL);
+
+    meanOverTrailingAxesFloat32(in, 1, meanOut);
+    float m0 = ((float *)meanOut->data)[0];
+    float m1 = ((float *)meanOut->data)[1];
+
+    freeTensor(meanOut);
+    transposeTensor(in, 0, 1);
+    freeTensor(in);
+    TEST_ASSERT_EQUAL_HEX32(floatBits((1.0f + ldexpf(1.0f, -20)) / 32.0f), floatBits(m0));
+    TEST_ASSERT_EQUAL_HEX32(floatBits(1.0f), floatBits(m1));
+}
+
+void testChannelSumFloat32LongBatchTimeStaysWithinLogBound(void) {
+    // [100, 2, 98]: channel 0 holds 0.1, channel 1 holds 0.3; each channel sums
+    // 9800 equal terms across the batch and inner (time) axes.
+    static float buf[100 * 2 * 98];
+    for (size_t b = 0; b < 100; b++) {
+        for (size_t t = 0; t < 98; t++) {
+            buf[(b * 2 + 0) * 98 + t] = 0.1f;
+            buf[(b * 2 + 1) * 98 + t] = 0.3f;
+        }
+    }
+    float out[2];
+
+    channelSumFloat32(buf, 100, 2, 98, out);
+
+    assertSumWithinLogBound((double)0.1f * 9800.0, out[0], 9800);
+    assertSumWithinLogBound((double)0.3f * 9800.0, out[1], 9800);
+}
+
+void testChannelSumFloat32InnerOneIsTheColumnSum(void) {
+    // inner = 1 is the Linear bias-grad layout [batch, features].
+    float x[6] = {1.0f, 10.0f, 2.0f, 20.0f, 3.0f, 30.0f};
+    float out[2];
+
+    channelSumFloat32(x, 3, 2, 1, out);
+
+    TEST_ASSERT_EQUAL_FLOAT(6.0f, out[0]);
+    TEST_ASSERT_EQUAL_FLOAT(60.0f, out[1]);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testMeanOverLastAxisFloat32);
@@ -575,5 +762,13 @@ int main(void) {
     RUN_TEST(testSumSquaresTrailingAxes);
     RUN_TEST(testSumSquaresWholeTensor);
     RUN_TEST(testSumSquaresPermutationAware);
+    RUN_TEST(testMeanFloat32LongConstantStaysWithinLogBound);
+    RUN_TEST(testVarianceFloat32LongConstantDeviationStaysWithinLogBound);
+    RUN_TEST(testSumSquaresFloat32LongConstantStaysWithinLogBound);
+    RUN_TEST(testVarianceSymInt32LongConstantDeviationStaysWithinLogBound);
+    RUN_TEST(testVarianceBfpLongConstantDeviationStaysWithinLogBound);
+    RUN_TEST(testMeanFloat32SumsBlocksOf16PairwiseOnPermutedView);
+    RUN_TEST(testChannelSumFloat32LongBatchTimeStaysWithinLogBound);
+    RUN_TEST(testChannelSumFloat32InnerOneIsTheColumnSum);
     return UNITY_END();
 }

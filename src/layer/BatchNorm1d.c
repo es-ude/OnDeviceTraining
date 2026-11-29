@@ -15,6 +15,7 @@
 #include "LayerExec.h"
 #include "LayerWireGuards.h"
 #include "Mul.h"
+#include "PairwiseSum.h"
 #include "Quantization.h"
 #include "Reduce.h"
 #include "Sub.h"
@@ -317,17 +318,24 @@ void batchNorm1dBackward(layer_t *layer, tensor_t *forwardInput, tensor_t *loss,
     const float *x = (const float *)forwardInput->data;
     const float *dy = (const float *)loss->data;
     size_t T = bnInner(forwardInput);
+    size_t rows = total / (C * T);
     float sumDy[C];
     float sumDyXhat[C];
     for (size_t c = 0; c < C; c++) {
-        sumDy[c] = 0.0f;
-        sumDyXhat[c] = 0.0f;
-    }
-    for (size_t i = 0; i < total; i++) {
-        size_t ch = (i / T) % C;
-        float xhat = mulFloat32s(subFloat32s(x[i], mean[ch]), invStd[ch]);
-        sumDy[ch] = addFloat32s(sumDy[ch], dy[i]);
-        sumDyXhat[ch] = addFloat32s(sumDyXhat[ch], mulFloat32s(dy[i], xhat));
+        pairwiseSumFloat32_t accDy;
+        pairwiseSumFloat32_t accDyXhat;
+        pairwiseSumInitFloat32(&accDy);
+        pairwiseSumInitFloat32(&accDyXhat);
+        for (size_t b = 0; b < rows; b++) {
+            size_t base = (b * C + c) * T;
+            for (size_t t = 0; t < T; t++) {
+                float xhat = mulFloat32s(subFloat32s(x[base + t], mean[c]), invStd[c]);
+                pairwiseSumAddFloat32(&accDy, dy[base + t]);
+                pairwiseSumAddFloat32(&accDyXhat, mulFloat32s(dy[base + t], xhat));
+            }
+        }
+        sumDy[c] = pairwiseSumResultFloat32(&accDy);
+        sumDyXhat[c] = pairwiseSumResultFloat32(&accDyXhat);
     }
     if (wantGrads) {
         float *dgamma = (float *)cfg->gamma->grad->data;

@@ -244,6 +244,7 @@ add_elastic_ai_unit_test(
         MinMax
         Common
         odt_test_death
+        odt_test_sum_bound
 )
 
 add_elastic_ai_unit_test(

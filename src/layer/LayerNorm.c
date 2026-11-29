@@ -19,6 +19,7 @@
 #include "LayerWireGuards.h"
 #include "Mul.h"
 #include "NormConfigGuard.h"
+#include "PairwiseSum.h"
 #include "Quantization.h"
 #include "Reduce.h"
 #include "Rounding.h"
@@ -554,26 +555,41 @@ static void layerNormBackwardFloat(layerNormConfig_t *cfg, tensor_t *forwardInpu
     float invSigma[G];
     layerNormAllGroupStats(forwardInput, cfg->numNormDims, G, cfg->eps, mean, invSigma);
 
-    for (size_t g = 0; g < G; g++) {
-        /* Pass over the group: build n, accumulate dgamma/dbeta, and the two
-         * reductions meanDn, meanDnN. */
-        float meanDn = 0.0f;
-        float meanDnN = 0.0f;
-        for (size_t j = 0; j < N; j++) {
+    /* dgamma/dbeta sum over the groups (batch x tokens): one pairwise sum per
+     * feature j, so the column pass runs before the per-group passes. */
+    for (size_t j = 0; !frozen && j < N; j++) {
+        pairwiseSumFloat32_t accDb;
+        pairwiseSumFloat32_t accDg;
+        pairwiseSumInitFloat32(&accDb);
+        pairwiseSumInitFloat32(&accDg);
+        for (size_t g = 0; g < G; g++) {
             size_t xoff = layerNormPhysOffset(forwardInput, cfg->numNormDims, g, j);
             size_t dyoff = layerNormPhysOffset(loss, cfg->numNormDims, g, j);
             float nval = (x[xoff] - mean[g]) * invSigma[g];
             float dyv = dy[dyoff];
-            if (!frozen) {
-                dbeta[j] += dyv;         /* SUM over groups */
-                dgamma[j] += dyv * nval; /* SUM over groups */
-            }
-            float dn = dyv * gamma[j];
-            meanDn += dn;
-            meanDnN += dn * nval;
+            pairwiseSumAddFloat32(&accDb, dyv);
+            pairwiseSumAddFloat32(&accDg, dyv * nval);
         }
-        meanDn /= (float)N;
-        meanDnN /= (float)N;
+        dbeta[j] += pairwiseSumResultFloat32(&accDb);
+        dgamma[j] += pairwiseSumResultFloat32(&accDg);
+    }
+
+    for (size_t g = 0; g < G; g++) {
+        /* Pass over the group: the two reductions meanDn, meanDnN. */
+        pairwiseSumFloat32_t accDn;
+        pairwiseSumFloat32_t accDnN;
+        pairwiseSumInitFloat32(&accDn);
+        pairwiseSumInitFloat32(&accDnN);
+        for (size_t j = 0; j < N; j++) {
+            size_t xoff = layerNormPhysOffset(forwardInput, cfg->numNormDims, g, j);
+            size_t dyoff = layerNormPhysOffset(loss, cfg->numNormDims, g, j);
+            float nval = (x[xoff] - mean[g]) * invSigma[g];
+            float dn = dy[dyoff] * gamma[j];
+            pairwiseSumAddFloat32(&accDn, dn);
+            pairwiseSumAddFloat32(&accDnN, dn * nval);
+        }
+        float meanDn = pairwiseSumResultFloat32(&accDn) / (float)N;
+        float meanDnN = pairwiseSumResultFloat32(&accDnN) / (float)N;
 
         /* dx overwrites the same physical offset its x came from. */
         if (dx != NULL) {

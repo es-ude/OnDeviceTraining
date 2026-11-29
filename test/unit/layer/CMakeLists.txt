@@ -541,6 +541,7 @@ add_elastic_ai_unit_test(
         LayerNorm
         MORE_LIBS
         odt_test_scale
+        odt_test_sum_bound
         ArithmeticType
         CommonLayerLibs
         TensorApi
@@ -581,6 +582,7 @@ add_elastic_ai_unit_test(
         GroupNorm
         MORE_LIBS
         odt_test_scale
+        odt_test_sum_bound
         ArithmeticType
         CommonLayerLibs
         TensorApi
@@ -630,6 +632,7 @@ add_elastic_ai_unit_test(
         StorageApi
         Reduce
         odt_test_death
+        odt_test_sum_bound
 )
 add_dependencies(UnitTestBatchNorm1d generate_expected_batchnorm1d)
 target_include_directories(UnitTestBatchNorm1d PRIVATE ${CMAKE_CURRENT_BINARY_DIR})

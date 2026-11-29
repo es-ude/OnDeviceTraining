@@ -63,6 +63,13 @@ only) and grouped grad/optimizer-state templates (SYM/ASYM/BFP) are unsupported.
 
 Notes on the qualified cells:
 
+- **Conv1d padding** — `VALID`, `SAME` (TF-minimal), `EXPLICIT` (symmetric, PyTorch
+  `padding=N`) and `CAUSAL`: `dilation·(K−1)` zeros on the left only, so output `t`
+  reads inputs `≤ t·stride` and `L_out = ceil(L/stride)` (`= L` at stride 1) — the TCN
+  padding for streaming data, PyTorch `F.pad(x, (d·(K−1), 0))` + `conv1d`, at any
+  stride (stride > 1 follows that same rule). One geometry case, so FLOAT32, SYM_INT32
+  and BFP forward/dW/dx all support it. Conv2d and the pools reject `CAUSAL`; ConvT1d
+  is VALID only.
 - **FLOAT32 reductions** — batch/time/spatial float32 sums (Reduce mean/variance/sum of
   squares, incl. the float accumulation of the SYM/BFP variance; BatchNorm1d, LayerNorm and
   GroupNorm FLOAT32 backward sums; Linear/Conv1d/Conv1dTransposed/Conv2d FLOAT32 bias grads)
@@ -541,6 +548,8 @@ Notes on the qualified cells:
   sizes equal to the weight's). v9 files fail at the version check (no shim). The
   RELU6 record (tag 16) is the RELU record under its own tag. The GLOBAL_AVGPOOL2D
   record (tag 17) is the layer tail only (the area comes from the input at run time).
+  The kernel record's `paddingType` tag 3 is `CAUSAL` (appended, same bytes, no bump);
+  CONV2D and the pool records reject it at load.
 - **Contract** — deserialize **fills a pre-constructed model in place** (no
   model/tensor allocation in the serial path — only a qconfig's group arrays,
   `scales[]`/`zeroPoints[]`/`exponents[]`, are freed and re-reserved on a

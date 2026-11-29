@@ -125,4 +125,6 @@ Layer shapes follow the PyTorch convention; the points a re-implementation
   `totalPad = max(0, effK + (outputLength − 1) · stride − L)` split as
   `padLeft = totalPad / 2` (floor) and `padRight = totalPad − padLeft`, i.e.
   the extra zero of an odd total goes to the right (TF-minimal; PyTorch
-  `padding=N` is `EXPLICIT`).
+  `padding=N` is `EXPLICIT`); `CAUSAL` (Conv1d only) has `padLeft = effK − 1`,
+  `padRight = 0` and `outputLength = ceil(L / stride)`, PyTorch's
+  `F.pad(x, (effK − 1, 0))` followed by an unpadded conv.

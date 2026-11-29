@@ -49,6 +49,7 @@ The C program reads T and the class count from the `.npy` files, so one binary s
 | `TCR_OUT` | `examples/kws_tcresnet8/logs` | where `c.json` / `pytorch.json` go (schema: `examples/_shared/log_schema.py`) |
 | `TCR_SAME_START` | unset | C only: load the twin's exported initial state; used by `same_start.py` |
 | `TCR_SAME_START_STEPS` | 100 | C only, with `TCR_SAME_START`: steps to train (1 to 100); writes the losses, the state after the last step and the first 200 validation probabilities |
+| `TCR_SAME_START_TRACE` | 0 | C only, with `TCR_SAME_START` and `TCR_SAME_START_STEPS=1`: 1 runs the step through `tracedGrads` and also writes every ReLU's forward output to `<TCR_OUT>/relu/<node>.<name>.npy` |
 | `TCR_SPECAUG` | unset | a directory holding `masks_seed<TCR_SEED>.npy`: SpecAugment on the training samples (below). A missing file, or one of another split size or with fewer epochs than the run, stops the program before training |
 | `TCR_INPUT_LEN`, `TCR_NUM_CLASSES` | unset | C only: T and the class count for `DUMP_PROBLEM` / `DRY_PLAN` without data (below). A run that loads data exits if one is set and differs: `ERROR: TCR_INPUT_LEN=99 does not match the data (98)` |
 | `TCR_DUMP_STATE` | unset | C only, paper run: after training, write the state (parameters, SGD momentum, BN running statistics) to `<dir>/state/` and the eval probabilities of the first 200 validation samples to `<dir>/val_probs.npy`, the same-start check's layout, so two runs compare byte by byte |
@@ -128,15 +129,31 @@ mirrors C's shuffle) with Dropout off. The results go to
 uv run examples/kws_tcresnet8/same_start.py --data A --width full [--c-binary PATH]
 ```
 
-It exits 0 only when all three checks pass:
+It exits 0 only when all five checks pass:
 
 1. **Step-1 loss:** C within a relative 1e-4 of PyTorch float32.
 2. **State after one update:** parameters, SGD momentum, BN running mean and running variance,
    each compared with a float64 run of the twin (t64). Per kind, d(X) = max over tensors of
    max|X − t64| / max|t64|; C passes if d(C) ≤ 10 × max(d(t32), 1e-6). The 1e-6 floor (about
    8 float32 ulp) keeps the bound above one ulp when PyTorch float32 sits next to float64.
-3. **Eval argmax:** after that update, C and PyTorch float32 agree on ≥ 199 of the first 200
+   Both twins (t32 and t64) take **C's ReLU decisions** in their backward: a ReLU passes the
+   gradient exactly where C's ReLU output is > 0 (C's backward zeroes it where the input is ≤ 0,
+   as PyTorch's does), while the forward values stay the twin's own. A ReLU input within float32
+   noise of 0 can then no longer fail the check by rounding to the other side in one
+   implementation. BN running buffers get no exemption.
+3. **ReLU decisions:** where C decides an element differently from the plain float64 twin, that
+   twin's pre-activation is at most 1e-5 in magnitude. Each run prints the disputed elements per
+   layer (count and largest |pre|). The limit was fixed before any run with this rule; the tie
+   traced under masks below was 1.93e-6.
+4. **Traced = untraced:** C writes its decisions from a separate run through `tracedGrads`
+   (`TCR_SAME_START_TRACE=1`). Its state, step loss and eval output must be bit-equal to the
+   untraced run's, which is the path training takes and the one checks 1, 2 and 5 read.
+5. **Eval argmax:** after that update, C and PyTorch float32 agree on ≥ 199 of the first 200
    validation samples (running BN statistics, no Dropout).
+
+Checks 1 and 5 compare with the plain twin. Check 2 against the plain twins is printed for
+information only. The rule's form is the same as before: the kinds, the distance, the factor 10
+and the 1e-6 floor.
 
 The 100-step loss curve is printed and saved, with the first step where the two sides differ by
 more than 1e-4, but it never fails the check. Any two float32 implementations part within a few
@@ -145,7 +162,7 @@ PyTorch float32 parts from its own float64 run at step 3 on A full. C parts earl
 float32 mainly because its BatchNorm sums batch × time in one float32 accumulator. The
 training-level C-vs-PyTorch test is the 10-seed comparison in `compare.py`.
 
-Measured (seed 42, `examples` preset):
+Measured (seed 42, `examples` preset), with the earlier rule (plain twins, checks 1, 2 and 5):
 
 | check | A full | B half |
 |---|---|---|
@@ -212,7 +229,92 @@ The twin's gradient there is -1.379e-5, and C − float64 of that channel's BN s
 everything below block 3, which the rule normalises by tensors that are still close to 0 after
 one step. It is the same mechanism as the seed-42 note above, only on C's side alone. The running
 statistics misses (1.05–1.7 × the 1e-5 floor, masked only) are forward float32 statistics before
-any ReLU and are not explained by this; they are left open.
+any ReLU and are not explained by this. The next section explains them.
+
+## Same-start with C's ReLU decisions
+
+**BN running statistics (masked seed 2, first batch).** For every BN layer, its step-1 input was
+replayed three ways: float64; float32 in C's order and formula (one sequential accumulator over
+batch, then time; two-pass biased variance; n/(n−1) and the 0.003 update in float32); and PyTorch
+float32 (`F.batch_norm`). Each was compared with the float64 replay, normalised as in check 2:
+
+| tensor | C − t64 | C-order float32 − float64 | PyTorch float32 − float64 |
+|---|---|---|---|
+| stem BN running var (ch 0), twin's float32 input | −1.20e-5 | −1.21e-5 | +7.8e-9 |
+| block 1 `bn_short` running mean (ch 20), twin's float32 input | −1.68e-5 | −1.14e-5 | −4.9e-8 |
+| the same two, C's own BN inputs (from the trace) | — | 1.20e-5 and 1.06e-5 | — |
+
+On C's own inputs the C-order replay equals C's written running mean and variance bit for bit,
+for all 20 BN running tensors. The misses are the rounding of C's single float32 accumulator
+over 9,800 (stem) or 4,900 values. They are not a defect of the masked path. PyTorch's CPU BN
+sums the same values much more exactly, so d(t32) stays near 1e-7 and the bound sits on the
+floor. Masks grew the error and left the scale alone: max|t64| of the two tensors is 7.29 and
+1.81e-3 masked against 6.80 and 1.78e-3 unmasked, while C's miss grows from 1.4e-6 and 4.4e-6
+to 1.20e-5 and 1.68e-5.
+
+**Prediction, stated before the runs.** With the decisions forced, param and momentum d(C) fall
+from up to 2.6e-2 to about 1e-5 on all six runs. Kill criterion: any run with a param or
+momentum d(C) above 1e-4 means ties are not the whole cause.
+
+Measured with commit 04326a36 (`feat(examples): same-start state check uses C's ReLU
+decisions`; A full, `examples` preset, gcc 15.2 on Linux x86-64, fresh build dir). d(C) / bound
+per kind (FAIL marked); disputes = elements where C and the plain float64 twin decide
+differently, with the largest |t64 pre|:
+
+| seed | arm | param | momentum | running mean | running var | disputes | traced = untraced | eval |
+|---|---|---|---|---|---|---|---|---|
+| 0 | unmasked | 1.24e-5 / 1.46e-5 | 1.24e-5 / 1.83e-5 | 2.95e-6 / 1e-5 | 2.40e-6 / 1e-5 | 0 | yes | 200/200 |
+| 0 | masked | 2.07e-5 / 1.00e-5 FAIL | 4.09e-5 / 4.36e-5 | 6.66e-6 / 1e-5 | 1.30e-5 / 1e-5 FAIL | 6, 1.15e-5 FAIL | yes | 200/200 |
+| 1 | unmasked | 2.09e-5 / 1.44e-5 FAIL | 2.09e-5 / 3.25e-5 | 2.91e-6 / 1e-5 | 3.40e-6 / 1e-5 | 3, 1.29e-6 | yes | 200/200 |
+| 1 | masked | 2.64e-5 / 1.00e-5 FAIL | 3.22e-5 / 3.49e-5 | 1.05e-5 / 1e-5 FAIL | 6.28e-6 / 1e-5 | 6, 1.97e-5 FAIL | yes | 200/200 |
+| 2 | unmasked | 1.53e-5 / 1.00e-5 FAIL | 1.52e-5 / 3.38e-5 | 4.42e-6 / 1e-5 | 1.44e-6 / 1e-5 | 0 | yes | 200/200 |
+| 2 | masked | 2.87e-5 / 1.19e-5 FAIL | 4.75e-5 / 9.72e-5 | 1.68e-5 / 1e-5 FAIL | 1.20e-5 / 1e-5 FAIL | 3, 1.01e-5 FAIL | yes | 200/200 |
+
+Step-1 loss passes everywhere (relative error ≤ 3.1e-7). Only seed 0 unmasked passes as a whole.
+
+- The prediction holds. Param d(C) falls from 5.4e-3, 1.0e-2, 1.9e-2 and 7.4e-3 to
+  1.2e-5–2.9e-5, and momentum from up to 2.6e-2 to 1.2e-5–4.8e-5. No run comes near the 1e-4
+  kill line, so ties were the whole cause of the large misses.
+- **What is left are floor misses of 1.05–2.6×.**
+  - Param misses 1.45–2.64× (the masked runs 2.07–2.64×), with a bound of 10 × the 1e-6 floor
+    or a little above. Unmasked seed 2 has no disputed element behind its miss. Nothing here
+    traces the cause of the param misses; the BN experiment above covers only the running
+    statistics.
+  - The masked running statistics miss 1.05–1.68×. That is the accumulator rounding above.
+- **The decision limit fails on all three masked runs.** The masked runs have 15 disputed
+  elements, from |pre| 2.6e-7 up. These layers hold one above 1e-5 (the report keeps each
+  layer's largest only):
+  - seed 0: block 1 `relu_out` (1.08e-5) and block 2 `relu_short` (1.15e-5);
+  - seed 1: block 2 `relu_short` (1.31e-5) and block 3 `relu_a` (1.97e-5);
+  - seed 2: block 3 `relu_out` (1.01e-5).
+
+  None is far from 0 against O(1) activations. Their source is not traced per element; the
+  BN-statistics rounding above shifts normalised activations by about that much.
+- The fix is not chosen here. The candidates are pairwise summation in C's reductions, or a
+  floor derived from the sum length. Neither has been shown to close the param misses. The
+  factor, the floor and the 1e-5 limit are unchanged.
+
+**Mutations (seed 0 unmasked, each a temporary change to C, reverted; d(C) / bound):**
+
+| break | param | momentum | running mean | running var | verdict |
+|---|---|---|---|---|---|
+| none | 1.24e-5 / 1.46e-5 | 1.24e-5 / 1.83e-5 | 2.95e-6 / 1e-5 | 2.40e-6 / 1e-5 | PASS |
+| (i) weight decay also on the BN group | 9.99e-5 / 1.46e-5 (6.9×) | 5.25e-2 / 1.83e-5 (2872×) | pass | pass | FAIL |
+| (ii) no weight decay on conv/fc | 1.00e-4 / 1.46e-5 (6.9×) | 1.10e-2 / 1.83e-5 (603×) | pass | pass | FAIL |
+| (iii) running variance without n/(n−1) | pass | pass | pass | 8.51e-5 / 1e-5 (8.5×) | FAIL |
+| (iv) BN group at 2× LR | 1.00 / 1.46e-5 (68722×) | pass | pass | pass | FAIL |
+
+All four turn check 2 red. Mutation (iii) is caught by the stem BN alone: its batch variance is
+in the thousands. For a BN whose running variance stays near 1, the factor moves the buffer
+by 0.003/(n − 1) ≈ 6e-7, which is below the floor. A missing unbias factor would therefore go
+unseen in a model without such a layer. Mutation (iv) shows only in param: after one step the
+momentum buffer holds the gradient, whatever the LR.
+
+**What the check still does not cover:**
+- the momentum factor 0.9 (one step has no momentum history);
+- the LR schedule (one step at the base LR);
+- Dropout (off on both sides);
+- micro-batches smaller than 100 (BN batch statistics over the full batch only).
 
 ## Builds
 

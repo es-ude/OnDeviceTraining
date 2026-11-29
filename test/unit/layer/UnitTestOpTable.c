@@ -161,6 +161,12 @@ void testUnaryShapePresetsRankTwoForFlatten(void) {
     TEST_ASSERT_EQUAL_size_t(2, g_rankSeen);
 }
 
+/* [N, T', D] -> [N, D]: SelectToken drops the token axis. */
+void testUnaryShapePresetsRankTwoForSelectToken(void) {
+    callShapeThroughASpy(SELECT_TOKEN, 3);
+    TEST_ASSERT_EQUAL_size_t(2, g_rankSeen);
+}
+
 /* x feeds only Conv2d's weight grad, as for the 1D GEMM family; a wrong NEVER would let the
  * remat plan free an input a trainable Conv2d backward still reads. */
 void testOpTableConv2dReadsInputsIfTrainable(void) {
@@ -196,6 +202,15 @@ void testOpTableClsPosEmbedReadsInputsNever(void) {
     TEST_ASSERT_EQUAL_UINT8(1u, opFunctions[CLS_POS_EMBED].arity);
 }
 
+/* dx is dy scattered into row tokenIndex of a zeroed buffer, its geometry from dx's own shape:
+ * the forward input is never read, so the remat plan may free it. The dx is not a copy of dy
+ * (it has T' times the elements), so the row is not dxCopiesDy. */
+void testOpTableSelectTokenReadsInputsNever(void) {
+    TEST_ASSERT_EQUAL_UINT8(OP_READS_NEVER, opFunctions[SELECT_TOKEN].readsInputs);
+    TEST_ASSERT_EQUAL_UINT8(1u, opFunctions[SELECT_TOKEN].arity);
+    TEST_ASSERT_FALSE(opFunctions[SELECT_TOKEN].dxCopiesDy);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testEveryLayerRowIsAUnaryRowWithAllThreeFunctions);
@@ -203,10 +218,12 @@ int main(void) {
     RUN_TEST(testUnaryBackwardHandsANullDxThroughAsAGradsOnlyCall);
     RUN_TEST(testUnaryShapePresetsTheInputRank);
     RUN_TEST(testUnaryShapePresetsRankTwoForFlatten);
+    RUN_TEST(testUnaryShapePresetsRankTwoForSelectToken);
     RUN_TEST(testOpTableConv2dReadsInputsIfTrainable);
     RUN_TEST(testOpTableRelu6ReadsInputsAlways);
     RUN_TEST(testOpTableGlobalAvgPool2dReadsInputsNever);
     RUN_TEST(testOpTableGeluReadsInputsAlways);
     RUN_TEST(testOpTableClsPosEmbedReadsInputsNever);
+    RUN_TEST(testOpTableSelectTokenReadsInputsNever);
     return UNITY_END();
 }

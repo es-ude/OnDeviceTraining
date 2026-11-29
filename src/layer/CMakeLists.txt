@@ -156,6 +156,15 @@ target_link_libraries(ClsPosEmbed PRIVATE
         Tensor
 )
 
+add_library(SelectToken SelectToken.c)
+target_include_directories(SelectToken PUBLIC include)
+target_link_libraries(SelectToken PRIVATE
+        Arithmetic
+        Common
+        RNG
+        Tensor
+)
+
 add_library(Dropout Dropout.c)
 target_include_directories(Dropout PUBLIC include)
 target_link_libraries(Dropout PRIVATE
@@ -271,6 +280,7 @@ target_link_libraries(Layer PRIVATE
         GlobalAvgPool2d
         Gelu
         ClsPosEmbed
+        SelectToken
         Softmax
         Flatten
         QuantizationLayer
@@ -415,6 +425,7 @@ target_link_libraries(CommonLayerLibs INTERFACE
         GlobalAvgPool2d
         Gelu
         ClsPosEmbed
+        SelectToken
         Softmax
         Flatten
         QuantizationLayer

@@ -24,9 +24,10 @@
 #include "OpTable.h"
 #include "QuantizationLayer.h"
 #include "Relu.h"
+#include "SelectToken.h"
 #include "Softmax.h"
 
-/* Flatten/Quantization have no consumed arithmetic -- the universal float
+/* Flatten/Quantization/SelectToken have no consumed arithmetic -- the universal float
  * bridge, matching arithmeticFromQuantizationOrDefault(NULL). */
 static const arithmetic_t NO_ARITHMETIC = {.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY};
 
@@ -67,6 +68,8 @@ quantization_t *layerOutputQ(layer_t *layer) {
         return layer->config->gelu->outputQ;
     case CLS_POS_EMBED:
         return layer->config->clsPosEmbed->outputQ;
+    case SELECT_TOKEN:
+        return layer->config->selectToken->outputQ;
     case DROPOUT:
         return layer->config->dropout->outputQ;
     case LAYERNORM:
@@ -166,6 +169,8 @@ quantization_t *backwardWireQ(layer_t *layer) {
         return layer->config->gelu->propLossQ;
     case CLS_POS_EMBED:
         return layer->config->clsPosEmbed->propLossQ;
+    case SELECT_TOKEN:
+        return layer->config->selectToken->propLossQ;
     case RELU:
     case RELU6:
         return layer->config->relu->propLossQ;
@@ -218,6 +223,8 @@ arithmetic_t layerForwardMath(layer_t *layer) {
         return layer->config->gelu->forwardMath;
     case CLS_POS_EMBED:
         return layer->config->clsPosEmbed->forwardMath;
+    case SELECT_TOKEN:
+        return NO_ARITHMETIC;
     case DROPOUT:
         return layer->config->dropout->forwardMath;
     case LAYERNORM:
@@ -419,6 +426,10 @@ static const char *nonFloat32Field(layer_t *layer, bool forwardOnly) {
     }
     case FLATTEN:
         return NULL; /* no per-layer config: pure passthrough */
+    case SELECT_TOKEN: {
+        const selectTokenConfig_t *c = layer->config->selectToken;
+        return wireNonFloat32(NO_ARITHMETIC, NO_ARITHMETIC, c->outputQ, c->propLossQ, forwardOnly);
+    }
     case ADD: {
         const addConfig_t *c = layer->config->add;
         return wireNonFloat32(c->forwardMath, c->propLossMath, c->outputQ, c->propLossQ,
@@ -475,6 +486,7 @@ bool layerForwardUpdatesState(const layer_t *layer) {
     case RELU6:
     case GELU:
     case CLS_POS_EMBED:
+    case SELECT_TOKEN:
     case SOFTMAX:
     case MAXPOOL1D:
     case AVGPOOL1D:
@@ -553,6 +565,8 @@ size_t layerForwardCost(const layer_t *layer, size_t inElements, size_t outEleme
     case ADD:
     /* One add per output element: (T + 1) D per sample. */
     case CLS_POS_EMBED:
+    /* One copy per output element: D per sample. */
+    case SELECT_TOKEN:
         return outElements;
     case FLATTEN:
         return 0u;
@@ -570,6 +584,8 @@ static const char *scaleTransparentName(layerType_t type) {
         return "Dropout";
     case FLATTEN:
         return "Flatten";
+    case SELECT_TOKEN:
+        return "SelectToken";
     default:
         return NULL;
     }

@@ -244,6 +244,12 @@ def test_a_cls_pos_embed_chain_parses_as_a_schema_problem():
     assert parse_problem(json.dumps(data).encode()).layers[1].type == "CLS_POS_EMBED"
 
 
+def test_a_select_token_chain_parses_as_a_schema_problem():
+    data = base()
+    data["layers"][1] = dict(data["layers"][1], type="SELECT_TOKEN")
+    assert parse_problem(json.dumps(data).encode()).layers[1].type == "SELECT_TOKEN"
+
+
 @pytest.mark.parametrize("dtype", [
     {"kind": "ASYM", "qBits": 1},
     {"kind": "ASYM", "qBits": 16},

@@ -30,6 +30,7 @@
 #include "QuantizationLayer.h"
 #include "Relu.h"
 #include "Rounding.h"
+#include "SelectToken.h"
 #include "SerialWire.h"
 #include "Softmax.h"
 #include "StorageApi.h"
@@ -745,6 +746,13 @@ static void deserializeLayer(layer_t *layer, FILE *f) {
         deserializeParameter(c->posEmbed, f);
         deserializeLayerTail(&c->forwardMath, &c->propLossMath, c->outputQ, c->propLossQ, f);
         clsPosEmbedValidateConfig(c, "deserializeModel: CLS_POS_EMBED");
+        break;
+    }
+    case SELECT_TOKEN: {
+        selectTokenConfig_t *c = layer->config->selectToken;
+        c->tokenIndex = (size_t)serialReadU32LE(f);
+        deserializeQuantization(c->outputQ, f, 0);
+        deserializeQuantization(c->propLossQ, f, 0);
         break;
     }
     case DROPOUT: {

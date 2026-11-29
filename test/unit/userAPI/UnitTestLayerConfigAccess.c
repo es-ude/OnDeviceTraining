@@ -35,6 +35,8 @@
 #include "RNG.h"
 #include "Relu.h"
 #include "ReluApi.h"
+#include "SelectToken.h"
+#include "SelectTokenApi.h"
 #include "Softmax.h"
 #include "SoftmaxApi.h"
 #include "StorageApi.h"
@@ -722,6 +724,7 @@ void testLayerBackwardReadsInputTruthTable(void) {
     assertReadsInput(false, ADAPTIVE_AVGPOOL1D, NULL, "ADAPTIVE_AVGPOOL1D");
     assertReadsInput(false, GLOBAL_AVGPOOL2D, NULL, "GLOBAL_AVGPOOL2D");
     assertReadsInput(false, CLS_POS_EMBED, NULL, "CLS_POS_EMBED");
+    assertReadsInput(false, SELECT_TOKEN, NULL, "SELECT_TOKEN");
     assertReadsInput(false, FLATTEN, NULL, "FLATTEN");
     assertReadsInput(false, QUANTIZATION, NULL, "QUANTIZATION");
     assertReadsInput(false, DROPOUT, NULL, "DROPOUT");
@@ -766,6 +769,7 @@ void testLayerForwardUpdatesStateTruthTable(void) {
     assertUpdatesState(false, SOFTMAX, NULL, "SOFTMAX");
     assertUpdatesState(false, GELU, NULL, "GELU");
     assertUpdatesState(false, CLS_POS_EMBED, NULL, "CLS_POS_EMBED");
+    assertUpdatesState(false, SELECT_TOKEN, NULL, "SELECT_TOKEN");
     assertUpdatesState(false, MAXPOOL1D, NULL, "MAXPOOL1D");
     assertUpdatesState(false, AVGPOOL1D, NULL, "AVGPOOL1D");
     assertUpdatesState(false, ADAPTIVE_AVGPOOL1D, NULL, "ADAPTIVE_AVGPOOL1D");
@@ -837,6 +841,8 @@ void testLayerForwardCostTruthTable(void) {
     /* One add per output element: (T + 1) D per sample. */
     TEST_ASSERT_EQUAL_size_t_MESSAGE(6u, forwardCostOf(CLS_POS_EMBED, NULL, 7u, 6u),
                                      "CLS_POS_EMBED");
+    /* One copy per output element: N D. */
+    TEST_ASSERT_EQUAL_size_t_MESSAGE(6u, forwardCostOf(SELECT_TOKEN, NULL, 7u, 6u), "SELECT_TOKEN");
     TEST_ASSERT_EQUAL_size_t_MESSAGE(6u, forwardCostOf(DROPOUT, NULL, 7u, 6u), "DROPOUT");
     TEST_ASSERT_EQUAL_size_t_MESSAGE(6u, forwardCostOf(QUANTIZATION, NULL, 7u, 6u), "QUANTIZATION");
     /* A reshape computes nothing. */
@@ -1063,12 +1069,50 @@ void testRequireTransparentCopyWidthNamesRelu6(void) {
     freeQuantization(wide);
 }
 
+/* SelectToken has no arithmetic slots: its forward math is the float bridge, and the FLOAT32
+ * gate checks only its two wire configs. */
+void testSelectTokenAccessorsMatchConfig(void) {
+    quantization_t *q = quantizationInitFloat();
+    quantization_t *symQ = quantizationInitSymInt32(HALF_AWAY);
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, q);
+    lq.propLossQ = symQ;
+    layer_t *layer = selectTokenLayerInit(0, &lq);
+
+    selectTokenConfig_t *cfg = layer->config->selectToken;
+    TEST_ASSERT_EQUAL_PTR(cfg->outputQ, layerOutputQ(layer));
+    TEST_ASSERT_EQUAL_PTR(cfg->propLossQ, backwardWireQ(layer));
+    assertUniformArithmetic(layerForwardMath(layer));
+    TEST_ASSERT_NULL(layerForwardNonFloat32Field(layer));
+    TEST_ASSERT_EQUAL_STRING("propLossQ", layerNonFloat32Field(layer));
+
+    freeSelectTokenLayer(layer);
+    freeQuantization(symQ);
+    freeQuantization(q);
+}
+
+/* SelectToken copies a row's codes verbatim, so a narrower SYM_INT32 destination dies and the
+ * message names the layer. */
+void testRequireTransparentCopyWidthNamesSelectToken(void) {
+    quantization_t *wide = quantizationInitSymInt32(HALF_AWAY);
+    quantization_t *narrow = quantizationInitSymInt32(HALF_AWAY);
+    ((symInt32QConfig_t *)wide->qConfig)->qMaxBits = 16;
+    ((symInt32QConfig_t *)narrow->qConfig)->qMaxBits = 8;
+    layer_t layer = {.type = SELECT_TOKEN, .config = NULL};
+    ASSERT_EXITS_WITH_OUTPUT(1, "layer 3 (SelectToken) forward",
+                             requireTransparentCopyWidth(&layer, 3, "forward", wide, narrow));
+    freeQuantization(narrow);
+    freeQuantization(wide);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testLinearAccessorsMatchConfig);
     RUN_TEST(testReluAccessorsMatchConfig);
     RUN_TEST(testRelu6AccessorsMatchConfig);
     RUN_TEST(testRequireTransparentCopyWidthNamesRelu6);
+    RUN_TEST(testSelectTokenAccessorsMatchConfig);
+    RUN_TEST(testRequireTransparentCopyWidthNamesSelectToken);
     RUN_TEST(testConv1dAccessorsMatchConfig);
     RUN_TEST(testConv1dTransposedAccessorsMatchConfig);
     RUN_TEST(testMaxPool1dAccessorsMatchConfig);

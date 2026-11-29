@@ -25,6 +25,7 @@
 #include "QuantizationLayer.h"
 #include "Relu.h"
 #include "Rounding.h"
+#include "SelectToken.h"
 #include "SerialWire.h"
 #include "SerializeInternal.h"
 #include "Softmax.h"
@@ -340,6 +341,14 @@ static void serializeLayer(layer_t *layer, FILE *f) {
         serializeParameter(c->classToken, f);
         serializeParameter(c->posEmbed, f);
         serializeLayerTail(&c->forwardMath, &c->propLossMath, c->outputQ, c->propLossQ, f);
+        break;
+    }
+    case SELECT_TOKEN: {
+        /* No arithmetic slots, so the tail is the two wire configs only. */
+        selectTokenConfig_t *c = layer->config->selectToken;
+        serialWriteSizeAsU32LE(c->tokenIndex, f);
+        serializeQuantization(c->outputQ, f);
+        serializeQuantization(c->propLossQ, f);
         break;
     }
     case DROPOUT: {

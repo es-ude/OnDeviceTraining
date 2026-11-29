@@ -38,7 +38,7 @@ end to end, plus BFP native forward+backward; packed SYM/ASYM serve as param (GE
 family, requantize route), grad and optimizer-state storage. BOOL storage (masks
 only) and grouped grad/optimizer-state templates (SYM/ASYM/BFP) are unsupported.
 
-## Layers (`layerType_t`, 20 total)
+## Layers (`layerType_t`, 21 total)
 
 | Layer | Trainable | FLOAT32 arith | SYM_INT32 arith | BFP arith | Quant params | Quant grads | (De)serialize |
 |---|:--:|:--:|:--:|:--:|:--:|:--:|:--:|
@@ -54,6 +54,7 @@ only) and grouped grad/optimizer-state templates (SYM/ASYM/BFP) are unsupported.
 | `SOFTMAX` | – | ✓ | ~ dequant-to-float | ✓ native (fwd+bwd, i-exp + shift knob) | n/a | n/a | ✓ |
 | `GELU` | – | ✓ (exact erf form, not tanh) | – not yet (fails fast) | – not yet (fails fast) | n/a | n/a | ✓ |
 | `CLS_POS_EMBED` | ✓ (class token + position table, `PARAM_ROLE_EMBEDDING`) | ✓ ([N, D, T] → [N, T + 1, D]; trunc-normal init) | – not yet (fails fast) | – not yet (fails fast) | ~ requantize path (untested) | ~ the shared funnel ACC (untested) | ✓ |
+| `SELECT_TOKEN` | – | ✓ scale-transparent copy ([N, T', D] → [N, D], row `tokenIndex`; dx scattered into zeros) | – not yet (fails fast) | – not yet (fails fast) | n/a | n/a | ✓ |
 | `FLATTEN` | – | ✓ | ✓ scale-transparent (packed SYM, ASYM: byte copy, equal dtype and width) | ✓ packed-transparent | n/a | n/a | ✓ |
 | `DROPOUT` | – | ✓ | ✓ scale-transparent (packed SYM, ASYM: dropped = zero point) | ~ float bridge (BFP D4) | n/a | n/a | ✓ |
 | `MAXPOOL1D` | – | ✓ | ✓ native (fwd+bwd) | ✓ native (fwd+bwd) | n/a | n/a | ✓ |
@@ -489,7 +490,7 @@ Notes on the qualified cells:
 
 ## Serialization (`src/serial/`)
 
-- **Layers** — all 20 `layerType_t` have matching `serialize` + `deserialize` arms,
+- **Layers** — all 21 `layerType_t` have matching `serialize` + `deserialize` arms,
   each round-trip tested under `test/unit/serial/`.
 - **Dtypes** — all 7 `qtype_t` qconfigs serialize/deserialize symmetrically (INT32/
   FLOAT32/BOOL = type byte only; SYM_INT32 carries scale + rounding + bits; SYM, ASYM,
@@ -581,7 +582,10 @@ Notes on the qualified cells:
   propLossMath`, `quantization outputQ, propLossQ`); the reader re-checks it with
   `geluValidateConfig`. The CLS_POS_EMBED record (tag 19, also new in v11): `parameter
   classToken, posEmbed`, then the layer tail; the reader re-checks it with
-  `clsPosEmbedValidateConfig`. v10 files fail at the version check (no shim).
+  `clsPosEmbedValidateConfig`. The SELECT_TOKEN record (tag 20, also new in v11): `u32
+  tokenIndex`, then `quantization outputQ, propLossQ` (no arithmetic slots: the layer is a
+  copy outside the funnel); the index is checked against the input at shape time. v10 files
+  fail at the version check (no shim).
 - **Contract** — deserialize **fills a pre-constructed model in place** (no
   model/tensor allocation in the serial path — only a qconfig's group arrays,
   `scales[]`/`zeroPoints[]`/`exponents[]`, are freed and re-reserved on a

@@ -21,6 +21,7 @@
 #include "MaxPool1d.h"
 #include "QuantizationLayer.h"
 #include "Relu.h"
+#include "SelectToken.h"
 #include "Softmax.h"
 
 /* ADD is a merge node: only the graph driver runs it. A chain driver reaching it is a wiring
@@ -81,7 +82,8 @@ layerFunctions_t layerFunctions[] = {
     [GLOBAL_AVGPOOL2D] = {globalAvgPool2dForward, globalAvgPool2dBackward,
                           globalAvgPool2dCalcOutputShape},
     [GELU] = {geluForward, geluBackward, reluCalcOutputShape},
-    [CLS_POS_EMBED] = {clsPosEmbedForward, clsPosEmbedBackward, clsPosEmbedCalcOutputShape}};
+    [CLS_POS_EMBED] = {clsPosEmbedForward, clsPosEmbedBackward, clsPosEmbedCalcOutputShape},
+    [SELECT_TOKEN] = {selectTokenForward, selectTokenBackward, selectTokenCalcOutputShape}};
 
 _Static_assert(sizeof layerFunctions / sizeof layerFunctions[0] == LAYER_TYPE_COUNT,
                "one layerFunctions row per layerType_t member: LAYER_TYPE_COUNT must follow the "

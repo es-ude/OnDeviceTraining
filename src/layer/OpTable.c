@@ -3,13 +3,14 @@
 #include "OpTable.h"
 #include "AddLayer.h"
 
-/* The one forward rank rule: every layer keeps its input rank except Flatten,
- * which yields rank 2. Dispatches through layerFunctions[] at call time, never
+/* The one forward rank rule: every layer keeps its input rank except Flatten and
+ * SelectToken, which yield rank 2. Dispatches through layerFunctions[] at call time, never
  * a copied pointer, because tests patch that table and the patch must reach
  * every driver. */
 static void opUnaryShape(layer_t *layer, const shape_t *const *in, uint8_t k, shape_t *out) {
     (void)k;
-    out->numberOfDimensions = (layer->type == FLATTEN) ? 2u : in[0]->numberOfDimensions;
+    out->numberOfDimensions =
+        (layer->type == FLATTEN || layer->type == SELECT_TOKEN) ? 2u : in[0]->numberOfDimensions;
     /* Safe cast: calcOutputShapeFn_t predates const and no implementation
      * writes its input shape. */
     layerFunctions[layer->type].calcOutputShape(layer, (shape_t *)in[0], out);
@@ -70,6 +71,9 @@ const opFunctions_t opFunctions[] = {
     [DROPOUT] = TRANSPARENT(OP_READS_NEVER),
     /* ClsPosEmbed's dx is dy transposed back and its grads are sums of dy. */
     [CLS_POS_EMBED] = UNARY(OP_READS_NEVER),
+    /* SelectToken scatters dy into a zeroed dx shaped by dx itself. Not TRANSPARENT: dx is not
+     * a copy of dy (T' times its elements). */
+    [SELECT_TOKEN] = UNARY(OP_READS_NEVER),
     /* dx = dy on both slots: no input and no output is read. */
     [ADD] = {.forward = addForward,
              .backward = addBackward,

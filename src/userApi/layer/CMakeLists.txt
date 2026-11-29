@@ -183,6 +183,19 @@ target_link_libraries(ClsPosEmbedApi PRIVATE
         TensorApi
 )
 
+add_library(SelectTokenApi SelectTokenApi.c)
+target_include_directories(SelectTokenApi PUBLIC include)
+target_link_libraries(SelectTokenApi PRIVATE
+        Common
+        Layer
+        LayerQuant
+        Quantization
+        SelectToken
+        StorageApi
+        Tensor
+        TensorApi
+)
+
 add_library(GeluApi GeluApi.c)
 target_include_directories(GeluApi PUBLIC include)
 target_link_libraries(GeluApi PRIVATE

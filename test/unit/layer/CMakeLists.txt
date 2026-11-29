@@ -534,6 +534,21 @@ target_include_directories(UnitTestClsPosEmbed PRIVATE ${CMAKE_CURRENT_BINARY_DI
 
 add_elastic_ai_unit_test(
         LIB_UNDER_TEST
+        SelectToken
+        MORE_LIBS
+        CommonLayerLibs
+        SelectTokenApi
+        LayerQuant
+        Quantization
+        QuantizationApi
+        TensorApi
+        StorageApi
+        Common
+        odt_test_death
+)
+
+add_elastic_ai_unit_test(
+        LIB_UNDER_TEST
         Dropout
         MORE_LIBS
         odt_test_scale

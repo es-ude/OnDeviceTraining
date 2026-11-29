@@ -660,6 +660,7 @@ add_elastic_ai_unit_test(
         Reduce
         QuantLayerApi
         FlattenApi
+        SelectTokenApi
         LayerCommon
         LayerQuant
         QuantizationApi

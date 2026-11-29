@@ -50,6 +50,8 @@
 #include "RNG.h"
 #include "Relu.h"
 #include "ReluApi.h"
+#include "SelectToken.h"
+#include "SelectTokenApi.h"
 #include "Serialize.h"
 #include "Softmax.h"
 #include "SoftmaxApi.h"
@@ -92,7 +94,9 @@ _Static_assert(GLOBAL_AVGPOOL2D == 17,
 _Static_assert(GELU == 18, "layerType_t wire tag: GELU must stay 18 (append-only enum)");
 _Static_assert(CLS_POS_EMBED == 19,
                "layerType_t wire tag: CLS_POS_EMBED must stay 19 (append-only enum)");
-_Static_assert(LAYER_TYPE_COUNT == 20,
+_Static_assert(SELECT_TOKEN == 20,
+               "layerType_t wire tag: SELECT_TOKEN must stay 20 (append-only enum)");
+_Static_assert(LAYER_TYPE_COUNT == 21,
                "new layerType_t member: append it after the last one, move LAYER_TYPE_COUNT to "
                "it and add its wire-tag pin above");
 
@@ -1492,6 +1496,45 @@ static void testClsPosEmbedRoundTrips(void) {
     TEST_ASSERT_EQUAL(ARITH_BFP, got.propLossMath.type);
     TEST_ASSERT_EQUAL(HALF_AWAY, got.propLossMath.roundingMode);
     TEST_ASSERT_EQUAL_UINT8(8, gotOutputBits);
+}
+
+/*! SELECT_TOKEN writes the token index and its two wire configs: the skeleton starts at
+ *  another index and a 12-bit SYM_INT32 outputQ, so the 2 and the 8 must come from the file. */
+static void testSelectTokenRoundTrips(void) {
+    quantization_t *floatQ = quantizationInitFloat();
+    quantization_t *symQ = quantizationInitSymInt32WithBits(HALF_AWAY, 8);
+    quantization_t *skeletonSymQ = quantizationInitSymInt32WithBits(HALF_AWAY, 12);
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, floatQ);
+    lq.outputQ = symQ;
+    layer_t *serialLayer = selectTokenLayerInitOwning(2, &lq);
+    layerQuantInitUniform(&lq, floatQ);
+    lq.outputQ = skeletonSymQ;
+    layer_t *deserialLayer = selectTokenLayerInitOwning(0, &lq);
+    layer_t *serialModel[] = {serialLayer};
+    layer_t *deserialModel[] = {deserialLayer};
+
+    FILE *f = fopen(FILE_PATH, "wb");
+    serializeModel(&MODEL_CHAIN(serialModel, 1), f);
+    fclose(f);
+    f = fopen(FILE_PATH, "rb");
+    deserializeModel(&MODEL_CHAIN(deserialModel, 1), f);
+    fclose(f);
+    selectTokenConfig_t got = *deserialLayer->config->selectToken;
+    qtype_t gotOutputQ = got.outputQ->type;
+    uint8_t gotOutputBits = ((symInt32QConfig_t *)got.outputQ->qConfig)->qMaxBits;
+    qtype_t gotPropLossQ = got.propLossQ->type;
+
+    freeSelectTokenLayer(deserialLayer);
+    freeSelectTokenLayer(serialLayer);
+    freeQuantization(skeletonSymQ);
+    freeQuantization(symQ);
+    freeQuantization(floatQ);
+
+    TEST_ASSERT_EQUAL_size_t(2, got.tokenIndex);
+    TEST_ASSERT_EQUAL(SYM_INT32, gotOutputQ);
+    TEST_ASSERT_EQUAL_UINT8(8, gotOutputBits);
+    TEST_ASSERT_EQUAL(FLOAT32, gotPropLossQ);
 }
 
 /*! GELU writes only the layer tail: both arithmetic slots with their rounding modes and both
@@ -3795,6 +3838,47 @@ void testClsPosEmbedRecordGoldenBytes(void) {
     freeQuantization(floatQ);
 }
 
+/* The SELECT_TOKEN record (tag 20): u32 tokenIndex, then outputQ and propLossQ (the layer has
+ * no arithmetic slots). A SYM_INT32 propLossQ tells the two configs apart. */
+void testSelectTokenRecordGoldenBytes(void) {
+    quantization_t *floatQ = quantizationInitFloat();
+    quantization_t *symQ = quantizationInitSymInt32WithBits(HALF_AWAY, 8);
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, floatQ);
+    lq.propLossQ = symQ;
+    layer_t *layer = selectTokenLayerInit(0x0102u, &lq);
+    uint8_t got[64];
+    size_t length =
+        serializeModelToBuffer(&MODEL_CHAIN(((layer_t *[]){layer}), 1), got, sizeof(got));
+
+    static const uint8_t expected[] = {/* magic */ 'O',
+                                       'D',
+                                       'T',
+                                       'S',
+                                       /* version u32 LE */ 0x0B,
+                                       0x00,
+                                       0x00,
+                                       0x00,
+                                       /* layerCount u32 LE */ 0x01,
+                                       0x00,
+                                       0x00,
+                                       0x00,
+                                       /* wiring: chain */ 0x00,
+                                       /* tag SELECT_TOKEN */ 0x14,
+                                       /* tokenIndex u32 LE */ 0x02,
+                                       0x01,
+                                       0x00,
+                                       0x00,
+                                       /* outputQ: FLOAT32 */ 0x01,
+                                       /* propLossQ: SYM_INT32 */ 0x02};
+    TEST_ASSERT_TRUE(length > sizeof(expected));
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(expected, got, sizeof(expected));
+
+    freeSelectTokenLayer(layer);
+    freeQuantization(symQ);
+    freeQuantization(floatQ);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testRoundTripLinear);
@@ -3854,5 +3938,7 @@ int main(void) {
     RUN_TEST(testGeluRecordGoldenBytes);
     RUN_TEST(testClsPosEmbedRoundTrips);
     RUN_TEST(testClsPosEmbedRecordGoldenBytes);
+    RUN_TEST(testSelectTokenRoundTrips);
+    RUN_TEST(testSelectTokenRecordGoldenBytes);
     return UNITY_END();
 }

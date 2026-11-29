@@ -23,6 +23,7 @@ typedef struct conv2dConfig conv2dConfig_t;
 typedef struct globalAvgPool2dConfig globalAvgPool2dConfig_t;
 typedef struct geluConfig geluConfig_t;
 typedef struct clsPosEmbedConfig clsPosEmbedConfig_t;
+typedef struct selectTokenConfig selectTokenConfig_t;
 typedef struct quantizationConfig quantizationConfig_t;
 
 /* WIRE FORMAT -- append-only. The serialized layer record's uint8 tag is this
@@ -51,13 +52,14 @@ typedef enum layerType {
     RELU6,
     GLOBAL_AVGPOOL2D,
     GELU,
-    CLS_POS_EMBED
+    CLS_POS_EMBED,
+    SELECT_TOKEN
 } layerType_t;
 
 /* The member count, outside the enum so exhaustive layer-type switches need no sentinel arm.
  * It bounds every table indexed by type: the tables' size asserts (Layer.c, OpTable.c) fail
  * when a row is added but this still names the old last member. */
-#define LAYER_TYPE_COUNT (CLS_POS_EMBED + 1)
+#define LAYER_TYPE_COUNT (SELECT_TOKEN + 1)
 
 /* How a step touches one operand wire. WRITE opens a wire (a node's dx at its buffer's first
  * contribution); ACC adds into an already open one. READ also marks a slot that writes nothing. */
@@ -82,6 +84,7 @@ typedef union layerConfig {
     globalAvgPool2dConfig_t *globalAvgPool2d;
     geluConfig_t *gelu;
     clsPosEmbedConfig_t *clsPosEmbed;
+    selectTokenConfig_t *selectToken;
 } layerConfig_t;
 
 typedef struct layer {

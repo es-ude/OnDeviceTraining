@@ -44,6 +44,8 @@ add_elastic_ai_unit_test(
         Conv2dApi
         ClsPosEmbed
         ClsPosEmbedApi
+        SelectToken
+        SelectTokenApi
         LayerQuant
         ArithmeticType
 
@@ -115,6 +117,8 @@ add_elastic_ai_unit_test(
         GeluApi
         ClsPosEmbed
         ClsPosEmbedApi
+        SelectToken
+        SelectTokenApi
         Dropout
         DropoutApi
         LayerNorm

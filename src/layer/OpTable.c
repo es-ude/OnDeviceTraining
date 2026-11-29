@@ -68,6 +68,8 @@ const opFunctions_t opFunctions[] = {
     [FLATTEN] = TRANSPARENT(OP_READS_NEVER),
     [QUANTIZATION] = UNARY(OP_READS_NEVER),
     [DROPOUT] = TRANSPARENT(OP_READS_NEVER),
+    /* ClsPosEmbed's dx is dy transposed back and its grads are sums of dy. */
+    [CLS_POS_EMBED] = UNARY(OP_READS_NEVER),
     /* dx = dy on both slots: no input and no output is read. */
     [ADD] = {.forward = addForward,
              .backward = addBackward,

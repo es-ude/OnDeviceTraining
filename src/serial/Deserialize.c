@@ -10,6 +10,7 @@
 #include "ArithmeticType.h"
 #include "AvgPool1d.h"
 #include "BatchNorm1d.h"
+#include "ClsPosEmbed.h"
 #include "Common.h"
 #include "Conv1d.h"
 #include "Conv1dTransposed.h"
@@ -736,6 +737,14 @@ static void deserializeLayer(layer_t *layer, FILE *f) {
         geluConfig_t *c = layer->config->gelu;
         deserializeLayerTail(&c->forwardMath, &c->propLossMath, c->outputQ, c->propLossQ, f);
         geluValidateConfig(c, "deserializeModel: GELU");
+        break;
+    }
+    case CLS_POS_EMBED: {
+        clsPosEmbedConfig_t *c = layer->config->clsPosEmbed;
+        deserializeParameter(c->classToken, f);
+        deserializeParameter(c->posEmbed, f);
+        deserializeLayerTail(&c->forwardMath, &c->propLossMath, c->outputQ, c->propLossQ, f);
+        clsPosEmbedValidateConfig(c, "deserializeModel: CLS_POS_EMBED");
         break;
     }
     case DROPOUT: {

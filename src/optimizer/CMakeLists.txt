@@ -33,6 +33,7 @@ target_link_libraries(ParameterWalk PRIVATE
         LayerNorm
         GroupNorm
         BatchNorm1d
+        ClsPosEmbed
         ArithmeticType
         ExecuteOp
         Quantization

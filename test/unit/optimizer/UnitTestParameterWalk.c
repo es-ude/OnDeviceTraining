@@ -3,6 +3,8 @@
 #include <stddef.h>
 
 #include "BatchNorm1dApi.h"
+#include "ClsPosEmbed.h"
+#include "ClsPosEmbedApi.h"
 #include "Conv1d.h"
 #include "Conv1dApi.h"
 #include "LayerNormApi.h"
@@ -128,11 +130,36 @@ void testWalkCountMatchesCalcTotalNumberOfStates(void) {
     freeMixedModel(layers);
 }
 
+/* Neither the class token nor the position embedding is a weight matrix: both get the role the
+ * no-decay rule picks, the class token first. */
+void testParameterWalkGivesEmbeddingRoleToClsAndPos(void) {
+    const rngKey_t key = rngKeyFromSeed(7u);
+    layer_t *layers[] = {
+        reluLayerInit(&g_lq),
+        clsPosEmbedLayerInit(
+            &(clsPosEmbedInit_t){.embedDim = 4, .numTokens = 3, .weightInit.key = &key}, &g_lq)};
+    visitLog_t log = {0};
+
+    forEachTrainableParameter(&MODEL_CHAIN(layers, 2), recordVisit, &log);
+
+    const clsPosEmbedConfig_t *cfg = layers[1]->config->clsPosEmbed;
+    TEST_ASSERT_EQUAL_size_t(2, log.count);
+    TEST_ASSERT_EQUAL_size_t(1, log.refs[0].layerIndex);
+    TEST_ASSERT_EQUAL_INT(PARAM_ROLE_EMBEDDING, log.refs[0].role);
+    TEST_ASSERT_EQUAL_PTR(cfg->classToken, log.refs[0].parameter);
+    TEST_ASSERT_EQUAL_size_t(1, log.refs[1].layerIndex);
+    TEST_ASSERT_EQUAL_INT(PARAM_ROLE_EMBEDDING, log.refs[1].role);
+    TEST_ASSERT_EQUAL_PTR(cfg->posEmbed, log.refs[1].parameter);
+    freeClsPosEmbedLayer(layers[1]);
+    freeReluLayer(layers[0]);
+}
+
 int main(void) {
     g_q = quantizationInitFloat();
     layerQuantInitUniform(&g_lq, g_q);
     UNITY_BEGIN();
     RUN_TEST(testWalkVisitsInOptimizerOrderWithRoles);
     RUN_TEST(testWalkCountMatchesCalcTotalNumberOfStates);
+    RUN_TEST(testParameterWalkGivesEmbeddingRoleToClsAndPos);
     return UNITY_END();
 }

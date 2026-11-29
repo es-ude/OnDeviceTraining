@@ -189,6 +189,13 @@ void testOpTableGeluReadsInputsAlways(void) {
     TEST_ASSERT_EQUAL_UINT8(1u, opFunctions[GELU].arity);
 }
 
+/* dx is dy transposed back and the two grads are sums of dy: the forward input is never read,
+ * so the remat plan may free it. */
+void testOpTableClsPosEmbedReadsInputsNever(void) {
+    TEST_ASSERT_EQUAL_UINT8(OP_READS_NEVER, opFunctions[CLS_POS_EMBED].readsInputs);
+    TEST_ASSERT_EQUAL_UINT8(1u, opFunctions[CLS_POS_EMBED].arity);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testEveryLayerRowIsAUnaryRowWithAllThreeFunctions);
@@ -200,5 +207,6 @@ int main(void) {
     RUN_TEST(testOpTableRelu6ReadsInputsAlways);
     RUN_TEST(testOpTableGlobalAvgPool2dReadsInputsNever);
     RUN_TEST(testOpTableGeluReadsInputsAlways);
+    RUN_TEST(testOpTableClsPosEmbedReadsInputsNever);
     return UNITY_END();
 }

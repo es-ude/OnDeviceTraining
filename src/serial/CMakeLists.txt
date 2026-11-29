@@ -22,6 +22,7 @@ target_link_libraries(Serialize PRIVATE
         AdaptiveAvgPool1d
         GlobalAvgPool2d
         Gelu
+        ClsPosEmbed
         AddLayer
         AvgPool1d
         BatchNorm1d
@@ -56,6 +57,7 @@ target_link_libraries(Deserialize PRIVATE
         AdaptiveAvgPool1d
         GlobalAvgPool2d
         Gelu
+        ClsPosEmbed
         AddLayer
         AvgPool1d
         BatchNorm1d

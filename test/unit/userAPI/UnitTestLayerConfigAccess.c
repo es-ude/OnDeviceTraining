@@ -721,6 +721,7 @@ void testLayerBackwardReadsInputTruthTable(void) {
     assertReadsInput(false, AVGPOOL1D, NULL, "AVGPOOL1D");
     assertReadsInput(false, ADAPTIVE_AVGPOOL1D, NULL, "ADAPTIVE_AVGPOOL1D");
     assertReadsInput(false, GLOBAL_AVGPOOL2D, NULL, "GLOBAL_AVGPOOL2D");
+    assertReadsInput(false, CLS_POS_EMBED, NULL, "CLS_POS_EMBED");
     assertReadsInput(false, FLATTEN, NULL, "FLATTEN");
     assertReadsInput(false, QUANTIZATION, NULL, "QUANTIZATION");
     assertReadsInput(false, DROPOUT, NULL, "DROPOUT");
@@ -764,6 +765,7 @@ void testLayerForwardUpdatesStateTruthTable(void) {
     assertUpdatesState(false, RELU6, NULL, "RELU6");
     assertUpdatesState(false, SOFTMAX, NULL, "SOFTMAX");
     assertUpdatesState(false, GELU, NULL, "GELU");
+    assertUpdatesState(false, CLS_POS_EMBED, NULL, "CLS_POS_EMBED");
     assertUpdatesState(false, MAXPOOL1D, NULL, "MAXPOOL1D");
     assertUpdatesState(false, AVGPOOL1D, NULL, "AVGPOOL1D");
     assertUpdatesState(false, ADAPTIVE_AVGPOOL1D, NULL, "ADAPTIVE_AVGPOOL1D");
@@ -832,6 +834,9 @@ void testLayerForwardCostTruthTable(void) {
     TEST_ASSERT_EQUAL_size_t_MESSAGE(6u, forwardCostOf(RELU, NULL, 7u, 6u), "RELU");
     TEST_ASSERT_EQUAL_size_t_MESSAGE(6u, forwardCostOf(RELU6, NULL, 7u, 6u), "RELU6");
     TEST_ASSERT_EQUAL_size_t_MESSAGE(6u, forwardCostOf(GELU, NULL, 7u, 6u), "GELU");
+    /* One add per output element: (T + 1) D per sample. */
+    TEST_ASSERT_EQUAL_size_t_MESSAGE(6u, forwardCostOf(CLS_POS_EMBED, NULL, 7u, 6u),
+                                     "CLS_POS_EMBED");
     TEST_ASSERT_EQUAL_size_t_MESSAGE(6u, forwardCostOf(DROPOUT, NULL, 7u, 6u), "DROPOUT");
     TEST_ASSERT_EQUAL_size_t_MESSAGE(6u, forwardCostOf(QUANTIZATION, NULL, 7u, 6u), "QUANTIZATION");
     /* A reshape computes nothing. */

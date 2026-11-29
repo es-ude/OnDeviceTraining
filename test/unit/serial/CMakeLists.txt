@@ -42,6 +42,8 @@ add_elastic_ai_unit_test(
         Conv1dTransposedApi
         Conv2d
         Conv2dApi
+        ClsPosEmbed
+        ClsPosEmbedApi
         LayerQuant
         ArithmeticType
 
@@ -111,6 +113,8 @@ add_elastic_ai_unit_test(
         GlobalPool2dApi
         Gelu
         GeluApi
+        ClsPosEmbed
+        ClsPosEmbedApi
         Dropout
         DropoutApi
         LayerNorm

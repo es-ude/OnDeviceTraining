@@ -333,6 +333,10 @@ bool paramSelectNormOrBias(const paramRef_t *ref, void *ctx) {
            ref->role == PARAM_ROLE_NORM_SHIFT;
 }
 
+bool paramSelectNoDecay(const paramRef_t *ref, void *ctx) {
+    return paramSelectNormOrBias(ref, ctx) || ref->role == PARAM_ROLE_EMBEDDING;
+}
+
 /* groupOf is uint8_t. */
 #define MAX_PARAMETER_GROUPS 256u
 

@@ -144,6 +144,18 @@ target_link_libraries(Gelu PRIVATE
         m
 )
 
+add_library(ClsPosEmbed ClsPosEmbed.c)
+target_include_directories(ClsPosEmbed PUBLIC include)
+target_link_libraries(ClsPosEmbed PRIVATE
+        Arithmetic
+        ArithmeticType
+        Common
+        ExecuteOp
+        LayerExec
+        RNG
+        Tensor
+)
+
 add_library(Dropout Dropout.c)
 target_include_directories(Dropout PUBLIC include)
 target_link_libraries(Dropout PRIVATE
@@ -258,6 +270,7 @@ target_link_libraries(Layer PRIVATE
         AdaptiveAvgPool1d
         GlobalAvgPool2d
         Gelu
+        ClsPosEmbed
         Softmax
         Flatten
         QuantizationLayer
@@ -401,6 +414,7 @@ target_link_libraries(CommonLayerLibs INTERFACE
         AdaptiveAvgPool1d
         GlobalAvgPool2d
         Gelu
+        ClsPosEmbed
         Softmax
         Flatten
         QuantizationLayer

@@ -10,6 +10,8 @@
 #include "BatchNorm1d.h"
 #include "BatchNorm1dApi.h"
 #include "BorrowedLayer.h"
+#include "ClsPosEmbed.h"
+#include "ClsPosEmbedApi.h"
 #include "Conv1d.h"
 #include "Conv1dApi.h"
 #include "Conv1dTransposed.h"
@@ -88,7 +90,9 @@ _Static_assert(RELU6 == 16, "layerType_t wire tag: RELU6 must stay 16 (append-on
 _Static_assert(GLOBAL_AVGPOOL2D == 17,
                "layerType_t wire tag: GLOBAL_AVGPOOL2D must stay 17 (append-only enum)");
 _Static_assert(GELU == 18, "layerType_t wire tag: GELU must stay 18 (append-only enum)");
-_Static_assert(LAYER_TYPE_COUNT == 19,
+_Static_assert(CLS_POS_EMBED == 19,
+               "layerType_t wire tag: CLS_POS_EMBED must stay 19 (append-only enum)");
+_Static_assert(LAYER_TYPE_COUNT == 20,
                "new layerType_t member: append it after the last one, move LAYER_TYPE_COUNT to "
                "it and add its wire-tag pin above");
 
@@ -1433,6 +1437,61 @@ static void testGlobalAvgPool2dRoundTrips(void) {
     TEST_ASSERT_EQUAL(SYM_INT32, gotOutputQ);
     TEST_ASSERT_EQUAL_UINT8(8, gotOutputBits);
     TEST_ASSERT_EQUAL(FLOAT32, gotPropLossQ);
+}
+
+/*! CLS_POS_EMBED writes the class token, the position table and the layer tail: the values of
+ *  both tensors (the skeleton draws other ones from another key) and both arithmetic slots
+ *  with their rounding modes come back. */
+static void testClsPosEmbedRoundTrips(void) {
+    quantization_t *floatQ = quantizationInitFloat();
+    quantization_t *symQ = quantizationInitSymInt32WithBits(HALF_AWAY, 8);
+    quantization_t *skeletonSymQ = quantizationInitSymInt32WithBits(HALF_AWAY, 12);
+    const rngKey_t serialKey = rngFold(rngKeyFromSeed(1u), RNG_TAG_INIT, 0u);
+    const rngKey_t skeletonKey = rngFold(rngKeyFromSeed(2u), RNG_TAG_INIT, 0u);
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, floatQ);
+    lq.forwardMath = (arithmetic_t){.type = ARITH_SYM_INT32, .roundingMode = SR_HALF_AWAY};
+    lq.propLossMath = (arithmetic_t){.type = ARITH_BFP, .roundingMode = HALF_AWAY};
+    lq.outputQ = symQ;
+    layer_t *serialLayer = clsPosEmbedLayerInitOwning(
+        &(clsPosEmbedInit_t){.embedDim = 3, .numTokens = 4, .weightInit.key = &serialKey}, &lq);
+    layerQuantInitUniform(&lq, floatQ);
+    lq.outputQ = skeletonSymQ;
+    layer_t *deserialLayer = clsPosEmbedLayerInitOwning(
+        &(clsPosEmbedInit_t){.embedDim = 3, .numTokens = 4, .weightInit.key = &skeletonKey}, &lq);
+    float sentCls[3];
+    float sentPos[15];
+    memcpy(sentCls, serialLayer->config->clsPosEmbed->classToken->param->data, sizeof sentCls);
+    memcpy(sentPos, serialLayer->config->clsPosEmbed->posEmbed->param->data, sizeof sentPos);
+    layer_t *serialModel[] = {serialLayer};
+    layer_t *deserialModel[] = {deserialLayer};
+
+    FILE *f = fopen(FILE_PATH, "wb");
+    serializeModel(&MODEL_CHAIN(serialModel, 1), f);
+    fclose(f);
+    f = fopen(FILE_PATH, "rb");
+    deserializeModel(&MODEL_CHAIN(deserialModel, 1), f);
+    fclose(f);
+    clsPosEmbedConfig_t got = *deserialLayer->config->clsPosEmbed;
+    float gotCls[3];
+    float gotPos[15];
+    memcpy(gotCls, got.classToken->param->data, sizeof gotCls);
+    memcpy(gotPos, got.posEmbed->param->data, sizeof gotPos);
+    uint8_t gotOutputBits = ((symInt32QConfig_t *)got.outputQ->qConfig)->qMaxBits;
+
+    freeClsPosEmbedLayer(deserialLayer);
+    freeClsPosEmbedLayer(serialLayer);
+    freeQuantization(skeletonSymQ);
+    freeQuantization(symQ);
+    freeQuantization(floatQ);
+
+    TEST_ASSERT_EQUAL_FLOAT_ARRAY(sentCls, gotCls, 3);
+    TEST_ASSERT_EQUAL_FLOAT_ARRAY(sentPos, gotPos, 15);
+    TEST_ASSERT_EQUAL(ARITH_SYM_INT32, got.forwardMath.type);
+    TEST_ASSERT_EQUAL(SR_HALF_AWAY, got.forwardMath.roundingMode);
+    TEST_ASSERT_EQUAL(ARITH_BFP, got.propLossMath.type);
+    TEST_ASSERT_EQUAL(HALF_AWAY, got.propLossMath.roundingMode);
+    TEST_ASSERT_EQUAL_UINT8(8, gotOutputBits);
 }
 
 /*! GELU writes only the layer tail: both arithmetic slots with their rounding modes and both
@@ -3697,5 +3756,6 @@ int main(void) {
     RUN_TEST(testConv2dRecordGoldenBytes);
     RUN_TEST(testGeluRoundTrips);
     RUN_TEST(testGeluRecordGoldenBytes);
+    RUN_TEST(testClsPosEmbedRoundTrips);
     return UNITY_END();
 }

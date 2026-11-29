@@ -165,6 +165,24 @@ add_elastic_ai_unit_test(
 
 add_elastic_ai_unit_test(
         LIB_UNDER_TEST
+        ClsPosEmbedApi
+        MORE_LIBS
+        ClsPosEmbed
+        CommonLayerLibs
+        LayerQuant
+        LayerCommon
+        QuantizationApi
+        Quantization
+        Distributions
+        RNG
+        Tensor
+        TensorApi
+        StorageApi
+        Common
+)
+
+add_elastic_ai_unit_test(
+        LIB_UNDER_TEST
         Conv2dApi
         MORE_LIBS
         ArithmeticType

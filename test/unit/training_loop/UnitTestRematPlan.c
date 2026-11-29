@@ -4160,8 +4160,11 @@ void testCeLogitsDieAtForwardWhileMseSoftmaxInputIsRetained(void) {
 
 /* The read-set rule is deliberately not refined by propLoss; that rests on this
  * cross-seam property -- the deepest trainable layer (the only grads-only
- * backward) always reads its input. A characterization of PR0 code: no live
- * RED is possible; the mutation proves its teeth. */
+ * backward) reads its input for its grads, so a grads-only call frees nothing
+ * more. ClsPosEmbed is outside the loop on purpose: its backward never reads
+ * the input (OP_READS_NEVER), which a refinement could not improve either. A
+ * characterization of PR0 code: no live RED is possible; the mutation proves
+ * its teeth. */
 void testTrainableParameterLayersReadTheirInputInBackward(void) {
     linearConfig_t linear[2] = {{.frozen = false}, {.frozen = true}};
     conv1dConfig_t conv[2] = {{.frozen = false}, {.frozen = true}};

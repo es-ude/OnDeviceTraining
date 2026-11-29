@@ -159,6 +159,7 @@ add_elastic_ai_unit_test(
         Conv1dApi
         BatchNorm1dApi
         LayerNormApi
+        ClsPosEmbedApi
         ReluApi
         LayerQuant
         LayerCommon
@@ -185,6 +186,9 @@ target_link_libraries(UnitTestOptimizerGroups PRIVATE
         LrScheduler
         CommonLayerLibs
         Linear
+        LinearApi
+        LayerNormApi
+        ClsPosEmbedApi
         LayerQuant
         ArithmeticType
         QuantizationApi

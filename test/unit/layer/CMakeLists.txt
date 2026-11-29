@@ -502,6 +502,36 @@ add_elastic_ai_unit_test(
 add_dependencies(UnitTestGelu generate_expected_gelu)
 target_include_directories(UnitTestGelu PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 
+set(GEN_CLS_POS_EMBED_HEADER ${CMAKE_CURRENT_BINARY_DIR}/expected_cls_pos_embed.h)
+add_custom_command(
+        OUTPUT ${GEN_CLS_POS_EMBED_HEADER}
+        COMMAND uv run ${CMAKE_CURRENT_SOURCE_DIR}/generate_expected_cls_pos_embed.py
+                --out ${GEN_CLS_POS_EMBED_HEADER}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/generate_expected_cls_pos_embed.py
+        COMMENT "Generating expected_cls_pos_embed.h via PyTorch"
+        VERBATIM
+)
+add_custom_target(generate_expected_cls_pos_embed
+        DEPENDS ${GEN_CLS_POS_EMBED_HEADER})
+
+add_elastic_ai_unit_test(
+        LIB_UNDER_TEST
+        ClsPosEmbed
+        MORE_LIBS
+        CommonLayerLibs
+        ClsPosEmbedApi
+        LayerQuant
+        Quantization
+        QuantizationApi
+        RNG
+        TensorApi
+        StorageApi
+        Common
+        odt_test_death
+)
+add_dependencies(UnitTestClsPosEmbed generate_expected_cls_pos_embed)
+target_include_directories(UnitTestClsPosEmbed PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+
 add_elastic_ai_unit_test(
         LIB_UNDER_TEST
         Dropout

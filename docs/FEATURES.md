@@ -38,7 +38,7 @@ end to end, plus BFP native forward+backward; packed SYM/ASYM serve as param (GE
 family, requantize route), grad and optimizer-state storage. BOOL storage (masks
 only) and grouped grad/optimizer-state templates (SYM/ASYM/BFP) are unsupported.
 
-## Layers (`layerType_t`, 19 total)
+## Layers (`layerType_t`, 20 total)
 
 | Layer | Trainable | FLOAT32 arith | SYM_INT32 arith | BFP arith | Quant params | Quant grads | (De)serialize |
 |---|:--:|:--:|:--:|:--:|:--:|:--:|:--:|
@@ -53,6 +53,7 @@ only) and grouped grad/optimizer-state templates (SYM/ASYM/BFP) are unsupported.
 | `RELU6` | – | ✓ | ✓ scale-transparent (ceiling code `round(6/s)`; packed SYM, ASYM: `[z, z + c6]`) | ✓ packed-transparent (per-block ceiling) | n/a | n/a | ✓ |
 | `SOFTMAX` | – | ✓ | ~ dequant-to-float | ✓ native (fwd+bwd, i-exp + shift knob) | n/a | n/a | ✓ |
 | `GELU` | – | ✓ (exact erf form, not tanh) | – not yet (fails fast) | – not yet (fails fast) | n/a | n/a | ✓ |
+| `CLS_POS_EMBED` | ✓ (class token + position table, `PARAM_ROLE_EMBEDDING`) | ✓ ([N, D, T] → [N, T + 1, D]; trunc-normal init) | – not yet (fails fast) | – not yet (fails fast) | ~ requantize path (untested) | ~ the shared funnel ACC (untested) | ✓ |
 | `FLATTEN` | – | ✓ | ✓ scale-transparent (packed SYM, ASYM: byte copy, equal dtype and width) | ✓ packed-transparent | n/a | n/a | ✓ |
 | `DROPOUT` | – | ✓ | ✓ scale-transparent (packed SYM, ASYM: dropped = zero point) | ~ float bridge (BFP D4) | n/a | n/a | ✓ |
 | `MAXPOOL1D` | – | ✓ | ✓ native (fwd+bwd) | ✓ native (fwd+bwd) | n/a | n/a | ✓ |
@@ -355,7 +356,8 @@ Notes on the qualified cells:
   (coupled L2 for SGD, decoupled for AdamW); momentum, betas, eps and the bias
   correction stay optimizer-wide. `paramSelectNormOrBias` is the ready-made rule
   (biases and norm scale/shift: the parameters that usually get no weight decay,
-  torch's two-group recipe). Up to 256 groups; a wrong model, an already-grouped
+  torch's two-group recipe); `paramSelectNoDecay` adds the class token and position
+  table (`PARAM_ROLE_EMBEDDING`), the ViT/KWT no-decay group. Up to 256 groups; a wrong model, an already-grouped
   parameter, an empty selection, a non-finite or non-positive multiplier, or (SGD) a
   nonzero weight decay on a parameter that takes the integer BFP update fail fast.
   `setLr` sets every group to base x its multiplier, so schedulers drive all groups;
@@ -487,7 +489,7 @@ Notes on the qualified cells:
 
 ## Serialization (`src/serial/`)
 
-- **Layers** — all 19 `layerType_t` have matching `serialize` + `deserialize` arms,
+- **Layers** — all 20 `layerType_t` have matching `serialize` + `deserialize` arms,
   each round-trip tested under `test/unit/serial/`.
 - **Dtypes** — all 7 `qtype_t` qconfigs serialize/deserialize symmetrically (INT32/
   FLOAT32/BOOL = type byte only; SYM_INT32 carries scale + rounding + bits; SYM, ASYM,
@@ -577,7 +579,9 @@ Notes on the qualified cells:
   CONV2D and the pool records reject it at load.
   Since v11: the GELU record (tag 18), the layer tail only (`arithmetic forwardMath,
   propLossMath`, `quantization outputQ, propLossQ`); the reader re-checks it with
-  `geluValidateConfig`. v10 files fail at the version check (no shim).
+  `geluValidateConfig`. The CLS_POS_EMBED record (tag 19, also new in v11): `parameter
+  classToken, posEmbed`, then the layer tail; the reader re-checks it with
+  `clsPosEmbedValidateConfig`. v10 files fail at the version check (no shim).
 - **Contract** — deserialize **fills a pre-constructed model in place** (no
   model/tensor allocation in the serial path — only a qconfig's group arrays,
   `scales[]`/`zeroPoints[]`/`exponents[]`, are freed and re-reserved on a

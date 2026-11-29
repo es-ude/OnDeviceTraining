@@ -6,6 +6,7 @@
 #include "ArithmeticType.h"
 #include "AvgPool1d.h"
 #include "BatchNorm1d.h"
+#include "ClsPosEmbed.h"
 #include "Common.h"
 #include "Conv1d.h"
 #include "Conv1dTransposed.h"
@@ -331,6 +332,13 @@ static void serializeLayer(layer_t *layer, FILE *f) {
     }
     case GELU: {
         geluConfig_t *c = layer->config->gelu;
+        serializeLayerTail(&c->forwardMath, &c->propLossMath, c->outputQ, c->propLossQ, f);
+        break;
+    }
+    case CLS_POS_EMBED: {
+        clsPosEmbedConfig_t *c = layer->config->clsPosEmbed;
+        serializeParameter(c->classToken, f);
+        serializeParameter(c->posEmbed, f);
         serializeLayerTail(&c->forwardMath, &c->propLossMath, c->outputQ, c->propLossQ, f);
         break;
     }

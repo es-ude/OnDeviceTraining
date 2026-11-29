@@ -3,6 +3,7 @@
 #include <stdlib.h>
 
 #include "BatchNorm1d.h"
+#include "ClsPosEmbed.h"
 #include "Common.h"
 #include "Conv1d.h"
 #include "Conv1dTransposed.h"
@@ -67,6 +68,11 @@ void forEachTrainableParameter(const model_t *m, paramVisitFn_t visit, void *ctx
                 visitScaleAndShift(i, layer, cfg->batchNorm1d->gamma, cfg->batchNorm1d->beta, visit,
                                    ctx);
             }
+            break;
+        case CLS_POS_EMBED:
+            visitParameter(i, layer, PARAM_ROLE_EMBEDDING, cfg->clsPosEmbed->classToken, visit,
+                           ctx);
+            visitParameter(i, layer, PARAM_ROLE_EMBEDDING, cfg->clsPosEmbed->posEmbed, visit, ctx);
             break;
         case RELU:
         case RELU6:

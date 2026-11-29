@@ -8,6 +8,8 @@
 #include "ArithmeticType.h"
 #include "BatchNorm1d.h"
 #include "BatchNorm1dApi.h"
+#include "ClsPosEmbed.h"
+#include "ClsPosEmbedApi.h"
 #include "Conv1d.h"
 #include "Conv1dApi.h"
 #include "Conv1dTransposed.h"
@@ -3119,6 +3121,36 @@ static void testDeserializeConv1dLoadsCausalPadding(void) {
     freeQuantization(floatQ);
 }
 
+/* The record carries the position table's dims, and forward reads D values per row: a [4, 3]
+ * table (and grad) keeps the element count of the skeleton's [3, 4] but its rows are one value
+ * short of the 4-long class token. The loader re-runs the factory's geometry rule. */
+static void testDeserializeClsPosEmbedRejectsPosColumnsOtherThanEmbedDim(void) {
+    quantization_t *floatQ = quantizationInitFloat();
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, floatQ);
+    const rngKey_t initKey = rngFold(rngKeyFromSeed(1u), RNG_TAG_INIT, 0u);
+    layer_t *layer = clsPosEmbedLayerInitOwning(
+        &(clsPosEmbedInit_t){.embedDim = 4, .numTokens = 2, .weightInit.key = &initKey}, &lq);
+    size_t *posDims = layer->config->clsPosEmbed->posEmbed->param->shape->dimensions;
+    size_t *gradDims = layer->config->clsPosEmbed->posEmbed->grad->shape->dimensions;
+    posDims[0] = gradDims[0] = 4;
+    posDims[1] = gradDims[1] = 3;
+    layer_t *model[] = {layer};
+    FILE *f = fopen(FILE_PATH, "wb");
+    serializeModel(&MODEL_CHAIN(model, 1), f);
+    fclose(f);
+    posDims[0] = gradDims[0] = 3;
+    posDims[1] = gradDims[1] = 4;
+
+    f = fopen(FILE_PATH, "rb");
+    ASSERT_EXITS_WITH_OUTPUT(
+        1, "deserializeModel: CLS_POS_EMBED: posEmbed has 3 columns, expected the class token's 4",
+        deserializeModel(&MODEL_CHAIN(model, 1), f));
+    fclose(f);
+    freeClsPosEmbedLayer(layer);
+    freeQuantization(floatQ);
+}
+
 /* The LINEAR record carries the weight dims, and forward reads one bias value per weight row:
  * a [3, 2] weight (and grad) keeps the element count of the skeleton's [2, 3] but its 2-element
  * bias is one row short. */
@@ -3617,6 +3649,7 @@ int main(void) {
     RUN_TEST(testDeserializeSoftmaxRejectsBfpMathOverANonBfpWire);
     RUN_TEST(testDeserializeDropoutRejectsAnOutOfRangeP);
     RUN_TEST(testDeserializeLinearRejectsBiasNotMatchingOutFeatures);
+    RUN_TEST(testDeserializeClsPosEmbedRejectsPosColumnsOtherThanEmbedDim);
     RUN_TEST(testDeserializeConv1dRejectsGroupsNotDividingOutChannels);
     RUN_TEST(testDeserializeConv1dLoadsCausalPadding);
     RUN_TEST(testDeserializeConv1dTransposedRejectsNonValidPadding);

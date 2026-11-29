@@ -63,6 +63,12 @@ states_t **initMomentStates(optimizer_t *optim, size_t statesPerParameter,
  * get no weight decay. ctx is unused. */
 bool paramSelectNormOrBias(const paramRef_t *ref, void *ctx);
 
+/* The transformer no-decay group (ViT/KWT): paramSelectNormOrBias plus the class token and
+ * position table (PARAM_ROLE_EMBEDDING), so only weight matrices decay. Use it for a model
+ * with a ClsPosEmbed layer; paramSelectNormOrBias would put the embeddings in the decayed
+ * group. ctx is unused. */
+bool paramSelectNoDecay(const paramRef_t *ref, void *ctx);
+
 /* The type-independent half of sgdMAddGroup/adamWAddGroup: fails fast (exit 1)
  * on a non-finite or non-positive lrMultiplier, a full group table (256), a
  * model that is not the one the optimizer was built from, a selected parameter

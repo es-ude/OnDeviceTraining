@@ -9,9 +9,15 @@
 #include "AdamWApi.h"
 #include "ArithmeticType.h"
 #include "BorrowedLayer.h"
+#include "ClsPosEmbed.h"
+#include "ClsPosEmbedApi.h"
 #include "DeathTest.h"
 #include "DyadicScale.h"
+#include "LayerNorm.h"
+#include "LayerNormApi.h"
+#include "LayerQuant.h"
 #include "Linear.h"
+#include "LinearApi.h"
 #include "LrScheduler.h"
 #include "Optimizer.h"
 #include "OptimizerApi.h"
@@ -321,6 +327,51 @@ void testSingleGroupSrStreamUnchanged(void) {
     TEST_ASSERT_TRUE(memcmp(plain, otherKeys, sizeof plain) != 0);
 }
 
+/* freeOptim has freed the parameters; what is left of a factory layer is its config wrappers. */
+static void freeConfigShell(layer_t *layer, void *cfg) {
+    freeReservedMemory(cfg);
+    freeReservedMemory(layer->config);
+    freeReservedMemory(layer);
+}
+
+/* KWT's two AdamW groups: decay on the weight matrices only. The no-decay rule takes the
+ * Linear bias, LayerNorm's scale and shift and the class token and position embedding. */
+void testAdamWNoDecayGroupHoldsBiasNormAndEmbedding(void) {
+    quantization_t *q = quantizationInitFloat();
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, q);
+    const rngKey_t key = rngKeyFromSeed(11u);
+    size_t normShape[] = {4};
+    layer_t *layers[] = {
+        linearLayerInit(&(linearInit_t){.inFeatures = 3, .outFeatures = 4, .weightInit.key = &key},
+                        &lq),
+        layerNormLayerInit(&(layerNormInit_t){.normalizedShape = normShape, .numNormDims = 1}, &lq),
+        clsPosEmbedLayerInit(
+            &(clsPosEmbedInit_t){.embedDim = 4, .numTokens = 2, .weightInit.key = &key}, &lq)};
+    const model_t *model = &MODEL_CHAIN(layers, 3);
+    optimizer_t *optim = adamWCreateOptim(0.01f, 0.9, 0.999, 1e-8, 0.1, model, q, FLOAT_MATH);
+
+    size_t group = adamWAddGroup(optim, model, paramSelectNoDecay, NULL, 1.0f, 0.0);
+
+    size_t sizeStates = optim->sizeStates;
+    size_t inGroup = 0;
+    for (size_t k = 0; k < sizeStates; k++) {
+        inGroup += groupOfSlot(optim, k) == group ? 1u : 0u;
+    }
+    bool weightDecayed =
+        groupOfSlot(optim, 0) == 0 && optim->parameter[0] == layers[0]->config->linear->weights;
+    freeOptim(optim);
+    freeConfigShell(layers[2], layers[2]->config->clsPosEmbed);
+    freeReservedMemory(layers[1]->config->layerNorm->normalizedShape);
+    freeConfigShell(layers[1], layers[1]->config->layerNorm);
+    freeLinearLayerShellOnly(layers[0]);
+    freeQuantization(q);
+
+    TEST_ASSERT_EQUAL_size_t(6, sizeStates);
+    TEST_ASSERT_EQUAL_size_t(5, inGroup);
+    TEST_ASSERT_TRUE(weightDecayed);
+}
+
 void testAddGroupRejectsWrongModel(void) {
     ASSERT_EXITS_WITH_FAILURE({
         quantization_t *layerQ = quantizationInitFloat();
@@ -379,6 +430,7 @@ int main(void) {
     RUN_TEST(testSetLrScalesEveryGroupAndGetLrReturnsBase);
     RUN_TEST(testAddGroupWithFrozenLayerSelectsRightParameters);
     RUN_TEST(testSingleGroupSrStreamUnchanged);
+    RUN_TEST(testAdamWNoDecayGroupHoldsBiasNormAndEmbedding);
     RUN_TEST(testAddGroupRejectsWrongModel);
     RUN_TEST(testAddGroupRejectsParameterAlreadyGrouped);
     RUN_TEST(testAddGroupRejectsEmptySelection);

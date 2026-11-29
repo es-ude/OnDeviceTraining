@@ -165,6 +165,24 @@ target_link_libraries(AdaptivePool1dApi PRIVATE
         TensorApi
 )
 
+add_library(ClsPosEmbedApi ClsPosEmbedApi.c)
+target_include_directories(ClsPosEmbedApi PUBLIC include)
+target_link_libraries(ClsPosEmbedApi PRIVATE
+        ArithmeticType
+        ClsPosEmbed
+        Common
+        Distributions
+        Layer
+        LayerCommon
+        LayerQuant
+        Quantization
+        QuantizationApi
+        RNG
+        StorageApi
+        Tensor
+        TensorApi
+)
+
 add_library(GeluApi GeluApi.c)
 target_include_directories(GeluApi PUBLIC include)
 target_link_libraries(GeluApi PRIVATE

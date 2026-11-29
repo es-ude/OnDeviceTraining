@@ -5,6 +5,7 @@
 #include "AdaptiveAvgPool1d.h"
 #include "AvgPool1d.h"
 #include "BatchNorm1d.h"
+#include "ClsPosEmbed.h"
 #include "Common.h"
 #include "Conv1d.h"
 #include "Conv1dTransposed.h"
@@ -79,7 +80,8 @@ layerFunctions_t layerFunctions[] = {
     [RELU6] = {relu6Forward, relu6Backward, reluCalcOutputShape},
     [GLOBAL_AVGPOOL2D] = {globalAvgPool2dForward, globalAvgPool2dBackward,
                           globalAvgPool2dCalcOutputShape},
-    [GELU] = {geluForward, geluBackward, reluCalcOutputShape}};
+    [GELU] = {geluForward, geluBackward, reluCalcOutputShape},
+    [CLS_POS_EMBED] = {clsPosEmbedForward, clsPosEmbedBackward, clsPosEmbedCalcOutputShape}};
 
 _Static_assert(sizeof layerFunctions / sizeof layerFunctions[0] == LAYER_TYPE_COUNT,
                "one layerFunctions row per layerType_t member: LAYER_TYPE_COUNT must follow the "
@@ -106,6 +108,8 @@ bool layerIsFrozen(const layer_t *layer) {
         return layer->config->groupNorm->frozen;
     case BATCHNORM1D:
         return layer->config->batchNorm1d->frozen;
+    case CLS_POS_EMBED:
+        return layer->config->clsPosEmbed->frozen;
     default:
         return false;
     }
@@ -143,6 +147,10 @@ bool layerParameters(const layer_t *layer, parameter_t **weightOut, parameter_t 
         }
         *weightOut = layer->config->batchNorm1d->gamma;
         *biasOut = layer->config->batchNorm1d->beta;
+        return true;
+    case CLS_POS_EMBED:
+        *weightOut = layer->config->clsPosEmbed->classToken;
+        *biasOut = layer->config->clsPosEmbed->posEmbed;
         return true;
     default:
         return false;

@@ -2,6 +2,7 @@
 
 #include "LayerWeightsApi.h"
 #include "BatchNorm1d.h"
+#include "ClsPosEmbed.h"
 #include "Common.h"
 #include "Conv1d.h"
 #include "Conv1dTransposed.h"
@@ -46,6 +47,10 @@ layerLoadTargets_t layerLoadTargets(layer_t *layer) {
             targets.weights = layer->config->batchNorm1d->gamma;
             targets.bias = layer->config->batchNorm1d->beta;
         }
+        break;
+    case CLS_POS_EMBED:
+        targets.weights = layer->config->clsPosEmbed->classToken;
+        targets.bias = layer->config->clsPosEmbed->posEmbed;
         break;
     case RELU:
     case RELU6:

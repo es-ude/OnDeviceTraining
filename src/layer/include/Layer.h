@@ -22,6 +22,7 @@ typedef struct addConfig addConfig_t;
 typedef struct conv2dConfig conv2dConfig_t;
 typedef struct globalAvgPool2dConfig globalAvgPool2dConfig_t;
 typedef struct geluConfig geluConfig_t;
+typedef struct clsPosEmbedConfig clsPosEmbedConfig_t;
 typedef struct quantizationConfig quantizationConfig_t;
 
 /* WIRE FORMAT -- append-only. The serialized layer record's uint8 tag is this
@@ -49,13 +50,14 @@ typedef enum layerType {
     CONV2D,
     RELU6,
     GLOBAL_AVGPOOL2D,
-    GELU
+    GELU,
+    CLS_POS_EMBED
 } layerType_t;
 
 /* The member count, outside the enum so exhaustive layer-type switches need no sentinel arm.
  * It bounds every table indexed by type: the tables' size asserts (Layer.c, OpTable.c) fail
  * when a row is added but this still names the old last member. */
-#define LAYER_TYPE_COUNT (GELU + 1)
+#define LAYER_TYPE_COUNT (CLS_POS_EMBED + 1)
 
 /* How a step touches one operand wire. WRITE opens a wire (a node's dx at its buffer's first
  * contribution); ACC adds into an already open one. READ also marks a slot that writes nothing. */
@@ -79,6 +81,7 @@ typedef union layerConfig {
     conv2dConfig_t *conv2d;
     globalAvgPool2dConfig_t *globalAvgPool2d;
     geluConfig_t *gelu;
+    clsPosEmbedConfig_t *clsPosEmbed;
 } layerConfig_t;
 
 typedef struct layer {
@@ -110,15 +113,15 @@ extern layerFunctions_t layerFunctions[];
 void initLayer(layer_t *layer, layerType_t layerType, layerConfig_t *config);
 
 /*! Whether `layer` was frozen at create time: true for LINEAR/CONV1D/
- *  CONV1D_TRANSPOSED/CONV2D/LAYERNORM/GROUPNORM/BATCHNORM1D configs with
+ *  CONV1D_TRANSPOSED/CONV2D/LAYERNORM/GROUPNORM/BATCHNORM1D/CLS_POS_EMBED configs with
  *  `frozen == true`, false for every other layer type. */
 bool layerIsFrozen(const layer_t *layer);
 
 /*! The two parameters of a param layer: weight/bias (Linear, Conv1d,
- *  Conv1dTransposed, Conv2d; bias may be NULL) or gamma/beta (LayerNorm, GroupNorm,
- *  BatchNorm1d). Frozen layers still return theirs. Param-free layers return
- *  false and leave both outputs untouched -- including a non-affine
- *  BatchNorm1d, which is config-bearing but has no gamma/beta. */
+ *  Conv1dTransposed, Conv2d; bias may be NULL), gamma/beta (LayerNorm, GroupNorm,
+ *  BatchNorm1d) or classToken/posEmbed (ClsPosEmbed). Frozen layers still return theirs. Param-free
+ * layers return false and leave both outputs untouched -- including a non-affine BatchNorm1d, which
+ * is config-bearing but has no gamma/beta. */
 bool layerParameters(const layer_t *layer, parameter_t **weightOut, parameter_t **biasOut);
 
 #endif

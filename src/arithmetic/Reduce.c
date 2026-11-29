@@ -117,9 +117,9 @@ void channelSumFloat32(const float *x, size_t batch, size_t channels, size_t inn
         pairwiseSumFloat32_t acc;
         pairwiseSumInitFloat32(&acc);
         for (size_t b = 0; b < batch; b++) {
-            const float *row = x + (b * channels + c) * inner;
+            size_t base = (b * channels + c) * inner;
             for (size_t i = 0; i < inner; i++) {
-                pairwiseSumAddFloat32(&acc, row[i]);
+                pairwiseSumAddFloat32(&acc, x[base + i]);
             }
         }
         out[c] = pairwiseSumResultFloat32(&acc);

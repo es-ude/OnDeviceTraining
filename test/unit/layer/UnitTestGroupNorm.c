@@ -312,13 +312,6 @@ void testBackwardAccumulatesGradsOverwritesDx(void) {
                     expectedDbeta_groupNorm_twoGroups, expectedForward_groupNorm_twoGroups_len);
 }
 
-/* #380 PR1 Task 6: a frozen twin's backward must skip the dgamma/dbeta
- * accumulate lines entirely (buffers stay all-zero) while still producing a
- * dx byte-identical to its trainable twin. Duplicates the twoGroups gold
- * fixture (dgamma/dbeta both gold-verified nonzero) into two independent
- * twins that differ only in cfg.frozen -- forwardInput/loss are read-only in
- * backward, so a single shared instance of each is safe to reuse across both
- * calls. */
 /* TC-ResNet8-like geometry: [100, 2, 98], one channel per group, so every
  * channel's grads sum 9800 terms over batch x time. x = +-1 alternating over
  * t (each block has mean 0, variance 1 exact, so n = +-invSigma). Channel 0
@@ -368,6 +361,13 @@ void testBackwardFloatLongBatchTimeGradsStayWithinLogBound(void) {
     assertSumWithinLogBound((double)(0.1f * invSigma) * (double)terms, dgamma1, terms);
 }
 
+/* #380 PR1 Task 6: a frozen twin's backward must skip the dgamma/dbeta
+ * accumulate lines entirely (buffers stay all-zero) while still producing a
+ * dx byte-identical to its trainable twin. Duplicates the twoGroups gold
+ * fixture (dgamma/dbeta both gold-verified nonzero) into two independent
+ * twins that differ only in cfg.frozen -- forwardInput/loss are read-only in
+ * backward, so a single shared instance of each is safe to reuse across both
+ * calls. */
 void testBackwardFloatFrozenTwinDxIdenticalGradsZero(void) {
     size_t B = 1;
     size_t C = 8;

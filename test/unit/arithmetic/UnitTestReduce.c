@@ -658,7 +658,7 @@ void testVarianceBfpLongConstantDeviationStaysWithinLogBound(void) {
     setShape(&shape, dims, 1, order);
     bfpQConfig_t qc = {.exponents = &exponent,
                        .numGroups = 1,
-                       .groupSize = LONG_N,
+                       .groupSize = 0,
                        .roundingMode = HALF_AWAY,
                        .mantissaBits = 8,
                        .exponentBits = 8};

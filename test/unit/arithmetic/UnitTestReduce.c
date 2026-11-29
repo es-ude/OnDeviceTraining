@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "Arithmetic.h"
 #include "BfpKernelSupport.h"
 #include "DeathTest.h"
 #include "Quantization.h"
@@ -711,6 +712,70 @@ void testMeanFloat32SumsBlocksOf16PairwiseOnPermutedView(void) {
     TEST_ASSERT_EQUAL_HEX32(floatBits(1.0f), floatBits(m1));
 }
 
+/* Identity-order inputs take flat offsets, permuted views the general index map; both must
+ * add the same terms in the same order, so mean, variance and sum of squares are
+ * bit-identical. Logical [3, 7, 20], reduced over the last axis (21 blocks of 20) and the
+ * last two (3 blocks of 140): every block is longer than the summation block (16), and the
+ * values span 2^-6..2^6, so a changed order flips low bits. */
+#define RED_PAR_COUNT (3 * 7 * 20)
+
+static tensor_t *buildReduceParityInput(bool permuted, const float *logicalVals) {
+    size_t logicalDims[] = {3, 7, 20};
+    if (!permuted) {
+        return buildFloatTensorND(3, logicalDims, logicalVals);
+    }
+    tensor_t *t = buildFloatTensorND(3, (size_t[]){20, 7, 3}, NULL);
+    transposeTensor(t, 0, 2);
+    float *d = (float *)t->data;
+    for (size_t i = 0; i < RED_PAR_COUNT; i++) {
+        size_t idx[3];
+        calcIndicesByRawIndex(3, logicalDims, i, idx);
+        d[calcElementIndexByIndices(3, t->shape->dimensions, idx, t->shape->orderOfDimensions)] =
+            logicalVals[i];
+    }
+    return t;
+}
+
+static void runReduceParity(bool permuted, const float *x, size_t k, size_t K, float *mean,
+                            float *var, float *ssq) {
+    tensor_t *in = buildReduceParityInput(permuted, x);
+    tensor_t *meanT = buildFloatTensorND(1, (size_t[]){K}, NULL);
+    tensor_t *varT = buildFloatTensorND(1, (size_t[]){K}, NULL);
+    tensor_t *ssqT = buildFloatTensorND(1, (size_t[]){K}, NULL);
+
+    meanOverTrailingAxesFloat32(in, k, meanT);
+    varianceBiasedOverTrailingAxesFloat32(in, k, meanT, varT);
+    sumSquaresOverTrailingAxesFloat32(in, k, ssqT);
+    memcpy(mean, meanT->data, K * sizeof(float));
+    memcpy(var, varT->data, K * sizeof(float));
+    memcpy(ssq, ssqT->data, K * sizeof(float));
+
+    freeTensor(ssqT);
+    freeTensor(varT);
+    freeTensor(meanT);
+    freeTensor(in);
+}
+
+void testFloat32IdentityOrderBitIdenticalToPermutedView(void) {
+    static float x[RED_PAR_COUNT];
+    uint32_t state = 777u;
+    for (size_t i = 0; i < RED_PAR_COUNT; i++) {
+        state = state * 1664525u + 1013904223u;
+        float unit = (float)(state >> 8) / 16777216.0f - 0.5f;
+        x[i] = ldexpf(unit, (int)((state >> 4) % 13u) - 6);
+    }
+    const size_t ks[] = {1, 2};
+    const size_t Ks[] = {21, 3};
+    for (size_t c = 0; c < 2; c++) {
+        float mA[21], vA[21], sA[21], mB[21], vB[21], sB[21];
+        runReduceParity(false, x, ks[c], Ks[c], mA, vA, sA);
+        runReduceParity(true, x, ks[c], Ks[c], mB, vB, sB);
+        TEST_ASSERT_EQUAL_HEX32_ARRAY((uint32_t *)mB, (uint32_t *)mA, Ks[c]);
+        TEST_ASSERT_EQUAL_HEX32_ARRAY((uint32_t *)vB, (uint32_t *)vA, Ks[c]);
+        TEST_ASSERT_EQUAL_HEX32_ARRAY((uint32_t *)sB, (uint32_t *)sA, Ks[c]);
+    }
+}
+
 void testChannelSumFloat32LongBatchTimeStaysWithinLogBound(void) {
     // [100, 2, 98]: channel 0 holds 0.1, channel 1 holds 0.3; each channel sums
     // 9800 equal terms across the batch and inner (time) axes.
@@ -768,6 +833,7 @@ int main(void) {
     RUN_TEST(testVarianceSymInt32LongConstantDeviationStaysWithinLogBound);
     RUN_TEST(testVarianceBfpLongConstantDeviationStaysWithinLogBound);
     RUN_TEST(testMeanFloat32SumsBlocksOf16PairwiseOnPermutedView);
+    RUN_TEST(testFloat32IdentityOrderBitIdenticalToPermutedView);
     RUN_TEST(testChannelSumFloat32LongBatchTimeStaysWithinLogBound);
     RUN_TEST(testChannelSumFloat32InnerOneIsTheColumnSum);
     return UNITY_END();

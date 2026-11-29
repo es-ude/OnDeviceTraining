@@ -7,6 +7,7 @@
 #include "LayerQuant.h"
 #include "Linear.h"
 #include "LinearApi.h"
+#include "MultiHeadAttentionApi.h"
 #include "QuantizationApi.h"
 #include "RNG.h"
 #include "ReluApi.h"
@@ -90,6 +91,36 @@ void testModelLoadStateDictRejectsEntryCountMismatch(void) {
     freeQuantization(q);
 }
 
+/* An entry holds one weight/bias pair; MultiHeadAttention has four tensors, so the state dict
+ * cannot load it. Skipping it would leave the attention weights at their random init with the
+ * Linear entries loaded, so the call refuses the model by name and points at the ways that work. */
+void testModelLoadStateDictRejectsAMultiHeadAttentionModel(void) {
+    quantization_t *q = quantizationInitFloat();
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, q);
+    const rngKey_t key = rngFold(rngKeyFromSeed(1u), RNG_TAG_INIT, 1u);
+    layer_t *model[] = {
+        makeLinear(8, 8, 0u, &lq),
+        mhaLayerInit(
+            &(mhaInit_t){
+                .embedDim = 8, .numHeads = 1, .seqLen = 2, .maxRows = 1, .weightInit.key = &key},
+            &lq)};
+    float w[64] = {0};
+    float b[8] = {0};
+    stateDictEntry_t entries[] = {{.name = "fc", .weightData = w, .biasData = b}};
+
+    ASSERT_EXITS_WITH_OUTPUT(1,
+                             "modelLoadStateDict: layer 1 is MULTI_HEAD_ATTENTION, whose four "
+                             "tensors a weight/bias entry cannot hold; load it with "
+                             "deserializeModel (a checkpoint) or fill wQkv, bQkv, wOut and bOut "
+                             "through its config (forEachTrainableParameter visits them)",
+                             modelLoadStateDict(&MODEL_CHAIN(model, 2), entries, 1));
+
+    freeLinearLayer(model[0]);
+    freeMhaLayer(model[1]);
+    freeQuantization(q);
+}
+
 /* A bad entry is reported by its name. */
 void testModelLoadStateDictRejectsEntryWithoutWeightData(void) {
     quantization_t *q = quantizationInitFloat();
@@ -142,6 +173,7 @@ int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testModelLoadStateDictLoadsTwoLinearLayersSkippingRelu);
     RUN_TEST(testModelLoadStateDictRejectsEntryCountMismatch);
+    RUN_TEST(testModelLoadStateDictRejectsAMultiHeadAttentionModel);
     RUN_TEST(testModelLoadStateDictRejectsEntryWithoutWeightData);
     RUN_TEST(testModelLoadStateDictTreatsLayerNormAsParameterLayer);
     return UNITY_END();

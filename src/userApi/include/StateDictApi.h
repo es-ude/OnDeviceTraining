@@ -17,6 +17,8 @@ typedef struct stateDictEntry {
  *
  *  Errors (PRINT_ERROR + exit):
  *   - numEntries != count of param layers in model
+ *   - the model has a MULTI_HEAD_ATTENTION layer (four tensors, no pair): load it with
+ *     deserializeModel or through its config
  *   - any entry's weightData == NULL
  *   - bias presence in entry does not match bias presence in the corresponding layer
  *

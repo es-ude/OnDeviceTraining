@@ -56,6 +56,8 @@ add_elastic_ai_unit_test(
         StateDictApi
         MORE_LIBS
         LossType
+        MultiHeadAttentionApi
+        MultiHeadAttention
         Common
         RNG
         LinearApi

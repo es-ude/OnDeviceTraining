@@ -13,7 +13,24 @@ static bool layerHasParameters(layer_t *layer) {
     return layerLoadTargets(layer).weights != NULL;
 }
 
+/* An entry is one weight/bias pair. Skipping a layer with more tensors would leave it at its
+ * random init while the rest loads, so such a model is refused before anything is read. */
+static void requireOnlyPairLayers(const model_t *m) {
+    for (size_t i = 0; i < m->numLayers; i++) {
+        if (m->layers[i]->type == MULTI_HEAD_ATTENTION) {
+            PRINT_ERROR(
+                "modelLoadStateDict: layer %zu is MULTI_HEAD_ATTENTION, whose four tensors a "
+                "weight/bias entry cannot hold; load it with deserializeModel (a "
+                "checkpoint) or fill wQkv, bQkv, wOut and bOut through its config "
+                "(forEachTrainableParameter visits them)",
+                i);
+            exit(1);
+        }
+    }
+}
+
 void modelLoadStateDict(const model_t *m, stateDictEntry_t *entries, size_t numEntries) {
+    requireOnlyPairLayers(m);
     size_t numParamLayers = 0;
     for (size_t i = 0; i < m->numLayers; i++) {
         if (layerHasParameters(m->layers[i])) {

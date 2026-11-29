@@ -8,7 +8,7 @@
  *  weightData = the class token [D] and biasData = the position table
  *  [T + 1, D]). Dispatches by layer->type. The checks below run before the first write.
  *  MULTI_HEAD_ATTENTION has no pair (its four tensors are filled through its config), so it
- *  counts as parameter-free here and in the state dict.
+ *  counts as parameter-free here; modelLoadStateDict refuses a model that has one.
  *
  *  Errors (PRINT_ERROR + exit):
  *   - layer == NULL or weightData == NULL

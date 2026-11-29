@@ -23,7 +23,7 @@ typedef struct rngStream rngStream_t;
  *
  * Geometry. VALID: Lout = (Lin - 1) * stride + dilation * (K - 1)
  * + outputPadding + 1, with outputPadding == 0 || outputPadding <
- * max(stride, dilation) (PyTorch). SAME/EXPLICIT is the Conv1d dx adjoint:
+ * max(stride, dilation) (PyTorch). SAME/EXPLICIT/CAUSAL is the Conv1d dx adjoint:
  * Lout is the forward input length, padding comes from
  * windowGeometry1dCalc(Lout, kernel), whose output length must equal Lin, and
  * outputPadding must be 0. The kernels check the length equations. */
@@ -116,9 +116,9 @@ void convTranspose1dKernelBfpGather(tensor_t const *input, tensor_t const *weigh
  *
  *  @param input          [batch, in_channels, input_length], BFP scratch
  *  @param weight         [in_channels, out_channels/groups, kernel_size], BFP scratch
- *  @param kernel         kernel_t (paddingType VALID or SAME/EXPLICIT adjoint)
+ *  @param kernel         kernel_t (paddingType VALID or SAME/EXPLICIT/CAUSAL adjoint)
  *  @param groups         must divide in_channels and out_channels
- *  @param outputPadding  trailing zeros at output end (VALID only); 0 for SAME
+ *  @param outputPadding  trailing zeros at output end (VALID only); 0 otherwise
  *  @param output         [batch, out_channels, output_length], BFP_RAW with a
  *                        valid bfpRawQConfig_t, pre-allocated
  */

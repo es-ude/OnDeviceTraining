@@ -345,6 +345,59 @@ def fixture_groups_grouped_sym():
             "_params": {"stride": 1, "padding": 0, "dilation": 1, "groups": 2, "has_bias": True}}
 
 
+def _causal_fixture(name, seed, *, length, kernel_size, dilation, stride):
+    """CAUSAL Conv1d gold: F.pad(x, (dilation*(K-1), 0)) then conv1d(padding=0).
+    Two batches, 2 -> 3 channels, bias, RANDOM lossGrad (no output-channel vacuity)."""
+    torch.manual_seed(seed)
+    x = torch.randn(2, 2, length).requires_grad_(True)
+    w = torch.randn(3, 2, kernel_size).requires_grad_(True)
+    b = torch.randn(3).requires_grad_(True)
+    pad = dilation * (kernel_size - 1)
+    y = F.conv1d(F.pad(x, (pad, 0)), w, bias=b, stride=stride, dilation=dilation)
+    out_len = (length - 1) // stride + 1
+    assert y.shape[2] == out_len, f"{name}: L_out {y.shape[2]} != (L-1)//stride+1"
+    # Same op as the symmetric pad with the right end cropped.
+    cropped = F.conv1d(x, w, bias=b, stride=stride, padding=pad, dilation=dilation)[..., :out_len]
+    assert torch.allclose(y, cropped, atol=1e-6), f"{name}: causal != symmetric pad + crop"
+    # Causality: changing inputs >= t0 leaves every output whose window ends before t0.
+    t0 = length // 2
+    x_late = x.detach().clone()
+    x_late[..., t0:] += 1.0
+    y_late = F.conv1d(F.pad(x_late, (pad, 0)), w, bias=b, stride=stride, dilation=dilation)
+    unaffected = (t0 - 1) // stride + 1
+    assert torch.equal(y_late[..., :unaffected], y[..., :unaffected]), f"{name}: not causal"
+    assert not torch.equal(y_late[..., unaffected:], y[..., unaffected:]), f"{name}: vacuous"
+    assert length > pad, f"{name}: no full window"
+    loss_grad = torch.randn(2, 3, out_len)
+    y.backward(loss_grad)
+    return {"name": name, "x": x.detach(), "w": w.detach(), "b": b.detach(),
+            "y": y.detach(), "dx": x.grad.detach(), "dw": w.grad.detach(), "db": b.grad.detach(),
+            "lossGrad": loss_grad.detach(),
+            "_params": {"stride": stride, "padding": "causal", "dilation": dilation,
+                        "groups": 1, "has_bias": True}}
+
+
+def fixture_causal_dilation1():
+    return _causal_fixture("causalDilation1", 41, length=8, kernel_size=3, dilation=1, stride=1)
+
+
+def fixture_causal_dilation2():
+    return _causal_fixture("causalDilation2", 42, length=8, kernel_size=3, dilation=2, stride=1)
+
+
+def fixture_causal_dilation4():
+    return _causal_fixture("causalDilation4", 43, length=12, kernel_size=3, dilation=4, stride=1)
+
+
+def fixture_causal_stride2():
+    # L=12, stride 2: output o reads inputs 2o-2 .. 2o, so every input but the
+    # last is reached and input 11 (past the last window) gets dL/dx == 0.
+    fx = _causal_fixture("causalStride2", 44, length=12, kernel_size=3, dilation=1, stride=2)
+    assert torch.equal(fx["dx"][..., 11], torch.zeros(2, 2)), "causalStride2: tail reached"
+    assert fx["dx"][..., :11].abs().min() > 0, "causalStride2: a non-tail input not reached"
+    return fx
+
+
 SYM_FIXTURES = [
     fixture_single_channel_single_batch(),   # reused FLOAT: VALID, no bias, ones (allowed)
     fixture_single_channel_with_bias(),      # reused FLOAT: VALID, bias, ones (allowed)
@@ -352,7 +405,18 @@ SYM_FIXTURES = [
     fixture_groups_grouped_sym(),            # new _sym twin: groups=2, bias, RANDOM lossGrad
     fixture_stride_dilation_sym(),           # new _sym twin: stride=3 dilation=2, no bias, RANDOM
     fixture_explicit_padding(),              # reused FLOAT: K=7 stride=2 EXPLICIT pad=3, bias, RANDOM
+    fixture_causal_stride2(),                # reused FLOAT: K=3 stride=2 CAUSAL, RANDOM
 ]
+
+
+def _conv1d_with_params(x, w, b, p):
+    """F.conv1d under a fixture's params; padding "causal" left-pads dilation*(K-1) zeros."""
+    padding = p["padding"]
+    if padding == "causal":
+        x = F.pad(x, (p["dilation"] * (w.shape[2] - 1), 0))
+        padding = 0
+    return F.conv1d(x, w, bias=b, stride=p["stride"], padding=padding,
+                    dilation=p["dilation"], groups=p["groups"])
 
 
 def _conv_params(fx):
@@ -384,8 +448,7 @@ def _int_mac(q, p):
     Returns (fwd_mac[B,Cout,L] int64, dw_mac int64 [gather], dx_mac int64 [scatter])."""
     xqf = q["xq"].to(torch.float64).requires_grad_(True)
     wqf = q["wq"].to(torch.float64).requires_grad_(True)
-    y = F.conv1d(xqf, wqf, bias=None, stride=p["stride"], padding=p["padding"],
-                 dilation=p["dilation"], groups=p["groups"])
+    y = _conv1d_with_params(xqf, wqf, None, p)
     y.backward(q["gyq"].to(torch.float64))
     fwd_mac = y.detach().round().to(torch.int64)
     dw_mac = wqf.grad.round().to(torch.int64)
@@ -471,8 +534,7 @@ def _autograd_ref_f64(q, p):
     b64 = None
     if q["bq"] is not None:
         b64 = (q["bq"].to(torch.float64) * q["s_b"]).requires_grad_(True)
-    y = F.conv1d(x64, w64, bias=b64, stride=p["stride"], padding=p["padding"],
-                 dilation=p["dilation"], groups=p["groups"])
+    y = _conv1d_with_params(x64, w64, b64, p)
     y.backward(q["gyq"].to(torch.float64) * q["s_loss"])
     return (y.detach(), x64.grad, w64.grad, b64.grad if b64 is not None else None)
 
@@ -699,6 +761,10 @@ def main() -> int:
         fixture_pointwise(),
         fixture_explicit_padding(),
         fixture_stride_remainder(),
+        fixture_causal_dilation1(),
+        fixture_causal_dilation2(),
+        fixture_causal_dilation4(),
+        fixture_causal_stride2(),
     ]
     for fx in fixtures:
         emit_fixture(parts, fx)

@@ -15,17 +15,18 @@
 #include "SymGroupFold.h"
 #include "SymGroupedWeight.h"
 
-/* Shared VALID / adjoint-SAME(/EXPLICIT) geometry resolution for every ConvT
+/* Shared VALID / adjoint-SAME(/EXPLICIT/CAUSAL) geometry resolution for every ConvT
  * core (the scatter kernels AND the BFP gather): in VALID mode the output
  * length is pinned to convTranspose1dOutputLength ((inputLength-1)*stride +
  * dilation*(K-1) + outputPadding + 1) and outputPadding must stay below
- * max(stride, dilation) (PyTorch convention). SAME and EXPLICIT share the
- * adjoint path: the input-gradient of a forward Conv1d is a transposed conv
+ * max(stride, dilation) (PyTorch convention). SAME, EXPLICIT and CAUSAL share
+ * the adjoint path: the input-gradient of a forward Conv1d is a transposed conv
  * that scatters back through the forward's left padding; padLeft is recovered
  * from the forward-conv1d geometry on the adjoint OUTPUT length (= forward
  * input len), whose forward output len must equal the adjoint input len. For
  * EXPLICIT, windowGeometry1dCalc reports padLeft == kernel->padding; for SAME
- * the minimal {floor,ceil} split. outputPadding must be 0 there. Returns
+ * the minimal {floor,ceil} split; for CAUSAL dilation*(K-1). outputPadding must
+ * be 0 there. Returns
  * padLeft; every violation exits with the calling kernel's name prefixed. */
 static size_t convT1dResolveGeometry(kernel_t const *kernel, size_t inputLength,
                                      size_t outputLength, size_t outputPadding, const char *what) {
@@ -46,7 +47,8 @@ static size_t convT1dResolveGeometry(kernel_t const *kernel, size_t inputLength,
                         outputPadding, kernel->stride, kernel->dilation);
             exit(1);
         }
-    } else if (kernel->paddingType == SAME || kernel->paddingType == EXPLICIT) {
+    } else if (kernel->paddingType == SAME || kernel->paddingType == EXPLICIT ||
+               kernel->paddingType == CAUSAL) {
         if (outputPadding != 0) {
             PRINT_ERROR("%s: outputPadding must be 0 in SAME/EXPLICIT mode (was %zu)", what,
                         outputPadding);

@@ -43,6 +43,13 @@ windowGeometry1d_t windowGeometry1dCalc(size_t inputLength, kernel_t const *kern
         }
         break;
     }
+    case CAUSAL:
+        // ceil(L / stride) == (L + padLeft - effectiveKernel) / stride + 1, the
+        // conv formula on the left-padded input, without wrapping at L == 0.
+        g.padLeft = effectiveKernel - 1;
+        g.padRight = 0;
+        g.outputLength = (inputLength + kernel->stride - 1) / kernel->stride;
+        break;
     }
     return g;
 }

@@ -857,6 +857,94 @@ void testConv1dBackwardValidStrideRemainderBfp(void) {
                                      5e-2f);
 }
 
+/* CAUSAL against the PyTorch gold F.pad(x, (dilation*(K-1), 0)) + conv1d:
+ * 2 batches, 2 -> 3 channels, K=3, bias, the generator's random lossGrad. */
+typedef struct conv1dCausalGold {
+    size_t length;
+    size_t dilation;
+    size_t stride;
+    float const *input;
+    float const *weight;
+    float const *bias;
+    float const *lossGrad;
+    float const *forward;
+    float const *propLoss;
+    float const *weightGrad;
+    float const *biasGrad;
+} conv1dCausalGold_t;
+
+static void runConv1dCausalAgainstTorch(conv1dCausalGold_t g) {
+    size_t outLength = (g.length - 1) / g.stride + 1;
+    size_t weightDims[3] = {3, 2, 3};
+    size_t biasDims[1] = {3};
+    size_t inputDims[3] = {2, 2, g.length};
+    size_t outputDims[3] = {2, 3, outLength};
+    conv1dFixtureSetup_t s = {
+        .weightDims = weightDims,
+        .biasDims = biasDims,
+        .inputDims = inputDims,
+        .outputDims = outputDims,
+        .hasBias = 1,
+        .kSize = 3,
+        .padding = CAUSAL,
+        .dilation = g.dilation,
+        .stride = g.stride,
+        .groups = 1,
+        .weightData = g.weight,
+        .biasData = g.bias,
+        .inputData = g.input,
+    };
+    conv1dRunResult_t r = conv1dRunForward(s, NULL);
+    for (size_t i = 0; i < 2 * 3 * outLength; i++) {
+        TEST_ASSERT_FLOAT_WITHIN(1e-4f, g.forward[i], ((float *)r.output->data)[i]);
+    }
+
+    tensor_t *lossGrad = makeFloatTensor(outputDims, 3, g.lossGrad);
+    tensor_t *propLoss = makeFloatTensor(inputDims, 3, NULL);
+    conv1dBackward(r.layer, r.input, lossGrad, propLoss, NULL);
+
+    for (size_t i = 0; i < 2 * 2 * g.length; i++) {
+        TEST_ASSERT_FLOAT_WITHIN(1e-4f, g.propLoss[i], ((float *)propLoss->data)[i]);
+    }
+    for (size_t i = 0; i < 3 * 2 * 3; i++) {
+        TEST_ASSERT_FLOAT_WITHIN(1e-4f, g.weightGrad[i], ((float *)r.weights->grad->data)[i]);
+    }
+    for (size_t i = 0; i < 3; i++) {
+        TEST_ASSERT_FLOAT_WITHIN(1e-4f, g.biasGrad[i], ((float *)r.bias->grad->data)[i]);
+    }
+}
+
+#define CONV1D_CAUSAL_GOLD(name, len, dil, str)                                                    \
+    ((conv1dCausalGold_t){.length = (len),                                                         \
+                          .dilation = (dil),                                                       \
+                          .stride = (str),                                                         \
+                          .input = input_conv1d_##name,                                            \
+                          .weight = weight_conv1d_##name,                                          \
+                          .bias = bias_conv1d_##name,                                              \
+                          .lossGrad = lossGrad_conv1d_##name,                                      \
+                          .forward = expectedForward_conv1d_##name,                                \
+                          .propLoss = expectedPropLoss_conv1d_##name,                              \
+                          .weightGrad = expectedWeightGrad_conv1d_##name,                          \
+                          .biasGrad = expectedBiasGrad_conv1d_##name})
+
+void testConv1dCausalDilation1MatchesTorch(void) {
+    runConv1dCausalAgainstTorch(CONV1D_CAUSAL_GOLD(causalDilation1, 8, 1, 1));
+}
+
+void testConv1dCausalDilation2MatchesTorch(void) {
+    runConv1dCausalAgainstTorch(CONV1D_CAUSAL_GOLD(causalDilation2, 8, 2, 1));
+}
+
+void testConv1dCausalDilation4MatchesTorch(void) {
+    runConv1dCausalAgainstTorch(CONV1D_CAUSAL_GOLD(causalDilation4, 12, 4, 1));
+}
+
+/* Stride 2 follows the same pad-then-conv rule: L_out = (L - 1) / 2 + 1, and the
+ * last input (past the last window) gets dL/dx == 0, generator-asserted. */
+void testConv1dCausalStride2MatchesTorch(void) {
+    runConv1dCausalAgainstTorch(CONV1D_CAUSAL_GOLD(causalStride2, 12, 1, 2));
+}
+
 /* Expect produced-wire values after executeOp requantization, for this and the
  * other testConv1dForwardSym* tests. generate_expected_conv1d.py checks the
  * requantized values against the float64 PyTorch reference. */
@@ -1152,6 +1240,88 @@ void testConv1dBackwardSymExplicitPadding() {
                                expectedBiasGrad_conv1dSym_explicitPadding[i], db[i]);
         TEST_ASSERT_FLOAT_WITHIN(biasGradDequantTol_conv1dSym_explicitPadding,
                                  expectedBiasGradDequant_conv1dSym_explicitPadding[i],
+                                 (float)db[i] * dbScale);
+    }
+}
+
+/* SYM_INT32 CAUSAL (K=3, stride 2): the SYM kernels take padLeft from the
+ * same geometry as FLOAT32, pinned against the int12 emulation of the gold. */
+static layer_t *buildSymCausalStride2Layer(tensor_t **input) {
+    size_t weightDims[] = {3, 2, 3};
+    size_t biasDims[] = {3};
+    size_t inputDims[] = {2, 2, 12};
+    parameter_t *weights = buildSymParam(3, weightDims, weight_conv1dSym_causalStride2);
+    parameter_t *bias = buildSymParam(1, biasDims, bias_conv1dSym_causalStride2);
+    *input = buildSymTensor(3, inputDims, input_conv1dSym_causalStride2);
+    kernel_t *kernel = reserveMemory(sizeof(kernel_t));
+    initKernel(kernel, 3, CAUSAL, 1, 2);
+    return buildBorrowedConv1dLayer(weights, bias, kernel, quantizationInitSymInt32(HALF_AWAY));
+}
+
+void testConv1dForwardSymCausalStride2(void) {
+    size_t outputDims[] = {2, 3, 6};
+    tensor_t *input;
+    layer_t *conv1d = buildSymCausalStride2Layer(&input);
+    tensor_t *output = buildSymTensor(3, outputDims, NULL);
+
+    conv1dForward(conv1d, input, output, NULL);
+
+    int32_t *m = (int32_t *)output->data;
+    for (size_t i = 0; i < expectedForward_conv1dSym_causalStride2_len; i++) {
+        TEST_ASSERT_INT_WITHIN(forwardMantissaTol_conv1dSym_causalStride2,
+                               expectedForward_conv1dSym_causalStride2[i], m[i]);
+    }
+    float scale = symScaleOf(output);
+    TEST_ASSERT_FLOAT_WITHIN(expectedForwardScale_conv1dSym_causalStride2 *
+                                 forwardScaleTol_conv1dSym_causalStride2,
+                             expectedForwardScale_conv1dSym_causalStride2, scale);
+    for (size_t i = 0; i < expectedForwardDequant_conv1dSym_causalStride2_len; i++) {
+        TEST_ASSERT_FLOAT_WITHIN(forwardDequantTol_conv1dSym_causalStride2,
+                                 expectedForwardDequant_conv1dSym_causalStride2[i],
+                                 (float)m[i] * scale);
+    }
+}
+
+void testConv1dBackwardSymCausalStride2(void) {
+    size_t inputDims[] = {2, 2, 12};
+    size_t outputDims[] = {2, 3, 6};
+    tensor_t *input;
+    layer_t *conv1d = buildSymCausalStride2Layer(&input);
+    conv1dConfig_t *cfg = conv1d->config->conv1d;
+    tensor_t *lossGrad = buildSymTensor(3, outputDims, lossGrad_conv1dSym_causalStride2);
+    tensor_t *propLoss = buildSymTensor(3, inputDims, NULL);
+
+    conv1dBackward(conv1d, input, lossGrad, propLoss, NULL);
+
+    int32_t *dx = (int32_t *)propLoss->data;
+    for (size_t i = 0; i < expectedPropLoss_conv1dSym_causalStride2_len; i++) {
+        TEST_ASSERT_INT_WITHIN(propLossMantissaTol_conv1dSym_causalStride2,
+                               expectedPropLoss_conv1dSym_causalStride2[i], dx[i]);
+    }
+    float dxScale = symScaleOf(propLoss);
+    TEST_ASSERT_FLOAT_WITHIN(expectedPropLossScale_conv1dSym_causalStride2 * 1e-4f,
+                             expectedPropLossScale_conv1dSym_causalStride2, dxScale);
+    for (size_t i = 0; i < expectedPropLossDequant_conv1dSym_causalStride2_len; i++) {
+        TEST_ASSERT_FLOAT_WITHIN(propLossDequantTol_conv1dSym_causalStride2,
+                                 expectedPropLossDequant_conv1dSym_causalStride2[i],
+                                 (float)dx[i] * dxScale);
+    }
+    int32_t *dw = (int32_t *)cfg->weights->grad->data;
+    float dwScale = symScaleOf(cfg->weights->grad);
+    for (size_t i = 0; i < expectedWeightGrad_conv1dSym_causalStride2_len; i++) {
+        TEST_ASSERT_INT_WITHIN(weightGradMantissaTol_conv1dSym_causalStride2,
+                               expectedWeightGrad_conv1dSym_causalStride2[i], dw[i]);
+        TEST_ASSERT_FLOAT_WITHIN(weightGradDequantTol_conv1dSym_causalStride2,
+                                 expectedWeightGradDequant_conv1dSym_causalStride2[i],
+                                 (float)dw[i] * dwScale);
+    }
+    int32_t *db = (int32_t *)cfg->bias->grad->data;
+    float dbScale = symScaleOf(cfg->bias->grad);
+    for (size_t i = 0; i < expectedBiasGrad_conv1dSym_causalStride2_len; i++) {
+        TEST_ASSERT_INT_WITHIN(biasGradMantissaTol_conv1dSym_causalStride2,
+                               expectedBiasGrad_conv1dSym_causalStride2[i], db[i]);
+        TEST_ASSERT_FLOAT_WITHIN(biasGradDequantTol_conv1dSym_causalStride2,
+                                 expectedBiasGradDequant_conv1dSym_causalStride2[i],
                                  (float)db[i] * dbScale);
     }
 }
@@ -2515,6 +2685,125 @@ void testConv1dBackwardBfpDxMatchesGold(void) {
     freeQuantization(floatQ);
 
     TEST_ASSERT_EQUAL_MEMORY(kConvBfpDxExpected, captured, sizeof(captured));
+}
+
+/* ARITH_BFP CAUSAL (forward, dW, dx) on FLOAT32 wires is bit-identical to a
+ * VALID conv over the input with dilation*(K-1) zeros prepended, dx cropped to
+ * the real inputs: the BFP kernels take padLeft from the same geometry as
+ * FLOAT32. The FLOAT32 input and lossGrad are staged per tensor, so the
+ * prepended zeros leave their exponents alone. Fixtures: 2 batches, 2 -> 3
+ * channels, K=3; the layer is bias-free. */
+enum { kCausalB = 2, kCausalCin = 2, kCausalCout = 3, kCausalK = 3, kCausalMaxPaddedL = 16 };
+
+typedef struct conv1dCausalBfpCase {
+    size_t length;
+    size_t dilation;
+    size_t stride;
+    float const *input;
+    float const *weight;
+    float const *bias; /* gold bias, subtracted from the gold forward */
+    float const *lossGrad;
+    float const *goldForward;
+} conv1dCausalBfpCase_t;
+
+typedef struct conv1dCausalBfpRun {
+    float forward[kCausalB * kCausalCout * kCausalMaxPaddedL];
+    float weightGrad[kCausalCout * kCausalCin * kCausalK];
+    float propLoss[kCausalB * kCausalCin * kCausalMaxPaddedL];
+} conv1dCausalBfpRun_t;
+
+static void runConv1dBfp(conv1dCausalBfpCase_t const *c, paddingType_t padding, size_t inputLength,
+                         float const *inputData, conv1dCausalBfpRun_t *out) {
+    size_t outLength = (c->length - 1) / c->stride + 1;
+    quantization_t *floatQ = quantizationInitFloat();
+    size_t weightDims[] = {kCausalCout, kCausalCin, kCausalK};
+    tensor_t *weightsParam = makeFloatTensor(weightDims, 3, c->weight);
+    quantization_t *bfp = quantizationInitBfpGrouped(8, 8, HALF_AWAY, 1, 0);
+    requantizeTensorInPlace(weightsParam, bfp);
+    freeQuantization(bfp);
+    parameter_t *weights = parameterInit(weightsParam, gradInitFloat(weightsParam, NULL));
+    kernel_t *kernel = reserveMemory(sizeof(kernel_t)); /* freeConv1dLayer frees it */
+    initKernel(kernel, kCausalK, padding, c->dilation, c->stride);
+    layer_t *conv1d = buildBorrowedConv1dLayer(weights, NULL, kernel, floatQ);
+    arithmetic_t bfpMath = {.type = ARITH_BFP, .roundingMode = HALF_AWAY};
+    conv1d->config->conv1d->forwardMath = bfpMath;
+    conv1d->config->conv1d->weightGradMath = bfpMath;
+    conv1d->config->conv1d->propLossMath = bfpMath;
+
+    size_t inputDims[] = {kCausalB, kCausalCin, inputLength};
+    size_t outputDims[] = {kCausalB, kCausalCout, outLength};
+    tensor_t *input = makeFloatTensor(inputDims, 3, inputData);
+    tensor_t *output = makeFloatTensor(outputDims, 3, NULL);
+    tensor_t *lossGrad = makeFloatTensor(outputDims, 3, c->lossGrad);
+    tensor_t *propLoss = makeFloatTensor(inputDims, 3, NULL);
+    for (size_t i = 0; i < kCausalB * kCausalCin * inputLength; i++) {
+        ((float *)propLoss->data)[i] = 777.0f; /* every dx element must be written */
+    }
+
+    conv1dForward(conv1d, input, output, NULL);
+    conv1dBackward(conv1d, input, lossGrad, propLoss, NULL);
+
+    memcpy(out->forward, output->data, kCausalB * kCausalCout * outLength * sizeof(float));
+    memcpy(out->weightGrad, weights->grad->data, sizeof(out->weightGrad));
+    memcpy(out->propLoss, propLoss->data, kCausalB * kCausalCin * inputLength * sizeof(float));
+
+    freeConv1dLayer(conv1d);
+    freeTensor(propLoss);
+    freeTensor(lossGrad);
+    freeTensor(output);
+    freeTensor(input);
+    freeQuantization(floatQ);
+}
+
+static void runConv1dCausalBfpAgainstLeftPaddedValid(conv1dCausalBfpCase_t c) {
+    size_t pad = c.dilation * (kCausalK - 1);
+    size_t paddedLength = c.length + pad;
+    size_t outLength = (c.length - 1) / c.stride + 1;
+    TEST_ASSERT_TRUE(paddedLength <= kCausalMaxPaddedL);
+    float padded[kCausalB * kCausalCin * kCausalMaxPaddedL] = {0};
+    for (size_t row = 0; row < kCausalB * kCausalCin; row++) {
+        memcpy(&padded[row * paddedLength + pad], &c.input[row * c.length],
+               c.length * sizeof(float));
+    }
+    static conv1dCausalBfpRun_t causal;
+    static conv1dCausalBfpRun_t valid;
+    runConv1dBfp(&c, CAUSAL, c.length, c.input, &causal);
+    runConv1dBfp(&c, VALID, paddedLength, padded, &valid);
+
+    TEST_ASSERT_EQUAL_MEMORY(valid.forward, causal.forward,
+                             kCausalB * kCausalCout * outLength * sizeof(float));
+    TEST_ASSERT_EQUAL_MEMORY(valid.weightGrad, causal.weightGrad, sizeof(causal.weightGrad));
+    for (size_t row = 0; row < kCausalB * kCausalCin; row++) {
+        TEST_ASSERT_EQUAL_MEMORY(&valid.propLoss[row * paddedLength + pad],
+                                 &causal.propLoss[row * c.length], c.length * sizeof(float));
+    }
+    /* Not vacuous: the BFP forward tracks the FLOAT32 gold, whose bias this
+     * bias-free layer leaves out. Bound: 6 taps x (|x| + |w|) ~ 4 x half a step of
+     * an 8-bit per-tensor grid (~2^-7) ~ 0.1; a shifted tap is off by O(1). */
+    for (size_t i = 0; i < kCausalB * kCausalCout * outLength; i++) {
+        size_t oc = (i / outLength) % kCausalCout;
+        TEST_ASSERT_FLOAT_WITHIN(0.15f, c.goldForward[i] - c.bias[oc], causal.forward[i]);
+    }
+}
+
+#define CONV1D_CAUSAL_BFP_CASE(name, len, dil, str)                                                \
+    ((conv1dCausalBfpCase_t){.length = (len),                                                      \
+                             .dilation = (dil),                                                    \
+                             .stride = (str),                                                      \
+                             .input = input_conv1d_##name,                                         \
+                             .weight = weight_conv1d_##name,                                       \
+                             .bias = bias_conv1d_##name,                                           \
+                             .lossGrad = lossGrad_conv1d_##name,                                   \
+                             .goldForward = expectedForward_conv1d_##name})
+
+void testConv1dCausalBfpMatchesLeftPaddedValid(void) {
+    runConv1dCausalBfpAgainstLeftPaddedValid(CONV1D_CAUSAL_BFP_CASE(causalDilation2, 8, 2, 1));
+}
+
+/* Stride 2: the last input lies past the last window; VALID covers it with the
+ * adjoint's outputPadding, CAUSAL must leave it 0 as well. */
+void testConv1dCausalBfpStride2MatchesLeftPaddedValid(void) {
+    runConv1dCausalBfpAgainstLeftPaddedValid(CONV1D_CAUSAL_BFP_CASE(causalStride2, 12, 1, 2));
 }
 
 /* ---- GROUPED + EXPLICIT-PADDED BFP weightGrad ----------------------------
@@ -4239,6 +4528,14 @@ int main() {
     RUN_TEST(testConv1dBackwardValidStrideRemainderFloat);
     RUN_TEST(testConv1dBackwardValidStrideRemainderSym);
     RUN_TEST(testConv1dBackwardValidStrideRemainderBfp);
+    RUN_TEST(testConv1dCausalDilation1MatchesTorch);
+    RUN_TEST(testConv1dCausalDilation2MatchesTorch);
+    RUN_TEST(testConv1dCausalDilation4MatchesTorch);
+    RUN_TEST(testConv1dCausalStride2MatchesTorch);
+    RUN_TEST(testConv1dForwardSymCausalStride2);
+    RUN_TEST(testConv1dBackwardSymCausalStride2);
+    RUN_TEST(testConv1dCausalBfpMatchesLeftPaddedValid);
+    RUN_TEST(testConv1dCausalBfpStride2MatchesLeftPaddedValid);
     RUN_TEST(testConv1dForwardSymSingleChannelSingleBatch);
     RUN_TEST(testConv1dForwardSymSingleChannelWithBias);
     RUN_TEST(testConv1dForwardSymPointwise);

@@ -220,6 +220,43 @@ void testGeometryExplicitZeroPaddingEqualsValid() {
     TEST_ASSERT_EQUAL_size_t(0, g.padRight);
 }
 
+void testGeometryCausalPadsTheDilatedSpanOnTheLeftOnly() {
+    // padLeft = dilation * (K - 1), nothing on the right, L_out = L at stride 1.
+    size_t const dilations[] = {1, 2, 4};
+    for (size_t i = 0; i < 3; i++) {
+        kernel_t kernel;
+        initKernel(&kernel, 3, CAUSAL, dilations[i], 1);
+        windowGeometry1d_t g = windowGeometry1dCalc(8, &kernel);
+        TEST_ASSERT_EQUAL_size_t(8, g.outputLength);
+        TEST_ASSERT_EQUAL_size_t(2 * dilations[i], g.padLeft);
+        TEST_ASSERT_EQUAL_size_t(0, g.padRight);
+    }
+}
+
+void testSliceCausalLastTapReadsTheCurrentStep() {
+    // Output t never reads past input t: its last valid tap is K-1 at input t.
+    kernel_t kernel;
+    initKernel(&kernel, 3, CAUSAL, 2, 1);
+    windowGeometry1d_t g = windowGeometry1dCalc(8, &kernel);
+    for (size_t t = 0; t < 8; t++) {
+        windowSlice1d_t s = windowSlice1dAt(&g, t);
+        size_t lastK = s.firstValidKernelOffset + s.validCount - 1;
+        TEST_ASSERT_EQUAL_size_t(2, lastK);
+        TEST_ASSERT_EQUAL_size_t(t, s.firstValidInputIdx + (s.validCount - 1) * 2);
+    }
+}
+
+void testGeometryCausalStrideFollowsPadThenConv() {
+    // PyTorch F.pad(x, (d*(K-1), 0)) + conv1d(stride=s): L_out = (L - 1) / s + 1.
+    // K=3, d=2, s=2, L=12: padded 16, (16 - 5) / 2 + 1 = 6.
+    kernel_t kernel;
+    initKernel(&kernel, 3, CAUSAL, 2, 2);
+    windowGeometry1d_t g = windowGeometry1dCalc(12, &kernel);
+    TEST_ASSERT_EQUAL_size_t(6, g.outputLength);
+    TEST_ASSERT_EQUAL_size_t(4, g.padLeft);
+    TEST_ASSERT_EQUAL_size_t(0, g.padRight);
+}
+
 void testTransposeOutputLengthWithDilation() {
     // (4-1)*1 + 2*(3-1) + 0 + 1 = 8
     kernel_t kernel = {.size = 3, .stride = 1, .dilation = 2, .paddingType = VALID};
@@ -807,6 +844,9 @@ int main(void) {
     RUN_TEST(testGeometryExplicitPaddingStride2);
     RUN_TEST(testGeometryExplicitPaddingOddKernelStride1MatchesSame);
     RUN_TEST(testGeometryExplicitZeroPaddingEqualsValid);
+    RUN_TEST(testGeometryCausalPadsTheDilatedSpanOnTheLeftOnly);
+    RUN_TEST(testSliceCausalLastTapReadsTheCurrentStep);
+    RUN_TEST(testGeometryCausalStrideFollowsPadThenConv);
     RUN_TEST(testTransposeOutputLengthWithDilation);
     RUN_TEST(testTransposeOutputLengthStrideDilationOutputPadding);
     RUN_TEST(testSliceCenterFullWindow);

@@ -3699,6 +3699,102 @@ void testGeluRecordGoldenBytes(void) {
     freeQuantization(floatQ);
 }
 
+/* The CLS_POS_EMBED record (tag 19): the class-token parameter, the position-table parameter,
+ * then the layer tail. Frozen, so each parameter is hasGrad 0 + the param tensor only; distinct
+ * values per tensor and per row show a swap of the two parameters or of the table's rows. */
+void testClsPosEmbedRecordGoldenBytes(void) {
+    quantization_t *floatQ = quantizationInitFloat();
+    const rngKey_t initKey = rngFold(rngKeyFromSeed(1u), RNG_TAG_INIT, 0u);
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, floatQ);
+    lq.forwardMath = (arithmetic_t){.type = ARITH_FLOAT32, .roundingMode = SR_HALF_AWAY};
+    layer_t *layer = clsPosEmbedLayerInit(&(clsPosEmbedInit_t){.embedDim = 1,
+                                                               .numTokens = 1,
+                                                               .weightInit.key = &initKey,
+                                                               .trainable = TRAINABLE_FALSE},
+                                          &lq);
+    tensorFillFromFloatBuffer(layer->config->clsPosEmbed->classToken->param, (float[]){2.0f}, 1);
+    tensorFillFromFloatBuffer(layer->config->clsPosEmbed->posEmbed->param, (float[]){-1.0f, 0.5f},
+                              2);
+    uint8_t got[128];
+    size_t length =
+        serializeModelToBuffer(&MODEL_CHAIN(((layer_t *[]){layer}), 1), got, sizeof(got));
+
+    static const uint8_t expected[] = {/* magic */ 'O',
+                                       'D',
+                                       'T',
+                                       'S',
+                                       /* version u32 LE */ 0x0B,
+                                       0x00,
+                                       0x00,
+                                       0x00,
+                                       /* layerCount u32 LE */ 0x01,
+                                       0x00,
+                                       0x00,
+                                       0x00,
+                                       /* wiring: chain */ 0x00,
+                                       /* tag CLS_POS_EMBED */ 0x13,
+                                       /* classToken: hasGrad 0 */ 0x00,
+                                       /* rank 1, dims [1], order [0] */ 0x01,
+                                       0x00,
+                                       0x00,
+                                       0x00,
+                                       0x01,
+                                       0x00,
+                                       0x00,
+                                       0x00,
+                                       0x00,
+                                       0x00,
+                                       0x00,
+                                       0x00,
+                                       /* FLOAT32, 2.0f */ 0x01,
+                                       0x00,
+                                       0x00,
+                                       0x00,
+                                       0x40,
+                                       /* posEmbed: hasGrad 0 */ 0x00,
+                                       /* rank 2, dims [2, 1], order [0, 1] */ 0x02,
+                                       0x00,
+                                       0x00,
+                                       0x00,
+                                       0x02,
+                                       0x00,
+                                       0x00,
+                                       0x00,
+                                       0x01,
+                                       0x00,
+                                       0x00,
+                                       0x00,
+                                       0x00,
+                                       0x00,
+                                       0x00,
+                                       0x00,
+                                       0x01,
+                                       0x00,
+                                       0x00,
+                                       0x00,
+                                       /* FLOAT32, -1.0f, 0.5f */ 0x01,
+                                       0x00,
+                                       0x00,
+                                       0x80,
+                                       0xBF,
+                                       0x00,
+                                       0x00,
+                                       0x00,
+                                       0x3F,
+                                       /* forwardMath: ARITH_FLOAT32, SR_HALF_AWAY */ 0x00,
+                                       0x01,
+                                       /* propLossMath: ARITH_FLOAT32, HALF_AWAY */ 0x00,
+                                       0x00,
+                                       /* outputQ: FLOAT32 */ 0x01,
+                                       /* propLossQ: FLOAT32 */ 0x01};
+    TEST_ASSERT_EQUAL_size_t(sizeof(expected), length);
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(expected, got, sizeof(expected));
+
+    freeClsPosEmbedLayer(layer);
+    freeQuantization(floatQ);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testRoundTripLinear);
@@ -3757,5 +3853,6 @@ int main(void) {
     RUN_TEST(testGeluRoundTrips);
     RUN_TEST(testGeluRecordGoldenBytes);
     RUN_TEST(testClsPosEmbedRoundTrips);
+    RUN_TEST(testClsPosEmbedRecordGoldenBytes);
     return UNITY_END();
 }

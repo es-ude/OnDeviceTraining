@@ -4,8 +4,9 @@
 #include "Layer.h"
 
 /*! Overwrite the (already-initialized) weight and bias tensors of `layer`
- *  from the provided buffers (gamma/beta for the norm layers). Dispatches by
- *  layer->type. The checks below run before the first write.
+ *  from the provided buffers (gamma/beta for the norm layers; for CLS_POS_EMBED
+ *  weightData = the class token [D] and biasData = the position table
+ *  [T + 1, D]). Dispatches by layer->type. The checks below run before the first write.
  *
  *  Errors (PRINT_ERROR + exit):
  *   - layer == NULL or weightData == NULL

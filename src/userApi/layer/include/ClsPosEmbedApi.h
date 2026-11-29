@@ -28,6 +28,9 @@ layer_t *clsPosEmbedLayerInit(clsPosEmbedInit_t *init, layerQuant_t *lq);
  *  may drop them at once; freeClsPosEmbedLayer frees the copies. */
 layer_t *clsPosEmbedLayerInitOwning(clsPosEmbedInit_t *init, layerQuant_t *lq);
 
+/* Loading trained values: layerLoadWeights(layer, classToken, posEmbed) takes weightData =
+ * the class token [D] and biasData = the position table [T + 1, D], row-major. */
+
 /*! Frees both parameters and the wrappers; an owning layer also frees outputQ / propLossQ. */
 void freeClsPosEmbedLayer(layer_t *layer);
 

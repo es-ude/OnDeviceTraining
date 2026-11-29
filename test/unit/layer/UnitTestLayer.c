@@ -13,6 +13,7 @@
 #include "Layer.h"
 #include "LayerNorm.h"
 #include "Linear.h"
+#include "MultiHeadAttention.h"
 #include "Tensor.h"
 #include "unity.h"
 
@@ -35,7 +36,7 @@ static void assertParams(layer_t *layer, parameter_t *expectedWeight, parameter_
 }
 
 void testLayerParametersReturnsEachParamLayersOwnPair(void) {
-    parameter_t p[15];
+    parameter_t p[17];
     linearConfig_t linear = {.weights = &p[0], .bias = &p[1]};
     conv1dConfig_t conv = {.weights = &p[2], .bias = &p[3]};
     conv1dConfig_t convNoBias = {.weights = &p[4], .bias = NULL};
@@ -44,6 +45,7 @@ void testLayerParametersReturnsEachParamLayersOwnPair(void) {
     groupNormConfig_t groupNorm = {.gamma = &p[9], .beta = &p[10]};
     batchNorm1dConfig_t batchNorm = {.gamma = &p[11], .beta = &p[12], .affine = true};
     clsPosEmbedConfig_t clsPos = {.classToken = &p[13], .posEmbed = &p[14]};
+    mhaConfig_t mha = {.wQkv = &p[15], .wOut = &p[16]};
 
     assertParams(&(layer_t){LINEAR, &(layerConfig_t){.linear = &linear}}, &p[0], &p[1], "LINEAR");
     assertParams(&(layer_t){CONV1D, &(layerConfig_t){.conv1d = &conv}}, &p[2], &p[3], "CONV1D");
@@ -59,6 +61,10 @@ void testLayerParametersReturnsEachParamLayersOwnPair(void) {
                  &p[12], "affine BATCHNORM1D");
     assertParams(&(layer_t){CLS_POS_EMBED, &(layerConfig_t){.clsPosEmbed = &clsPos}}, &p[13],
                  &p[14], "CLS_POS_EMBED");
+    /* Two slots for four tensors: the two projection weights, so a trainable MHA counts as a
+     * parameter layer; the biases are reached through forEachTrainableParameter. */
+    assertParams(&(layer_t){MULTI_HEAD_ATTENTION, &(layerConfig_t){.mha = &mha}}, &p[15], &p[16],
+                 "MULTI_HEAD_ATTENTION");
 }
 
 void testLayerParametersFalseForParamFreeLayers(void) {

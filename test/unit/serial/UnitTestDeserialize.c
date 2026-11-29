@@ -32,6 +32,8 @@
 #include "Linear.h"
 #include "LinearApi.h"
 #include "Model.h"
+#include "MultiHeadAttention.h"
+#include "MultiHeadAttentionApi.h"
 #include "OdtAssert.h"
 #include "QuantizationApi.h"
 #include "RNG.h"
@@ -3151,6 +3153,37 @@ static void testDeserializeClsPosEmbedRejectsPosColumnsOtherThanEmbedDim(void) {
     freeQuantization(floatQ);
 }
 
+/* The record's numHeads, maxRows and recomputeProbs size the saved-state buffers the skeleton's
+ * factory allocated; the loader allocates nothing, so a record that disagrees stops by name. */
+static void testDeserializeMhaRejectsHeadsOtherThanTheSkeletons(void) {
+    quantization_t *floatQ = quantizationInitFloat();
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, floatQ);
+    const rngKey_t initKey = rngFold(rngKeyFromSeed(1u), RNG_TAG_INIT, 0u);
+    layer_t *twoHeads = mhaLayerInitOwning(
+        &(mhaInit_t){
+            .embedDim = 4, .numHeads = 2, .seqLen = 3, .maxRows = 2, .weightInit.key = &initKey},
+        &lq);
+    layer_t *oneHead = mhaLayerInitOwning(
+        &(mhaInit_t){
+            .embedDim = 4, .numHeads = 1, .seqLen = 3, .maxRows = 2, .weightInit.key = &initKey},
+        &lq);
+    FILE *f = fopen(FILE_PATH, "wb");
+    serializeModel(&MODEL_CHAIN(((layer_t *[]){twoHeads}), 1), f);
+    fclose(f);
+
+    f = fopen(FILE_PATH, "rb");
+    ASSERT_EXITS_WITH_OUTPUT(1,
+                             "deserializeModel: MULTI_HEAD_ATTENTION record (numHeads 2, maxRows "
+                             "2, recomputeProbs 0) does not match the skeleton (numHeads 1, "
+                             "maxRows 2, recomputeProbs 0)",
+                             deserializeModel(&MODEL_CHAIN(((layer_t *[]){oneHead}), 1), f));
+    fclose(f);
+    freeMhaLayer(oneHead);
+    freeMhaLayer(twoHeads);
+    freeQuantization(floatQ);
+}
+
 /* The LINEAR record carries the weight dims, and forward reads one bias value per weight row:
  * a [3, 2] weight (and grad) keeps the element count of the skeleton's [2, 3] but its 2-element
  * bias is one row short. */
@@ -3650,6 +3683,7 @@ int main(void) {
     RUN_TEST(testDeserializeDropoutRejectsAnOutOfRangeP);
     RUN_TEST(testDeserializeLinearRejectsBiasNotMatchingOutFeatures);
     RUN_TEST(testDeserializeClsPosEmbedRejectsPosColumnsOtherThanEmbedDim);
+    RUN_TEST(testDeserializeMhaRejectsHeadsOtherThanTheSkeletons);
     RUN_TEST(testDeserializeConv1dRejectsGroupsNotDividingOutChannels);
     RUN_TEST(testDeserializeConv1dLoadsCausalPadding);
     RUN_TEST(testDeserializeConv1dTransposedRejectsNonValidPadding);

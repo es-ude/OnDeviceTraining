@@ -24,6 +24,7 @@ typedef struct globalAvgPool2dConfig globalAvgPool2dConfig_t;
 typedef struct geluConfig geluConfig_t;
 typedef struct clsPosEmbedConfig clsPosEmbedConfig_t;
 typedef struct selectTokenConfig selectTokenConfig_t;
+typedef struct mhaConfig mhaConfig_t;
 typedef struct quantizationConfig quantizationConfig_t;
 
 /* WIRE FORMAT -- append-only. The serialized layer record's uint8 tag is this
@@ -53,13 +54,14 @@ typedef enum layerType {
     GLOBAL_AVGPOOL2D,
     GELU,
     CLS_POS_EMBED,
-    SELECT_TOKEN
+    SELECT_TOKEN,
+    MULTI_HEAD_ATTENTION
 } layerType_t;
 
 /* The member count, outside the enum so exhaustive layer-type switches need no sentinel arm.
  * It bounds every table indexed by type: the tables' size asserts (Layer.c, OpTable.c) fail
  * when a row is added but this still names the old last member. */
-#define LAYER_TYPE_COUNT (SELECT_TOKEN + 1)
+#define LAYER_TYPE_COUNT (MULTI_HEAD_ATTENTION + 1)
 
 /* How a step touches one operand wire. WRITE opens a wire (a node's dx at its buffer's first
  * contribution); ACC adds into an already open one. READ also marks a slot that writes nothing. */
@@ -85,6 +87,7 @@ typedef union layerConfig {
     geluConfig_t *gelu;
     clsPosEmbedConfig_t *clsPosEmbed;
     selectTokenConfig_t *selectToken;
+    mhaConfig_t *mha;
 } layerConfig_t;
 
 typedef struct layer {
@@ -115,16 +118,18 @@ extern layerFunctions_t layerFunctions[];
 
 void initLayer(layer_t *layer, layerType_t layerType, layerConfig_t *config);
 
-/*! Whether `layer` was frozen at create time: true for LINEAR/CONV1D/
- *  CONV1D_TRANSPOSED/CONV2D/LAYERNORM/GROUPNORM/BATCHNORM1D/CLS_POS_EMBED configs with
+/*! Whether `layer` was frozen at create time: true for LINEAR/CONV1D/CONV1D_TRANSPOSED/CONV2D/
+ *  LAYERNORM/GROUPNORM/BATCHNORM1D/CLS_POS_EMBED/MULTI_HEAD_ATTENTION configs with
  *  `frozen == true`, false for every other layer type. */
 bool layerIsFrozen(const layer_t *layer);
 
 /*! The two parameters of a param layer: weight/bias (Linear, Conv1d,
  *  Conv1dTransposed, Conv2d; bias may be NULL), gamma/beta (LayerNorm, GroupNorm,
- *  BatchNorm1d) or classToken/posEmbed (ClsPosEmbed). Frozen layers still return theirs. Param-free
- * layers return false and leave both outputs untouched -- including a non-affine BatchNorm1d, which
- * is config-bearing but has no gamma/beta. */
+ *  BatchNorm1d), classToken/posEmbed (ClsPosEmbed) or, for MultiHeadAttention, its two projection
+ *  weights wQkv/wOut: two slots cannot hold its four tensors, so its biases are reached only
+ *  through forEachTrainableParameter (a trace of the pair misses them). Frozen layers still return
+ *  theirs. Param-free layers return false and leave both outputs untouched -- including a
+ *  non-affine BatchNorm1d, which is config-bearing but has no gamma/beta. */
 bool layerParameters(const layer_t *layer, parameter_t **weightOut, parameter_t **biasOut);
 
 #endif

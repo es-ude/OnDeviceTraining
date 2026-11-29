@@ -211,6 +211,13 @@ void testOpTableSelectTokenReadsInputsNever(void) {
     TEST_ASSERT_FALSE(opFunctions[SELECT_TOKEN].dxCopiesDy);
 }
 
+/* dWqkv = x^T dQkv reads the forward input, frozen or not: the remat plan must keep it. */
+void testOpTableMhaReadsInputsAlways(void) {
+    TEST_ASSERT_EQUAL_UINT8(OP_READS_ALWAYS, opFunctions[MULTI_HEAD_ATTENTION].readsInputs);
+    TEST_ASSERT_EQUAL_UINT8(1u, opFunctions[MULTI_HEAD_ATTENTION].arity);
+    TEST_ASSERT_FALSE(opFunctions[MULTI_HEAD_ATTENTION].dxCopiesDy);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testEveryLayerRowIsAUnaryRowWithAllThreeFunctions);
@@ -225,5 +232,6 @@ int main(void) {
     RUN_TEST(testOpTableGeluReadsInputsAlways);
     RUN_TEST(testOpTableClsPosEmbedReadsInputsNever);
     RUN_TEST(testOpTableSelectTokenReadsInputsNever);
+    RUN_TEST(testOpTableMhaReadsInputsAlways);
     return UNITY_END();
 }

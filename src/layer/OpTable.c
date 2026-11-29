@@ -74,6 +74,8 @@ const opFunctions_t opFunctions[] = {
     /* SelectToken scatters dy into a zeroed dx shaped by dx itself. Not TRANSPARENT: dx is not
      * a copy of dy (T' times its elements). */
     [SELECT_TOKEN] = UNARY(OP_READS_NEVER),
+    /* dWqkv = x^T dQkv reads the input, frozen or not; the rest comes from the saved state. */
+    [MULTI_HEAD_ATTENTION] = UNARY(OP_READS_ALWAYS),
     /* dx = dy on both slots: no input and no output is read. */
     [ADD] = {.forward = addForward,
              .backward = addBackward,

@@ -21,6 +21,7 @@
 #include "LayerNorm.h"
 #include "Linear.h"
 #include "MaxPool1d.h"
+#include "MultiHeadAttention.h"
 #include "OpTable.h"
 #include "QuantizationLayer.h"
 #include "Relu.h"
@@ -70,6 +71,8 @@ quantization_t *layerOutputQ(layer_t *layer) {
         return layer->config->clsPosEmbed->outputQ;
     case SELECT_TOKEN:
         return layer->config->selectToken->outputQ;
+    case MULTI_HEAD_ATTENTION:
+        return layer->config->mha->outputQ;
     case DROPOUT:
         return layer->config->dropout->outputQ;
     case LAYERNORM:
@@ -171,6 +174,8 @@ quantization_t *backwardWireQ(layer_t *layer) {
         return layer->config->clsPosEmbed->propLossQ;
     case SELECT_TOKEN:
         return layer->config->selectToken->propLossQ;
+    case MULTI_HEAD_ATTENTION:
+        return layer->config->mha->propLossQ;
     case RELU:
     case RELU6:
         return layer->config->relu->propLossQ;
@@ -225,6 +230,8 @@ arithmetic_t layerForwardMath(layer_t *layer) {
         return layer->config->clsPosEmbed->forwardMath;
     case SELECT_TOKEN:
         return NO_ARITHMETIC;
+    case MULTI_HEAD_ATTENTION:
+        return layer->config->mha->forwardMath;
     case DROPOUT:
         return layer->config->dropout->forwardMath;
     case LAYERNORM:
@@ -430,6 +437,26 @@ static const char *nonFloat32Field(layer_t *layer, bool forwardOnly) {
         const selectTokenConfig_t *c = layer->config->selectToken;
         return wireNonFloat32(NO_ARITHMETIC, NO_ARITHMETIC, c->outputQ, c->propLossQ, forwardOnly);
     }
+    case MULTI_HEAD_ATTENTION: {
+        /* The saved state and the scratch are FLOAT32 by construction (mhaValidateConfig). */
+        const mhaConfig_t *c = layer->config->mha;
+        const char *field =
+            gemmNonFloat32(c->forwardMath, c->weightGradMath, c->biasGradMath, c->propLossMath,
+                           c->outputQ, c->propLossQ, NULL, NULL, forwardOnly);
+        if (field == NULL) {
+            field = paramNonFloat32(c->wQkv, "wQkv.param", "wQkv.grad", forwardOnly);
+        }
+        if (field == NULL) {
+            field = paramNonFloat32(c->bQkv, "bQkv.param", "bQkv.grad", forwardOnly);
+        }
+        if (field == NULL) {
+            field = paramNonFloat32(c->wOut, "wOut.param", "wOut.grad", forwardOnly);
+        }
+        if (field == NULL) {
+            field = paramNonFloat32(c->bOut, "bOut.param", "bOut.grad", forwardOnly);
+        }
+        return field;
+    }
     case ADD: {
         const addConfig_t *c = layer->config->add;
         return wireNonFloat32(c->forwardMath, c->propLossMath, c->outputQ, c->propLossQ,
@@ -487,6 +514,7 @@ bool layerForwardUpdatesState(const layer_t *layer) {
     case GELU:
     case CLS_POS_EMBED:
     case SELECT_TOKEN:
+    case MULTI_HEAD_ATTENTION:
     case SOFTMAX:
     case MAXPOOL1D:
     case AVGPOOL1D:
@@ -568,6 +596,27 @@ size_t layerForwardCost(const layer_t *layer, size_t inElements, size_t outEleme
     /* One copy per output element: D per sample. */
     case SELECT_TOKEN:
         return outElements;
+    /* Per sample: the Q/K/V projection T D 3D, the scores Q K^T and the context P V 2 T T D over
+     * all heads, the out projection T D D. */
+    case MULTI_HEAD_ATTENTION: {
+        const mhaConfig_t *c = layer->config->mha;
+        size_t rows = inElements / c->embedDim;
+        size_t samples = rows / c->seqLen;
+        size_t projection = forwardCostProduct(layer, forwardCostProduct(layer, rows, c->embedDim),
+                                               4u * c->embedDim);
+        size_t core = forwardCostProduct(
+            layer,
+            forwardCostProduct(layer, forwardCostProduct(layer, samples, 2u * c->seqLen),
+                               c->seqLen),
+            c->embedDim);
+        size_t total;
+        if (!checkedAddSize(projection, core, &total)) {
+            PRINT_ERROR("layerForwardCost: the forward cost of layerType_t %d overflows size_t",
+                        (int)layer->type);
+            exit(1);
+        }
+        return total;
+    }
     case FLATTEN:
         return 0u;
     }

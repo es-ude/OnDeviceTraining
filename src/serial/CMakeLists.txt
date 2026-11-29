@@ -24,6 +24,7 @@ target_link_libraries(Serialize PRIVATE
         Gelu
         ClsPosEmbed
         SelectToken
+        MultiHeadAttention
         AddLayer
         AvgPool1d
         BatchNorm1d
@@ -60,6 +61,7 @@ target_link_libraries(Deserialize PRIVATE
         Gelu
         ClsPosEmbed
         SelectToken
+        MultiHeadAttention
         AddLayer
         AvgPool1d
         BatchNorm1d

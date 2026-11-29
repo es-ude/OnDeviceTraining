@@ -38,7 +38,7 @@ LOSSES = ("CROSS_ENTROPY", "MSE")
 LAYER_TYPES = ("LINEAR", "RELU", "RELU6", "CONV1D", "CONV1D_TRANSPOSED", "MAXPOOL1D", "AVGPOOL1D",
                "SOFTMAX", "FLATTEN", "QUANTIZATION", "ADAPTIVE_AVGPOOL1D", "DROPOUT",
                "LAYERNORM", "GROUPNORM", "BATCHNORM1D", "ADD", "GELU", "CLS_POS_EMBED",
-               "SELECT_TOKEN")
+               "SELECT_TOKEN", "MULTI_HEAD_ATTENTION")
 # Buffers a layer reads; every type not listed reads one.
 ARITY = {"ADD": 2}
 COST_KEY = {"LINEAR": "macPerElement", "CONV1D": "macPerElement",

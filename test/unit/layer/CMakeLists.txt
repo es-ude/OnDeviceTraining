@@ -532,6 +532,36 @@ add_elastic_ai_unit_test(
 add_dependencies(UnitTestClsPosEmbed generate_expected_cls_pos_embed)
 target_include_directories(UnitTestClsPosEmbed PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 
+set(GEN_MHA_HEADER ${CMAKE_CURRENT_BINARY_DIR}/expected_mha.h)
+add_custom_command(
+        OUTPUT ${GEN_MHA_HEADER}
+        COMMAND uv run ${CMAKE_CURRENT_SOURCE_DIR}/generate_expected_mha.py
+                --out ${GEN_MHA_HEADER}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/generate_expected_mha.py
+        COMMENT "Generating expected_mha.h via PyTorch"
+        VERBATIM
+)
+add_custom_target(generate_expected_mha
+        DEPENDS ${GEN_MHA_HEADER})
+
+add_elastic_ai_unit_test(
+        LIB_UNDER_TEST
+        MultiHeadAttention
+        MORE_LIBS
+        CommonLayerLibs
+        MultiHeadAttentionApi
+        LayerQuant
+        Quantization
+        QuantizationApi
+        RNG
+        TensorApi
+        StorageApi
+        Common
+        odt_test_death
+)
+add_dependencies(UnitTestMultiHeadAttention generate_expected_mha)
+target_include_directories(UnitTestMultiHeadAttention PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+
 add_elastic_ai_unit_test(
         LIB_UNDER_TEST
         SelectToken

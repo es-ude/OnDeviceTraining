@@ -183,6 +183,24 @@ target_link_libraries(ClsPosEmbedApi PRIVATE
         TensorApi
 )
 
+add_library(MultiHeadAttentionApi MultiHeadAttentionApi.c)
+target_include_directories(MultiHeadAttentionApi PUBLIC include)
+target_link_libraries(MultiHeadAttentionApi PRIVATE
+        ArithmeticType
+        Common
+        ExecuteOp
+        Layer
+        LayerCommon
+        LayerQuant
+        MultiHeadAttention
+        Quantization
+        QuantizationApi
+        RNG
+        StorageApi
+        Tensor
+        TensorApi
+)
+
 add_library(SelectTokenApi SelectTokenApi.c)
 target_include_directories(SelectTokenApi PUBLIC include)
 target_link_libraries(SelectTokenApi PRIVATE

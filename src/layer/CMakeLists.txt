@@ -165,6 +165,22 @@ target_link_libraries(SelectToken PRIVATE
         Tensor
 )
 
+add_library(MultiHeadAttention MultiHeadAttention.c)
+target_include_directories(MultiHeadAttention PUBLIC include)
+target_link_libraries(MultiHeadAttention PRIVATE
+        Arithmetic
+        ArithmeticType
+        AttentionKernel
+        Common
+        ExecuteOp
+        GemmFloat32
+        LayerExec
+        Reduce
+        RNG
+        Tensor
+        m
+)
+
 add_library(Dropout Dropout.c)
 target_include_directories(Dropout PUBLIC include)
 target_link_libraries(Dropout PRIVATE
@@ -281,6 +297,7 @@ target_link_libraries(Layer PRIVATE
         Gelu
         ClsPosEmbed
         SelectToken
+        MultiHeadAttention
         Softmax
         Flatten
         QuantizationLayer
@@ -426,6 +443,7 @@ target_link_libraries(CommonLayerLibs INTERFACE
         Gelu
         ClsPosEmbed
         SelectToken
+        MultiHeadAttention
         Softmax
         Flatten
         QuantizationLayer

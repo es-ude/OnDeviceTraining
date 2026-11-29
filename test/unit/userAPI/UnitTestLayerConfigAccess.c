@@ -29,6 +29,7 @@
 #include "Linear.h"
 #include "LinearApi.h"
 #include "MaxPool1d.h"
+#include "MultiHeadAttention.h"
 #include "Pool1dApi.h"
 #include "QuantLayerApi.h"
 #include "QuantizationApi.h"
@@ -719,6 +720,8 @@ void testLayerBackwardReadsInputTruthTable(void) {
     assertReadsInput(true, RELU6, NULL, "RELU6");
     assertReadsInput(true, SOFTMAX, NULL, "SOFTMAX");
     assertReadsInput(true, GELU, NULL, "GELU");
+    /* dWqkv = x^T dQkv reads x, frozen or not (the saved qkv is not x). */
+    assertReadsInput(true, MULTI_HEAD_ATTENTION, NULL, "MULTI_HEAD_ATTENTION");
     assertReadsInput(false, MAXPOOL1D, NULL, "MAXPOOL1D");
     assertReadsInput(false, AVGPOOL1D, NULL, "AVGPOOL1D");
     assertReadsInput(false, ADAPTIVE_AVGPOOL1D, NULL, "ADAPTIVE_AVGPOOL1D");
@@ -770,6 +773,9 @@ void testLayerForwardUpdatesStateTruthTable(void) {
     assertUpdatesState(false, GELU, NULL, "GELU");
     assertUpdatesState(false, CLS_POS_EMBED, NULL, "CLS_POS_EMBED");
     assertUpdatesState(false, SELECT_TOKEN, NULL, "SELECT_TOKEN");
+    /* A second forward on the same input rewrites the saved qkv, probs and context with the same
+     * values. */
+    assertUpdatesState(false, MULTI_HEAD_ATTENTION, NULL, "MULTI_HEAD_ATTENTION");
     assertUpdatesState(false, MAXPOOL1D, NULL, "MAXPOOL1D");
     assertUpdatesState(false, AVGPOOL1D, NULL, "AVGPOOL1D");
     assertUpdatesState(false, ADAPTIVE_AVGPOOL1D, NULL, "ADAPTIVE_AVGPOOL1D");
@@ -843,6 +849,13 @@ void testLayerForwardCostTruthTable(void) {
                                      "CLS_POS_EMBED");
     /* One copy per output element: N D. */
     TEST_ASSERT_EQUAL_size_t_MESSAGE(6u, forwardCostOf(SELECT_TOKEN, NULL, 7u, 6u), "SELECT_TOKEN");
+    /* D = 4, T = 3, 24 input elements = R = 6 rows of N = 2 samples: the Q/K/V projection R D 3D
+     * = 288, the scores and the context 2 T T D per sample = 144, the out projection R D D = 96. */
+    mhaConfig_t mha = {.numHeads = 2, .embedDim = 4, .seqLen = 3};
+    TEST_ASSERT_EQUAL_size_t_MESSAGE(
+        288u + 144u + 96u,
+        forwardCostOf(MULTI_HEAD_ATTENTION, &(layerConfig_t){.mha = &mha}, 24u, 24u),
+        "MULTI_HEAD_ATTENTION");
     TEST_ASSERT_EQUAL_size_t_MESSAGE(6u, forwardCostOf(DROPOUT, NULL, 7u, 6u), "DROPOUT");
     TEST_ASSERT_EQUAL_size_t_MESSAGE(6u, forwardCostOf(QUANTIZATION, NULL, 7u, 6u), "QUANTIZATION");
     /* A reshape computes nothing. */

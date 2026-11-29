@@ -34,6 +34,7 @@ target_link_libraries(ParameterWalk PRIVATE
         GroupNorm
         BatchNorm1d
         ClsPosEmbed
+        MultiHeadAttention
         ArithmeticType
         ExecuteOp
         Quantization

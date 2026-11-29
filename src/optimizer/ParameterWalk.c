@@ -12,6 +12,7 @@
 #include "Layer.h"
 #include "LayerNorm.h"
 #include "Linear.h"
+#include "MultiHeadAttention.h"
 #include "ParameterWalk.h"
 
 static void visitParameter(size_t layerIndex, const layer_t *layer, paramRole_t role,
@@ -73,6 +74,10 @@ void forEachTrainableParameter(const model_t *m, paramVisitFn_t visit, void *ctx
             visitParameter(i, layer, PARAM_ROLE_EMBEDDING, cfg->clsPosEmbed->classToken, visit,
                            ctx);
             visitParameter(i, layer, PARAM_ROLE_EMBEDDING, cfg->clsPosEmbed->posEmbed, visit, ctx);
+            break;
+        case MULTI_HEAD_ATTENTION:
+            visitWeightAndBias(i, layer, cfg->mha->wQkv, cfg->mha->bQkv, visit, ctx);
+            visitWeightAndBias(i, layer, cfg->mha->wOut, cfg->mha->bOut, visit, ctx);
             break;
         case RELU:
         case RELU6:

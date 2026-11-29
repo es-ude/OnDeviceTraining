@@ -7,6 +7,8 @@
  *  from the provided buffers (gamma/beta for the norm layers; for CLS_POS_EMBED
  *  weightData = the class token [D] and biasData = the position table
  *  [T + 1, D]). Dispatches by layer->type. The checks below run before the first write.
+ *  MULTI_HEAD_ATTENTION has no pair (its four tensors are filled through its config), so it
+ *  counts as parameter-free here and in the state dict.
  *
  *  Errors (PRINT_ERROR + exit):
  *   - layer == NULL or weightData == NULL

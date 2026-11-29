@@ -42,6 +42,8 @@
 #include "MaxPool1d.h"
 #include "Model.h"
 #include "ModelGraphApi.h"
+#include "MultiHeadAttention.h"
+#include "MultiHeadAttentionApi.h"
 #include "OdtAssert.h"
 #include "Pool1dApi.h"
 #include "QuantLayerApi.h"
@@ -96,7 +98,9 @@ _Static_assert(CLS_POS_EMBED == 19,
                "layerType_t wire tag: CLS_POS_EMBED must stay 19 (append-only enum)");
 _Static_assert(SELECT_TOKEN == 20,
                "layerType_t wire tag: SELECT_TOKEN must stay 20 (append-only enum)");
-_Static_assert(LAYER_TYPE_COUNT == 21,
+_Static_assert(MULTI_HEAD_ATTENTION == 21,
+               "layerType_t wire tag: MULTI_HEAD_ATTENTION must stay 21 (append-only enum)");
+_Static_assert(LAYER_TYPE_COUNT == 22,
                "new layerType_t member: append it after the last one, move LAYER_TYPE_COUNT to "
                "it and add its wire-tag pin above");
 
@@ -3879,6 +3883,250 @@ void testSelectTokenRecordGoldenBytes(void) {
     freeQuantization(floatQ);
 }
 
+static layer_t *makeSerialMha(layerQuant_t *lq, size_t heads, bool qkvBias, bool recompute,
+                              const rngKey_t *key) {
+    return mhaLayerInitOwning(&(mhaInit_t){.embedDim = 4,
+                                           .numHeads = heads,
+                                           .seqLen = 3,
+                                           .maxRows = 2,
+                                           .qkvBias = qkvBias,
+                                           .recomputeProbs = recompute,
+                                           .weightInit.key = key},
+                              lq);
+}
+
+static void copyParam(float *dst, const parameter_t *p) {
+    memcpy(dst, p->param->data, calcNumberOfElementsByTensor(p->param) * sizeof(float));
+}
+
+/*! MULTI_HEAD_ATTENTION writes its geometry, the four tensors (each bias behind a presence
+ *  flag) and the GEMM family's tail. Two layers: 2 heads with both biases in recompute mode, and
+ *  KWT's form (1 head, no Q/K/V bias, store mode). The skeletons draw other weights and declare
+ *  FLOAT32 math and a 12-bit outputQ, so the values, the four distinct arithmetic slots and the
+ *  8 bits must come from the file. */
+static void testMhaRoundTripsHeadsBiasesAndRecomputeFlag(void) {
+    quantization_t *floatQ = quantizationInitFloat();
+    quantization_t *symQ = quantizationInitSymInt32WithBits(HALF_AWAY, 8);
+    quantization_t *skeletonSymQ = quantizationInitSymInt32WithBits(HALF_AWAY, 12);
+    const rngKey_t serialKey = rngFold(rngKeyFromSeed(1u), RNG_TAG_INIT, 0u);
+    const rngKey_t skeletonKey = rngFold(rngKeyFromSeed(2u), RNG_TAG_INIT, 0u);
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, floatQ);
+    lq.forwardMath = (arithmetic_t){.type = ARITH_SYM_INT32, .roundingMode = SR_HALF_AWAY};
+    lq.weightGradMath = (arithmetic_t){.type = ARITH_BFP, .roundingMode = HALF_AWAY};
+    lq.biasGradMath = (arithmetic_t){.type = ARITH_SYM_INT32, .roundingMode = HALF_AWAY};
+    lq.propLossMath = (arithmetic_t){.type = ARITH_BFP, .roundingMode = SR_HALF_AWAY};
+    lq.outputQ = symQ;
+    layer_t *serialModel[] = {makeSerialMha(&lq, 2, true, true, &serialKey),
+                              makeSerialMha(&lq, 1, false, false, &serialKey)};
+    layerQuantInitUniform(&lq, floatQ);
+    lq.outputQ = skeletonSymQ;
+    layer_t *deserialModel[] = {makeSerialMha(&lq, 2, true, true, &skeletonKey),
+                                makeSerialMha(&lq, 1, false, false, &skeletonKey)};
+    float sent[2][4][48];
+    float gotValues[2][4][48];
+    for (size_t l = 0; l < 2; l++) {
+        const mhaConfig_t *c = serialModel[l]->config->mha;
+        copyParam(sent[l][0], c->wQkv);
+        copyParam(sent[l][1], c->wOut);
+        copyParam(sent[l][2], c->bOut);
+        if (c->bQkv != NULL) {
+            copyParam(sent[l][3], c->bQkv);
+        }
+    }
+
+    FILE *f = fopen(FILE_PATH, "wb");
+    serializeModel(&MODEL_CHAIN(serialModel, 2), f);
+    fclose(f);
+    f = fopen(FILE_PATH, "rb");
+    deserializeModel(&MODEL_CHAIN(deserialModel, 2), f);
+    fclose(f);
+    mhaConfig_t got[2] = {*deserialModel[0]->config->mha, *deserialModel[1]->config->mha};
+    uint8_t gotOutputBits = ((symInt32QConfig_t *)got[0].outputQ->qConfig)->qMaxBits;
+    for (size_t l = 0; l < 2; l++) {
+        copyParam(gotValues[l][0], got[l].wQkv);
+        copyParam(gotValues[l][1], got[l].wOut);
+        copyParam(gotValues[l][2], got[l].bOut);
+        if (got[l].bQkv != NULL) {
+            copyParam(gotValues[l][3], got[l].bQkv);
+        }
+    }
+    bool kwtHasQkvBias = got[1].bQkv != NULL;
+
+    for (size_t l = 0; l < 2; l++) {
+        freeMhaLayer(deserialModel[l]);
+        freeMhaLayer(serialModel[l]);
+    }
+    freeQuantization(skeletonSymQ);
+    freeQuantization(symQ);
+    freeQuantization(floatQ);
+
+    TEST_ASSERT_EQUAL_size_t(2, got[0].numHeads);
+    TEST_ASSERT_TRUE(got[0].recomputeProbs);
+    TEST_ASSERT_EQUAL_size_t(1, got[1].numHeads);
+    TEST_ASSERT_FALSE(got[1].recomputeProbs);
+    TEST_ASSERT_FALSE(kwtHasQkvBias);
+    TEST_ASSERT_EQUAL_FLOAT_ARRAY(sent[0][0], gotValues[0][0], 48);
+    TEST_ASSERT_EQUAL_FLOAT_ARRAY(sent[0][1], gotValues[0][1], 16);
+    TEST_ASSERT_EQUAL_FLOAT_ARRAY(sent[0][2], gotValues[0][2], 4);
+    TEST_ASSERT_EQUAL_FLOAT_ARRAY(sent[0][3], gotValues[0][3], 12);
+    TEST_ASSERT_EQUAL_FLOAT_ARRAY(sent[1][0], gotValues[1][0], 48);
+    TEST_ASSERT_EQUAL_FLOAT_ARRAY(sent[1][1], gotValues[1][1], 16);
+    TEST_ASSERT_EQUAL_FLOAT_ARRAY(sent[1][2], gotValues[1][2], 4);
+    TEST_ASSERT_EQUAL(ARITH_SYM_INT32, got[0].forwardMath.type);
+    TEST_ASSERT_EQUAL(SR_HALF_AWAY, got[0].forwardMath.roundingMode);
+    TEST_ASSERT_EQUAL(ARITH_BFP, got[0].weightGradMath.type);
+    TEST_ASSERT_EQUAL(ARITH_SYM_INT32, got[0].biasGradMath.type);
+    TEST_ASSERT_EQUAL(ARITH_BFP, got[0].propLossMath.type);
+    TEST_ASSERT_EQUAL(SR_HALF_AWAY, got[0].propLossMath.roundingMode);
+    TEST_ASSERT_EQUAL_UINT8(8, gotOutputBits);
+}
+
+/* The MULTI_HEAD_ATTENTION record (tag 21): u32 numHeads, u32 maxRows, u8 recomputeProbs, the
+ * wQkv tensor, the optional bQkv (flag 0 here), wOut, the optional bOut (flag 1), the four
+ * arithmetic slots, outputQ and propLossQ. D = T = 1, frozen (no grads). */
+void testMhaRecordGoldenBytes(void) {
+    quantization_t *floatQ = quantizationInitFloat();
+    const rngKey_t initKey = rngFold(rngKeyFromSeed(1u), RNG_TAG_INIT, 0u);
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, floatQ);
+    lq.weightGradMath = (arithmetic_t){.type = ARITH_FLOAT32, .roundingMode = SR_HALF_AWAY};
+    layer_t *layer = mhaLayerInit(&(mhaInit_t){.embedDim = 1,
+                                               .numHeads = 1,
+                                               .seqLen = 1,
+                                               .maxRows = 0x0102u,
+                                               .recomputeProbs = true,
+                                               .weightInit.key = &initKey,
+                                               .trainable = TRAINABLE_FALSE},
+                                  &lq);
+    tensorFillFromFloatBuffer(layer->config->mha->wQkv->param, (float[]){1.0f, 2.0f, -2.0f}, 3);
+    tensorFillFromFloatBuffer(layer->config->mha->wOut->param, (float[]){0.5f}, 1);
+    tensorFillFromFloatBuffer(layer->config->mha->bOut->param, (float[]){-1.0f}, 1);
+    uint8_t got[160];
+    size_t length =
+        serializeModelToBuffer(&MODEL_CHAIN(((layer_t *[]){layer}), 1), got, sizeof(got));
+
+    static const uint8_t expected[] = {
+        /* magic */ 'O',
+        'D',
+        'T',
+        'S',
+        /* version u32 LE */ 0x0B,
+        0x00,
+        0x00,
+        0x00,
+        /* layerCount u32 LE */ 0x01,
+        0x00,
+        0x00,
+        0x00,
+        /* wiring: chain */ 0x00,
+        /* tag MULTI_HEAD_ATTENTION */ 0x15,
+        /* numHeads u32 LE */ 0x01,
+        0x00,
+        0x00,
+        0x00,
+        /* maxRows u32 LE */ 0x02,
+        0x01,
+        0x00,
+        0x00,
+        /* recomputeProbs */ 0x01,
+        /* wQkv: hasGrad 0, rank 2, dims [1, 3], order [0, 1] */ 0x00,
+        0x02,
+        0x00,
+        0x00,
+        0x00,
+        0x01,
+        0x00,
+        0x00,
+        0x00,
+        0x03,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x01,
+        0x00,
+        0x00,
+        0x00,
+        /* FLOAT32, 1.0f, 2.0f, -2.0f */ 0x01,
+        0x00,
+        0x00,
+        0x80,
+        0x3F,
+        0x00,
+        0x00,
+        0x00,
+        0x40,
+        0x00,
+        0x00,
+        0x00,
+        0xC0,
+        /* hasBias (bQkv) 0 */ 0x00,
+        /* wOut: hasGrad 0, rank 2, dims [1, 1], order [0, 1] */ 0x00,
+        0x02,
+        0x00,
+        0x00,
+        0x00,
+        0x01,
+        0x00,
+        0x00,
+        0x00,
+        0x01,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x01,
+        0x00,
+        0x00,
+        0x00,
+        /* FLOAT32, 0.5f */ 0x01,
+        0x00,
+        0x00,
+        0x00,
+        0x3F,
+        /* hasBias (bOut) 1, hasGrad 0, rank 1, dims [1], order [0] */ 0x01,
+        0x00,
+        0x01,
+        0x00,
+        0x00,
+        0x00,
+        0x01,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        /* FLOAT32, -1.0f */ 0x01,
+        0x00,
+        0x00,
+        0x80,
+        0xBF,
+        /* forwardMath: ARITH_FLOAT32, HALF_AWAY */ 0x00,
+        0x00,
+        /* weightGradMath: ARITH_FLOAT32, SR_HALF_AWAY */ 0x00,
+        0x01,
+        /* biasGradMath, propLossMath: ARITH_FLOAT32, HALF_AWAY */ 0x00,
+        0x00,
+        0x00,
+        0x00,
+        /* outputQ: FLOAT32 */ 0x01,
+        /* propLossQ: FLOAT32 */ 0x01};
+    TEST_ASSERT_EQUAL_size_t(sizeof(expected), length);
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(expected, got, sizeof(expected));
+
+    freeMhaLayer(layer);
+    freeQuantization(floatQ);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testRoundTripLinear);
@@ -3940,5 +4188,7 @@ int main(void) {
     RUN_TEST(testClsPosEmbedRecordGoldenBytes);
     RUN_TEST(testSelectTokenRoundTrips);
     RUN_TEST(testSelectTokenRecordGoldenBytes);
+    RUN_TEST(testMhaRoundTripsHeadsBiasesAndRecomputeFlag);
+    RUN_TEST(testMhaRecordGoldenBytes);
     return UNITY_END();
 }

@@ -46,6 +46,8 @@ add_elastic_ai_unit_test(
         ClsPosEmbedApi
         SelectToken
         SelectTokenApi
+        MultiHeadAttention
+        MultiHeadAttentionApi
         LayerQuant
         ArithmeticType
 
@@ -119,6 +121,8 @@ add_elastic_ai_unit_test(
         ClsPosEmbedApi
         SelectToken
         SelectTokenApi
+        MultiHeadAttention
+        MultiHeadAttentionApi
         Dropout
         DropoutApi
         LayerNorm

@@ -183,6 +183,27 @@ add_elastic_ai_unit_test(
 
 add_elastic_ai_unit_test(
         LIB_UNDER_TEST
+        MultiHeadAttentionApi
+        MORE_LIBS
+        MultiHeadAttention
+        CommonLayerLibs
+        Model
+        LossType
+        Optimizer
+        ParameterWalk
+        LayerQuant
+        LayerCommon
+        QuantizationApi
+        Quantization
+        RNG
+        Tensor
+        TensorApi
+        StorageApi
+        Common
+)
+
+add_elastic_ai_unit_test(
+        LIB_UNDER_TEST
         Conv2dApi
         MORE_LIBS
         ArithmeticType

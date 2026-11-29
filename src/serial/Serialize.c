@@ -22,6 +22,7 @@
 #include "Linear.h"
 #include "MaxPool1d.h"
 #include "Model.h"
+#include "MultiHeadAttention.h"
 #include "QuantizationLayer.h"
 #include "Relu.h"
 #include "Rounding.h"
@@ -347,6 +348,23 @@ static void serializeLayer(layer_t *layer, FILE *f) {
         /* No arithmetic slots, so the tail is the two wire configs only. */
         selectTokenConfig_t *c = layer->config->selectToken;
         serialWriteSizeAsU32LE(c->tokenIndex, f);
+        serializeQuantization(c->outputQ, f);
+        serializeQuantization(c->propLossQ, f);
+        break;
+    }
+    case MULTI_HEAD_ATTENTION: {
+        mhaConfig_t *c = layer->config->mha;
+        serialWriteSizeAsU32LE(c->numHeads, f);
+        serialWriteSizeAsU32LE(c->maxRows, f);
+        serialWriteU8(c->recomputeProbs ? 1u : 0u, f);
+        serializeParameter(c->wQkv, f);
+        serializeOptionalBias(c->bQkv, f);
+        serializeParameter(c->wOut, f);
+        serializeOptionalBias(c->bOut, f);
+        serializeArithmetic(&c->forwardMath, f);
+        serializeArithmetic(&c->weightGradMath, f);
+        serializeArithmetic(&c->biasGradMath, f);
+        serializeArithmetic(&c->propLossMath, f);
         serializeQuantization(c->outputQ, f);
         serializeQuantization(c->propLossQ, f);
         break;

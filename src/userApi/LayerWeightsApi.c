@@ -60,6 +60,9 @@ layerLoadTargets_t layerLoadTargets(layer_t *layer) {
     case AVGPOOL1D:
     case ADAPTIVE_AVGPOOL1D:
     case GLOBAL_AVGPOOL2D:
+    /* Four tensors do not fit the weight/bias pair: fill wQkv, bQkv, wOut and bOut through the
+     * config. */
+    case MULTI_HEAD_ATTENTION:
     case GELU:
     case SELECT_TOKEN:
     case DROPOUT:

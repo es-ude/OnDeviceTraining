@@ -19,6 +19,7 @@
 #include "LayerNorm.h"
 #include "Linear.h"
 #include "MaxPool1d.h"
+#include "MultiHeadAttention.h"
 #include "QuantizationLayer.h"
 #include "Relu.h"
 #include "SelectToken.h"
@@ -83,7 +84,8 @@ layerFunctions_t layerFunctions[] = {
                           globalAvgPool2dCalcOutputShape},
     [GELU] = {geluForward, geluBackward, reluCalcOutputShape},
     [CLS_POS_EMBED] = {clsPosEmbedForward, clsPosEmbedBackward, clsPosEmbedCalcOutputShape},
-    [SELECT_TOKEN] = {selectTokenForward, selectTokenBackward, selectTokenCalcOutputShape}};
+    [SELECT_TOKEN] = {selectTokenForward, selectTokenBackward, selectTokenCalcOutputShape},
+    [MULTI_HEAD_ATTENTION] = {mhaForward, mhaBackward, mhaCalcOutputShape}};
 
 _Static_assert(sizeof layerFunctions / sizeof layerFunctions[0] == LAYER_TYPE_COUNT,
                "one layerFunctions row per layerType_t member: LAYER_TYPE_COUNT must follow the "
@@ -112,6 +114,8 @@ bool layerIsFrozen(const layer_t *layer) {
         return layer->config->batchNorm1d->frozen;
     case CLS_POS_EMBED:
         return layer->config->clsPosEmbed->frozen;
+    case MULTI_HEAD_ATTENTION:
+        return layer->config->mha->frozen;
     default:
         return false;
     }
@@ -153,6 +157,10 @@ bool layerParameters(const layer_t *layer, parameter_t **weightOut, parameter_t 
     case CLS_POS_EMBED:
         *weightOut = layer->config->clsPosEmbed->classToken;
         *biasOut = layer->config->clsPosEmbed->posEmbed;
+        return true;
+    case MULTI_HEAD_ATTENTION:
+        *weightOut = layer->config->mha->wQkv;
+        *biasOut = layer->config->mha->wOut;
         return true;
     default:
         return false;

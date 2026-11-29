@@ -27,6 +27,7 @@
 #include "Linear.h"
 #include "MaxPool1d.h"
 #include "Model.h"
+#include "MultiHeadAttention.h"
 #include "QuantizationLayer.h"
 #include "Relu.h"
 #include "Rounding.h"
@@ -753,6 +754,35 @@ static void deserializeLayer(layer_t *layer, FILE *f) {
         c->tokenIndex = (size_t)serialReadU32LE(f);
         deserializeQuantization(c->outputQ, f, 0);
         deserializeQuantization(c->propLossQ, f, 0);
+        break;
+    }
+    case MULTI_HEAD_ATTENTION: {
+        /* The three geometry fields size the buffers the skeleton's factory allocated, and the
+         * loader allocates nothing: the record must match them. */
+        mhaConfig_t *c = layer->config->mha;
+        size_t numHeads = (size_t)serialReadU32LE(f);
+        size_t maxRows = (size_t)serialReadU32LE(f);
+        uint8_t recompute = serialReadU8(f);
+        if (numHeads != c->numHeads || maxRows != c->maxRows || recompute > 1u ||
+            (recompute == 1u) != c->recomputeProbs) {
+            PRINT_ERROR("deserializeModel: MULTI_HEAD_ATTENTION record (numHeads %zu, maxRows %zu, "
+                        "recomputeProbs %u) does not match the skeleton (numHeads %zu, maxRows "
+                        "%zu, recomputeProbs %u)",
+                        numHeads, maxRows, (unsigned)recompute, c->numHeads, c->maxRows,
+                        c->recomputeProbs ? 1u : 0u);
+            exit(1);
+        }
+        deserializeParameter(c->wQkv, f);
+        deserializeOptionalBias(c->bQkv, "MULTI_HEAD_ATTENTION", f);
+        deserializeParameter(c->wOut, f);
+        deserializeOptionalBias(c->bOut, "MULTI_HEAD_ATTENTION", f);
+        deserializeArithmetic(&c->forwardMath, f);
+        deserializeArithmetic(&c->weightGradMath, f);
+        deserializeArithmetic(&c->biasGradMath, f);
+        deserializeArithmetic(&c->propLossMath, f);
+        deserializeQuantization(c->outputQ, f, 0);
+        deserializeQuantization(c->propLossQ, f, 0);
+        mhaValidateConfig(c, "deserializeModel: MULTI_HEAD_ATTENTION");
         break;
     }
     case DROPOUT: {

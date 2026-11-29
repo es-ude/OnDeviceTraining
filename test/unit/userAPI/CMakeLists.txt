@@ -1029,3 +1029,71 @@ target_link_libraries(UnitTestCnn2dTraining PRIVATE
 add_dependencies(UnitTestCnn2dTraining generate_expected_cnn2d)
 target_include_directories(UnitTestCnn2dTraining PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 __register_target_as_unit_test(UnitTestCnn2dTraining)
+
+# Tiny KWT against PyTorch: the acceptance test of the transformer layers together. Own binary:
+# it has no library under test and needs the gold generator.
+set(GEN_KWT_HEADER ${CMAKE_CURRENT_BINARY_DIR}/expected_kwt.h)
+add_custom_command(
+        OUTPUT ${GEN_KWT_HEADER}
+        COMMAND uv run ${CMAKE_CURRENT_SOURCE_DIR}/generate_expected_kwt.py
+                --out ${GEN_KWT_HEADER}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/generate_expected_kwt.py
+        COMMENT "Generating expected_kwt.h via PyTorch"
+        VERBATIM
+)
+add_custom_target(generate_expected_kwt DEPENDS ${GEN_KWT_HEADER})
+
+add_executable(UnitTestKwtTraining UnitTestKwtTraining.c)
+target_link_libraries(UnitTestKwtTraining PRIVATE
+        unity
+        ModelGraphApi
+        Model
+        OpTable
+        AddApi
+        AddLayer
+        Conv1dApi
+        Conv1d
+        ClsPosEmbedApi
+        ClsPosEmbed
+        MultiHeadAttentionApi
+        MultiHeadAttention
+        LayerNormApi
+        LayerNorm
+        GeluApi
+        Gelu
+        SelectTokenApi
+        SelectToken
+        LinearApi
+        SoftmaxApi
+        TrainingLoopApi
+        TrainingEpochDefault
+        TrainingBatchDefault
+        CalculateGradsSequential
+        RematScheduler
+        RematPlan
+        CommonLayerLibs
+        LayerQuant
+        LayerCommon
+        ArithmeticType
+        Quantization
+        QuantizationApi
+        TensorApi
+        Tensor
+        StorageApi
+        LossFunction
+        InferenceApi
+        DataLoader
+        DataLoaderApi
+        OptimizerApi
+        Optimizer
+        ParameterWalk
+        AdamWApi
+        AdamW
+        LrScheduler
+        RNG
+        Common
+        odt_test_layer_builders
+)
+add_dependencies(UnitTestKwtTraining generate_expected_kwt)
+target_include_directories(UnitTestKwtTraining PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+__register_target_as_unit_test(UnitTestKwtTraining)

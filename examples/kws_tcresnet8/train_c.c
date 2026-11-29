@@ -42,6 +42,7 @@
 #include "StorageApi.h"
 #include "Tensor.h"
 #include "TensorApi.h"
+#include "TraceApi.h"
 #include "TrainingEpochDefault.h"
 #include "TrainingLoopApi.h"
 #include "npy_writer.h"
@@ -90,6 +91,7 @@ typedef struct runConfig {
     size_t numClasses;        /* TCR_NUM_CLASSES; 0 = unset */
     bool planWithoutData;     /* DUMP_PROBLEM or DRY_PLAN with both of the above */
     const char *dumpStateDir; /* TCR_DUMP_STATE; NULL = no dump */
+    bool sameStartTrace;      /* the one update through tracedGrads, writing the ReLU outputs */
     const char *specAugDir;   /* NULL = no SpecAugment; else holds masks_seed<seed>.npy */
 } runConfig_t;
 
@@ -184,6 +186,12 @@ static runConfig_t readConfig(const rematSelection_t *sel) {
         fprintf(stderr, "ERROR: REMAT_STORAGE, REMAT_PLAN, DRY_PLAN, DUMP_PROBLEM, REMAT_BUDGET_B "
                         "and TCR_DUMP_STATE do not apply to a TCR_SAME_START run (it writes its "
                         "own state)\n");
+        exit(1);
+    }
+    cfg.sameStartTrace = envLong("TCR_SAME_START_TRACE", 0, 0, 1) == 1;
+    if (cfg.sameStartTrace && (cfg.sameStartDir == NULL || cfg.sameStartSteps != 1)) {
+        fprintf(stderr, "ERROR: TCR_SAME_START_TRACE=1 traces the one update of a same-start "
+                        "run: set TCR_SAME_START and TCR_SAME_START_STEPS=1\n");
         exit(1);
     }
     cfg.specAugDir = envString("TCR_SPECAUG");
@@ -731,12 +739,6 @@ static trainingStats_t *recordStepLoss(const model_t *model, lossConfig_t lossCo
     return stats;
 }
 
-static size_t g_sameStartSteps;
-
-static size_t sameStartSamples(void) {
-    return g_sameStartSteps * BATCH;
-}
-
 static void writeNpy(const char *dir, const char *file, const float *data, const size_t *shape,
                      size_t ndim) {
     char path[600];
@@ -745,6 +747,44 @@ static void writeNpy(const char *dir, const char *file, const float *data, const
         fprintf(stderr, "ERROR: cannot write %s\n", path);
         exit(1);
     }
+}
+
+/* <dir>/<NN>.<node name>.npy: every ReLU's forward output of the traced step, NN its node
+ * index. Its backward passes the gradient exactly where the output is > 0 (input > 0), so these
+ * are C's on/off decisions. */
+static void reluOutputSink(void *ctx, size_t layerIdx, layerType_t layerType, const char *phase,
+                           tensor_t *tensor) {
+    if (layerType != RELU || strcmp(phase, "fwd") != 0) {
+        return;
+    }
+    const shape_t *sh = tensor->shape;
+    for (size_t d = 0; d < sh->numberOfDimensions; ++d) {
+        if (sh->orderOfDimensions[d] != d) {
+            fprintf(stderr, "ERROR: TCR_SAME_START_TRACE: ReLU node %zu output is permuted\n",
+                    layerIdx);
+            exit(1);
+        }
+    }
+    char file[64];
+    snprintf(file, sizeof(file), "%02zu.%s.npy", layerIdx, g_nodeNames[layerIdx]);
+    writeNpy(ctx, file, (const float *)tensor->data, sh->dimensions, sh->numberOfDimensions);
+}
+
+static char g_reluDir[600];
+
+static trainingStats_t *tracedStep(const model_t *model, lossConfig_t lossConfig,
+                                   reduction_t forwardReduction, tensor_t *input, tensor_t *label,
+                                   const trainingCall_t *call) {
+    trainingStats_t *stats = tracedGrads(model, lossConfig, forwardReduction, input, label,
+                                         reluOutputSink, g_reluDir, call);
+    g_stepLoss[g_stepsRecorded++] = stats->loss;
+    return stats;
+}
+
+static size_t g_sameStartSteps;
+
+static size_t sameStartSamples(void) {
+    return g_sameStartSteps * BATCH;
 }
 
 /* <dir>/param<i>.npy and momentum<i>.npy per parameter tensor in the optimizer's order (node
@@ -801,7 +841,9 @@ static void writeValProbs(const model_t *m, const char *dir) {
  * a copy of the loader whose dataset ends after those steps. Writes <outDir>/step_losses.npy (one
  * loss per step), the training state after the last step to <outDir>/state/, and
  * <outDir>/val_probs.npy. same_start.py runs 1 step for the state and eval checks and 100 for the
- * loss curve. */
+ * loss curve. With TCR_SAME_START_TRACE=1 the step runs through tracedGrads and also writes the
+ * ReLU outputs to <outDir>/relu/; same_start.py requires its other outputs to be bit-equal to an
+ * untraced run's. */
 static int runSameStart(const tcrModel_t *r, const runConfig_t *cfg, trainingRng_t *rng) {
     if (getTrainSize() / BATCH < cfg->sameStartSteps) {
         fprintf(stderr, "ERROR: TCR_SAME_START: epoch 0 holds %zu steps, fewer than %zu\n",
@@ -820,10 +862,15 @@ static int runSameStart(const tcrModel_t *r, const runConfig_t *cfg, trainingRng
 
     optimizer_t *sgd = createPaperOptimizer(&r->model);
     const trainingCall_t call = {.rng = rng};
-    (void)trainingEpochDefault(&r->model, LOSS, &window, sgd, recordStepLoss, REDUCTION_MEAN,
+    ensureDir(cfg->outDir);
+    if (cfg->sameStartTrace) {
+        snprintf(g_reluDir, sizeof(g_reluDir), "%s/relu", cfg->outDir);
+        ensureDir(g_reluDir);
+    }
+    (void)trainingEpochDefault(&r->model, LOSS, &window, sgd,
+                               cfg->sameStartTrace ? tracedStep : recordStepLoss, REDUCTION_MEAN,
                                cfg->microBatch, &call, NULL);
 
-    ensureDir(cfg->outDir);
     writeNpy(cfg->outDir, "step_losses.npy", g_stepLoss, (const size_t[]){g_stepsRecorded}, 1);
     char stateDir[600];
     snprintf(stateDir, sizeof(stateDir), "%s/state", cfg->outDir);

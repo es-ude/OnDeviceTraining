@@ -67,6 +67,40 @@ def _bn(channels: int) -> nn.BatchNorm1d:
     return nn.BatchNorm1d(channels, eps=BN_EPS, momentum=BN_MOMENTUM)
 
 
+class _ForcedMaskRelu(torch.autograd.Function):
+    """ReLU whose forward is the plain one and whose backward passes the gradient where `on` is
+    True instead of where the output is positive."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, on: torch.Tensor) -> torch.Tensor:
+        ctx.save_for_backward(on)
+        return F.relu(x)
+
+    @staticmethod
+    def backward(ctx, grad: torch.Tensor) -> tuple[torch.Tensor, None]:
+        (on,) = ctx.saved_tensors
+        return torch.where(on, grad, torch.zeros_like(grad)), None
+
+
+class Relu(nn.Module):
+    """F.relu, with two hooks for the same-start check: `forced` (a bool tensor of the input's
+    shape) replaces the backward's on/off decisions, e.g. by another implementation's, and
+    `keep_input` stores the last input as `last_input`. Both off, it is F.relu."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.forced: torch.Tensor | None = None
+        self.keep_input = False
+        self.last_input: torch.Tensor | None = None
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.keep_input:
+            self.last_input = x.detach().clone()
+        if self.forced is None:
+            return F.relu(x)
+        return _ForcedMaskRelu.apply(x, self.forced)
+
+
 class ResidualBlock(nn.Module):
     """main: conv k9 s2 -> BN -> ReLU -> conv k9 s1 -> BN; shortcut: conv k1 s2 -> BN -> ReLU;
     out = ReLU(main + shortcut)."""
@@ -75,15 +109,18 @@ class ResidualBlock(nn.Module):
         super().__init__()
         self.conv_a = SameConv1d(cin, cout, 9, 2)
         self.bn_a = _bn(cout)
+        self.relu_a = Relu()
         self.conv_b = SameConv1d(cout, cout, 9, 1)
         self.bn_b = _bn(cout)
         self.conv_short = SameConv1d(cin, cout, 1, 2)
         self.bn_short = _bn(cout)
+        self.relu_short = Relu()
+        self.relu_out = Relu()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        main = self.bn_b(self.conv_b(F.relu(self.bn_a(self.conv_a(x)))))
-        short = F.relu(self.bn_short(self.conv_short(x)))
-        return F.relu(main + short)
+        main = self.bn_b(self.conv_b(self.relu_a(self.bn_a(self.conv_a(x)))))
+        short = self.relu_short(self.bn_short(self.conv_short(x)))
+        return self.relu_out(main + short)
 
 
 class TcResNet8(nn.Module):
@@ -93,7 +130,7 @@ class TcResNet8(nn.Module):
         super().__init__()
         div = {"full": 1, "half": 2}[width]
         stem = FULL_STEM // div
-        self.stem = nn.Sequential(SameConv1d(IN_CHANNELS, stem, 3, 1), _bn(stem), nn.ReLU())
+        self.stem = nn.Sequential(SameConv1d(IN_CHANNELS, stem, 3, 1), _bn(stem), Relu())
         blocks, cin = [], stem
         for full_out in FULL_BLOCK_OUT:
             blocks.append(ResidualBlock(cin, full_out // div))
@@ -115,6 +152,14 @@ class TcResNet8(nn.Module):
         for b in self.blocks:
             order += [b.conv_a, b.bn_a, b.conv_b, b.bn_b, b.conv_short, b.bn_short]
         return order + [self.fc]
+
+    def relu_layers(self) -> list[tuple[str, Relu]]:
+        """The ReLUs in the C graph's node order, under the C program's node names."""
+        layers = [("stem.relu", self.stem[2])]
+        for b in self.blocks:
+            layers += [("block.relu_a", b.relu_a), ("block.relu_short", b.relu_short),
+                       ("block.relu_out", b.relu_out)]
+        return layers
 
 
 def export_init(model: TcResNet8, out_dir: Path) -> None:

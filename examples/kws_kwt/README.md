@@ -121,4 +121,20 @@ keep torch's [out, in], the C Linear layout.
 
 ## Anchor rungs (twin, GPU)
 
-Results go here after the runs.
+Each rung changes one thing, so the gap to the paper's 97.72 % splits into causes. Final-step test
+accuracy [%], mean ± std (ddof 1) over seeds 0-9, 23,040 updates each.
+
+| rung | what | test accuracy | min / max |
+|---|---|---|---|
+| R0 | data A, no augmentation | 93.94 ± 0.35 | 93.27 / 94.44 |
+| R1 | data A + the SpecAugment stream (the C recipe) | 97.39 ± 0.24 | 96.91 / 97.85 |
+| paper | the reference's data and full augmentation, mean of 3 | 97.72 | |
+
+Built from commit `c45e4464` (`feat(examples): KWT-1 PyTorch twin`); torch 2.11.0+cu130 on an
+RTX 4080 SUPER, FLOAT32 (TF32 off), micro-batch 512, one run at a time (≈ 15.2 min per run; three
+side by side were slower per run-epoch). R1 is 0.33 pp below the paper, within the deviations
+above, so the full-augmentation rungs (R2: data A's waveforms + the paper's online augmentation;
+R3: the reference's own split and front end) were not run.
+
+Without augmentation the transformer trails the TC-ResNet8 twin on the same data (96.30 ± 0.19, A / full,
+`examples/kws_tcresnet8/README.md`) by 2.4 pp; SpecAugment closes that and more (+3.45 pp).

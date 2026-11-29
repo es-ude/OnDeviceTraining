@@ -226,3 +226,10 @@ def test_the_kwt_keys_are_declared_optional():
     assert keys <= TrainConfig.__optional_keys__
     hints = get_type_hints(TrainConfig)
     assert (hints["total_steps"], hints["warmup_steps"], hints["adam_eps"]) == (int, int, float)
+
+
+def test_the_kwt_c_recompute_key_is_declared_optional():
+    """The KWT C program logs whether attention recomputes its probability matrix in the
+    backward (KWT_RECOMPUTE_PROBS), the knob the memory table splits on; the twin omits it."""
+    assert "recompute_probs" in TrainConfig.__optional_keys__
+    assert get_type_hints(TrainConfig)["recompute_probs"] is int

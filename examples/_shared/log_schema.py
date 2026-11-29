@@ -85,6 +85,7 @@ class TrainConfig(TypedDict):
     adam_beta1: NotRequired[float]
     adam_beta2: NotRequired[float]
     adam_eps: NotRequired[float]
+    recompute_probs: NotRequired[int]  # kws_kwt C: 0/1 attention recomputes P in the backward (KWT_RECOMPUTE_PROBS)
 
 
 class EpochLog(TypedDict):

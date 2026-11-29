@@ -1,4 +1,4 @@
-# kws_kwt — KWT-1 keyword spotting, PyTorch twin
+# kws_kwt — KWT-1 keyword spotting, C trainer and PyTorch twin
 
 KWT-1, the Keyword Transformer (Berg, O'Connor, Cruz, "Keyword Transformer: A Self-Attention
 Model for Keyword Spotting", Interspeech 2021), on Speech Commands with a PyTorch twin. The twin
@@ -24,6 +24,7 @@ class token 64; head 780). The reference's own KWT-1 summary
 
 | file | what |
 |---|---|
+| `train_c.c` | the C program (target `train_c_kws_kwt`); one binary for every run, configured by the knobs below. It prints every node's output shape and exits unless the parameter count is 607,308 at 12 classes |
 | `train_pytorch.py` | the PyTorch twin; `--check` asserts the parameter count and the LR schedule, `--export-init DIR` writes the start for same-start |
 
 ## Data
@@ -39,12 +40,15 @@ reference's normaliser is the identity too (below).
 |---|---|---|
 | `KWS_DATA_DIR` | required | a directory with `{train,val,test}_{x,y}.npy` |
 | `KWT_SEED` | 42 | initialisation and sample order (the C trainer's keyed shuffle) |
-| `KWT_MICROBATCH` | 512 | rows per forward/backward call; must divide the batch of 512. LayerNorm has no batch statistics, so it changes only the summation order |
-| `KWT_STEPS` | the schedule's total | stop after this many updates; the schedule keeps its full length, so a short run is a prefix of a full one |
-| `KWT_OUT` | `examples/kws_kwt/logs` | where `pytorch.json` goes (schema: `examples/_shared/log_schema.py`) |
-| `KWT_SPECAUG` | unset | a directory holding `masks_seed<KWT_SEED>.npy`, the SpecAugment stream of `examples/_shared/spec_augment.py`; a missing file, or one of another split size or with fewer epochs than the run, stops the twin before training |
+| `KWT_MICROBATCH` | C 64, twin 512 | rows per forward/backward call; must divide the batch of 512. LayerNorm has no batch statistics, so it changes only the summation order. C evaluates in stacks of 64 rows whatever this is; the attention layers hold their saved state for max(micro-batch, 64) samples |
+| `KWT_STEPS` | the schedule's total | stop after this many updates; the schedule keeps its full length, so a short run is a prefix of a full one (C: the whole epochs through `trainingRun`, the remainder as the first batches of the next epoch, then its evaluation). More than the schedule's total stops the run |
+| `KWT_OUT` | `examples/kws_kwt/logs` | where `c.json` / `pytorch.json` go (schema: `examples/_shared/log_schema.py`) |
+| `KWT_SPECAUG` | unset | a directory holding `masks_seed<KWT_SEED>.npy`, the SpecAugment stream of `examples/_shared/spec_augment.py`; a missing file, or one of another split size or with fewer epochs than the run, stops the program before training |
 | `KWT_DEVICE` | `cuda` if present | twin only: `cuda` or `cpu`. FLOAT32 throughout (TF32 off) |
-| `KWT_SAME_START` | unset | C only (the same-start mode, a later step) |
+| `KWT_RECOMPUTE_PROBS` | 0 | C only: 1 makes every attention layer recompute its probability matrix in the backward instead of storing it (memory knob; logged as `recompute_probs`) |
+| `KWT_SAME_START` | unset | C only: a directory written by `train_pytorch.py --export-init`; runs the same-start mode below instead of training |
+| `KWT_SAME_START_STEPS` | 100 | C only, same-start: the updates to run, 1 to 100 |
+| `KWT_SAME_START_TRACE` | 0 | C only, same-start with `KWT_SAME_START_STEPS=1`: 1 runs the update's first micro-batch through `tracedGrads` and writes its checkpoints |
 
 ## Recipe
 
@@ -118,6 +122,45 @@ Any accuracy from this example is quoted with these:
 y = x · W), `block<i>.att.wOut` [64, 64] (y = x · W), `block<i>.att.bOut`, and
 `block<i>.{ln1,ffn1,ffn2,ln2}.{weight,bias}`; `head.{weight,bias}`. The FFN and head weights
 keep torch's [out, in], the C Linear layout.
+
+## The C program
+
+```
+cmake --preset examples && cmake --build --preset examples --target train_c_kws_kwt
+KWS_DATA_DIR=examples/kws_mfcc/data/12class_paper KWT_SPECAUG=<mask dir> \
+    build/examples/examples/kws_kwt/train_c_kws_kwt
+```
+
+- The model is built in the example through the graph builder: Conv1d(40 → 64, k1) →
+  CLS_POS_EMBED → 12 × (MULTI_HEAD_ATTENTION → ADD → LayerNorm → Linear → GELU → Linear → ADD →
+  LayerNorm) → SELECT_TOKEN(0) → Linear → Softmax, every weight truncated normal (σ 0.02), biases 0.
+  Node j draws its init from `trainingRngInitKey(rng, j)`, so the start differs from the twin's
+  unless same-start loads it.
+- FLOAT32 throughout. The training target is the smoothed distribution (1 − 0.1) · onehot +
+  0.1 / classes; validation and test use the plain one-hot target (the twin's evaluation is plain
+  CE).
+- The attention layer runs under the STORE_ALL remat plan only, so the program builds one
+  STORE_ALL heap scheduler for the training micro-batch and hands it to every training call
+  (logged as `remat_storage` "heap", `remat_plan` "store_all"). Evaluation shares it when its row
+  count matches; otherwise it runs on its own eval plan.
+- Output: `KWT_OUT/c.json` with one record per epoch (the tail epoch of a `KWT_STEPS` run has
+  fewer `parameter_updates`) and the final test pass; an `ODT_MEM_PROFILE` build adds the
+  `memory` keys `kws_tcresnet8` writes.
+
+**Same-start mode** (`KWT_SAME_START=<export dir>`): loads the twin's `--export-init` files
+(`<node name>.<suffix>.npy`, in the parameter walk's order, each checked for float32 and its size;
+`modelLoadStateDict` refuses attention models), trains the first `KWT_SAME_START_STEPS` updates of
+epoch 0 at the constant LR 1e-3 (no warm-up, whose update 0 runs at LR 0), with SpecAugment when
+`KWT_SPECAUG` is set, and writes to `KWT_OUT`:
+- `step_losses.npy`: one batch-mean loss per update;
+- `state/param<i>.npy`, `state/exp_avg<i>.npy`, `state/exp_avg_sq<i>.npy`: the parameters and
+  AdamW's two moments after the last update, in walk order;
+- `val_probs.npy`: the softmax output of the first 200 validation samples;
+- with `KWT_SAME_START_TRACE=1`, `trace/<NNN>.<node name>.npy`: the forward outputs of proj,
+  embed, every LayerNorm, select, head and softmax for the update's first micro-batch. KWT has
+  no ReLU, so the ReLU on/off files of `kws_tcresnet8` have no counterpart here.
+
+The comparison against the twin (`same_start.py`) is not written yet.
 
 ## Anchor rungs (twin, GPU)
 

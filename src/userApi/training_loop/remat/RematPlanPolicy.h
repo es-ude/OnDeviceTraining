@@ -94,8 +94,9 @@ uint16_t rematChainRoot(const uint8_t *inPlace, uint16_t wire);
  * recomputed. The needs only descend, so each ACT is recomputed at most once
  * and a program holds at most 3n + 2 steps plus at most one SUM per
  * BACKWARD. So the program is the default TRAIN program, a SUM after every
- * BACKWARD that writes a PART included, plus REFORWARD steps. With steps == NULL it only counts
- * (the plan sizes its block first). Returns the step count. */
+ * BACKWARD that writes a PART included, plus REFORWARD steps. On a DAG the plan has kept F, so
+ * every dropped ACT j is read by node j alone and the run stays an index run. With steps == NULL
+ * it only counts (the plan sizes its block first). Returns the step count. */
 size_t rematFillRetainSteps(const rematWireTable_t *t, const bool *retain, rematStep_t *steps);
 
 #endif // ODT_REMAT_PLAN_POLICY_H

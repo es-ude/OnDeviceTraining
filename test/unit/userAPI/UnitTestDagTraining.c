@@ -1,5 +1,6 @@
 #define SOURCE_FILE "UNIT_TEST_DAG_TRAINING"
 
+#include <inttypes.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -16,6 +17,7 @@
 #include "Conv1dApi.h"
 #include "DagFixtures.h"
 #include "DataLoaderApi.h"
+#include "DropoutApi.h"
 #include "FlattenApi.h"
 #include "InferenceApi.h"
 #include "Layer.h"
@@ -27,6 +29,7 @@
 #include "ModelGraphApi.h"
 #include "Optimizer.h"
 #include "OptimizerApi.h"
+#include "Pool1dApi.h"
 #include "QuantLayerApi.h"
 #include "QuantizationApi.h"
 #include "RNG.h"
@@ -142,15 +145,15 @@ static size_t firstMismatch(const float *ref, const float *got, size_t n, float 
 
 /* Build in place and never copy: the model points into the struct's arrays. */
 typedef struct dagGraph {
-    layer_t *layers[8];
-    uint16_t inputStart[9];
-    uint16_t inputIds[10];
+    layer_t *layers[16];
+    uint16_t inputStart[17];
+    uint16_t inputIds[20];
     graphBuilder_t g;
     model_t m;
 } dagGraph_t;
 
 static void dagGraphBegin(dagGraph_t *f) {
-    graphBegin(&f->g, f->layers, f->inputStart, f->inputIds, 8, 10);
+    graphBegin(&f->g, f->layers, f->inputStart, f->inputIds, 16, 20);
 }
 
 static void dagGraphFree(dagGraph_t *f) {
@@ -181,25 +184,83 @@ static void dagGraphFree(dagGraph_t *f) {
         case QUANTIZATION:
             freeQuantLayer(layer);
             break;
+        case MAXPOOL1D:
+            freeMaxPool1dLayer(layer);
+            break;
+        case AVGPOOL1D:
+            freeAvgPool1dLayer(layer);
+            break;
+        case DROPOUT:
+            freeDropoutLayer(layer);
+            break;
         default:
             TEST_FAIL_MESSAGE("dagGraphFree: a layer type the harness does not build");
         }
     }
 }
 
-/* The remat plans a DAG admits. */
+/* The remat plans a DAG admits. A RETAIN_LIST cell runs chainSetOnlyMask of its model. */
 typedef struct dagCell {
     bool arena;
     rematPlanPolicy_t policy;
     const char *name;
 } dagCell_t;
 
-static const dagCell_t kCells[4] = {
+#define DAG_CELLS 6
+
+static const dagCell_t kCells[DAG_CELLS] = {
     {false, REMAT_PLAN_STORE_ALL, "HEAP/STORE_ALL"},
     {false, REMAT_PLAN_LIVENESS, "HEAP/LIVENESS"},
     {true, REMAT_PLAN_STORE_ALL, "ARENA/STORE_ALL"},
     {true, REMAT_PLAN_LIVENESS, "ARENA/LIVENESS"},
+    {false, REMAT_PLAN_RETAIN_LIST, "HEAP/RETAIN_LIST"},
+    {true, REMAT_PLAN_RETAIN_LIST, "ARENA/RETAIN_LIST"},
 };
+
+/* ACT 0..16 of a dagGraph_t's 16 nodes. */
+#define DAG_MAX_ACTS 17
+
+/* Is ACT j (1 <= j < n) in the chain set F: read by a node other than node j, or by no node? */
+static bool inChainSet(const model_t *m, size_t j) {
+    bool readByNodeJ = false;
+    bool readByAnother = false;
+    for (size_t i = 0; i < m->numLayers; i++) {
+        uint16_t ids[MODEL_MAX_ARITY];
+        uint8_t k = modelNodeInputs(m, i, ids);
+        for (uint8_t a = 0; a < k; a++) {
+            if (ids[a] == j) {
+                readByNodeJ = readByNodeJ || i == j;
+                readByAnother = readByAnother || i != j;
+            }
+        }
+    }
+    return readByAnother || !readByNodeJ;
+}
+
+/* Keeps F and ACT n and drops every other ACT: the fewest ACTs a DAG mask keeps while the loss
+ * still reads a stored output. */
+static void chainSetOnlyMask(const model_t *m, bool *retain) {
+    size_t n = m->numLayers;
+    TEST_ASSERT_TRUE_MESSAGE(n < DAG_MAX_ACTS, "raise DAG_MAX_ACTS");
+    retain[0] = false;
+    for (size_t j = 1; j < n; j++) {
+        retain[j] = inChainSet(m, j);
+    }
+    retain[n] = true;
+}
+
+static void cellInit(rematScheduler_t *s, const dagCell_t *cell, const model_t *m,
+                     lossConfig_t loss, const tensor_t *x) {
+    bool retain[DAG_MAX_ACTS];
+    chainSetOnlyMask(m, retain);
+    const rematPlanSpec_t spec = {
+        .policy = cell->policy, .retain = (cell->policy == REMAT_PLAN_RETAIN_LIST) ? retain : NULL};
+    if (cell->arena) {
+        rematArenaInit(s, m, loss, x, &spec);
+    } else {
+        rematHeapInit(s, m, loss, x, &spec);
+    }
+}
 
 #define DAG_MAX_GRADS 128
 #define DAG_MAX_OUT 8
@@ -225,7 +286,7 @@ typedef struct parityRun {
     float ref[DAG_MAX_GRADS];
     float out[DAG_MAX_OUT];
     float outInf[DAG_MAX_OUT];
-    int cellDiff[4];
+    int cellDiff[DAG_CELLS];
 } parityRun_t;
 
 static void runParity(const model_t *m, lossConfig_t loss, tensor_t *x, tensor_t *y, size_t numOut,
@@ -238,16 +299,11 @@ static void runParity(const model_t *m, lossConfig_t loss, tensor_t *x, tensor_t
     freeTrainingStats(st);
     r->count = snapshotGrads(m, 1.0f, r->ref, DAG_MAX_GRADS);
 
-    for (size_t c = 0; c < 4; c++) {
+    for (size_t c = 0; c < DAG_CELLS; c++) {
         float got[DAG_MAX_GRADS];
         zeroGrads(m);
         rematScheduler_t s;
-        const rematPlanSpec_t spec = {.policy = kCells[c].policy};
-        if (kCells[c].arena) {
-            rematArenaInit(&s, m, loss, x, &spec);
-        } else {
-            rematHeapInit(&s, m, loss, x, &spec);
-        }
+        cellInit(&s, &kCells[c], m, loss, x);
         trainingStats_t *cellSt =
             calculateGradsSequential(m, loss, REDUCTION_MEAN, x, y, &(trainingCall_t){.remat = &s});
         float cellLoss = cellSt->loss;
@@ -306,7 +362,7 @@ void testResidualBlockMatchesPyTorchOnEveryAdmittedPlan(void) {
     TEST_ASSERT_FLOAT_WITHIN(1e-5f, dagResLoss, r.loss);
     TEST_ASSERT_EQUAL_size_t(SIZE_MAX, firstMismatch(dagResOut, r.out, 2, 1e-6f, 1e-5f));
     TEST_ASSERT_EQUAL_MEMORY(r.out, r.outInf, 2 * sizeof(float));
-    for (size_t c = 0; c < 4; c++) {
+    for (size_t c = 0; c < DAG_CELLS; c++) {
         TEST_ASSERT_EQUAL_INT_MESSAGE(0, r.cellDiff[c], kCells[c].name);
     }
 }
@@ -419,7 +475,7 @@ static void runQuantResidualParity(layer_t *input, const layerQuant_t *lq, quant
     dagGraphFree(&f);
 
     TEST_ASSERT_EQUAL_size_t(RES_GRADS, r.count);
-    for (size_t c = 0; c < 4; c++) {
+    for (size_t c = 0; c < DAG_CELLS; c++) {
         TEST_ASSERT_EQUAL_INT_MESSAGE(0, r.cellDiff[c], kCells[c].name);
     }
     assertNearFloatGrads(floatRef, r.ref, tol);
@@ -511,7 +567,7 @@ void testResidualIntoSoftmaxMatchesPyTorchUnderCrossEntropy(void) {
     TEST_ASSERT_FLOAT_WITHIN(1e-5f, dagResCeLoss, r.loss);
     TEST_ASSERT_EQUAL_size_t(SIZE_MAX, firstMismatch(dagResCeOut, r.out, 4, 1e-6f, 1e-5f));
     TEST_ASSERT_EQUAL_MEMORY(r.out, r.outInf, 4 * sizeof(float));
-    for (size_t c = 0; c < 4; c++) {
+    for (size_t c = 0; c < DAG_CELLS; c++) {
         TEST_ASSERT_EQUAL_INT_MESSAGE(0, r.cellDiff[c], kCells[c].name);
     }
 }
@@ -542,7 +598,7 @@ static void assertMseParity(const parityRun_t *r, size_t count, const float *gra
     TEST_ASSERT_FLOAT_WITHIN(1e-5f, loss, r->loss);
     TEST_ASSERT_EQUAL_size_t(SIZE_MAX, firstMismatch(out, r->out, 2, 1e-6f, 1e-5f));
     TEST_ASSERT_EQUAL_MEMORY(r->out, r->outInf, 2 * sizeof(float));
-    for (size_t c = 0; c < 4; c++) {
+    for (size_t c = 0; c < DAG_CELLS; c++) {
         TEST_ASSERT_EQUAL_INT_MESSAGE(0, r->cellDiff[c], kCells[c].name);
     }
 }
@@ -907,13 +963,7 @@ static runOut_t runResidualTraining(rematScheduler_t *s, const dagCell_t *cell,
     f.m = graphFinish(&f.g);
     if (s != NULL) {
         batchView_t view;
-        const rematPlanSpec_t spec = {.policy = cell->policy};
-        const tensor_t *x0 = batchViewOf(&view, runItems[0]);
-        if (cell->arena) {
-            rematArenaInit(s, &f.m, defaultLossConfig(MSE), x0, &spec);
-        } else {
-            rematHeapInit(s, &f.m, defaultLossConfig(MSE), x0, &spec);
-        }
+        cellInit(s, cell, &f.m, defaultLossConfig(MSE), batchViewOf(&view, runItems[0]));
     }
 
     dataLoader_t *trainDl =
@@ -1010,10 +1060,10 @@ void testTrainingRunOnResidualModelWithMicroBatchTwoMatchesPyTorch(void) {
 void testTrainingRunWithEvaluationIsBitIdenticalOnEveryScheduler(void) {
     g_expectedRemat = NULL;
     runOut_t ref = runResidualTraining(NULL, NULL, forwardingInference, 2, 0);
-    runOut_t run[4];
-    rematReport_t rep[4];
-    size_t evalPeak[4];
-    for (size_t c = 0; c < 4; c++) {
+    runOut_t run[DAG_CELLS];
+    rematReport_t rep[DAG_CELLS];
+    size_t evalPeak[DAG_CELLS];
+    for (size_t c = 0; c < DAG_CELLS; c++) {
         rematScheduler_t s;
         g_expectedRemat = &s;
         run[c] = runResidualTraining(&s, &kCells[c], forwardingInference, 2, 0);
@@ -1025,7 +1075,7 @@ void testTrainingRunWithEvaluationIsBitIdenticalOnEveryScheduler(void) {
 
     TEST_ASSERT_EQUAL_size_t(12, ref.calls); /* 3 epochs x 4 eval samples */
     TEST_ASSERT_EQUAL_size_t(0, ref.onScheduler);
-    for (size_t c = 0; c < 4; c++) {
+    for (size_t c = 0; c < DAG_CELLS; c++) {
         TEST_ASSERT_EQUAL_MEMORY_MESSAGE(ref.params, run[c].params, sizeof ref.params,
                                          kCells[c].name);
         TEST_ASSERT_EQUAL_MEMORY(&ref.trainLoss, &run[c].trainLoss, sizeof(float));
@@ -1164,6 +1214,419 @@ void testObservedPeakEqualsPlanPeakOnADag(void) {
     TEST_ASSERT_EQUAL_size_t(80, rep.observedPeakLiveBytes);
 }
 
+/* ---- RETAIN_LIST on DAGs --------------------------------------------------------------------- */
+
+/* The silent-keep check of UnitTestRematPlan's assertRetainPlanIsSoundOn, on a scheduler's plan:
+ * a kept ACT has one range, none has more than two, and a dropped ACT's range that opens in the
+ * forward phase ends at or before LOSS_FORWARD (step n). A missed recompute shows up only here:
+ * the scan turns it into a longer forward range, and the results stay bit-equal. */
+static void assertNoSilentKeep(const rematScheduler_t *s, const bool *retain, const char *msg) {
+    const rematProgram_t *p = rematPlanProgram(s->plan, REMAT_MODE_TRAIN);
+    size_t n = s->wires->modelSize;
+    for (size_t j = 1; j <= n; j++) {
+        size_t rangesOfAct = 0;
+        for (size_t r = 0; r < p->numRanges; r++) {
+            const rematRange_t *range = &p->ranges[r];
+            if (range->wire != rematActId(s->wires, j)) {
+                continue;
+            }
+            rangesOfAct++;
+            if (!retain[j] && range->begin < n) {
+                TEST_ASSERT_TRUE_MESSAGE(range->end <= n, msg);
+            }
+        }
+        TEST_ASSERT_TRUE_MESSAGE(rangesOfAct <= 2u, msg);
+        if (retain[j]) {
+            TEST_ASSERT_EQUAL_size_t_MESSAGE(1, rangesOfAct, msg);
+        }
+    }
+}
+
+typedef struct callResult {
+    float loss;
+    float out[DAG_MAX_OUT];
+    float grads[DAG_MAX_GRADS];
+    size_t count;
+} callResult_t;
+
+static void runCall(const model_t *m, lossConfig_t loss, tensor_t *x, tensor_t *y, size_t numOut,
+                    const rngKey_t *key, rematScheduler_t *s, callResult_t *r) {
+    zeroGrads(m);
+    trainingStats_t *st = calculateGradsSequential(m, loss, REDUCTION_MEAN, x, y,
+                                                   &(trainingCall_t){.remat = s, .key = key});
+    r->loss = st->loss;
+    copyOutputAsFloat(st->output, numOut, r->out);
+    freeTrainingStats(st);
+    r->count = snapshotGrads(m, 1.0f, r->grads, DAG_MAX_GRADS);
+}
+
+/* What a sweep saw: the masks it ran, the plan peaks of the mask that keeps every ACT and of the
+ * one that keeps F alone, and the REFORWARD steps of chainSetOnlyMask's plan. */
+typedef struct retainSweep {
+    size_t masks;
+    size_t keepAllPeak;
+    size_t fewestPeak;
+    size_t chainSetOnlyRefwd;
+} retainSweep_t;
+
+/* Every mask over ACT 1..n that keeps F (ACT n may drop), on HEAP and on ARENA, against one
+ * HEAP/STORE_ALL call under the same key: loss, output and grads byte for byte, the policy, no
+ * REFORWARD when every ACT is kept and some under chainSetOnlyMask, ARENA's observed peak equal
+ * to its plan peak, and no silent keep. */
+static retainSweep_t assertEveryRetainMaskMatchesStoreAll(const model_t *m, lossConfig_t loss,
+                                                          tensor_t *x, tensor_t *y, size_t numOut,
+                                                          const rngKey_t *key) {
+    TEST_ASSERT_TRUE_MESSAGE(numOut <= DAG_MAX_OUT, "raise DAG_MAX_OUT");
+    rematScheduler_t s;
+    rematHeapInit(&s, m, loss, x, &(rematPlanSpec_t){.policy = REMAT_PLAN_STORE_ALL});
+    callResult_t ref;
+    runCall(m, loss, x, y, numOut, key, &s, &ref);
+    rematSchedulerDeinit(&s);
+
+    size_t n = m->numLayers;
+    bool chainSetOnly[DAG_MAX_ACTS];
+    chainSetOnlyMask(m, chainSetOnly);
+    size_t freeActs[DAG_MAX_ACTS];
+    size_t numFree = 0;
+    for (size_t j = 1; j <= n; j++) {
+        if (j == n || !chainSetOnly[j]) {
+            freeActs[numFree++] = j;
+        }
+    }
+    retainSweep_t sweep = {0};
+    for (uint32_t bits = 0; bits < (1u << numFree); bits++) {
+        bool retain[DAG_MAX_ACTS];
+        memcpy(retain, chainSetOnly, sizeof retain);
+        uint32_t kept = 0;
+        for (size_t i = 0; i < numFree; i++) {
+            retain[freeActs[i]] = ((bits >> i) & 1u) != 0u;
+        }
+        for (size_t j = 1; j <= n; j++) {
+            kept |= retain[j] ? (1u << j) : 0u;
+        }
+        bool keepAll = bits == (1u << numFree) - 1u;
+        bool isChainSetOnly = bits == (1u << (numFree - 1u));
+        const rematPlanSpec_t spec = {.policy = REMAT_PLAN_RETAIN_LIST, .retain = retain};
+        for (int arena = 0; arena <= 1; arena++) {
+            char msg[80];
+            snprintf(msg, sizeof msg, "%s, kept ACT bits 0x%" PRIx32, arena ? "ARENA" : "HEAP",
+                     kept);
+            if (arena) {
+                rematArenaInit(&s, m, loss, x, &spec);
+            } else {
+                rematHeapInit(&s, m, loss, x, &spec);
+            }
+            callResult_t got;
+            runCall(m, loss, x, y, numOut, key, &s, &got);
+            rematReport_t rep;
+            rematSchedulerReport(&s, &rep);
+            assertNoSilentKeep(&s, retain, msg);
+            rematSchedulerDeinit(&s);
+            TEST_ASSERT_EQUAL_MEMORY_MESSAGE(&ref.loss, &got.loss, sizeof(float), msg);
+            TEST_ASSERT_EQUAL_MEMORY_MESSAGE(ref.out, got.out, numOut * sizeof(float), msg);
+            TEST_ASSERT_EQUAL_size_t_MESSAGE(ref.count, got.count, msg);
+            TEST_ASSERT_EQUAL_MEMORY_MESSAGE(ref.grads, got.grads, ref.count * sizeof(float), msg);
+            TEST_ASSERT_EQUAL_INT_MESSAGE(REMAT_PLAN_RETAIN_LIST, rep.policy, msg);
+            if (keepAll) {
+                TEST_ASSERT_EQUAL_size_t_MESSAGE(0, rep.refwdSteps, msg);
+                sweep.keepAllPeak = rep.peakLiveBytes;
+            }
+            if (isChainSetOnly) {
+                TEST_ASSERT_TRUE_MESSAGE(rep.refwdSteps > 0u, msg);
+                sweep.chainSetOnlyRefwd = rep.refwdSteps;
+            }
+            if (bits == 0u) {
+                sweep.fewestPeak = rep.peakLiveBytes;
+            }
+            if (arena) {
+                TEST_ASSERT_EQUAL_size_t_MESSAGE(rep.peakLiveBytes, rep.observedPeakLiveBytes, msg);
+            }
+        }
+        sweep.masks++;
+    }
+    return sweep;
+}
+
+/* The residual trunk plus a Linear 4->2 head: n0 Linear (b0); n1 ReLU (b1); n2 Linear (b2);
+ * n3 ADD (b1, b3); n4 Linear (b4). */
+static void buildResidualWithHead(dagGraph_t *f) {
+    uint16_t h4 = buildResidualTrunk(f, dagResW0, dagResB0, dagResW2, dagResB2);
+    (void)graphNode(&f->g, goldLinear(4, 2, TRAINABLE_DEFAULT, dagResW4, dagResB4, 4), h4);
+    f->m = graphFinish(&f->g);
+}
+
+/* F = {1}: the skip source. ACT 2..5 are free, so 16 masks, among them ones that drop ACT 5 and
+ * recompute through the merge before LOSS_BACKWARD. */
+void testResidualTrunkMatchesStoreAllOnEveryRetainMask(void) {
+    dagGraph_t f;
+    buildResidualWithHead(&f);
+    tensor_t *x = buildFloatTensor((size_t[]){4}, 1, dagResX);
+    tensor_t *y = buildFloatTensor((size_t[]){2}, 1, dagResY);
+    batchView_t xv;
+    batchView_t yv;
+    retainSweep_t sweep = assertEveryRetainMaskMatchesStoreAll(
+        &f.m, defaultLossConfig(MSE), batchViewOf(&xv, x), batchViewOf(&yv, y), 2, NULL);
+    freeTensor(y);
+    freeTensor(x);
+    dagGraphFree(&f);
+    TEST_ASSERT_EQUAL_size_t(16, sweep.masks);
+}
+
+/* n0 Linear (b0); n1 ReLU (b1); n2 Linear (b1); n3 ADD (b2, b3); n4 Linear (b4). The branch
+ * outputs interleave: ACT 2 is read by the ADD, not by node 2, so F = {1, 2} and 8 masks. */
+void testInterleavedBranchesMatchStoreAllOnEveryRetainMask(void) {
+    dagGraph_t f;
+    dagGraphBegin(&f);
+    uint16_t h1 =
+        graphNode(&f.g, goldLinear(4, 4, TRAINABLE_DEFAULT, dagResW0, dagResB0, 0), GRAPH_INPUT);
+    uint16_t h2 = graphNode(&f.g, dagRelu(), h1);
+    uint16_t h3 = graphNode(&f.g, goldLinear(4, 4, TRAINABLE_DEFAULT, dagResW2, dagResB2, 2), h1);
+    uint16_t h4 = graphMerge(&f.g, addLayerInit(NULL), h2, h3);
+    (void)graphNode(&f.g, goldLinear(4, 2, TRAINABLE_DEFAULT, dagResW4, dagResB4, 4), h4);
+    f.m = graphFinish(&f.g);
+    tensor_t *x = buildFloatTensor((size_t[]){4}, 1, dagResX);
+    tensor_t *y = buildFloatTensor((size_t[]){2}, 1, dagResY);
+    batchView_t xv;
+    batchView_t yv;
+    retainSweep_t sweep = assertEveryRetainMaskMatchesStoreAll(
+        &f.m, defaultLossConfig(MSE), batchViewOf(&xv, x), batchViewOf(&yv, y), 2, NULL);
+    freeTensor(y);
+    freeTensor(x);
+    dagGraphFree(&f);
+    TEST_ASSERT_EQUAL_size_t(8, sweep.masks);
+}
+
+#define HAR_IN 2
+#define HAR_LEN 8
+#define HAR_CH 2
+#define HAR_CLASSES 3
+
+static layer_t *keyedConv1d(size_t in, size_t k, size_t node) {
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, dagFloatQ());
+    const rngKey_t key = rngFold(rngKeyFromSeed(1u), RNG_TAG_INIT, (uint32_t)node);
+    return conv1dLayerInit(&(conv1dInit_t){.inChannels = in,
+                                           .outChannels = HAR_CH,
+                                           .kernelSize = k,
+                                           .padding = SAME,
+                                           .weightInit.key = &key},
+                           &lq);
+}
+
+/* The 12-node graph of train_c_residual.c at a small size: conv k7, ReLU, MaxPool (ACT 3, the
+ * skip source), conv k5, ReLU, conv k5, ADD (ACT 3, ACT 6), ReLU, AvgPool, Flatten, Linear,
+ * Softmax, under CrossEntropy. F = {3}, so 2^11 masks; dropping everything but F must also lower
+ * the plan peak, or recompute on this model would buy nothing. */
+void testHarResidualTopologyMatchesStoreAllOnEveryRetainMask(void) {
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, dagFloatQ());
+    dagGraph_t f;
+    dagGraphBegin(&f);
+    uint16_t h = graphNode(&f.g, keyedConv1d(HAR_IN, 7, 0), GRAPH_INPUT);
+    h = graphNode(&f.g, dagRelu(), h);
+    const uint16_t pooled = graphNode(&f.g,
+                                      maxPool1dLayerInit(&(maxPool1dInit_t){.kernelSize = 2,
+                                                                            .stride = 2,
+                                                                            .inputChannels = HAR_CH,
+                                                                            .inputLength = HAR_LEN},
+                                                         &lq),
+                                      h);
+    h = graphNode(&f.g, keyedConv1d(HAR_CH, 5, 3), pooled);
+    h = graphNode(&f.g, dagRelu(), h);
+    h = graphNode(&f.g, keyedConv1d(HAR_CH, 5, 5), h);
+    h = graphMerge(&f.g, addLayerInit(NULL), pooled, h);
+    h = graphNode(&f.g, dagRelu(), h);
+    h = graphNode(&f.g,
+                  avgPool1dLayerInit(
+                      &(avgPool1dInit_t){.kernelSize = HAR_LEN / 2, .stride = HAR_LEN / 2}, &lq),
+                  h);
+    h = graphNode(&f.g, flattenLayerInit(), h);
+    const rngKey_t fcKey = rngFold(rngKeyFromSeed(1u), RNG_TAG_INIT, 10u);
+    h = graphNode(&f.g,
+                  linearLayerInit(&(linearInit_t){.inFeatures = HAR_CH,
+                                                  .outFeatures = HAR_CLASSES,
+                                                  .weightInit.key = &fcKey},
+                                  &lq),
+                  h);
+    (void)graphNode(&f.g, goldSoftmax(), h);
+    f.m = graphFinish(&f.g);
+    float xData[HAR_IN * HAR_LEN];
+    for (size_t i = 0; i < HAR_IN * HAR_LEN; i++) {
+        xData[i] = (float)((int)((i * 7u) % 11u) - 5) / 4.0f;
+    }
+    tensor_t *x = buildFloatTensor((size_t[]){HAR_IN, HAR_LEN}, 2, xData);
+    tensor_t *y = buildFloatTensor((size_t[]){HAR_CLASSES}, 1, (const float[]){0.0f, 1.0f, 0.0f});
+    batchView_t xv;
+    batchView_t yv;
+    retainSweep_t sweep = assertEveryRetainMaskMatchesStoreAll(
+        &f.m, defaultLossConfig(CROSS_ENTROPY), batchViewOf(&xv, x), batchViewOf(&yv, y), 3, NULL);
+    freeTensor(y);
+    freeTensor(x);
+    dagGraphFree(&f);
+    TEST_ASSERT_EQUAL_size_t(2048, sweep.masks);
+    TEST_ASSERT_TRUE(sweep.fewestPeak < sweep.keepAllPeak);
+}
+
+/* The topology of testFrozenNodeOnTheSkipPathLeavesAGapInTheBackward: node 2 is frozen and runs no
+ * backward, so nothing below it may schedule a REFORWARD for it. F = {1, 2}, 8 masks. Keeping F and
+ * ACT 5 drops ACT 3 and ACT 4: B4 reads ACT 4, so RF 2 and RF 3 run from the kept ACT 2, and the
+ * gap adds no REFORWARD of its own (2 in all). */
+void testFrozenGapMatchesStoreAllOnEveryRetainMask(void) {
+    dagGraph_t f;
+    dagGraphBegin(&f);
+    uint16_t h1 =
+        graphNode(&f.g, goldLinear(4, 4, TRAINABLE_FALSE, dagGapW0, dagGapB0, 0), GRAPH_INPUT);
+    uint16_t h2 = graphNode(&f.g, goldLinear(4, 4, TRAINABLE_DEFAULT, dagGapW1, dagGapB1, 1), h1);
+    uint16_t h3 = graphNode(&f.g, goldLinear(4, 4, TRAINABLE_FALSE, dagGapW2, dagGapB2, 2), h1);
+    uint16_t h4 = graphMerge(&f.g, addLayerInit(NULL), h2, h3);
+    (void)graphNode(&f.g, goldLinear(4, 2, TRAINABLE_DEFAULT, dagGapW4, dagGapB4, 4), h4);
+    f.m = graphFinish(&f.g);
+    tensor_t *x = buildFloatTensor((size_t[]){4}, 1, dagGapX);
+    tensor_t *y = buildFloatTensor((size_t[]){2}, 1, dagGapY);
+    batchView_t xv;
+    batchView_t yv;
+    tensor_t *xView = batchViewOf(&xv, x);
+    rematWireTable_t *t = NULL;
+    rematWireTableInit(&t, &f.m, defaultLossConfig(MSE), xView);
+    uint8_t runsBackward2 = t->runsBackward[2];
+    rematWireTableFree(t);
+    retainSweep_t sweep = assertEveryRetainMaskMatchesStoreAll(&f.m, defaultLossConfig(MSE), xView,
+                                                               batchViewOf(&yv, y), 2, NULL);
+    freeTensor(y);
+    freeTensor(x);
+    dagGraphFree(&f);
+    TEST_ASSERT_EQUAL_UINT8(0, runsBackward2);
+    TEST_ASSERT_EQUAL_size_t(8, sweep.masks);
+    TEST_ASSERT_EQUAL_size_t(2, sweep.chainSetOnlyRefwd);
+}
+
+/* A BOOL [4] mask for a Dropout over one 4-wide row. */
+static tensor_t *buildBoolMask(void) {
+    size_t *dims = reserveMemory(sizeof(size_t));
+    dims[0] = 4;
+    size_t *order = reserveMemory(sizeof(size_t));
+    setOrderOfDimsForNewTensor(1, order);
+    shape_t *shape = reserveMemory(sizeof(shape_t));
+    setShape(shape, dims, 1, order);
+    return initTensor(shape, quantizationInitBool(), NULL);
+}
+
+typedef struct refwdLog {
+    size_t onNode2;
+    size_t total;
+} refwdLog_t;
+
+static void recordRefwd(void *ctx, size_t layerIdx, layerType_t t, const char *phase, tensor_t *x) {
+    (void)t;
+    (void)x;
+    refwdLog_t *log = ctx;
+    if (strcmp(phase, "refwd") == 0) {
+        log->onNode2 += (layerIdx == 2u) ? 1u : 0u;
+        log->total++;
+    }
+}
+
+/* The residual trunk with a Dropout (p = 0.5) after the branch ReLU: n0 Linear (b0); n1 ReLU (b1);
+ * n2 Dropout (b2); n3 Linear (b3); n4 ADD (b1, b4); n5 Linear (b5). chainSetOnlyMask drops the
+ * Dropout's output, which n3's backward reads, so the Dropout runs again in the backward phase and
+ * must draw the mask of its forward from the same call key: every mask stays bit-equal to
+ * STORE_ALL, and the drawn mask is mixed, so a different draw would show. */
+void testDropoutRecomputeOnADagRedrawsTheSameMask(void) {
+    tensor_t *mask = buildBoolMask();
+    dagGraph_t f;
+    dagGraphBegin(&f);
+    uint16_t h1 =
+        graphNode(&f.g, goldLinear(4, 4, TRAINABLE_DEFAULT, dagResW0, dagResB0, 0), GRAPH_INPUT);
+    uint16_t h2 = graphNode(&f.g, dagRelu(), h1);
+    uint16_t h3 = graphNode(&f.g, dropoutLayerInit(0.5f, mask, dagFloatQ(), dagFloatQ()), h2);
+    uint16_t h4 = graphNode(&f.g, goldLinear(4, 4, TRAINABLE_DEFAULT, dagResW2, dagResB2, 3), h3);
+    uint16_t h5 = graphMerge(&f.g, addLayerInit(NULL), h1, h4);
+    (void)graphNode(&f.g, goldLinear(4, 2, TRAINABLE_DEFAULT, dagResW4, dagResB4, 5), h5);
+    f.m = graphFinish(&f.g);
+    tensor_t *x = buildFloatTensor((size_t[]){4}, 1, dagResX);
+    tensor_t *y = buildFloatTensor((size_t[]){2}, 1, dagResY);
+    batchView_t xv;
+    batchView_t yv;
+    tensor_t *xView = batchViewOf(&xv, x);
+    tensor_t *yView = batchViewOf(&yv, y);
+    const rngKey_t key = rngKeyFromSeed(7u);
+
+    retainSweep_t sweep =
+        assertEveryRetainMaskMatchesStoreAll(&f.m, defaultLossConfig(MSE), xView, yView, 2, &key);
+    size_t keptBits = 0;
+    for (size_t i = 0; i < 4; i++) {
+        keptBits += tensorBoolGet(mask, i) ? 1u : 0u;
+    }
+    bool retain[DAG_MAX_ACTS];
+    chainSetOnlyMask(&f.m, retain);
+    rematScheduler_t s;
+    rematHeapInit(&s, &f.m, defaultLossConfig(MSE), xView,
+                  &(rematPlanSpec_t){.policy = REMAT_PLAN_RETAIN_LIST, .retain = retain});
+    refwdLog_t log = {0};
+    zeroGrads(&f.m);
+    freeTrainingStats(tracedGrads(&f.m, defaultLossConfig(MSE), REDUCTION_MEAN, xView, yView,
+                                  recordRefwd, &log, &(trainingCall_t){.remat = &s, .key = &key}));
+    rematSchedulerDeinit(&s);
+    freeTensor(y);
+    freeTensor(x);
+    dagGraphFree(&f);
+    freeTensor(mask);
+
+    TEST_ASSERT_EQUAL_size_t(32, sweep.masks);
+    TEST_ASSERT_TRUE_MESSAGE(keptBits > 0u && keptBits < 4u, "the drawn mask is not mixed");
+    TEST_ASSERT_EQUAL_size_t(1, log.onNode2);
+}
+
+/* The residual trunk plus head keeping ACT 1 only: LOSS_BACKWARD needs ACT 5, and the run 1..4
+ * from ACT 1 recomputes ACT 2..5 once; B4, B2 and B1 then read ACTs that run left present, so
+ * nothing is recomputed again. LIVENESS's 13 steps plus 4 REFORWARD. */
+void testDagRetainRecomputesEachDroppedActOnce(void) {
+    dagGraph_t f;
+    buildResidualWithHead(&f);
+    tensor_t *x = buildFloatTensor((size_t[]){4}, 1, dagResX);
+    batchView_t xv;
+    const bool retain[6] = {false, true, false, false, false, false};
+    rematScheduler_t s;
+    rematHeapInit(&s, &f.m, defaultLossConfig(MSE), batchViewOf(&xv, x),
+                  &(rematPlanSpec_t){.policy = REMAT_PLAN_RETAIN_LIST, .retain = retain});
+    rematReport_t rep;
+    rematSchedulerReport(&s, &rep);
+    rematSchedulerDeinit(&s);
+    freeTensor(x);
+    dagGraphFree(&f);
+    TEST_ASSERT_EQUAL_size_t(4, rep.refwdSteps);
+    TEST_ASSERT_EQUAL_size_t(17, rep.numSteps);
+}
+
+/* The residual trunk with its ADD as the MSE sink, keeping ACT 1 and ACT 4: one real ARENA call
+ * binds and releases the recomputed wires at their second ranges, and the SDK's observed maximum
+ * is the plan's peak. */
+void testObservedArenaPeakEqualsPlanPeakOnADagRetainPlan(void) {
+    dagGraph_t f;
+    (void)buildResidualTrunk(&f, dagResW0, dagResB0, dagResW2, dagResB2);
+    f.m = graphFinish(&f.g);
+    tensor_t *x = buildFloatTensor((size_t[]){4}, 1, dagResX);
+    tensor_t *y = buildFloatTensor((size_t[]){4}, 1, dagResCeY);
+    batchView_t xv;
+    batchView_t yv;
+    tensor_t *xView = batchViewOf(&xv, x);
+    const lossConfig_t mse = defaultLossConfig(MSE);
+    const bool retain[5] = {false, true, false, false, true};
+    rematScheduler_t s;
+    rematArenaInit(&s, &f.m, mse, xView,
+                   &(rematPlanSpec_t){.policy = REMAT_PLAN_RETAIN_LIST, .retain = retain});
+    freeTrainingStats(calculateGradsSequential(
+        &f.m, mse, REDUCTION_MEAN, xView, batchViewOf(&yv, y), &(trainingCall_t){.remat = &s}));
+    rematReport_t rep;
+    rematSchedulerReport(&s, &rep);
+    rematSchedulerDeinit(&s);
+    freeTensor(y);
+    freeTensor(x);
+    dagGraphFree(&f);
+    TEST_ASSERT_TRUE(rep.refwdSteps > 0u);
+    TEST_ASSERT_EQUAL_size_t(rep.peakLiveBytes, rep.observedPeakLiveBytes);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testResidualBlockMatchesPyTorchOnEveryAdmittedPlan);
@@ -1183,5 +1646,12 @@ int main(void) {
     RUN_TEST(testResidualPeaksAgainstTheChainTwin);
     RUN_TEST(testPartWireLivesExactlyTwoSteps);
     RUN_TEST(testObservedPeakEqualsPlanPeakOnADag);
+    RUN_TEST(testResidualTrunkMatchesStoreAllOnEveryRetainMask);
+    RUN_TEST(testInterleavedBranchesMatchStoreAllOnEveryRetainMask);
+    RUN_TEST(testHarResidualTopologyMatchesStoreAllOnEveryRetainMask);
+    RUN_TEST(testFrozenGapMatchesStoreAllOnEveryRetainMask);
+    RUN_TEST(testDropoutRecomputeOnADagRedrawsTheSameMask);
+    RUN_TEST(testDagRetainRecomputesEachDroppedActOnce);
+    RUN_TEST(testObservedArenaPeakEqualsPlanPeakOnADagRetainPlan);
     return UNITY_END();
 }

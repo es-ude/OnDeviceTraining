@@ -704,8 +704,8 @@ static void requireMarksOnAliasPairs(const grammarModel_t *g, const uint8_t *inP
     const model_t *m = g->m;
     size_t n = t->modelSize;
     if (!modelIsChain(m)) {
-        PRINT_ERROR("rematPlanBuild: in-place dx marks on a DAG model are not supported (the "
-                    "alias rules read chain positions)");
+        PRINT_ERROR("rematPlanBuild: inPlaceDx on a DAG model is not supported (the alias rules "
+                    "read chain positions)");
         exit(1);
     }
     for (size_t w = 0; w < t->numWires; w++) {
@@ -886,22 +886,47 @@ static void requireTheFieldsOfThePolicy(const rematPlanSpec_t *spec) {
     }
 }
 
-/* The recompute window, the generators that fill it and the in-place marks read chain positions,
- * so on a DAG the plan stops here, before anything is sized or marked. */
-static void requireAChainForRecomputeAndInPlace(const rematPlanSpec_t *spec,
-                                                const rematWireTable_t *t) {
+/* A hand SEQUENCE and the in-place marks read chain positions, so on a DAG the plan stops here,
+ * before anything is sized or marked. */
+static void requireAChainForSequenceAndInPlace(const rematPlanSpec_t *spec,
+                                               const rematWireTable_t *t) {
     if (t->isChain) {
         return;
     }
-    const char *what = (spec->policy == REMAT_PLAN_SEQUENCE)      ? "REMAT_PLAN_SEQUENCE"
-                       : (spec->policy == REMAT_PLAN_RETAIN_LIST) ? "REMAT_PLAN_RETAIN_LIST"
-                       : spec->inPlaceDx                          ? "inPlaceDx"
-                                                                  : NULL;
-    if (what != NULL) {
-        PRINT_ERROR("rematPlanBuild: %s on a DAG model is not supported yet (recompute / "
-                    "in-place on DAGs)",
-                    what);
+    if (spec->policy == REMAT_PLAN_SEQUENCE) {
+        PRINT_ERROR("rematPlanBuild: REMAT_PLAN_SEQUENCE on a DAG model is not supported yet "
+                    "(recompute / in-place on DAGs)");
         exit(1);
+    }
+    if (spec->inPlaceDx) {
+        PRINT_ERROR("rematPlanBuild: inPlaceDx on a DAG model is not supported (the alias rules "
+                    "read chain positions)");
+        exit(1);
+    }
+}
+
+/* Rule F, RETAIN_LIST on a DAG only: the mask keeps every ACT j (1 <= j < n) that a node other than
+ * node j reads (modelRequireValid already gave every such ACT a reader). Then a dropped ACT j is
+ * read by node j alone, every other input of a node in a REFORWARD run is kept or is ACT 0, and the
+ * chain generator's index runs stay correct. The readers come from the table's CSR copy (a chain
+ * table has none). */
+static void requireTheChainSetKept(const rematPlanSpec_t *spec, const rematWireTable_t *t) {
+    size_t n = t->modelSize;
+    for (size_t j = 1; j < n; j++) {
+        if (spec->retain[j]) {
+            continue;
+        }
+        for (size_t i = 0; i < n; i++) {
+            for (size_t e = t->inputStart[i]; e < t->inputStart[i + 1u]; e++) {
+                if (i != j && t->inputIds[e] == j) {
+                    PRINT_ERROR("rematPlanBuild: RETAIN_LIST drops ACT %zu, which node %zu reads "
+                                "(not only node %zu); keep it (retain[%zu] = true): on a DAG every "
+                                "ACT read by a node other than its next node stays",
+                                j, i, j, j);
+                    exit(1);
+                }
+            }
+        }
     }
 }
 
@@ -1080,11 +1105,14 @@ void rematPlanBuild(rematPlan_t **out, const rematWireTable_t *t, const model_t 
         exit(1);
     }
     requireTheFieldsOfThePolicy(spec);
-    requireAChainForRecomputeAndInPlace(spec, t);
+    requireAChainForSequenceAndInPlace(spec, t);
     if (policy == REMAT_PLAN_SEQUENCE) {
         requireASequenceWithinTheBound(spec, t->modelSize);
     } else if (policy == REMAT_PLAN_RETAIN_LIST) {
         requireARetainMaskWithAWindow(spec, t);
+        if (!t->isChain) {
+            requireTheChainSetKept(spec, t);
+        }
     }
     rematDeriveSize_t trainSize = rematDeriveTrainSize(t, spec);
     if (policy == REMAT_PLAN_RETAIN_LIST) {

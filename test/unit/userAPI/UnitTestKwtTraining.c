@@ -284,12 +284,37 @@ static size_t firstMismatch(const float *ref, const float *got, size_t n, float 
     }
     return SIZE_MAX;
 }
+/* What one training run leaves behind, copied out before the teardown. moments holds each
+ * parameter's AdamW m, then v, in the optimizer's parameter order. */
+typedef struct kwtRun {
+    trainingRunResult_t res;
+    float loss[KWT_STEPS];
+    float lr[KWT_STEPS];
+    float params[KWT_NUM_SCALARS];
+    float moments[2 * KWT_NUM_SCALARS];
+    rematReport_t report;
+} kwtRun_t;
 
-/* The first end-to-end run of every KWT layer together: Conv1d k1 -> CLS_POS_EMBED -> 2 post-norm
- * blocks over the DAG's residual ADDs -> SELECT_TOKEN -> Linear -> Softmax, under CE on
- * smoothed (soft) labels, AdamW with the transformer no-decay group and the per-step warm-up x
- * cosine LR, batch 4 in micro-batches of 2 on a STORE_ALL plan (the one an MHA model admits). */
-void testTinyKwtFloat32TrainingMatchesPyTorch(void) {
+static void copyMoments(const optimizer_t *o, float *dst) {
+    size_t at = 0;
+    for (size_t p = 0; p < o->sizeStates; p++) {
+        TEST_ASSERT_EQUAL_size_t(2, o->states[p]->statesPerParameter);
+        for (size_t s = 0; s < 2; s++) {
+            tensor_t *t = o->states[p]->stateBuffers[s];
+            size_t n = calcNumberOfElementsByTensor(t);
+            TEST_ASSERT_TRUE_MESSAGE(at + n <= 2 * KWT_NUM_SCALARS, "more moments than params");
+            memcpy(dst + at, t->data, n * sizeof(float));
+            at += n;
+        }
+    }
+    TEST_ASSERT_EQUAL_size_t(2 * KWT_NUM_SCALARS, at);
+}
+
+/* The KWT fixture trained for KWT_STEPS updates from kwtInit on kwtX / kwtY: CE on smoothed
+ * (soft) labels, AdamW with the transformer no-decay group and the per-step warm-up x cosine
+ * LR, batch 4 in micro-batches of 2, on a `type` scheduler under `spec`. */
+static void runKwt(rematSchedulerType_t type, const rematPlanSpec_t *spec, calculateGradsFn_t grads,
+                   kwtRun_t *out) {
     for (size_t i = 0; i < KWT_SAMPLES; i++) {
         g_items[i] =
             buildFloatTensor((size_t[]){KWT_CIN, KWT_FRAMES}, 2, kwtX + KWT_CIN * KWT_FRAMES * i);
@@ -302,7 +327,11 @@ void testTinyKwtFloat32TrainingMatchesPyTorch(void) {
 
     tensor_t *chunkLike = buildFloatTensor((size_t[]){KWT_MICRO, KWT_CIN, KWT_FRAMES}, 3, NULL);
     rematScheduler_t s;
-    rematHeapInit(&s, &f.m, ce, chunkLike, &(rematPlanSpec_t){.policy = REMAT_PLAN_STORE_ALL});
+    if (type == REMAT_ARENA) {
+        rematArenaInit(&s, &f.m, ce, chunkLike, spec);
+    } else {
+        rematHeapInit(&s, &f.m, ce, chunkLike, spec);
+    }
 
     dataLoader_t *trainDl =
         dataLoaderInit(getSample, getDatasetSize, KWT_SAMPLES, NULL, NULL, false, true);
@@ -323,10 +352,14 @@ void testTinyKwtFloat32TrainingMatchesPyTorch(void) {
                                       .microBatchSize = KWT_MICRO,
                                       .remat = &s,
                                       .callback = recordEpoch};
-    trainingRunResult_t res = trainingRun(&f.m, ce, trainDl, evalDl, adamW, KWT_STEPS,
-                                          capturingGrads, inferenceWithLoss, &opt);
-    static float params[KWT_NUM_SCALARS];
-    walkParams(&f.m, (paramCursor_t){.dst = params, .scale = 1.0f});
+    out->res =
+        trainingRun(&f.m, ce, trainDl, evalDl, adamW, KWT_STEPS, grads, inferenceWithLoss, &opt);
+    TEST_ASSERT_EQUAL_size_t(KWT_STEPS, g_epochs);
+    memcpy(out->loss, g_trainLoss, sizeof out->loss);
+    memcpy(out->lr, g_lr, sizeof out->lr);
+    walkParams(&f.m, (paramCursor_t){.dst = out->params, .scale = 1.0f});
+    copyMoments(adamW, out->moments);
+    rematSchedulerReport(&s, &out->report);
 
     rematSchedulerDeinit(&s);
     freeTensor(chunkLike);
@@ -340,23 +373,55 @@ void testTinyKwtFloat32TrainingMatchesPyTorch(void) {
         freeTensor(g_labels[i]);
         freeTensor(g_items[i]);
     }
+}
 
-    TEST_ASSERT_EQUAL_size_t(KWT_STEPS, res.epochsCompleted);
-    TEST_ASSERT_EQUAL_size_t(KWT_STEPS, g_epochs);
+/* The first end-to-end run of every KWT layer together: Conv1d k1 -> CLS_POS_EMBED -> 2 post-norm
+ * blocks over the DAG's residual ADDs -> SELECT_TOKEN -> Linear -> Softmax, on a STORE_ALL heap
+ * plan, against PyTorch. */
+void testTinyKwtFloat32TrainingMatchesPyTorch(void) {
+    static kwtRun_t run;
+    runKwt(REMAT_HEAP, &(rematPlanSpec_t){.policy = REMAT_PLAN_STORE_ALL}, capturingGrads, &run);
+
+    TEST_ASSERT_EQUAL_size_t(KWT_STEPS, run.res.epochsCompleted);
     for (size_t j = 0; j < KWT_STEPS; j++) {
-        TEST_ASSERT_EQUAL_FLOAT_MESSAGE(kwtLr[j], g_lr[j], "LR of an update vs torch");
-        TEST_ASSERT_FLOAT_WITHIN_MESSAGE(1e-5f, kwtLoss[j], g_trainLoss[j], "loss of a step");
+        TEST_ASSERT_EQUAL_FLOAT_MESSAGE(kwtLr[j], run.lr[j], "LR of an update vs torch");
+        TEST_ASSERT_FLOAT_WITHIN_MESSAGE(1e-5f, kwtLoss[j], run.loss[j], "loss of a step");
     }
     TEST_ASSERT_EQUAL_size_t_MESSAGE(
         SIZE_MAX, firstMismatch(kwtStep1Grads, g_step1Grads, KWT_NUM_SCALARS, 1e-6f, 1e-4f),
         "step-1 grads diverge from PyTorch");
-    TEST_ASSERT_EQUAL_size_t_MESSAGE(SIZE_MAX,
-                                     firstMismatch(kwtFinal, params, KWT_NUM_SCALARS, 1e-6f, 1e-4f),
-                                     "trained params diverge from PyTorch");
+    TEST_ASSERT_EQUAL_size_t_MESSAGE(
+        SIZE_MAX, firstMismatch(kwtFinal, run.params, KWT_NUM_SCALARS, 1e-6f, 1e-4f),
+        "trained params diverge from PyTorch");
+}
+
+/* LIVENESS, the training call's default plan, frees each wire after its last reader; the
+ * attention layer's saved state stays in its own buffers and its backward reads only its input
+ * wire, which the op table declares. So the run must be STORE_ALL's to the bit, on an arena whose
+ * freed bytes later wires reuse, at a peak no higher. */
+void testTinyKwtTrainsBitEqualUnderLivenessAndStoreAll(void) {
+    static kwtRun_t storeAll, liveness;
+    runKwt(REMAT_HEAP, &(rematPlanSpec_t){.policy = REMAT_PLAN_STORE_ALL}, calculateGradsSequential,
+           &storeAll);
+    runKwt(REMAT_ARENA, &(rematPlanSpec_t){.policy = REMAT_PLAN_LIVENESS}, calculateGradsSequential,
+           &liveness);
+
+    TEST_ASSERT_EQUAL_size_t(KWT_STEPS, liveness.res.epochsCompleted);
+    TEST_ASSERT_EQUAL_MEMORY_MESSAGE(storeAll.loss, liveness.loss, sizeof storeAll.loss,
+                                     "train loss per step");
+    TEST_ASSERT_EQUAL_MEMORY_MESSAGE(storeAll.params, liveness.params, sizeof storeAll.params,
+                                     "trained params");
+    TEST_ASSERT_EQUAL_MEMORY_MESSAGE(storeAll.moments, liveness.moments, sizeof storeAll.moments,
+                                     "AdamW m and v");
+    TEST_ASSERT_EQUAL_INT(REMAT_PLAN_LIVENESS, liveness.report.policy);
+    TEST_ASSERT_LESS_OR_EQUAL_size_t(storeAll.report.peakLiveBytes, liveness.report.peakLiveBytes);
+    TEST_ASSERT_LESS_OR_EQUAL_size_t(storeAll.report.activationsPeakBytes,
+                                     liveness.report.activationsPeakBytes);
 }
 
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testTinyKwtFloat32TrainingMatchesPyTorch);
+    RUN_TEST(testTinyKwtTrainsBitEqualUnderLivenessAndStoreAll);
     return UNITY_END();
 }

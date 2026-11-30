@@ -3981,9 +3981,9 @@ void testNullOrZeroedSpecMeansStoreAll(void) {
 }
 
 /* MultiHeadAttention keeps its saved qkv, probs and context in its config, outside the plan's
- * wires, so only the store-everything plan is admitted: any other policy stops at plan build,
- * whatever the model's size. STORE_ALL still builds. */
-void testRematRefusesMhaUnderNonStoreAllPolicy(void) {
+ * wires, so a plan that may re-run its forward (SEQUENCE, RETAIN_LIST) stops at plan build,
+ * whatever the model's size. STORE_ALL and LIVENESS, which run each forward once, still build. */
+void testRematRefusesMhaUnderARecomputingPolicy(void) {
     const rngKey_t key = rngFold(rngKeyFromSeed(3u), RNG_TAG_INIT, 0u);
     layerQuant_t lq;
     layerQuantInitUniform(&lq, &g_floatQ);
@@ -3997,11 +3997,15 @@ void testRematRefusesMhaUnderNonStoreAllPolicy(void) {
         initTable(model, 1, MSE, makeInput(&in, (size_t[]){2, 5, 8}, 3, &g_floatQ));
     rematPlan_t *p = NULL;
 
-    ASSERT_EXITS_WITH_OUTPUT(1, "remat: MULTI_HEAD_ATTENTION supports REMAT_PLAN_STORE_ALL only",
-                             rematPlanBuild(&p, t, &MODEL_CHAIN(model, 1),
-                                            &(rematPlanSpec_t){.policy = REMAT_PLAN_LIVENESS}));
+    ASSERT_EXITS_WITH_OUTPUT(
+        1, "remat: MULTI_HEAD_ATTENTION supports REMAT_PLAN_STORE_ALL and REMAT_PLAN_LIVENESS only",
+        rematPlanBuild(&p, t, &MODEL_CHAIN(model, 1),
+                       &(rematPlanSpec_t){.policy = REMAT_PLAN_RETAIN_LIST,
+                                          .retain = (const bool[]){false, true}}));
     rematPlan_t *storeAll = buildPlan(t, model, NULL);
     rematPlanFree(storeAll);
+    rematPlan_t *liveness = buildPlan(t, model, &(rematPlanSpec_t){.policy = REMAT_PLAN_LIVENESS});
+    rematPlanFree(liveness);
     rematWireTableFree(t);
     freeMhaLayer(mha);
 }
@@ -6965,7 +6969,7 @@ int main(void) {
 #endif
     RUN_TEST(testNullOrZeroedSpecMeansStoreAll);
     RUN_TEST(testPlanBuildExitsOnAnUnknownPolicy);
-    RUN_TEST(testRematRefusesMhaUnderNonStoreAllPolicy);
+    RUN_TEST(testRematRefusesMhaUnderARecomputingPolicy);
     RUN_TEST(testSingleLinearUnderCrossEntropyDiesAtTheTable);
     RUN_TEST(testAllFrozenPlanHasNoBackwardPhase);
     RUN_TEST(testPlanFreeIsNullSafe);

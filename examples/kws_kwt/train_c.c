@@ -1007,8 +1007,8 @@ int main(void) {
            walkCount(&r.model, countAllParameterTensors),
            walkCount(&r.model, countNoDecayParameter));
 
-    /* An attention model plans under STORE_ALL only; the training call's own default plan
-     * (LIVENESS) would stop at its first call, so every training entry gets this scheduler. */
+    /* One STORE_ALL scheduler for every training entry, the plan the KWT runs so far were made
+     * on. LIVENESS (the training call's default) trains to the same bits at a lower peak. */
     /* The scheduler reads only the chunk's shape and dtype; a payload here would be a micro-batch
      * of input (1 MB at m = 64) live through training and counted in the training heap. */
     size_t chunkDims[3] = {cfg.microBatch, IN_CHANNELS, FRAMES};

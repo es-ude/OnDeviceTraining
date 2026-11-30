@@ -50,13 +50,13 @@ void gemmFloat32(gemmOperand_t a, gemmOperand_t b, float *c, size_t ldc, size_t 
 
 /* The same product in 4 x 4 blocks of C held in 16 scalar accumulators, read straight from the
  * strided operands (no scratch, no vectors); edge rows and columns run the direct loop. Same
- * per-element order, so the same bits. An MCU build runs it in place of the direct loop with
- * ODT_GEMM_SCALAR_TILE; exported so host tests pin it. */
+ * per-element order, so the same bits. What gemmFloat32 runs on a Cortex-M core with an FPU
+ * (ODT_GEMM_TILE overrides); exported so host tests pin it. */
 void gemmFloat32Scalar4x4(gemmOperand_t a, gemmOperand_t b, float *c, size_t ldc, size_t m,
                           size_t n, size_t k, const float *biasSeed);
 
 /* The same product, one element at a time with no scratch: what gemmFloat32 runs on every target
- * other than a 64-bit host, unless ODT_GEMM_SCALAR_TILE picks gemmFloat32Scalar4x4. Same
+ * other than a 64-bit host or a Cortex-M core with an FPU (ODT_GEMM_TILE overrides). Same
  * per-element order, so the same bits; exported so host tests pin the MCU path too. */
 void gemmFloat32Direct(gemmOperand_t a, gemmOperand_t b, float *c, size_t ldc, size_t m, size_t n,
                        size_t k, const float *biasSeed);

@@ -311,17 +311,21 @@ is at most 4.5e-7 on every shape, well inside the 1e-5 the build is held to. Bui
 bit-identity unit tests on the workstation (gcc 15.2.0), so the lanes themselves keep each
 element's order.
 
-## MCU tile: measurement pending
+## MCU tile: the default on Cortex-M cores with an FPU
 
-`ODT_GEMM_SCALAR_TILE=ON` makes every target but a 64-bit host run `gemmFloat32Scalar4x4` (a 4 × 4
-block of C in 16 scalar accumulators, read straight from the strided operands; no scratch, no
-vectors) instead of the direct loop. Both give the naive kernel's bits and both are pinned by host
-unit tests. The direct loop stays the default until a Cortex-M core decides.
+`gemmFloat32Scalar4x4` holds a 4 × 4 block of C in 16 scalar accumulators, read straight from the
+strided operands (no scratch, no vectors); the direct loop computes one element at a time. Both give
+the naive kernel's bits and both are pinned by host unit tests.
 
-No Cortex-M number exists yet: the rig has no matmul firmware. Static code only, arm-gcc 10.3
-`-mcpu=cortex-m4 -mfloat-abi=hard -mfpu=fpv4-sp-d16 -O2`: the tile's inner loop holds the 16
+Rig result (2026-11-29, `gemm_tile` firmware, tile / direct): on the RP2350 (Cortex-M33 with FPU)
+time 0.36–0.40 and energy 0.38; on the RP2040 (Cortex-M0+, no FPU) time 0.983–0.988, under the
+5 % kill line. Static code, arm-gcc 10.3 at `-O2` with an FPU: the tile's inner loop keeps the 16
 accumulators in FP registers with no stack spills and does 8 loads per 16 multiply-adds, where the
-direct loop does 2 loads per multiply-add. That suggests, but does not show, a speed-up. To
-measure it, build the same matmul firmware twice (default, and with `-DODT_GEMM_SCALAR_TILE=ON`),
-time `matmulFloat32Tensors` on the KWT attention shapes (99 × 64 × 99, 99 × 99 × 64) with DWT
-`CYCCNT` on the RP2350, and make the faster one the default.
+direct loop does 2 loads per multiply-add; without an FPU each multiply-add is a library call and
+the loads no longer dominate.
+
+So `ODT_GEMM_TILE=AUTO` (the default) picks the tile where the compiler targets an M-profile
+core with a single-precision FPU (`__ARM_ARCH_PROFILE == 'M'` and bit 2 of `__ARM_FP`: M4F, M33
+and M7 built with `-mfloat-abi=hard` or `softfp`) and the direct loop on every other MCU target
+(M0+, M3, a soft-float build). For an A/B on the rig, build the firmware with
+`-DODT_GEMM_TILE=ON` and `=OFF`; each forces its kernel on any MCU target.

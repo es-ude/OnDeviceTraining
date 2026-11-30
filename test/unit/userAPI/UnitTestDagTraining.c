@@ -1627,6 +1627,79 @@ void testObservedArenaPeakEqualsPlanPeakOnADagRetainPlan(void) {
     TEST_ASSERT_EQUAL_size_t(rep.peakLiveBytes, rep.observedPeakLiveBytes);
 }
 
+#define SEQ_STEP(k, l) {.kind = REMAT_STEP_##k, .layer = (l)}
+
+/* A hand SEQUENCE is the way to recompute an ACT of F, which no RETAIN_LIST mask may drop. On the
+ * residual trunk plus head (F = {1}), plan A is LIVENESS's list with REFORWARD(0) right before B1:
+ * ACT 1 closes after the ADD's forward and reopens for B1. Plan B also re-forwards node 1 before
+ * B2, so ACT 2 is recomputed from the recomputed ACT 1. Each trains on HEAP and on ARENA byte for
+ * byte like one HEAP/STORE_ALL call, and ARENA's observed peak is its plan peak. */
+void testHandSequenceRecomputingAnActOfFMatchesStoreAll(void) {
+    static const rematStep_t planA[] = {
+        SEQ_STEP(FORWARD, 0),       SEQ_STEP(FORWARD, 1),   SEQ_STEP(FORWARD, 2),
+        SEQ_STEP(FORWARD, 3),       SEQ_STEP(FORWARD, 4),   SEQ_STEP(LOSS_FORWARD, 5),
+        SEQ_STEP(LOSS_BACKWARD, 5), SEQ_STEP(BACKWARD, 4),  SEQ_STEP(BACKWARD, 3),
+        SEQ_STEP(BACKWARD, 2),      SEQ_STEP(REFORWARD, 0), SEQ_STEP(BACKWARD, 1),
+        SEQ_STEP(SUM, 1),           SEQ_STEP(BACKWARD, 0)};
+    static const rematStep_t planB[] = {
+        SEQ_STEP(FORWARD, 0),       SEQ_STEP(FORWARD, 1),   SEQ_STEP(FORWARD, 2),
+        SEQ_STEP(FORWARD, 3),       SEQ_STEP(FORWARD, 4),   SEQ_STEP(LOSS_FORWARD, 5),
+        SEQ_STEP(LOSS_BACKWARD, 5), SEQ_STEP(BACKWARD, 4),  SEQ_STEP(BACKWARD, 3),
+        SEQ_STEP(REFORWARD, 0),     SEQ_STEP(REFORWARD, 1), SEQ_STEP(BACKWARD, 2),
+        SEQ_STEP(BACKWARD, 1),      SEQ_STEP(SUM, 1),       SEQ_STEP(BACKWARD, 0)};
+    const struct {
+        const char *name;
+        const rematStep_t *steps;
+        size_t len;
+        size_t refwd;
+    } plans[] = {{"plan A", planA, sizeof planA / sizeof planA[0], 1},
+                 {"plan B", planB, sizeof planB / sizeof planB[0], 2}};
+    dagGraph_t f;
+    buildResidualWithHead(&f);
+    tensor_t *x = buildFloatTensor((size_t[]){4}, 1, dagResX);
+    tensor_t *y = buildFloatTensor((size_t[]){2}, 1, dagResY);
+    batchView_t xv;
+    batchView_t yv;
+    tensor_t *xView = batchViewOf(&xv, x);
+    tensor_t *yView = batchViewOf(&yv, y);
+    const lossConfig_t mse = defaultLossConfig(MSE);
+    rematScheduler_t s;
+    rematHeapInit(&s, &f.m, mse, xView, &(rematPlanSpec_t){.policy = REMAT_PLAN_STORE_ALL});
+    callResult_t ref;
+    runCall(&f.m, mse, xView, yView, 2, NULL, &s, &ref);
+    rematSchedulerDeinit(&s);
+    for (size_t i = 0; i < sizeof plans / sizeof plans[0]; i++) {
+        const rematPlanSpec_t spec = {
+            .policy = REMAT_PLAN_SEQUENCE, .sequence = plans[i].steps, .sequenceLen = plans[i].len};
+        for (int arena = 0; arena <= 1; arena++) {
+            char msg[32];
+            snprintf(msg, sizeof msg, "%s, %s", plans[i].name, arena ? "ARENA" : "HEAP");
+            if (arena) {
+                rematArenaInit(&s, &f.m, mse, xView, &spec);
+            } else {
+                rematHeapInit(&s, &f.m, mse, xView, &spec);
+            }
+            callResult_t got;
+            runCall(&f.m, mse, xView, yView, 2, NULL, &s, &got);
+            rematReport_t rep;
+            rematSchedulerReport(&s, &rep);
+            rematSchedulerDeinit(&s);
+            TEST_ASSERT_EQUAL_MEMORY_MESSAGE(&ref.loss, &got.loss, sizeof(float), msg);
+            TEST_ASSERT_EQUAL_MEMORY_MESSAGE(ref.out, got.out, 2 * sizeof(float), msg);
+            TEST_ASSERT_EQUAL_size_t_MESSAGE(ref.count, got.count, msg);
+            TEST_ASSERT_EQUAL_MEMORY_MESSAGE(ref.grads, got.grads, ref.count * sizeof(float), msg);
+            TEST_ASSERT_EQUAL_INT_MESSAGE(REMAT_PLAN_SEQUENCE, rep.policy, msg);
+            TEST_ASSERT_EQUAL_size_t_MESSAGE(plans[i].refwd, rep.refwdSteps, msg);
+            if (arena) {
+                TEST_ASSERT_EQUAL_size_t_MESSAGE(rep.peakLiveBytes, rep.observedPeakLiveBytes, msg);
+            }
+        }
+    }
+    freeTensor(y);
+    freeTensor(x);
+    dagGraphFree(&f);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testResidualBlockMatchesPyTorchOnEveryAdmittedPlan);
@@ -1653,5 +1726,6 @@ int main(void) {
     RUN_TEST(testDropoutRecomputeOnADagRedrawsTheSameMask);
     RUN_TEST(testDagRetainRecomputesEachDroppedActOnce);
     RUN_TEST(testObservedArenaPeakEqualsPlanPeakOnADagRetainPlan);
+    RUN_TEST(testHandSequenceRecomputingAnActOfFMatchesStoreAll);
     return UNITY_END();
 }

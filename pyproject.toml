@@ -27,4 +27,5 @@ testpaths = ["python/tests"]
 [dependency-groups]
 dev = [
     "pytest>=8.0",
+    "scipy>=1.18.1",
 ]

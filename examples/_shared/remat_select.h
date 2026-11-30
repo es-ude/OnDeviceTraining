@@ -26,7 +26,9 @@
  * j < n divisible by k = ceil(sqrt(n)) (Chen et al. 2016, "Training deep nets
  * with sublinear memory cost"); retain:speed keeps the output of every Linear,
  * Conv1d and Conv1dTransposed layer (the outputs of the expensive ops, the
- * "speed" choice of the cybertronai gradient-checkpointing package). A
+ * "speed" choice of the cybertronai gradient-checkpointing package). Both
+ * presets also keep what the plan may not drop: every ACT a node other than
+ * the next one reads, and every tracked BatchNorm1d's output. A
  * recompute plan always keeps ACT n too: the loss reads it right after the
  * last forward writes it, so dropping it saves nothing. Any of them may end
  * in +inplace (liveness+inplace, retain:3,7+inplace): a ReLU, Dropout or
@@ -68,9 +70,12 @@ typedef struct rematSelection {
 bool rematSelectFromEnv(rematSelection_t *sel, size_t modelSize);
 
 /* The mask a recompute plan gets, m->numLayers + 1 entries: retain:<j>... as
- * listed, retain:sqrt and retain:speed resolved against the model (speed
- * reads each layer's type only, so the others accept a NULL m->layers);
- * retain[m->numLayers] is always true. */
+ * listed (it reads nothing of m but numLayers, so it accepts a NULL
+ * m->layers; a list that drops a buffer C must keep stops at init with C's
+ * reason), retain:sqrt and retain:speed resolved against the model, each
+ * plus every ACT a node other than the next one reads (read from the wiring)
+ * and every output of a layer whose forward updates state (a tracked,
+ * unfrozen BatchNorm1d); retain[m->numLayers] is always true. */
 void rematSelectRetainMask(const rematSelection_t *sel, const model_t *m, bool *retain);
 
 /* Builds the chosen scheduler into s, keyed to inputLike (the [1, ...sample
@@ -110,7 +115,10 @@ uint64_t rematSelectProblemHash(uint64_t state, const char *bytes, size_t n);
  * buffer ids it reads, inputs (0 = the model input, j + 1 = node j). Then
  * "PROBLEM_HASH fnv1a64=<16 hex digits>\n" to hashLine. It writes the layer
  * types and dtypes the example trainers use (Conv1d, ReLU, MaxPool1d,
- * AvgPool1d, Flatten, Linear, Softmax, Add; FLOAT32);
+ * AvgPool1d, AdaptiveAvgPool1d, BatchNorm1d, Dropout, Flatten, Linear,
+ * Softmax, Add; FLOAT32), with a BatchNorm1d's trackRunningStats as
+ * configured (every other type writes false); a BatchNorm1d without affine
+ * parameters has no C reference run and is refused, naming the node;
  * everything else is refused by name: it, an input not at batch 1 or of rank
  * above 8, and an unknown loss print the reason to stderr and return false
  * before a byte is written. A failed write of the problem prints its reason

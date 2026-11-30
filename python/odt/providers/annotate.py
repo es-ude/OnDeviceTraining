@@ -77,7 +77,11 @@ def _write(acc: _Acc, node: ir.Node, block: dict[str, object]) -> _Acc:
 
 
 def _layer(
-    acc: _Acc, node: ir.Node, odt_type: str, cost: dict[str, int] | None = None
+    acc: _Acc,
+    node: ir.Node,
+    odt_type: str,
+    cost: dict[str, int] | None = None,
+    track_running_stats: bool = False,
 ) -> _Acc:
     out_shape = _out_shape(acc, node)
     if any(d <= 0 for d in out_shape):
@@ -91,6 +95,7 @@ def _layer(
         "out_shape": out_shape,
         "output_q": acc.profile.output,
         "prop_loss_q": acc.profile.prop_loss,
+        "track_running_stats": track_running_stats,
     }
     if cost is not None:
         block["cost"] = cost
@@ -155,6 +160,19 @@ def _linear(node: ir.Node, acc: _Acc) -> _Acc:
     return _layer(acc, node, "LINEAR", {"macPerElement": in_features})
 
 
+def _batchnorm1d(node: ir.Node, acc: _Acc) -> _Acc:
+    """Without gamma and beta the C layer trains nothing and runs no backward, which
+    the problem cannot say; the C dump refuses it the same way."""
+    module = acc.model.get_submodule(node.attributes["implementation"])
+    if not module.affine:
+        raise UnsupportedLayerError(
+            "BatchNorm1d", node.name, "affine=False (no gamma and beta) is not supported"
+        )
+    return _layer(
+        acc, node, "BATCHNORM1D", track_running_stats=module.track_running_stats
+    )
+
+
 def _add(node: ir.Node, acc: _Acc) -> _Acc:
     """Trace admits only operator.add and torch.add as calls, so every function
     node is an ADD; operand order is the fx argument order (the IR keeps one
@@ -189,6 +207,7 @@ _HANDLERS: dict[str, Callable[[ir.Node, _Acc], _Acc]] = {
     "avgpool1d": _avgpool1d,
     "flatten": _flatten,
     "linear": _linear,
+    "batchnorm1d": _batchnorm1d,
     "function": _add,
     "output": _output,
 }

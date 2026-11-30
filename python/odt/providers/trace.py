@@ -22,6 +22,7 @@ SUPPORTED_MODULES: tuple[type[nn.Module], ...] = (
     nn.AvgPool1d,
     nn.Flatten,
     nn.Linear,
+    nn.BatchNorm1d,
 )
 
 # operator.add and torch.add become the ADD merge node; annotate refuses a

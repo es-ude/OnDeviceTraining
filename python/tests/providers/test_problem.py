@@ -7,7 +7,7 @@ import torch
 from torch import nn
 
 from odt.planner import UnsupportedProblem, parse_problem, require_supported
-from odt.providers import build_problem, problem_bytes
+from odt.providers import UnsupportedLayerError, build_problem, problem_bytes
 from tests.planner_oracle import residual_doc
 
 SHAPE = (1, 2, 16)
@@ -162,3 +162,46 @@ def test_an_inplace_relu_chain_has_the_problem_of_the_out_of_place_chain() -> No
     got = build_problem(inplace, SHAPE, "CROSS_ENTROPY")
     want = build_problem(_tiny(), SHAPE, "CROSS_ENTROPY")
     assert problem_bytes(got) == problem_bytes(want)
+
+
+def _bn_chain(track_running_stats: bool, affine: bool = True) -> nn.Sequential:
+    return nn.Sequential(
+        nn.Conv1d(2, 4, 3, padding=1),
+        nn.BatchNorm1d(4, affine=affine, track_running_stats=track_running_stats),
+        nn.ReLU(),
+        nn.Flatten(),
+        nn.Linear(32, 3),
+    )
+
+
+# The C dump of the same chain (UnitTestRematSelect, g_bnChainProblem) writes these bytes.
+_F32_WIRES = '"outputDtype":{"kind":"FLOAT32"},"propLossDtype":{"kind":"FLOAT32"}'
+_BN_CHAIN_PROBLEM = (
+    '{"schema_version":0,"input":{"shape":[1,2,8],"dtype":{"kind":"FLOAT32"}},'
+    '"loss":"CROSS_ENTROPY","layers":['
+    '{"type":"CONV1D","frozen":false,"trackRunningStats":false,"outShape":[1,4,8],'
+    + _F32_WIRES + ',"cost":{"macPerElement":6}},'
+    '{"type":"BATCHNORM1D","frozen":false,"trackRunningStats":true,"outShape":[1,4,8],'
+    + _F32_WIRES + "},"
+    '{"type":"RELU","frozen":false,"trackRunningStats":false,"outShape":[1,4,8],'
+    + _F32_WIRES + "},"
+    '{"type":"FLATTEN","frozen":false,"trackRunningStats":false,"outShape":[1,32],'
+    + _F32_WIRES + "},"
+    '{"type":"LINEAR","frozen":false,"trackRunningStats":false,"outShape":[1,3],'
+    + _F32_WIRES + ',"cost":{"macPerElement":32}},'
+    '{"type":"SOFTMAX","frozen":false,"trackRunningStats":false,"outShape":[1,3],'
+    + _F32_WIRES + "}"
+    "]}\n"
+).encode()
+
+
+def test_a_tracked_batchnorm_writes_track_running_stats() -> None:
+    tracked = build_problem(_bn_chain(True), (1, 2, 8), "CROSS_ENTROPY")
+    assert problem_bytes(tracked) == _BN_CHAIN_PROBLEM
+    untracked = build_problem(_bn_chain(False), (1, 2, 8), "CROSS_ENTROPY")
+    assert [layer["trackRunningStats"] for layer in untracked["layers"]] == [False] * 6
+
+
+def test_a_batchnorm_without_affine_is_refused_as_the_c_dump_refuses_it() -> None:
+    with pytest.raises(UnsupportedLayerError, match="affine"):
+        build_problem(_bn_chain(True, affine=False), (1, 2, 8), "CROSS_ENTROPY")

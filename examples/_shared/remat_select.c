@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "BatchNorm1d.h"
 #include "CalculateGradsSequential.h"
 #include "LayerConfigAccess.h"
 #include "Model.h"
@@ -204,6 +205,23 @@ static bool isGemm(layerType_t type) {
     return type == LINEAR || type == CONV1D || type == CONV1D_TRANSPOSED;
 }
 
+/* What C refuses to drop: every ACT a node other than the next one reads (rule F; none on a chain)
+ * and every tracked BatchNorm1d's output, whose forward must not run twice. */
+static void keepWhatThePlanMustKeep(const model_t *m, bool *retain) {
+    for (size_t l = 0; l < m->numLayers; l++) {
+        uint16_t ids[MODEL_MAX_ARITY];
+        const uint8_t k = modelNodeInputs(m, l, ids);
+        for (uint8_t i = 0; i < k; i++) {
+            if (ids[i] != 0u && ids[i] != l) {
+                retain[ids[i]] = true;
+            }
+        }
+        if (layerForwardUpdatesState(m->layers[l])) {
+            retain[l + 1u] = true;
+        }
+    }
+}
+
 void rematSelectRetainMask(const rematSelection_t *sel, const model_t *m, bool *retain) {
     size_t k = 1;
     while (k * k < m->numLayers) {
@@ -221,6 +239,9 @@ void rematSelectRetainMask(const rematSelection_t *sel, const model_t *m, bool *
             retain[j] = j >= 1u && isGemm(m->layers[j - 1u]->type);
             break;
         }
+    }
+    if (sel->retainForm != REMAT_RETAIN_LIST) {
+        keepWhatThePlanMustKeep(m, retain);
     }
     retain[m->numLayers] = true;
 }
@@ -360,6 +381,12 @@ static const char *dumpTypeName(layerType_t type) {
         return "MAXPOOL1D";
     case AVGPOOL1D:
         return "AVGPOOL1D";
+    case ADAPTIVE_AVGPOOL1D:
+        return "ADAPTIVE_AVGPOOL1D";
+    case BATCHNORM1D:
+        return "BATCHNORM1D";
+    case DROPOUT:
+        return "DROPOUT";
     case FLATTEN:
         return "FLATTEN";
     case LINEAR:
@@ -407,9 +434,19 @@ static bool dumpCanWrite(const model_t *m, lossConfig_t loss, const tensor_t *in
         if (dumpTypeName(layer->type) == NULL) {
             fprintf(stderr,
                     "ERROR: DUMP_PROBLEM: layer %zu has layerType_t %d, which the problem dump "
-                    "does not write (it writes CONV1D, RELU, MAXPOOL1D, AVGPOOL1D, FLATTEN, "
-                    "LINEAR, SOFTMAX and ADD)\n",
+                    "does not write (it writes CONV1D, RELU, MAXPOOL1D, AVGPOOL1D, "
+                    "ADAPTIVE_AVGPOOL1D, BATCHNORM1D, DROPOUT, FLATTEN, LINEAR, SOFTMAX and "
+                    "ADD)\n",
                     l, (int)layer->type);
+            return false;
+        }
+        /* Without gamma and beta it trains nothing and runs no backward, which the problem
+         * cannot say. */
+        if (layer->type == BATCHNORM1D && !layer->config->batchNorm1d->affine) {
+            fprintf(stderr,
+                    "ERROR: DUMP_PROBLEM: layer %zu is a BatchNorm1d without affine parameters, "
+                    "which the problem dump does not write (no C reference run has one)\n",
+                    l);
             return false;
         }
         if (layer->type == FLATTEN) {
@@ -484,14 +521,18 @@ static void emitCost(problemWriter_t *w, const layer_t *layer) {
     emit(w, "}");
 }
 
-/* Only a BatchNorm1d tracks running statistics; the dump writes none. ids == NULL (a chain)
- * writes no inputs, so a chain has one byte form; otherwise its k ids are the last key. */
+/* Only a BatchNorm1d tracks running statistics; the planner never recomputes a tracked one.
+ * ids == NULL (a chain) writes no inputs, so a chain has one byte form; otherwise its k ids are
+ * the last key. */
 static void emitLayer(problemWriter_t *w, const layer_t *layer, const shape_t *out,
                       const uint16_t *ids, uint8_t k) {
     emit(w, "{\"type\":\"");
     emit(w, dumpTypeName(layer->type));
     emit(w, layerIsFrozen(layer) ? "\",\"frozen\":true" : "\",\"frozen\":false");
-    emit(w, ",\"trackRunningStats\":false,\"outShape\":");
+    const bool tracked =
+        layer->type == BATCHNORM1D && layer->config->batchNorm1d->trackRunningStats;
+    emit(w, tracked ? ",\"trackRunningStats\":true" : ",\"trackRunningStats\":false");
+    emit(w, ",\"outShape\":");
     emitShape(w, out);
     emit(w, ",\"outputDtype\":{\"kind\":\"FLOAT32\"},\"propLossDtype\":{\"kind\":\"FLOAT32\"}");
     emitCost(w, layer);

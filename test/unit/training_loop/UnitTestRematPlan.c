@@ -5465,9 +5465,9 @@ void testRetainListPlanKeepingEveryActIsTheLivenessPlanOnRandomChains(void) {
 
 /* A kept ACT has one range and none more than two. A dropped ACT's range that opens in the forward
  * phase ends at or before LOSS_FORWARD (step n): a later read of it would be a missed recompute
- * that the scan turned into a silent keep, which no memcmp of the results sees. On a chain the
- * operands are co-live and the program round-trips as a SEQUENCE; both checks read chain
- * positions, so a DAG skips them. */
+ * that the scan turned into a silent keep, which no memcmp of the results sees. The program
+ * round-trips as a SEQUENCE. On a chain the operands are co-live; that check reads chain
+ * positions, so a DAG skips it (the grammar's rule 4 covers every operand at build there). */
 static void assertRetainPlanIsSoundOn(const model_t *m, lossFuncType_t lt, const tensor_t *x,
                                       const bool *retain) {
     size_t n = m->numLayers;
@@ -5494,23 +5494,23 @@ static void assertRetainPlanIsSoundOn(const model_t *m, lossFuncType_t lt, const
         }
     }
     if (modelIsChain(m)) {
-        layer_t **model = m->layers;
-        assertEveryStepsOperandsAreCoLive(&kept->train, NULL, t, model);
-        rematStep_t names[STEP_NAMES_MAX];
-        rematPlanSpec_t again = namedSequenceSpec(&kept->train, names);
-        rematPlan_t *seq = buildPlan(t, model, &again);
-        assertSameSteps(kept->train.steps, kept->train.numSteps, &seq->train);
-        assertSameRanges(kept->train.ranges, kept->train.numRanges, &seq->train);
-        TEST_ASSERT_EQUAL_MEMORY(kept->train.endOrder, seq->train.endOrder,
-                                 kept->train.numRanges * sizeof(uint16_t));
-        TEST_ASSERT_EQUAL_size_t(kept->train.peakLiveBytes, seq->train.peakLiveBytes);
-        TEST_ASSERT_EQUAL_size_t(rematProgramActPeakBytes(&kept->train, t),
-                                 rematProgramActPeakBytes(&seq->train, t));
-        TEST_ASSERT_EQUAL_size_t(kept->refwdSteps, seq->refwdSteps);
-        TEST_ASSERT_EQUAL_size_t(kept->forwardCost, seq->forwardCost);
-        TEST_ASSERT_EQUAL_size_t(kept->recomputeCost, seq->recomputeCost);
-        rematPlanFree(seq);
+        assertEveryStepsOperandsAreCoLive(&kept->train, NULL, t, m->layers);
     }
+    rematStep_t names[STEP_NAMES_MAX];
+    rematPlanSpec_t again = namedSequenceSpec(&kept->train, names);
+    rematPlan_t *seq = NULL;
+    rematPlanBuild(&seq, t, m, &again);
+    assertSameSteps(kept->train.steps, kept->train.numSteps, &seq->train);
+    assertSameRanges(kept->train.ranges, kept->train.numRanges, &seq->train);
+    TEST_ASSERT_EQUAL_MEMORY(kept->train.endOrder, seq->train.endOrder,
+                             kept->train.numRanges * sizeof(uint16_t));
+    TEST_ASSERT_EQUAL_size_t(kept->train.peakLiveBytes, seq->train.peakLiveBytes);
+    TEST_ASSERT_EQUAL_size_t(rematProgramActPeakBytes(&kept->train, t),
+                             rematProgramActPeakBytes(&seq->train, t));
+    TEST_ASSERT_EQUAL_size_t(kept->refwdSteps, seq->refwdSteps);
+    TEST_ASSERT_EQUAL_size_t(kept->forwardCost, seq->forwardCost);
+    TEST_ASSERT_EQUAL_size_t(kept->recomputeCost, seq->recomputeCost);
+    rematPlanFree(seq);
     rematPlanFree(kept);
     rematWireTableFree(t);
 }
@@ -6638,7 +6638,7 @@ void testDagRetainRefusesADropOfAnActAnotherNodeReads(void) {
 }
 
 /* The in-place alias rules read chain positions; on a DAG they exit, under every policy, even for
- * a plan that is otherwise well-formed. A SEQUENCE on a DAG still exits too. */
+ * a plan that is otherwise well-formed. */
 void testPlanBuildRefusesInPlaceOnADag(void) {
     dagPlan_t d;
     dagTableOf(&d, buildF3);
@@ -6646,11 +6646,12 @@ void testPlanBuildRefusesInPlaceOnADag(void) {
         STEP_F(0),  STEP_F(1), STEP_F(2), STEP_F(3), STEP_LF(4),
         STEP_LB(4), STEP_B(3), STEP_B(2), STEP_B(1), {.kind = REMAT_STEP_SUM, .layer = 1},
         STEP_B(0)};
-    const rematPlanSpec_t sequence = sequenceSpec(steps, COUNT_OF(steps));
+    rematPlanSpec_t sequenceInPlace = sequenceSpec(steps, COUNT_OF(steps));
+    sequenceInPlace.inPlaceDx = true;
     ASSERT_EXITS_WITH_OUTPUT(1,
-                             "rematPlanBuild: REMAT_PLAN_SEQUENCE on a DAG model is not "
-                             "supported yet (recompute / in-place on DAGs)",
-                             dagPlanBuildExpectingAnExit(&d, &sequence));
+                             "rematPlanBuild: inPlaceDx on a DAG model is not supported (the "
+                             "alias rules read chain positions)",
+                             dagPlanBuildExpectingAnExit(&d, &sequenceInPlace));
     ASSERT_EXITS_WITH_OUTPUT(1,
                              "rematPlanBuild: inPlaceDx on a DAG model is not supported (the "
                              "alias rules read chain positions)",
@@ -6664,6 +6665,94 @@ void testPlanBuildRefusesInPlaceOnADag(void) {
                              dagPlanBuildExpectingAnExit(&d, &retainInPlace));
     rematWireTableFree(d.t);
     dagFree(&d.f);
+}
+
+/* A hand SEQUENCE on a DAG is judged by the grammar alone: F3's retain {ACT 1} program, written
+ * out, builds to the RETAIN_LIST plan's ranges. */
+void testSequenceOnADagBuildsAHandRecompute(void) {
+    const bool retain[5] = {false, true, false, false, false};
+    const rematPlanSpec_t retainOne = retainSpec(retain);
+    dagPlan_t d;
+    dagPlanOf(&d, buildF3, &retainOne);
+    const rematStep_t steps[] = {STEP_F(0),
+                                 STEP_F(1),
+                                 STEP_F(2),
+                                 STEP_F(3),
+                                 STEP_LF(4),
+                                 STEP_RF(1),
+                                 STEP_RF(2),
+                                 STEP_RF(3),
+                                 STEP_LB(4),
+                                 STEP_B(3),
+                                 STEP_B(2),
+                                 STEP_B(1),
+                                 {.kind = REMAT_STEP_SUM, .layer = 1},
+                                 STEP_B(0)};
+    const rematPlanSpec_t spec = sequenceSpec(steps, COUNT_OF(steps));
+    rematPlan_t *seq = NULL;
+    rematPlanBuild(&seq, d.t, &d.f.m, &spec);
+    TEST_ASSERT_EQUAL_INT(REMAT_PLAN_SEQUENCE, seq->policy);
+    assertSameSteps(steps, COUNT_OF(steps), &seq->train);
+    assertSameRanges(d.p->train.ranges, d.p->train.numRanges, &seq->train);
+    TEST_ASSERT_EQUAL_size_t(3, seq->refwdSteps);
+    rematPlanFree(seq);
+    freeDagPlan(&d);
+}
+
+/* F3: REFORWARD(2) writes ACT 3, but B3, its only later reader, is an ADD that reads ACT 3 as
+ * META. Its reads of ACT 2 and ACT 1 are covered (rule 4 passes), so the dead recompute shows as
+ * rule 6 on ACT 3's new range #4 [5, 5]. */
+void testSequenceOnADagRejectsADeadReforward(void) {
+    dagPlan_t d;
+    dagTableOf(&d, buildF3);
+    const rematStep_t steps[] = {STEP_F(0),
+                                 STEP_F(1),
+                                 STEP_F(2),
+                                 STEP_F(3),
+                                 STEP_LF(4),
+                                 STEP_RF(2),
+                                 STEP_LB(4),
+                                 STEP_B(3),
+                                 STEP_B(2),
+                                 STEP_B(1),
+                                 {.kind = REMAT_STEP_SUM, .layer = 1},
+                                 STEP_B(0)};
+    const rematPlanSpec_t spec = sequenceSpec(steps, COUNT_OF(steps));
+    ASSERT_EXITS_WITH_OUTPUT(1,
+                             "rematPlanBuild: range #4 (wire 3, steps 5..5) violates grammar rule "
+                             "6: a REFORWARD's output is read inside its range",
+                             dagPlanBuildExpectingAnExit(&d, &spec));
+    rematWireTableFree(d.t);
+    dagFree(&d.f);
+}
+
+/* Rule F binds RETAIN_LIST only: a SEQUENCE may recompute ACT 1, which both merges read. The
+ * retain {ACT 1} program plus REFORWARD(0) right before B1 frees ACT 1 after REFORWARD(3) and
+ * reopens it for B1, the Linear that reads it. Steps: F0..F3 0..3, LF 4, REFORWARD 1,2,3 = 5,6,7,
+ * LB 8, B3 9, B2 10, REFORWARD(0) 11, B1 12, SUM(1) 13, B0 14. */
+void testSequenceOnADagMayRecomputeAnActOfF(void) {
+    dagPlan_t d;
+    dagTableOf(&d, buildF3);
+    const rematStep_t steps[] = {STEP_F(0),  STEP_F(1),
+                                 STEP_F(2),  STEP_F(3),
+                                 STEP_LF(4), STEP_RF(1),
+                                 STEP_RF(2), STEP_RF(3),
+                                 STEP_LB(4), STEP_B(3),
+                                 STEP_B(2),  STEP_RF(0),
+                                 STEP_B(1),  {.kind = REMAT_STEP_SUM, .layer = 1},
+                                 STEP_B(0)};
+    const rematPlanSpec_t spec = sequenceSpec(steps, COUNT_OF(steps));
+    rematPlanBuild(&d.p, d.t, &d.f.m, &spec);
+    assertSameSteps(steps, COUNT_OF(steps), &d.p->train);
+    TEST_ASSERT_EQUAL_size_t(4, d.p->refwdSteps);
+    size_t rangesOfAct1 = 0;
+    for (size_t r = 0; r < d.p->train.numRanges; r++) {
+        rangesOfAct1 += (d.p->train.ranges[r].wire == rematActId(d.t, 1)) ? 1u : 0u;
+    }
+    TEST_ASSERT_EQUAL_size_t(2, rangesOfAct1);
+    TEST_ASSERT_TRUE(hasRange(&d.p->train, 1, 0, 7));
+    TEST_ASSERT_TRUE(hasRange(&d.p->train, 1, 11, 12));
+    freeDagPlan(&d);
 }
 
 /* P2 steps: F0..F4 = 0..4, LOSS_FORWARD 5, LOSS_BACKWARD 6, B4 7, B3 8, B2 9, SUM(2) 10, B1 11,
@@ -6969,6 +7058,9 @@ int main(void) {
     RUN_TEST(testDagRetainRecomputesTheMergeChainFromTheKeptSkipSource);
     RUN_TEST(testDagRetainRefusesADropOfAnActAnotherNodeReads);
     RUN_TEST(testPlanBuildRefusesInPlaceOnADag);
+    RUN_TEST(testSequenceOnADagBuildsAHandRecompute);
+    RUN_TEST(testSequenceOnADagRejectsADeadReforward);
+    RUN_TEST(testSequenceOnADagMayRecomputeAnActOfF);
     RUN_TEST(testTwoUnaryLaterContributorsGetTwoDisjointPartRanges);
     return UNITY_END();
 }

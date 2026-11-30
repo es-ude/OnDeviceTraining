@@ -886,19 +886,10 @@ static void requireTheFieldsOfThePolicy(const rematPlanSpec_t *spec) {
     }
 }
 
-/* A hand SEQUENCE and the in-place marks read chain positions, so on a DAG the plan stops here,
- * before anything is sized or marked. */
-static void requireAChainForSequenceAndInPlace(const rematPlanSpec_t *spec,
-                                               const rematWireTable_t *t) {
-    if (t->isChain) {
-        return;
-    }
-    if (spec->policy == REMAT_PLAN_SEQUENCE) {
-        PRINT_ERROR("rematPlanBuild: REMAT_PLAN_SEQUENCE on a DAG model is not supported yet "
-                    "(recompute / in-place on DAGs)");
-        exit(1);
-    }
-    if (spec->inPlaceDx) {
+/* The in-place marks read chain positions, so on a DAG an in-place plan stops here, before
+ * anything is sized or marked. */
+static void requireAChainForInPlace(const rematPlanSpec_t *spec, const rematWireTable_t *t) {
+    if (!t->isChain && spec->inPlaceDx) {
         PRINT_ERROR("rematPlanBuild: inPlaceDx on a DAG model is not supported (the alias rules "
                     "read chain positions)");
         exit(1);
@@ -1105,7 +1096,7 @@ void rematPlanBuild(rematPlan_t **out, const rematWireTable_t *t, const model_t 
         exit(1);
     }
     requireTheFieldsOfThePolicy(spec);
-    requireAChainForSequenceAndInPlace(spec, t);
+    requireAChainForInPlace(spec, t);
     if (policy == REMAT_PLAN_SEQUENCE) {
         requireASequenceWithinTheBound(spec, t->modelSize);
     } else if (policy == REMAT_PLAN_RETAIN_LIST) {

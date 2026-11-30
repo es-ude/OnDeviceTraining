@@ -255,11 +255,12 @@ typedef struct rematPlan {
  * reserveMemory block. The caller guarantees `m` is the model the table was
  * just built on: the deriver reads only the table, `m` feeds the grammar and
  * the costs, so a different model is not detected. A DAG model plans under
- * STORE_ALL, LIVENESS and RETAIN_LIST. Its RETAIN_LIST mask must keep the
- * chain set F, every ACT j (1 <= j < n) that a node other than node j reads;
- * a mask that drops one exits naming the ACT and that reader. A
- * hand plan outside F is a SEQUENCE's job, and SEQUENCE, like inPlaceDx (the
- * alias rules read chain positions), still exits on a DAG. */
+ * every policy. Its RETAIN_LIST mask must keep the chain set F, every ACT j
+ * (1 <= j < n) that a node other than node j reads; a mask that drops one
+ * exits naming the ACT and that reader. A hand plan outside F (one that
+ * recomputes an ACT of F) is a SEQUENCE's job: rule F does not bind it, the
+ * grammar alone judges it. inPlaceDx still exits on a DAG (the alias rules
+ * read chain positions). */
 void rematPlanBuild(rematPlan_t **out, const rematWireTable_t *t, const model_t *m,
                     const rematPlanSpec_t *spec);
 /* The plan of an eval-only table: the EVAL program alone, the same as rematPlanBuild's, and a

@@ -11,6 +11,7 @@
 #include "RNG.h"
 #include "Rounding.h"
 #include "ScaleCanon.h"
+#include "Scratch.h"
 #include "Tensor.h"
 #include "TensorConversion.h"
 
@@ -113,7 +114,7 @@ void executeConvert(tensor_t *input, tensor_t *target, rngStream_t *rs) {
  * quantized to operand width before the add. Packed SYM/ASYM/BFP targets stream
  * the increment chunk-wise. */
 static void accumulateOut(tensor_t *intermediate, tensor_t *target, outputMode_t mode,
-                          const rngKey_t *key) {
+                          const rngKey_t *key, odtScratch_t *scratch) {
     size_t n = calcNumberOfElementsByTensor(target);
     rngStream_t acc0Storage;
     rngStream_t *acc0 = openPhaseStream(key, RNG_TAG_ACC, 0u, &acc0Storage);
@@ -158,13 +159,22 @@ static void accumulateOut(tensor_t *intermediate, tensor_t *target, outputMode_t
         initSymInt32QConfig(targetQC->roundingMode, &incQC);
         quantization_t incQ;
         initSymInt32Quantization(&incQC, &incQ);
-        uint8_t incSymData[(n > 0 ? n : 1) * sizeof(int32_t)];
+        uint8_t incSymStack[scratch != NULL ? 1 : (n > 0 ? n : 1) * sizeof(int32_t)];
+        uint8_t *incSymData = incSymStack;
+        size_t mark = 0;
+        if (scratch != NULL) {
+            mark = odtScratchMark(scratch);
+            incSymData = odtScratchTake(scratch, n * sizeof(int32_t), "executeOp ACC increment");
+        }
         tensor_t incSym;
         setTensorValuesForConversion(incSymData, &incQ, intermediate, &incSym);
         convertTensor(intermediate, &incSym, acc0);
         rngStream_t acc1Storage;
-        addSymInt32TensorsInplace(target, &incSym,
+        addSymInt32TensorsInplace(target, &incSym, scratch,
                                   openPhaseStream(key, RNG_TAG_ACC, 1u, &acc1Storage));
+        if (scratch != NULL) {
+            odtScratchRelease(scratch, mark);
+        }
         return;
     }
     case SYM: {
@@ -240,36 +250,135 @@ static void accumulateOut(tensor_t *intermediate, tensor_t *target, outputMode_t
     }
 }
 
+/* What one call stages, decided from dtypes, configs and shapes before anything
+ * runs. executeOp and executeOpScratchBytes both read it, so the size a planner
+ * gets is the size the op takes. */
+typedef struct opPlan {
+    bool staged[EXECUTE_OP_MAX_INPUTS];
+    /* The stack layout: 4 B/elem per staged operand, at least 4 B. */
+    size_t stackRowBytes[EXECUTE_OP_MAX_INPUTS];
+    size_t stackRowsTotal;
+    /* The region layout: each segment rounded, 0 B for zero elements. */
+    size_t regionRowBytes[EXECUTE_OP_MAX_INPUTS];
+    size_t stageExponents; /* ARITH_BFP: uint8 per group of every staged FLOAT32 operand */
+    size_t rawGroups;      /* bfpRawOut: int16 per target group */
+    size_t outElems;
+    bool aliasOut;
+    size_t takeBytes;   /* rows + stage exponents + raw exponents + raw, one take */
+    size_t nestedBytes; /* the ACC epilogue's takes on top of it */
+} opPlan_t;
+
+static bool operandMatches(arithmeticType_t arithmetic, qtype_t stored) {
+    switch (arithmetic) {
+    case ARITH_FLOAT32:
+        return stored == FLOAT32;
+    case ARITH_SYM_INT32:
+        return stored == SYM_INT32;
+    case ARITH_BFP:
+        /* Packed BFP is never kernel-usable in place: every operand is unpacked
+         * or staged into int32 scratch. */
+        return false;
+    default:
+        PRINT_ERROR("executeOp: arithmetic dtype %d not supported (FLOAT32/SYM_INT32/BFP)",
+                    (int)arithmetic);
+        exit(1);
+    }
+}
+
+/* Only a matched operand can be the target's storage; a staged one is a copy. */
+static bool aliasesTarget(const tensor_t *operand, const tensor_t *target) {
+    return operand == target ||
+           (operand->data != NULL && target->data != NULL && operand->data == target->data);
+}
+
+static void planOp(const opSpec_t *spec, const tensor_t *target, opPlan_t *plan) {
+    *plan = (opPlan_t){0};
+    arithmetic_t arithmetic = spec->arithmetic;
+    size_t regionRows = 0;
+    for (size_t i = 0; i < spec->nInputs; i++) {
+        const tensor_t *in = spec->inputs[i];
+        if (operandMatches(arithmetic.type, in->quantization->type)) {
+            continue;
+        }
+        size_t n = calcNumberOfElementsByTensor((tensor_t *)in);
+        plan->staged[i] = true;
+        plan->stackRowBytes[i] = (n > 0 ? n : 1) * sizeof(int32_t);
+        plan->stackRowsTotal += plan->stackRowBytes[i];
+        plan->regionRowBytes[i] = odtScratchRound(n * sizeof(int32_t));
+        regionRows += plan->regionRowBytes[i];
+        if (arithmetic.type == ARITH_BFP && in->quantization->type == FLOAT32 &&
+            spec->bfpStage[i] != NULL) {
+            plan->stageExponents += spec->bfpStage[i]->numGroups;
+        }
+    }
+
+    plan->outElems = calcNumberOfElementsByTensor((tensor_t *)target);
+    plan->aliasOut = spec->mode == OUT_WRITE && arithmetic.type == ARITH_FLOAT32 &&
+                     target->quantization->type == FLOAT32;
+    if (plan->aliasOut && !spec->writesInPlaceSafe) {
+        for (size_t i = 0; i < spec->nInputs; i++) {
+            if (!plan->staged[i] && aliasesTarget(spec->inputs[i], target)) {
+                plan->aliasOut = false;
+                break;
+            }
+        }
+    }
+
+    if (spec->bfpRawOut != BFP_RAW_NONE) {
+        if (target->quantization->type == BFP) {
+            plan->rawGroups = ((const bfpQConfig_t *)target->quantization->qConfig)->numGroups;
+        } else if (target->quantization->type == FLOAT32) {
+            plan->rawGroups = 1;
+        }
+    }
+
+    size_t rawBytes = plan->aliasOut ? 0 : odtScratchRound(plan->outElems * sizeof(int32_t));
+    plan->takeBytes = regionRows + odtScratchRound(plan->stageExponents) +
+                      odtScratchRound(plan->rawGroups * sizeof(int16_t)) + rawBytes;
+
+    /* A FLOAT32 raw accumulated into SYM_INT32 is quantized into an increment
+     * row, then added through two float rows (accumulateOut). */
+    bool floatRaw = arithmetic.type == ARITH_FLOAT32 ||
+                    (arithmetic.type == ARITH_BFP && spec->bfpRawOut == BFP_RAW_NONE);
+    if (spec->mode == OUT_ACC_DYNAMIC_RESCALE && floatRaw &&
+        target->quantization->type == SYM_INT32) {
+        plan->nestedBytes = odtScratchRound(plan->outElems * sizeof(int32_t)) +
+                            addSymInt32TensorsInplaceScratchBytes(target);
+    }
+}
+
+size_t executeOpScratchBytes(const opSpec_t *spec, const tensor_t *target) {
+    opPlan_t plan;
+    planOp(spec, target, &plan);
+    return plan.takeBytes + plan.nestedBytes;
+}
+
+/* The next segment of the op's one take; NULL for an empty segment. */
+static uint8_t *carve(uint8_t *block, size_t *offset, size_t bytes) {
+    if (bytes == 0) {
+        return NULL;
+    }
+    uint8_t *p = block + *offset;
+    *offset += bytes;
+    return p;
+}
+
 void executeOp(const opSpec_t *spec, tensor_t *target) {
     tensor_t **inputs = spec->inputs;
     size_t nInputs = spec->nInputs;
     arithmetic_t arithmetic = spec->arithmetic;
+    odtScratch_t *region = spec->scratch;
 
-    /* Phase 1 — prologue: convert mismatched operands into stack scratch,
-     * sized per actually-converted operand. All-matching ops
-     * (the whole FLOAT32 training path) allocate nothing. */
-    size_t rowBytes[EXECUTE_OP_MAX_INPUTS] = {0};
-    size_t totalScratchBytes = 0;
-    size_t totalStageExponents = 0;
-    for (size_t i = 0; i < nInputs; i++) {
-        bool matches;
-        switch (arithmetic.type) {
-        case ARITH_FLOAT32:
-            matches = inputs[i]->quantization->type == FLOAT32;
-            break;
-        case ARITH_SYM_INT32:
-            matches = inputs[i]->quantization->type == SYM_INT32;
-            break;
-        case ARITH_BFP:
-            /* Packed BFP is never kernel-usable in place: every operand is unpacked
-             * or staged into int32 scratch. */
-            matches = false;
-            /* The integer forward into a BFP wire is float-free after the
-             * model's input quantization layer: a FLOAT32 operand here is a
-             * wiring bug, not a staging request. Arm A (FLOAT32 wires) and
-             * every backward op (BFP_RAW_BACKWARD_DX / _ACC included) keep staging. */
-            if (inputs[i]->quantization->type == FLOAT32 && spec->bfpRawOut == BFP_RAW_FORWARD &&
-                target->quantization->type == BFP) {
+    opPlan_t plan;
+    planOp(spec, target, &plan);
+    /* The integer forward into a BFP wire is float-free after the
+     * model's input quantization layer: a FLOAT32 operand here is a
+     * wiring bug, not a staging request. Arm A (FLOAT32 wires) and
+     * every backward op (BFP_RAW_BACKWARD_DX / _ACC included) keep staging. */
+    if (arithmetic.type == ARITH_BFP && spec->bfpRawOut == BFP_RAW_FORWARD &&
+        target->quantization->type == BFP) {
+        for (size_t i = 0; i < nInputs; i++) {
+            if (inputs[i]->quantization->type == FLOAT32) {
                 PRINT_ERROR("executeOp: FLOAT32-stored operand %zu in an integer BFP forward "
                             "into a BFP wire -- the forward must see BFP operands only; "
                             "quantize the model input with a Quantization layer "
@@ -277,26 +386,41 @@ void executeOp(const opSpec_t *spec, tensor_t *target) {
                             i);
                 exit(1);
             }
-            if (inputs[i]->quantization->type == FLOAT32 && spec->bfpStage[i] != NULL) {
-                totalStageExponents += spec->bfpStage[i]->numGroups;
-            }
-            break;
-        default:
-            PRINT_ERROR("executeOp: arithmetic dtype %d not supported (FLOAT32/SYM_INT32/BFP)",
-                        (int)arithmetic.type);
-            exit(1);
-        }
-        if (!matches) {
-            size_t n = calcNumberOfElementsByTensor(inputs[i]);
-            rowBytes[i] = (n > 0 ? n : 1) * sizeof(int32_t);
-            totalScratchBytes += rowBytes[i];
         }
     }
-    uint8_t scratch[totalScratchBytes > 0 ? totalScratchBytes : 1];
+
+    /* One take before staging, so a short region dies before any work. Without a
+     * region every buffer below is a stack array; with one they are size 1. */
+    size_t mark = 0;
+    uint8_t *block = NULL;
+    size_t blockOffset = 0;
+    if (region != NULL) {
+        mark = odtScratchMark(region);
+        block = odtScratchTake(region, plan.takeBytes, "executeOp");
+    }
+
+    /* Phase 1 — prologue: convert mismatched operands into scratch rows,
+     * sized per actually-converted operand. All-matching ops
+     * (the whole FLOAT32 training path) allocate nothing. */
+    uint8_t scratch[region != NULL || plan.stackRowsTotal == 0 ? 1 : plan.stackRowsTotal];
+    uint8_t *rowData[EXECUTE_OP_MAX_INPUTS];
+    size_t stackOffset = 0;
+    for (size_t i = 0; i < nInputs; i++) {
+        if (!plan.staged[i]) {
+            continue;
+        }
+        rowData[i] = region != NULL ? carve(block, &blockOffset, plan.regionRowBytes[i])
+                                    : &scratch[stackOffset];
+        stackOffset += plan.stackRowBytes[i];
+    }
     /* ARITH_BFP staging: funnel-owned exponent backing for FLOAT32-stored
      * operands, sliced per staged operand (numGroups entries each). BFP-stored
      * operands never touch this — their exponents are borrowed in place. */
-    uint8_t stageExponents[totalStageExponents > 0 ? totalStageExponents : 1];
+    uint8_t
+        stageExponentsStack[region != NULL || plan.stageExponents == 0 ? 1 : plan.stageExponents];
+    uint8_t *stageExponents = region != NULL
+                                  ? carve(block, &blockOffset, odtScratchRound(plan.stageExponents))
+                                  : stageExponentsStack;
     size_t stageOffset = 0;
     tensor_t scratchTensors[EXECUTE_OP_MAX_INPUTS];
     quantization_t scratchQ[EXECUTE_OP_MAX_INPUTS];
@@ -304,9 +428,8 @@ void executeOp(const opSpec_t *spec, tensor_t *target) {
     bfpQConfig_t scratchBfpQC[EXECUTE_OP_MAX_INPUTS];
     tensor_t *ops[EXECUTE_OP_MAX_INPUTS];
 
-    size_t scratchOffset = 0;
     for (size_t i = 0; i < nInputs; i++) {
-        if (rowBytes[i] == 0) {
+        if (!plan.staged[i]) {
             ops[i] = inputs[i];
             continue;
         }
@@ -338,8 +461,7 @@ void executeOp(const opSpec_t *spec, tensor_t *target) {
         switch (arithmetic.type) {
         case ARITH_FLOAT32:
             initFloat32Quantization(&scratchQ[i]);
-            setTensorValuesForConversion(&scratch[scratchOffset], &scratchQ[i], inputs[i],
-                                         &scratchTensors[i]);
+            setTensorValuesForConversion(rowData[i], &scratchQ[i], inputs[i], &scratchTensors[i]);
             convertTensor(inputs[i], &scratchTensors[i], stageStream);
             break;
         case ARITH_SYM_INT32: {
@@ -355,8 +477,7 @@ void executeOp(const opSpec_t *spec, tensor_t *target) {
             }
             initSymInt32QConfig(arithmetic.roundingMode, &scratchQC[i]);
             initSymInt32Quantization(&scratchQC[i], &scratchQ[i]);
-            setTensorValuesForConversion(&scratch[scratchOffset], &scratchQ[i], inputs[i],
-                                         &scratchTensors[i]);
+            setTensorValuesForConversion(rowData[i], &scratchQ[i], inputs[i], &scratchTensors[i]);
 
             if (grouped) {
                 size_t n = calcNumberOfElementsByTensor(inputs[i]);
@@ -404,7 +525,7 @@ void executeOp(const opSpec_t *spec, tensor_t *target) {
                  * shape/headroom checks. */
                 scratchBfpQC[i] = *srcQC;
                 initBfpQuantization(&scratchBfpQC[i], &scratchQ[i]);
-                setTensorValuesForConversion(&scratch[scratchOffset], &scratchQ[i], inputs[i],
+                setTensorValuesForConversion(rowData[i], &scratchQ[i], inputs[i],
                                              &scratchTensors[i]);
                 unpackSignExtend(inputs[i]->data, srcQC->mantissaBits, 0,
                                  (int32_t *)scratchTensors[i].data, n);
@@ -413,7 +534,7 @@ void executeOp(const opSpec_t *spec, tensor_t *target) {
                  * every FLOAT32 operand); exponent backing is the funnel's slice
                  * and staging rounds by the operation, never the template. */
                 const bfpQConfig_t *stage = spec->bfpStage[i];
-                scratchBfpQC[i] = (bfpQConfig_t){.exponents = &stageExponents[stageOffset],
+                scratchBfpQC[i] = (bfpQConfig_t){.exponents = stageExponents + stageOffset,
                                                  .numGroups = stage->numGroups,
                                                  .groupSize = stage->groupSize,
                                                  .roundingMode = arithmetic.roundingMode,
@@ -421,7 +542,7 @@ void executeOp(const opSpec_t *spec, tensor_t *target) {
                                                  .exponentBits = stage->exponentBits};
                 stageOffset += stage->numGroups;
                 initBfpQuantization(&scratchBfpQC[i], &scratchQ[i]);
-                setTensorValuesForConversion(&scratch[scratchOffset], &scratchQ[i], inputs[i],
+                setTensorValuesForConversion(rowData[i], &scratchQ[i], inputs[i],
                                              &scratchTensors[i]);
                 quantizeFloatBufferToBfpCodes((const float *)inputs[i]->data, n, &scratchBfpQC[i],
                                               (int32_t *)scratchTensors[i].data, stageStream);
@@ -436,28 +557,15 @@ void executeOp(const opSpec_t *spec, tensor_t *target) {
         }
         }
         ops[i] = &scratchTensors[i];
-        scratchOffset += rowBytes[i];
     }
 
     /* Phase 2 — intermediate in the arithmetic representation, target shape.
      * FLOAT32->FLOAT32 OUT_WRITE needs no epilogue conversion, so the kernel
-     * may emit straight into the target ("aliasing") unless the target is
-     * also a live operand and the kernel did not declare elementwise safety. */
-    size_t outElems = calcNumberOfElementsByTensor(target);
-    bool aliasOut = spec->mode == OUT_WRITE && arithmetic.type == ARITH_FLOAT32 &&
-                    target->quantization->type == FLOAT32;
-    if (aliasOut && !spec->writesInPlaceSafe) {
-        for (size_t i = 0; i < nInputs; i++) {
-            if (ops[i]->data == target->data) {
-                aliasOut = false;
-                break;
-            }
-        }
-    }
-    /* Integer raw (opSpec_t.bfpRawOut): geometry copied from the target --
+     * may emit straight into the target ("aliasing", planOp) unless the target
+     * is also a live operand and the kernel did not declare elementwise safety.
+     * Integer raw (opSpec_t.bfpRawOut): geometry copied from the target --
      * the raw exponent is per TARGET group by contract -- and exponent
-     * backing on the funnel's stack, like stageExponents. Validated before
-     * the VLAs so a misuse dies with a message, not a bad size. */
+     * backing beside the raw, like stageExponents. */
     bfpRawQConfig_t rawBfpQC = {.exponents = NULL, .numGroups = 0, .groupSize = 0};
     if (spec->bfpRawOut != BFP_RAW_NONE) {
         if (spec->bfpRawOut != BFP_RAW_FORWARD && spec->bfpRawOut != BFP_RAW_BACKWARD_DX &&
@@ -511,9 +619,22 @@ void executeOp(const opSpec_t *spec, tensor_t *target) {
             exit(1);
         }
     }
-    int16_t rawExponents[rawBfpQC.numGroups > 0 ? rawBfpQC.numGroups : 1];
+    /* Declared after staging: on the stack the staging conversions then never
+     * run on top of the raw, so the peak is the larger of the two, not the sum. */
+    int16_t rawExponentsStack[region != NULL || plan.rawGroups == 0 ? 1 : plan.rawGroups];
+    int16_t *rawExponents =
+        region != NULL ? (int16_t *)carve(block, &blockOffset,
+                                          odtScratchRound(plan.rawGroups * sizeof(int16_t)))
+                       : rawExponentsStack;
     /* An empty aliased target may have NULL data; the kernel iterates 0 elements. */
-    uint8_t rawData[(aliasOut || outElems == 0 ? 1 : outElems) * sizeof(int32_t)];
+    bool aliasOut = plan.aliasOut;
+    size_t outElems = plan.outElems;
+    uint8_t rawDataStack[(region != NULL || aliasOut || outElems == 0 ? 1 : outElems) *
+                         sizeof(int32_t)];
+    uint8_t *rawData =
+        region != NULL
+            ? carve(block, &blockOffset, aliasOut ? 0 : odtScratchRound(outElems * sizeof(int32_t)))
+            : rawDataStack;
     tensor_t raw;
     quantization_t rawQ;
     symInt32QConfig_t rawQC;
@@ -567,8 +688,11 @@ void executeOp(const opSpec_t *spec, tensor_t *target) {
         break;
     case OUT_ACC_DYNAMIC_RESCALE:
     case OUT_ACC_FIXED_SCALE:
-        accumulateOut(&raw, target, spec->mode, spec->key);
+        accumulateOut(&raw, target, spec->mode, spec->key, region);
         break;
+    }
+    if (region != NULL) {
+        odtScratchRelease(region, mark);
     }
 }
 

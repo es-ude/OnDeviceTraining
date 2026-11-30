@@ -1,6 +1,7 @@
 #include "Add.h"
 #include "DTypes.h"
 #include "QuantizationApi.h"
+#include "Scratch.h"
 #include "StorageApi.h"
 #include "Tensor.h"
 #include "TensorApi.h"
@@ -89,7 +90,7 @@ void testAddSymInt32TensorsInplace() {
 
     setTensorValues(&bTensor, bDataBytes, &shape, &bQ, NULL);
 
-    addSymInt32TensorsInplace(&aTensor, &bTensor, NULL);
+    addSymInt32TensorsInplace(&aTensor, &bTensor, NULL, NULL);
 
     size_t *outputDims = reserveMemory(1 * sizeof(size_t));
     outputDims[0] = numberOfValues;
@@ -113,9 +114,56 @@ void testAddSymInt32TensorsInplace() {
     }
 }
 
+/* The funnel's SYM ACC reaches this add with its region: the two float rows move
+ * there, and the result stays the stack run's to the bit. */
+void testAddSymInt32InplaceWithScratchMatchesStackRun(void) {
+    size_t dims[] = {7};
+    size_t order[] = {0};
+    shape_t shape = {.dimensions = dims, .numberOfDimensions = 1, .orderOfDimensions = order};
+
+    symInt32QConfig_t bQC;
+    initSymInt32QConfig(HALF_AWAY, &bQC);
+    bQC.scale = odtTestScale(0.75f);
+    quantization_t bQ;
+    initSymInt32Quantization(&bQC, &bQ);
+    int32_t bData[] = {-9, 4, 13, 0, -2, 7, 11};
+    tensor_t b;
+    setTensorValues(&b, (uint8_t *)bData, &shape, &bQ, NULL);
+
+    symInt32QConfig_t stackQC;
+    symInt32QConfig_t regionQC;
+    initSymInt32QConfig(HALF_AWAY, &stackQC);
+    stackQC.scale = odtTestScale(0.5f);
+    regionQC = stackQC;
+    quantization_t stackQ;
+    quantization_t regionQ;
+    initSymInt32Quantization(&stackQC, &stackQ);
+    initSymInt32Quantization(&regionQC, &regionQ);
+    int32_t stackData[] = {3, -1, 8, 5, -12, 0, 6};
+    int32_t regionData[] = {3, -1, 8, 5, -12, 0, 6};
+    tensor_t onStack;
+    tensor_t inRegion;
+    setTensorValues(&onStack, (uint8_t *)stackData, &shape, &stackQ, NULL);
+    setTensorValues(&inRegion, (uint8_t *)regionData, &shape, &regionQ, NULL);
+
+    _Alignas(ODT_SCRATCH_ALIGN) uint8_t buf[64];
+    odtScratch_t s;
+    odtScratchInit(&s, buf, sizeof buf);
+    addSymInt32TensorsInplace(&onStack, &b, NULL, NULL);
+    addSymInt32TensorsInplace(&inRegion, &b, &s, NULL);
+
+    TEST_ASSERT_EQUAL_INT32_ARRAY(stackData, regionData, 7);
+    TEST_ASSERT_EQUAL_MEMORY(&stackQC.scale, &regionQC.scale, sizeof stackQC.scale);
+    /* two float rows of 7 elements: 28 B each, rounded to 32 */
+    TEST_ASSERT_EQUAL_size_t(64, addSymInt32TensorsInplaceScratchBytes(&inRegion));
+    TEST_ASSERT_EQUAL_size_t(64, s.peak);
+    TEST_ASSERT_EQUAL_size_t(0, s.top);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testAddFloat32TensorsInplace);
     RUN_TEST(testAddSymInt32TensorsInplace);
+    RUN_TEST(testAddSymInt32InplaceWithScratchMatchesStackRun);
     return UNITY_END();
 }

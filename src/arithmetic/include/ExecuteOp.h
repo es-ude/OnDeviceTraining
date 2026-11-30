@@ -11,6 +11,7 @@
 
 typedef struct rngStream rngStream_t;
 typedef struct rngKey rngKey_t;
+typedef struct odtScratch odtScratch_t;
 
 /* Which ops emit the integer raw (BFP_RAW: int32 mantissas + one UNBIASED
  * int16 exponent per TARGET group, bfpRawQConfig_t; the kernel MUST write
@@ -53,7 +54,8 @@ typedef enum bfpRawContract {
 
 /* The one conversion funnel. Every op runs:
  *   prologue   — operands whose dtype != arithmetic are converted into
- *                transient stack scratch (sources are never mutated)
+ *                the caller's scratch region, or the stack without one
+ *                (sources are never mutated)
  *   kernel     — pure computation: operands (in arithmetic representation)
  *                -> raw intermediate (SYM kernels emit raw int32 mantissas,
  *                BFP kernels emit FLOAT32);
@@ -153,11 +155,22 @@ typedef struct opSpec {
     /* ARITH_BFP only: the raw-format contract of the op (bfpRawContract_t
      * above). Zero-init (BFP_RAW_NONE) keeps the FLOAT32 raw. */
     bfpRawContract_t bfpRawOut;
+    /* Where the staged operands, the raw and the ACC epilogue's rows live. NULL (the zero-init)
+     * keeps them on the stack, where they grow with the tensor. With a region the op takes
+     * executeOpScratchBytes in one take before staging (a short region exits before anything is
+     * staged), nests the epilogue's takes on top and releases all of it before it returns. */
+    odtScratch_t *scratch;
 } opSpec_t;
 
 /* The low-level form: the optimizer, PPCA and the funnel's own tests build an opSpec_t by
  * hand. Layers and losses use executeOpDesc instead. */
 void executeOp(const opSpec_t *spec, tensor_t *target);
+
+/* The exact bytes executeOp takes from a region for this spec and target, nested epilogue takes
+ * included; it reads dtypes, configs, shapes and bfpStage, never data, so a planner can size an
+ * op on headers whose data is not placed yet. An operand aliases the target iff it is the same
+ * tensor_t, or both data pointers are non-NULL and equal. Zero-element buffers take 0 bytes. */
+size_t executeOpScratchBytes(const opSpec_t *spec, const tensor_t *target);
 
 /* One scheme's implementation of an op. fn == NULL means the op does not implement this
  * scheme; executeOpDesc then exits naming the op. */

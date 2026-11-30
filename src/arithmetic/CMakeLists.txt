@@ -1,6 +1,11 @@
+add_library(Scratch Scratch.c)
+target_include_directories(Scratch PUBLIC include)
+target_link_libraries(Scratch PRIVATE Common)
+
 add_library(Add Add.c)
 target_include_directories(Add PUBLIC include)
 target_link_libraries(Add PRIVATE
+        Scratch
         Tensor
         DTypes
         Arithmetic
@@ -279,6 +284,7 @@ target_link_libraries(ConvTranspose1dKernel PRIVATE
 add_library(ExecuteOp ExecuteOp.c)
 target_include_directories(ExecuteOp PUBLIC include)
 target_link_libraries(ExecuteOp PRIVATE
+        Scratch
         DyadicScale
         Tensor
         Quantization

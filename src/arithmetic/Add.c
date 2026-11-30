@@ -12,6 +12,7 @@
 #include "Arithmetic.h"
 #include "Common.h"
 #include "DTypes.h"
+#include "Scratch.h"
 #include "Tensor.h"
 #include "TensorConversion.h"
 
@@ -47,18 +48,35 @@ void addFloat32TensorsInplace(tensor_t *a, tensor_t *b) {
     floatPointWiseArithmeticInplace(a, b, ADD_FUNC_FLOAT);
 }
 
-void addSymInt32TensorsInplace(tensor_t *aTensor, tensor_t *bTensor, rngStream_t *rs) {
+size_t addSymInt32TensorsInplaceScratchBytes(const tensor_t *a) {
+    size_t row = odtScratchRound(calcNumberOfElementsByTensor((tensor_t *)a) * sizeof(float));
+    return 2 * row;
+}
+
+void addSymInt32TensorsInplace(tensor_t *aTensor, tensor_t *bTensor, odtScratch_t *scratch,
+                               rngStream_t *rs) {
     size_t numberOfValues = calcNumberOfElementsByTensor(aTensor);
 
     quantization_t floatQ;
     initFloat32Quantization(&floatQ);
 
-    uint8_t aFloatData[numberOfValues * sizeof(float)];
+    size_t stackBytes = scratch != NULL ? 1 : numberOfValues * sizeof(float);
+    uint8_t aStack[stackBytes];
+    uint8_t bStack[stackBytes];
+    uint8_t *aFloatData = aStack;
+    uint8_t *bFloatData = bStack;
+    size_t mark = 0;
+    if (scratch != NULL) {
+        size_t row = addSymInt32TensorsInplaceScratchBytes(aTensor) / 2;
+        mark = odtScratchMark(scratch);
+        aFloatData = odtScratchTake(scratch, 2 * row, "addSymInt32TensorsInplace");
+        bFloatData = row > 0 ? aFloatData + row : NULL;
+    }
+
     tensor_t aFloat;
     setTensorValuesForConversion(aFloatData, &floatQ, aTensor, &aFloat);
     convertTensor(aTensor, &aFloat, rs);
 
-    uint8_t bFloatData[numberOfValues * sizeof(float)];
     tensor_t bFloat;
     setTensorValuesForConversion(bFloatData, &floatQ, bTensor, &bFloat);
     convertTensor(bTensor, &bFloat, rs);
@@ -66,6 +84,9 @@ void addSymInt32TensorsInplace(tensor_t *aTensor, tensor_t *bTensor, rngStream_t
     addFloat32TensorsInplace(&aFloat, &bFloat);
 
     convertTensor(&aFloat, aTensor, rs);
+    if (scratch != NULL) {
+        odtScratchRelease(scratch, mark);
+    }
 }
 
 size_t getAddInstructionCounter() {

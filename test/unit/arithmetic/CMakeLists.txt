@@ -84,6 +84,7 @@ add_elastic_ai_unit_test(
         LIB_UNDER_TEST
         Add
         MORE_LIBS
+        Scratch
         odt_test_scale
         DyadicScale
         Tensor
@@ -400,10 +401,14 @@ add_elastic_ai_unit_test(
         ArithmeticType
         Rounding
         RNG
+        Scratch
+        MemProfile
         StorageApi
         Common
         odt_test_death
 )
+
+add_elastic_ai_unit_test(LIB_UNDER_TEST Scratch MORE_LIBS odt_test_death Common)
 
 set(GEN_POINTWISE_FUSED_HEADER ${CMAKE_CURRENT_BINARY_DIR}/expected_pointwise_fused.h)
 add_custom_command(

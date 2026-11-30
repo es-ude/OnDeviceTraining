@@ -7,10 +7,13 @@
 #include "Common.h"
 #include "DeathTest.h"
 #include "ExecuteOp.h"
+#include "MemProfile.h"
 #include "Quantization.h"
 #include "QuantizationApi.h"
 #include "RNG.h"
 #include "Rounding.h"
+#include "ScaleCanon.h"
+#include "Scratch.h"
 #include "StorageApi.h"
 #include "Tensor.h"
 #include "TensorApi.h"
@@ -390,7 +393,7 @@ void testAccDynamicSymIntoSymBitEqualsAddSymInplace(void) {
             .mode = OUT_ACC_DYNAMIC_RESCALE,
         },
         grad);
-    addSymInt32TensorsInplace(refGrad, refInc, NULL);
+    addSymInt32TensorsInplace(refGrad, refInc, NULL, NULL);
 
     int32_t got[3];
     int32_t want[3];
@@ -433,7 +436,7 @@ void testAccDynamicFloatIncIntoSymTargetMatchesLayerNormReference(void) {
     tensor_t *refIncFloat = buildFloat(3, incVals);
     tensor_t *refIncSym = buildSym(3, (int32_t[]){0, 0, 0}, 1.0f); /* int12 shell, HALF_AWAY */
     convertTensor(refIncFloat, refIncSym, NULL);
-    addSymInt32TensorsInplace(refGrad, refIncSym, NULL);
+    addSymInt32TensorsInplace(refGrad, refIncSym, NULL, NULL);
 
     int32_t got[3];
     int32_t want[3];
@@ -4198,6 +4201,330 @@ void testExecuteOpAccumulateOpMatchesTheIdentityAccumulate(void) {
     freeTensor(src);
 }
 
+/* ---- the caller's scratch region ------------------------------------------ */
+
+/* One case per staging class the funnel has. Odd lengths make every 4 B/elem
+ * row round up, so a missed or doubled rounding shows in the literal sizes. */
+typedef enum scClass {
+    SC_PACKED_SYM,         /* two packed SYM8 operands under SYM_INT32, OUT_WRITE into SYM8 */
+    SC_BFP_DX,             /* FLOAT32 staged to grouped BFP, BACKWARD_DX raw into a grouped wire */
+    SC_FLOAT_ACC,          /* FLOAT32 ACC into a FLOAT32 grad: only the raw is staged */
+    SC_FLOAT_INTO_SYM_ACC, /* FLOAT32 raw ACC into SYM_INT32: the incSym + addSym takes */
+    SC_PACKED_SYM_SR,      /* SC_PACKED_SYM under SR with a key */
+    SC_CLASSES
+} scClass_t;
+
+static const char *const scClassName[SC_CLASSES] = {"packed SYM", "BFP dx", "FLOAT32 ACC",
+                                                    "FLOAT32 into SYM_INT32 ACC", "packed SYM SR"};
+
+#define SC_N 39u
+#define SC_GROUP 13u
+
+/* At n = 39 a 4 B/elem row is 156 B, rounded to 160 B:
+ *   packed SYM:  two operand rows + raw                              = 3 * 160
+ *   BFP dx:      operand row + 3 stage exps (8) + 3 raw exps (8) + raw = 160 + 8 + 8 + 160
+ *   FLOAT32 ACC: raw                                                  = 160
+ *   into SYM:    raw + incSym row + addSym's two rows                 = 4 * 160 */
+static const size_t scExpectedBytes[SC_CLASSES] = {480u, 336u, 160u, 640u, 480u};
+
+_Alignas(ODT_SCRATCH_ALIGN) static uint8_t g_scRegion[320u << 10];
+
+typedef struct scCase {
+    tensor_t *in[2];
+    tensor_t *target;
+    bfpQConfig_t stage;
+    rngKey_t key;
+    opSpec_t spec;
+} scCase_t;
+
+static tensor_t *scTensor(size_t n, quantization_t *q, uint32_t seed) {
+    size_t *dims = reserveMemory(sizeof(size_t));
+    dims[0] = n;
+    size_t *order = reserveMemory(sizeof(size_t));
+    setOrderOfDimsForNewTensor(1, order);
+    shape_t *shape = reserveMemory(sizeof(shape_t));
+    setShape(shape, dims, 1, order);
+    tensor_t *t = initTensor(shape, q, NULL);
+    float *values = reserveMemory(n * sizeof(float));
+    uint32_t r = seed;
+    for (size_t i = 0; i < n; i++) {
+        r = r * 1664525u + 1013904223u;
+        values[i] = ((float)(r >> 8) / (float)(1u << 24)) * 2.f - 1.f;
+    }
+    tensorFillFromFloatBuffer(t, values, n);
+    freeReservedMemory(values);
+    return t;
+}
+
+/* Elementwise and deterministic in every raw format the classes produce. */
+static void scKernel(tensor_t **ops, size_t nOps, tensor_t *rawOut, tensor_t *auxOut,
+                     const void *ctx, rngStream_t *rs) {
+    (void)nOps;
+    (void)auxOut;
+    (void)ctx;
+    (void)rs;
+    size_t n = calcNumberOfElementsByTensor(rawOut);
+    switch (rawOut->quantization->type) {
+    case FLOAT32: {
+        const float *a = (const float *)ops[0]->data;
+        float *o = (float *)rawOut->data;
+        for (size_t i = 0; i < n; i++) {
+            o[i] = 0.5f * a[i] + 0.25f;
+        }
+        break;
+    }
+    case SYM_INT32: {
+        const int32_t *a = (const int32_t *)ops[0]->data;
+        const int32_t *b = (const int32_t *)ops[1]->data;
+        int32_t *o = (int32_t *)rawOut->data;
+        for (size_t i = 0; i < n; i++) {
+            o[i] = a[i] - 2 * b[i];
+        }
+        symInt32QConfig_t *aQC = ops[0]->quantization->qConfig;
+        storeCanonScale(&((symInt32QConfig_t *)rawOut->quantization->qConfig)->scale,
+                        loadCanonScale(&aQC->scale));
+        break;
+    }
+    case BFP_RAW: {
+        const int32_t *a = (const int32_t *)ops[0]->data;
+        int32_t *o = (int32_t *)rawOut->data;
+        for (size_t i = 0; i < n; i++) {
+            o[i] = 3 * a[i];
+        }
+        bfpRawQConfig_t *qc = rawOut->quantization->qConfig;
+        for (size_t g = 0; g < qc->numGroups; g++) {
+            qc->exponents[g] = (int16_t)(-6 - (int)(g % 3));
+        }
+        break;
+    }
+    default:
+        TEST_FAIL_MESSAGE("scKernel: unexpected raw dtype");
+    }
+}
+
+/* Builds the case in place: spec points into *c. */
+static void scBuild(scCase_t *c, scClass_t cls, size_t n, size_t groupSize) {
+    memset(c, 0, sizeof *c);
+    c->spec.kernel = scKernel;
+    c->spec.inputs = c->in;
+    switch (cls) {
+    case SC_PACKED_SYM:
+    case SC_PACKED_SYM_SR: {
+        roundingMode_t rm = cls == SC_PACKED_SYM_SR ? SR_HALF_AWAY : HALF_AWAY;
+        c->in[0] = scTensor(n, quantizationInitSym(8, HALF_AWAY), 1u);
+        c->in[1] = scTensor(n, quantizationInitSym(8, HALF_AWAY), 2u);
+        c->target = scTensor(n, quantizationInitSym(8, HALF_AWAY), 3u);
+        c->spec.nInputs = 2;
+        c->spec.arithmetic = (arithmetic_t){.type = ARITH_SYM_INT32, .roundingMode = rm};
+        c->spec.mode = OUT_WRITE;
+        if (cls == SC_PACKED_SYM_SR) {
+            c->key = rngKeyFromSeed(5u);
+            c->spec.key = &c->key;
+        }
+        break;
+    }
+    case SC_BFP_DX:
+        c->in[0] = scTensor(n, quantizationInitFloat(), 4u);
+        c->target =
+            scTensor(n, quantizationInitBfpGrouped(8, 8, HALF_AWAY, n / groupSize, groupSize), 5u);
+        c->stage = (bfpQConfig_t){.exponents = NULL,
+                                  .numGroups = n / groupSize,
+                                  .groupSize = groupSize,
+                                  .roundingMode = HALF_AWAY,
+                                  .mantissaBits = 8,
+                                  .exponentBits = 8};
+        c->spec.nInputs = 1;
+        c->spec.arithmetic = (arithmetic_t){.type = ARITH_BFP, .roundingMode = HALF_AWAY};
+        c->spec.mode = OUT_WRITE;
+        c->spec.bfpStage[0] = &c->stage;
+        c->spec.bfpRawOut = BFP_RAW_BACKWARD_DX;
+        break;
+    case SC_FLOAT_ACC:
+    case SC_FLOAT_INTO_SYM_ACC:
+        c->in[0] = scTensor(n, quantizationInitFloat(), 6u);
+        c->target = scTensor(
+            n, cls == SC_FLOAT_ACC ? quantizationInitFloat() : quantizationInitSymInt32(HALF_AWAY),
+            7u);
+        c->spec.nInputs = 1;
+        c->spec.arithmetic = (arithmetic_t){.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY};
+        c->spec.mode = OUT_ACC_DYNAMIC_RESCALE;
+        break;
+    default:
+        TEST_FAIL_MESSAGE("scBuild: unknown class");
+    }
+}
+
+static void scFree(scCase_t *c) {
+    for (size_t i = 0; i < c->spec.nInputs; i++) {
+        freeTensor(c->in[i]);
+    }
+    freeTensor(c->target);
+}
+
+static void scAssertSameTarget(tensor_t *expected, tensor_t *actual, const char *what) {
+    size_t n = calcNumberOfElementsByTensor(expected);
+    TEST_ASSERT_EQUAL_MEMORY_MESSAGE(expected->data, actual->data,
+                                     calcNumberOfBytesForData(expected->quantization, n), what);
+    switch (expected->quantization->type) {
+    case SYM: {
+        symQConfig_t *e = expected->quantization->qConfig;
+        symQConfig_t *a = actual->quantization->qConfig;
+        TEST_ASSERT_EQUAL_MEMORY_MESSAGE(e->scales, a->scales, e->numGroups * sizeof *e->scales,
+                                         what);
+        break;
+    }
+    case SYM_INT32: {
+        symInt32QConfig_t *e = expected->quantization->qConfig;
+        symInt32QConfig_t *a = actual->quantization->qConfig;
+        TEST_ASSERT_EQUAL_MEMORY_MESSAGE(&e->scale, &a->scale, sizeof e->scale, what);
+        break;
+    }
+    case BFP: {
+        bfpQConfig_t *e = expected->quantization->qConfig;
+        bfpQConfig_t *a = actual->quantization->qConfig;
+        TEST_ASSERT_EQUAL_MEMORY_MESSAGE(e->exponents, a->exponents, e->numGroups, what);
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+/* The region only moves where the bytes live: every staging class gives the
+ * stack run's bytes, takes exactly what it planned and gives all of it back. */
+void testScratchRunIsBitIdenticalToStackRunForEveryStagingClass(void) {
+    for (int cls = 0; cls < SC_CLASSES; cls++) {
+        scCase_t onStack;
+        scCase_t inRegion;
+        scBuild(&onStack, (scClass_t)cls, SC_N, SC_GROUP);
+        scBuild(&inRegion, (scClass_t)cls, SC_N, SC_GROUP);
+        size_t planned = executeOpScratchBytes(&inRegion.spec, inRegion.target);
+        TEST_ASSERT_EQUAL_size_t_MESSAGE(scExpectedBytes[cls], planned, scClassName[cls]);
+
+        odtScratch_t s;
+        odtScratchInit(&s, g_scRegion, planned);
+        inRegion.spec.scratch = &s;
+        executeOp(&onStack.spec, onStack.target);
+        executeOp(&inRegion.spec, inRegion.target);
+
+        scAssertSameTarget(onStack.target, inRegion.target, scClassName[cls]);
+        TEST_ASSERT_EQUAL_size_t_MESSAGE(planned, s.peak, scClassName[cls]);
+        TEST_ASSERT_EQUAL_size_t_MESSAGE(0, s.top, scClassName[cls]);
+        scFree(&onStack);
+        scFree(&inRegion);
+    }
+}
+
+/* Runs on measurePeakStackBytes's thread: no Unity assert may fire here. */
+static void scRunOnce(void *arg) {
+    scCase_t *c = arg;
+    executeOp(&c->spec, c->target);
+}
+
+/* With a region no staging buffer is left on the stack: the funnel's frame does
+ * not grow with the operand length. */
+void testExecuteOpStackDoesNotGrowWithLengthUnderARegion(void) {
+    const size_t lengths[2] = {64u, 16384u};
+    for (int cls = 0; cls < SC_CLASSES; cls++) {
+        size_t peak[2];
+        for (size_t k = 0; k < 2; k++) {
+            scCase_t c;
+            scBuild(&c, (scClass_t)cls, lengths[k], 16u);
+            odtScratch_t s;
+            odtScratchInit(&s, g_scRegion, sizeof g_scRegion);
+            c.spec.scratch = &s;
+            peak[k] = measurePeakStackBytes(scRunOnce, &c, 1u << 20);
+            TEST_ASSERT_EQUAL_size_t_MESSAGE(0, s.top, scClassName[cls]);
+            scFree(&c);
+        }
+        TEST_ASSERT_INT_WITHIN_MESSAGE(64, 0, (int)peak[1] - (int)peak[0], scClassName[cls]);
+    }
+}
+
+/* The common FLOAT32 forward writes straight into its target: it plans nothing
+ * and runs on an empty region. */
+void testExecuteOpScratchBytesIsZeroForAnAliasedFloatWrite(void) {
+    tensor_t *in = buildFloat(4, (float[]){1, 2, 3, 4});
+    tensor_t *out = buildFloat(4, (float[]){0, 0, 0, 0});
+    odtScratch_t s;
+    odtScratchInit(&s, NULL, 0);
+    opSpec_t spec = {.kernel = probeAddOneKernel,
+                     .inputs = (tensor_t *[]){in},
+                     .nInputs = 1,
+                     .arithmetic = {.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY},
+                     .mode = OUT_WRITE,
+                     .scratch = &s};
+    size_t planned = executeOpScratchBytes(&spec, out);
+    executeOp(&spec, out);
+    float o1 = ((float *)out->data)[1];
+    freeTensor(in);
+    freeTensor(out);
+    TEST_ASSERT_EQUAL_size_t(0, planned);
+    TEST_ASSERT_EQUAL_size_t(0, s.peak);
+    TEST_ASSERT_EQUAL_FLOAT(3.0f, o1);
+}
+
+/* A planner sizes ops on headers whose data is not placed yet (NULL). A
+ * self-target still stages its raw, so the size must not hinge on the data
+ * pointer: the same tensor_t is the alias, NULL == NULL is not. */
+void testExecuteOpScratchBytesCountsASelfTargetRaw(void) {
+    tensor_t *t = buildFloat(4, (float[]){1, 2, 3, 4});
+    tensor_t header = *t;
+    header.data = NULL;
+    size_t planned = executeOpScratchBytes(
+        &(opSpec_t){.kernel = probeAddOneKernel,
+                    .inputs = (tensor_t *[]){&header},
+                    .nInputs = 1,
+                    .arithmetic = {.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY},
+                    .mode = OUT_WRITE},
+        &header);
+
+    _Alignas(ODT_SCRATCH_ALIGN) uint8_t buf[16];
+    odtScratch_t s;
+    odtScratchInit(&s, buf, sizeof buf);
+    executeOp(&(opSpec_t){.kernel = probeAddOneKernel,
+                          .inputs = (tensor_t *[]){t},
+                          .nInputs = 1,
+                          .arithmetic = {.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY},
+                          .mode = OUT_WRITE,
+                          .scratch = &s},
+              t);
+    float v2 = ((float *)t->data)[2];
+    freeTensor(t);
+    TEST_ASSERT_EQUAL_size_t(16, planned);
+    TEST_ASSERT_EQUAL_size_t(planned, s.peak);
+    TEST_ASSERT_EQUAL_FLOAT(4.0f, v2);
+}
+
+#define SC_KERNEL_RAN_EXIT 2
+
+static void scKernelExits(tensor_t **ops, size_t nOps, tensor_t *rawOut, tensor_t *auxOut,
+                          const void *ctx, rngStream_t *rs) {
+    (void)ops;
+    (void)nOps;
+    (void)rawOut;
+    (void)auxOut;
+    (void)ctx;
+    (void)rs;
+    _exit(SC_KERNEL_RAN_EXIT);
+}
+
+static void scTooSmallBody(void) {
+    scCase_t c;
+    scBuild(&c, SC_PACKED_SYM, SC_N, SC_GROUP);
+    c.spec.kernel = scKernelExits;
+    odtScratch_t s;
+    odtScratchInit(&s, g_scRegion, scExpectedBytes[SC_PACKED_SYM] - ODT_SCRATCH_ALIGN);
+    c.spec.scratch = &s;
+    executeOp(&c.spec, c.target);
+}
+
+/* A region one granule short dies naming the op, before the kernel runs (the
+ * kernel would exit 2). */
+void testScratchTooSmallExitsBeforeTheKernel(void) {
+    ASSERT_EXITS_WITH_FAILURE(scTooSmallBody());
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testProloguePassesMatchingOperandThroughUntouched);
@@ -4286,5 +4613,10 @@ int main(void) {
     RUN_TEST(testExecuteOpDescPassesBindAndArmFieldsThrough);
     RUN_TEST(testExecuteOpDescMissingArmExitsNamingOpAndScheme);
     RUN_TEST(testExecuteOpAccumulateOpMatchesTheIdentityAccumulate);
+    RUN_TEST(testScratchRunIsBitIdenticalToStackRunForEveryStagingClass);
+    RUN_TEST(testExecuteOpStackDoesNotGrowWithLengthUnderARegion);
+    RUN_TEST(testExecuteOpScratchBytesIsZeroForAnAliasedFloatWrite);
+    RUN_TEST(testExecuteOpScratchBytesCountsASelfTargetRaw);
+    RUN_TEST(testScratchTooSmallExitsBeforeTheKernel);
     return UNITY_END();
 }

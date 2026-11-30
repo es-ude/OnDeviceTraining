@@ -93,6 +93,7 @@ ctest --preset unit_test_debug          # run all unit tests
 | `examples_memprofile` | `examples` + `ODT_MEM_PROFILE=ON` |
 | `arm_cross` | Compile-only `arm-none-eabi` cross build (`cmake/arm-none-eabi.cmake`, `-Werror`, no tests); its build preset compiles an explicit list of core library targets |
 | `arm_cross_nocheck` | `arm_cross` with `ODT_REMAT_CHECK=OFF` |
+| `arm_cross_m33fpu` | `arm_cross` for a Cortex-M33 with FPU (`-mfloat-abi=softfp`), the build where the 4x4 GEMM tile is the default; CI also checks that `gemmFloat32` calls the tile |
 
 What each option does is documented once, for users, in the README's
 [Build options](README.md#build-options) section.

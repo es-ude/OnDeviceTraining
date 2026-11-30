@@ -1046,6 +1046,23 @@ jobs:
           cmake --preset arm_cross_nocheck
           cmake --build --preset arm_cross_nocheck
 
+      # arm_cross is a soft-float M4 build, so it links the direct GEMM loop; the 4x4 tile is the
+      # default only on an M core with an FPU. This step compiles that path and checks that
+      # gemmFloat32 really calls the tile kernel (nm cannot tell: both kernels are always exported).
+      - name: Cross-compile for Cortex-M33 with FPU (compile-only, -Werror, links the 4x4 GEMM tile)
+        run: |
+          export PATH="$HOME/arm-gnu-toolchain/bin:$PATH"
+          cmake --preset arm_cross_m33fpu
+          cmake --build --preset arm_cross_m33fpu
+          arm-none-eabi-objdump -dr build/arm_cross_m33fpu/src/arithmetic/libGemmFloat32.a \
+            | awk '/<gemmFloat32>:$/ {f = 1; next} f && /^$/ {exit} f' > gemm_body.txt
+          if ! grep -Eq 'R_ARM_THM_(CALL|JUMP24)[[:space:]]+gemmFloat32Scalar4x4$' gemm_body.txt; then
+            echo "::error::gemmFloat32 on Cortex-M33 FPU does not call gemmFloat32Scalar4x4."
+            cat gemm_body.txt
+            exit 1
+          fi
+          echo "gemmFloat32 calls gemmFloat32Scalar4x4 on Cortex-M33 FPU"
+
   # Portability-FLOOR cross-build (#352): the oldest arm-gcc we support.
   # The 13.3 parity job above ACCEPTS pre-C23 constructs (e.g. a declaration
   # placed directly after a `case`/`default` label) silently, as a C23

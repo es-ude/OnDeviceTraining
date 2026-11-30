@@ -68,8 +68,13 @@ Notes on the qualified cells:
   reads inputs `≤ t·stride` and `L_out = ceil(L/stride)` (`= L` at stride 1) — the TCN
   padding for streaming data, PyTorch `F.pad(x, (d·(K−1), 0))` + `conv1d`, at any
   stride (stride > 1 follows that same rule). One geometry case, so FLOAT32, SYM_INT32
-  and BFP forward/dW/dx all support it. Conv2d and the pools reject `CAUSAL`; ConvT1d
-  is VALID only.
+  and BFP forward/dW/dx all support it. Streaming caveat: with a FLOAT32 input wire and
+  SYM_INT32 / BFP compute, the input is staged with one scale (BFP: one block exponent)
+  over the whole input tensor, and a quantized output wire re-fits its scale over the
+  whole output, so early outputs can change when later samples change; streaming
+  bit-identity holds for FLOAT32 compute and for inputs that are already quantized,
+  each with a FLOAT32 output wire. Conv2d and the pools reject `CAUSAL`; ConvT1d is
+  VALID only.
 - **FLOAT32 reductions** — batch/time/spatial float32 sums (Reduce mean/variance/sum of
   squares, incl. the float accumulation of the SYM/BFP variance; BatchNorm1d, LayerNorm and
   GroupNorm FLOAT32 backward sums; Linear/Conv1d/Conv1dTransposed/Conv2d FLOAT32 bias grads)

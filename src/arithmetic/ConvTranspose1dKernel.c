@@ -50,13 +50,13 @@ static size_t convT1dResolveGeometry(kernel_t const *kernel, size_t inputLength,
     } else if (kernel->paddingType == SAME || kernel->paddingType == EXPLICIT ||
                kernel->paddingType == CAUSAL) {
         if (outputPadding != 0) {
-            PRINT_ERROR("%s: outputPadding must be 0 in SAME/EXPLICIT mode (was %zu)", what,
+            PRINT_ERROR("%s: outputPadding must be 0 in padded mode (was %zu)", what,
                         outputPadding);
             exit(1);
         }
         windowGeometry1d_t fwdGeom = windowGeometry1dCalc(outputLength, kernel);
         if (fwdGeom.outputLength != inputLength) {
-            PRINT_ERROR("%s: SAME/EXPLICIT adjoint input length (%zu) does not match forward "
+            PRINT_ERROR("%s: padded-mode adjoint input length (%zu) does not match forward "
                         "conv1d output length on the given output shape (%zu, fwd-out=%zu)",
                         what, inputLength, outputLength, fwdGeom.outputLength);
             exit(1);

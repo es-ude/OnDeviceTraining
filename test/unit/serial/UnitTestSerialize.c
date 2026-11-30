@@ -509,8 +509,8 @@ static void testDeserializeRejectsConv1dPaddingTypeOutOfRange(void) {
     freeQuantization(floatQ);
 }
 
-/*! The pools have no config validator, so the load-time checks are their only
- *  guard against an out-of-range or Conv1d-only (CAUSAL) paddingType. */
+/*! The pools have no config validator, so the load-time byte check is their
+ *  only guard against an out-of-range paddingType. */
 static void testDeserializeRejectsMaxPool1dPaddingTypeOutOfRange(void) {
     quantization_t *floatQ = quantizationInitFloat();
     layerQuant_t lq;
@@ -532,10 +532,29 @@ static void testDeserializeRejectsMaxPool1dPaddingTypeOutOfRange(void) {
                              deserializeModel(&MODEL_CHAIN(skeletonModel, 1), f));
     fclose(f);
 
+    freeMaxPool1dLayer(skeletonLayer);
+    freeMaxPool1dLayer(serialLayer);
+    freeQuantization(floatQ);
+}
+
+/*! The same holds for CAUSAL, which is Conv1d only: the load-time check is
+ *  the pools' only guard against it. */
+static void testDeserializeRejectsCausalMaxPool1d(void) {
+    quantization_t *floatQ = quantizationInitFloat();
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, floatQ);
+
+    maxPool1dInit_t init = {.kernelSize = 3, .inputChannels = 4, .inputLength = 10, .stride = 2};
+    layer_t *serialLayer = maxPool1dLayerInitOwning(&init, &lq);
+    layer_t *skeletonLayer = maxPool1dLayerInitOwning(&init, &lq);
     serialLayer->config->maxPool1d->kernel->paddingType = CAUSAL;
-    f = fopen(FILE_PATH, "wb");
+    layer_t *serialModel[] = {serialLayer};
+    layer_t *skeletonModel[] = {skeletonLayer};
+
+    FILE *f = fopen(FILE_PATH, "wb");
     serializeModel(&MODEL_CHAIN(serialModel, 1), f);
     fclose(f);
+
     f = fopen(FILE_PATH, "rb");
     ASSERT_EXITS_WITH_OUTPUT(1, "deserializeModel: MAXPOOL1D: CAUSAL padding is Conv1d only",
                              deserializeModel(&MODEL_CHAIN(skeletonModel, 1), f));
@@ -3579,6 +3598,7 @@ int main(void) {
     RUN_TEST(testDeserializeRejectsConv1dBiasPresenceMismatch);
     RUN_TEST(testDeserializeRejectsConv1dPaddingTypeOutOfRange);
     RUN_TEST(testDeserializeRejectsMaxPool1dPaddingTypeOutOfRange);
+    RUN_TEST(testDeserializeRejectsCausalMaxPool1d);
     RUN_TEST(testDeserializeRejectsCausalAvgPool1d);
     RUN_TEST(testDeserializeRejectsConv1dTransposedBiasPresenceMismatch);
     RUN_TEST(testDeserializeRejectsLinearHasBiasByteOutOfRange);

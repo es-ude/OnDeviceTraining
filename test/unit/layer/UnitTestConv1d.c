@@ -912,6 +912,14 @@ static void runConv1dCausalAgainstTorch(conv1dCausalGold_t g) {
     for (size_t i = 0; i < 3; i++) {
         TEST_ASSERT_FLOAT_WITHIN(1e-4f, g.biasGrad[i], ((float *)r.bias->grad->data)[i]);
     }
+
+    freeTensor(propLoss);
+    freeTensor(lossGrad);
+    freeTensor(r.output);
+    freeTensor(r.input);
+    freeParameter(r.bias);
+    freeParameter(r.weights);
+    freeQuantization(r.q);
 }
 
 #define CONV1D_CAUSAL_GOLD(name, len, dil, str)                                                    \
@@ -1245,8 +1253,9 @@ void testConv1dBackwardSymExplicitPadding() {
 }
 
 /* SYM_INT32 CAUSAL (K=3, stride 2): the SYM kernels take padLeft from the
- * same geometry as FLOAT32, pinned against the int12 emulation of the gold. */
-static layer_t *buildSymCausalStride2Layer(tensor_t **input) {
+ * same geometry as FLOAT32, pinned against the int12 emulation of the gold.
+ * The layer borrows *q; the caller frees it after freeConv1dLayer. */
+static layer_t *buildSymCausalStride2Layer(tensor_t **input, quantization_t **q) {
     size_t weightDims[] = {3, 2, 3};
     size_t biasDims[] = {3};
     size_t inputDims[] = {2, 2, 12};
@@ -1255,13 +1264,15 @@ static layer_t *buildSymCausalStride2Layer(tensor_t **input) {
     *input = buildSymTensor(3, inputDims, input_conv1dSym_causalStride2);
     kernel_t *kernel = reserveMemory(sizeof(kernel_t));
     initKernel(kernel, 3, CAUSAL, 1, 2);
-    return buildBorrowedConv1dLayer(weights, bias, kernel, quantizationInitSymInt32(HALF_AWAY));
+    *q = quantizationInitSymInt32(HALF_AWAY);
+    return buildBorrowedConv1dLayer(weights, bias, kernel, *q);
 }
 
 void testConv1dForwardSymCausalStride2(void) {
     size_t outputDims[] = {2, 3, 6};
     tensor_t *input;
-    layer_t *conv1d = buildSymCausalStride2Layer(&input);
+    quantization_t *q;
+    layer_t *conv1d = buildSymCausalStride2Layer(&input, &q);
     tensor_t *output = buildSymTensor(3, outputDims, NULL);
 
     conv1dForward(conv1d, input, output, NULL);
@@ -1280,13 +1291,19 @@ void testConv1dForwardSymCausalStride2(void) {
                                  expectedForwardDequant_conv1dSym_causalStride2[i],
                                  (float)m[i] * scale);
     }
+
+    freeConv1dLayer(conv1d);
+    freeQuantization(q);
+    freeTensor(output);
+    freeTensor(input);
 }
 
 void testConv1dBackwardSymCausalStride2(void) {
     size_t inputDims[] = {2, 2, 12};
     size_t outputDims[] = {2, 3, 6};
     tensor_t *input;
-    layer_t *conv1d = buildSymCausalStride2Layer(&input);
+    quantization_t *q;
+    layer_t *conv1d = buildSymCausalStride2Layer(&input, &q);
     conv1dConfig_t *cfg = conv1d->config->conv1d;
     tensor_t *lossGrad = buildSymTensor(3, outputDims, lossGrad_conv1dSym_causalStride2);
     tensor_t *propLoss = buildSymTensor(3, inputDims, NULL);
@@ -1324,6 +1341,12 @@ void testConv1dBackwardSymCausalStride2(void) {
                                  expectedBiasGradDequant_conv1dSym_causalStride2[i],
                                  (float)db[i] * dbScale);
     }
+
+    freeConv1dLayer(conv1d);
+    freeQuantization(q);
+    freeTensor(propLoss);
+    freeTensor(lossGrad);
+    freeTensor(input);
 }
 
 void testConv1dBackwardSymGroupsGrouped() {

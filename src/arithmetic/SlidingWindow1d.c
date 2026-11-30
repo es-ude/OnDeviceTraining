@@ -2,6 +2,22 @@
 
 #include "SlidingWindow1d.h"
 
+/* Unsigned, divide-free geometry. These run once per output position or
+ * tap in every conv/pool kernel, so they avoid 64-bit math (a libgcc call on
+ * Cortex-M) and skip the divide entirely for the common stride/dilation 1.
+ * ceilDivSize uses (n - 1) / d + 1, not (n + d - 1) / d: the latter wraps once
+ * n + d > SIZE_MAX (2^32 on the MCU); this form is exact for every n and d >= 1. */
+static inline size_t ceilDivSize(size_t numerator, size_t denominator) {
+    if (denominator == 1) {
+        return numerator;
+    }
+    return (numerator == 0) ? 0 : (numerator - 1) / denominator + 1;
+}
+
+static inline size_t floorDivSize(size_t numerator, size_t denominator) {
+    return (denominator == 1) ? numerator : numerator / denominator;
+}
+
 windowGeometry1d_t windowGeometry1dCalc(size_t inputLength, kernel_t const *kernel) {
     windowGeometry1d_t g = {0};
     g.inputLength = inputLength;
@@ -45,29 +61,13 @@ windowGeometry1d_t windowGeometry1dCalc(size_t inputLength, kernel_t const *kern
     }
     case CAUSAL:
         // ceil(L / stride) == (L + padLeft - effectiveKernel) / stride + 1, the
-        // conv formula on the left-padded input, without wrapping at L == 0.
+        // conv formula on the left-padded input.
         g.padLeft = effectiveKernel - 1;
         g.padRight = 0;
-        g.outputLength = (inputLength + kernel->stride - 1) / kernel->stride;
+        g.outputLength = ceilDivSize(inputLength, kernel->stride);
         break;
     }
     return g;
-}
-
-/* Unsigned, divide-free geometry. These run once per output position or
- * tap in every conv/pool kernel, so they avoid 64-bit math (a libgcc call on
- * Cortex-M) and skip the divide entirely for the common stride/dilation 1.
- * ceilDivSize uses (n - 1) / d + 1, not (n + d - 1) / d: the latter wraps once
- * n + d > SIZE_MAX (2^32 on the MCU); this form is exact for every n and d >= 1. */
-static inline size_t ceilDivSize(size_t numerator, size_t denominator) {
-    if (denominator == 1) {
-        return numerator;
-    }
-    return (numerator == 0) ? 0 : (numerator - 1) / denominator + 1;
-}
-
-static inline size_t floorDivSize(size_t numerator, size_t denominator) {
-    return (denominator == 1) ? numerator : numerator / denominator;
 }
 
 static windowSlice1d_t emptyWindowSlice(size_t kernelSize) {

@@ -901,7 +901,7 @@ static int runTraining(const kwtModel_t *r, const runConfig_t *cfg, trainingRng_
             "\"adam_beta2\": %.6g, \"adam_eps\": %.6g, \"label_smoothing\": %.6g, "
             "\"reshuffle\": 1, \"micro_batch\": %zu, \"num_params\": %zu, "
             "\"spec_augment\": %d, \"recompute_probs\": %d, \"remat_storage\": \"heap\", "
-            "\"remat_plan\": \"store_all\", \"toolchain\": \"%s\"},\n"
+            "\"remat_plan\": \"liveness\", \"toolchain\": \"%s\"},\n"
             "  \"epochs\": [\n",
             g_runEpochs, BATCH, (double)BASE_LR, cfg->seed, total, warmup, WEIGHT_DECAY, ADAM_BETA1,
             ADAM_BETA2, ADAM_EPS, (double)LABEL_SMOOTHING, cfg->microBatch, r->numParams,
@@ -1007,8 +1007,8 @@ int main(void) {
            walkCount(&r.model, countAllParameterTensors),
            walkCount(&r.model, countNoDecayParameter));
 
-    /* One STORE_ALL scheduler for every training entry, the plan the KWT runs so far were made
-     * on. LIVENESS (the training call's default) trains to the same bits at a lower peak. */
+    /* One LIVENESS scheduler (the training call's default plan) for every training entry, built
+     * once instead of per call. It trains to STORE_ALL's bits at a lower peak. */
     /* The scheduler reads only the chunk's shape and dtype; a payload here would be a micro-batch
      * of input (1 MB at m = 64) live through training and counted in the training heap. */
     size_t chunkDims[3] = {cfg.microBatch, IN_CHANNELS, FRAMES};
@@ -1019,7 +1019,7 @@ int main(void) {
     const tensor_t chunkLike = {.shape = &chunkShape, .quantization = &chunkQ};
     rematScheduler_t remat;
     rematHeapInit(&remat, &r.model, g_loss, &chunkLike,
-                  &(rematPlanSpec_t){.policy = REMAT_PLAN_STORE_ALL});
+                  &(rematPlanSpec_t){.policy = REMAT_PLAN_LIVENESS});
 
     const int rc = cfg.sameStartDir != NULL
                        ? runSameStart(&r, &cfg, &rng, &remat)

@@ -140,11 +140,12 @@ KWS_DATA_DIR=examples/kws_mfcc/data/12class_paper KWT_SPECAUG=<mask dir> \
 - FLOAT32 throughout. The training target is the smoothed distribution (1 − 0.1) · onehot +
   0.1 / classes; validation and test use the plain one-hot target (the twin's evaluation is plain
   CE).
-- The program builds one STORE_ALL heap scheduler for the training micro-batch, the plan its runs
-  so far were made on, and hands it to every training call (logged as `remat_storage` "heap",
-  `remat_plan` "store_all"). Evaluation runs in chunks of the training micro-batch. LIVENESS, the
-  training call's default, trains to the same bits at a lower peak (`UnitTestKwtTraining` pins
-  that on a tiny KWT).
+- The program builds one LIVENESS heap scheduler (the training call's default plan) for the
+  training micro-batch and hands it to every training call (logged as `remat_storage` "heap",
+  `remat_plan` "liveness"). LIVENESS frees each activation after its last reader and trains to
+  STORE_ALL's bits (`UnitTestKwtTraining` pins that on a tiny KWT), so logs that say "store_all"
+  compare with new ones bit for bit; only the heap peak is lower. Evaluation runs in chunks of the
+  training micro-batch.
 - Output: `KWT_OUT/c.json` with one record per epoch (the tail epoch of a `KWT_STEPS` run has
   fewer `parameter_updates`) and the final test pass; an `ODT_MEM_PROFILE` build adds the
   `memory` keys `kws_tcresnet8` writes.

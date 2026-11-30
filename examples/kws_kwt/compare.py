@@ -258,9 +258,11 @@ def analytic_memory(micro_batch: int, recompute: bool, spec_aug: bool = True) ->
     statistics, gradient wires and the evaluation plan are not modelled (the residual).
 
     - params, grads, m+v: 1, 1, 2 values per parameter;
-    - saved activations: every node output for the micro-batch (the STORE_ALL plan), plus each
-      attention layer's qkv and context for the micro-batch (evaluation runs in chunks of the
-      training micro-batch, so nothing is sized for more rows);
+    - saved activations: every node output for the micro-batch (the STORE_ALL plan; the program
+      trains under LIVENESS, which frees some of them early, so this part is an upper bound and
+      the residual can be negative), plus each attention layer's qkv and context for the
+      micro-batch (evaluation runs in chunks of the training micro-batch, so nothing is sized for
+      more rows);
     - score matrix: the attention probabilities, m x T x T per layer when stored, one T x T slab
       when recomputed;
     - scratch: each attention layer's backward buffers dQkv, dContext, dScores;

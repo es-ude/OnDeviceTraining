@@ -35,6 +35,7 @@
 #include "QuantizationApi.h"
 #include "RNG.h"
 #include "ReluApi.h"
+#include "RematScheduler.h"
 #include "SgdApi.h"
 #include "SoftmaxApi.h"
 #include "StateDictApi.h"
@@ -44,9 +45,11 @@
 #include "TrainingEpochDefault.h"
 #include "TrainingLoopApi.h"
 #include "npy_writer.h"
+#include "remat_select.h"
 
 /* TC-ResNet8 (Choi et al. 2019) trained with the paper's recipe. The input is MFCC [40, T]
- * (coefficients as channels, frames as length); T and the class count come from the data. */
+ * (coefficients as channels, frames as length); T and the class count come from the data, or
+ * from TCR_INPUT_LEN / TCR_NUM_CLASSES for a plan without data. */
 
 #define IN_CHANNELS 40
 #define NUM_BLOCKS 3
@@ -82,7 +85,16 @@ typedef struct runConfig {
     const char *outDir;
     const char *sameStartDir; /* NULL = the paper's training run */
     size_t sameStartSteps;
+    size_t inputLen;          /* TCR_INPUT_LEN; 0 = unset */
+    size_t numClasses;        /* TCR_NUM_CLASSES; 0 = unset */
+    bool planWithoutData;     /* DUMP_PROBLEM or DRY_PLAN with both of the above */
+    const char *dumpStateDir; /* TCR_DUMP_STATE; NULL = no dump */
 } runConfig_t;
+
+#define EXAMPLE_NAME "kws_tcresnet8"
+
+static const lossConfig_t LOSS = {
+    .funcType = CROSS_ENTROPY, .backwardReduction = REDUCTION_MEAN, .classWeights = NULL};
 
 static dataset_t g_train;
 static dataset_t g_val;
@@ -112,10 +124,29 @@ static long envLong(const char *name, long dflt, long lo, long hi) {
     return x;
 }
 
-static runConfig_t readConfig(void) {
+static const char *envString(const char *name) {
+    const char *v = getenv(name);
+    return (v != NULL && v[0] != '\0') ? v : NULL;
+}
+
+/* DUMP_PROBLEM and DRY_PLAN read the input length and class count from TCR_INPUT_LEN and
+ * TCR_NUM_CLASSES when both are set, so a planner gets the problem without the dataset; with
+ * neither set they come from KWS_DATA_DIR. A run that loads data checks each one set against it
+ * (requireDataMatches). */
+static runConfig_t readConfig(const rematSelection_t *sel) {
     runConfig_t cfg = {0};
-    cfg.dataDir = getenv("KWS_DATA_DIR");
-    if (cfg.dataDir == NULL || cfg.dataDir[0] == '\0') {
+    cfg.inputLen = (size_t)envLong("TCR_INPUT_LEN", 0, 1, INT32_MAX);
+    cfg.numClasses = (size_t)envLong("TCR_NUM_CLASSES", 0, 1, INT32_MAX);
+    if ((sel->dumpProblem || sel->dryPlan) && (cfg.inputLen == 0) != (cfg.numClasses == 0)) {
+        fprintf(stderr,
+                "ERROR: %s is not set: DUMP_PROBLEM and DRY_PLAN without data need both "
+                "TCR_INPUT_LEN and TCR_NUM_CLASSES\n",
+                cfg.inputLen == 0 ? "TCR_INPUT_LEN" : "TCR_NUM_CLASSES");
+        exit(1);
+    }
+    cfg.planWithoutData = (sel->dumpProblem || sel->dryPlan) && cfg.inputLen != 0;
+    cfg.dataDir = envString("KWS_DATA_DIR");
+    if (cfg.dataDir == NULL && !cfg.planWithoutData) {
         fprintf(stderr, "ERROR: KWS_DATA_DIR is required (a directory with "
                         "{train,val,test}_{x,y}.npy)\n");
         exit(1);
@@ -146,7 +177,31 @@ static runConfig_t readConfig(void) {
     }
     cfg.sameStartSteps =
         (size_t)envLong("TCR_SAME_START_STEPS", SAME_START_MAX_STEPS, 1, SAME_START_MAX_STEPS);
+    cfg.dumpStateDir = envString("TCR_DUMP_STATE");
+    if (cfg.sameStartDir != NULL && (sel->chosen || cfg.dumpStateDir != NULL)) {
+        fprintf(stderr, "ERROR: REMAT_STORAGE, REMAT_PLAN, DRY_PLAN, DUMP_PROBLEM, REMAT_BUDGET_B "
+                        "and TCR_DUMP_STATE do not apply to a TCR_SAME_START run (it writes its "
+                        "own state)\n");
+        exit(1);
+    }
     return cfg;
+}
+
+/* A dimension given next to the data must be the data's: the plan it was used for would
+ * otherwise describe another model. */
+static void requireDataMatches(const runConfig_t *cfg) {
+    const struct {
+        const char *name;
+        size_t given, data;
+    } dims[] = {{"TCR_INPUT_LEN", cfg->inputLen, g_inputLen},
+                {"TCR_NUM_CLASSES", cfg->numClasses, g_numClasses}};
+    for (size_t i = 0; i < sizeof(dims) / sizeof(dims[0]); ++i) {
+        if (dims[i].given != 0 && dims[i].given != dims[i].data) {
+            fprintf(stderr, "ERROR: %s=%zu does not match the data (%zu)\n", dims[i].name,
+                    dims[i].given, dims[i].data);
+            exit(1);
+        }
+    }
 }
 
 static int32_t labelAt(const tensorArray_t *labels, size_t i) {
@@ -407,9 +462,11 @@ static tcrModel_t buildModel(bool halfWidth, size_t classes, float dropoutP, siz
     return r;
 }
 
-/* Prints every node's output shape for one sample and the parameter count; exits 1 unless the
- * checkpoints match the paper's architecture (each stride-2 block maps T to ceil(T / 2)). */
-static void checkModel(const tcrModel_t *r, bool halfWidth, size_t inputLen, size_t classes) {
+/* Prints every node's output shape for one sample and the parameter count unless quiet; exits 1
+ * unless the checkpoints match the paper's architecture (each stride-2 block maps T to
+ * ceil(T / 2)). */
+static void checkModel(bool quiet, const tcrModel_t *r, bool halfWidth, size_t inputLen,
+                       size_t classes) {
     const size_t n = r->model.numLayers;
     size_t dims[MAX_NODES + 1][3];
     size_t order[MAX_NODES + 1][3];
@@ -423,7 +480,7 @@ static void checkModel(const tcrModel_t *r, bool halfWidth, size_t inputLen, siz
         .dimensions = inDims, .orderOfDimensions = inOrder, .numberOfDimensions = 3};
     modelShapePass(&r->model, &input, shapes);
 
-    for (size_t j = 0; j < n; ++j) {
+    for (size_t j = 0; j < n && !quiet; ++j) {
         const shape_t *s = &shapes[j + 1];
         printf("node %2zu %-18s [", j, g_nodeNames[j]);
         for (size_t d = 1; d < s->numberOfDimensions; ++d) {
@@ -460,8 +517,10 @@ static void checkModel(const tcrModel_t *r, bool halfWidth, size_t inputLen, siz
     }
 
     const size_t expected = expectedParamCount(halfWidth, classes);
-    printf("parameters: %zu (%s width, %zu classes)\n", r->numParams, halfWidth ? "half" : "full",
-           classes);
+    if (!quiet) {
+        printf("parameters: %zu (%s width, %zu classes)\n", r->numParams,
+               halfWidth ? "half" : "full", classes);
+    }
     if (r->numParams != expected) {
         fprintf(stderr, "ERROR: %zu parameters, the layer list gives %zu\n", r->numParams,
                 expected);
@@ -700,8 +759,8 @@ static void writeTrainingState(const model_t *m, const optimizer_t *sgd, const c
  * first SAME_START_EVAL_ROWS validation samples, [rows, classes]. */
 static void writeValProbs(const model_t *m, const char *dir) {
     if (getValSize() < SAME_START_EVAL_ROWS) {
-        fprintf(stderr, "ERROR: TCR_SAME_START: val holds %zu samples, fewer than %d\n",
-                getValSize(), SAME_START_EVAL_ROWS);
+        fprintf(stderr, "ERROR: val holds %zu samples, val_probs.npy needs %d\n", getValSize(),
+                SAME_START_EVAL_ROWS);
         exit(1);
     }
     float *probs = reserveMemory(SAME_START_EVAL_ROWS * g_numClasses * sizeof(float));
@@ -731,8 +790,6 @@ static int runSameStart(const tcrModel_t *r, const runConfig_t *cfg, trainingRng
     }
     g_sameStartSteps = cfg->sameStartSteps;
     loadTwinState(&r->model, cfg->sameStartDir);
-    const lossConfig_t lossConfig = {
-        .funcType = CROSS_ENTROPY, .backwardReduction = REDUCTION_MEAN, .classWeights = NULL};
     dataLoader_t *trainLoader = dataLoaderInit(getTrainSample, getTrainSize, BATCH, NULL, NULL,
                                                /*shuffle*/ true, /*dropLast*/ true);
     dataLoaderSetReshufflePerEpoch(trainLoader, true);
@@ -743,7 +800,7 @@ static int runSameStart(const tcrModel_t *r, const runConfig_t *cfg, trainingRng
 
     optimizer_t *sgd = createPaperOptimizer(&r->model);
     const trainingCall_t call = {.rng = rng};
-    (void)trainingEpochDefault(&r->model, lossConfig, &window, sgd, recordStepLoss, REDUCTION_MEAN,
+    (void)trainingEpochDefault(&r->model, LOSS, &window, sgd, recordStepLoss, REDUCTION_MEAN,
                                cfg->microBatch, &call);
 
     ensureDir(cfg->outDir);
@@ -761,13 +818,14 @@ static int runSameStart(const tcrModel_t *r, const runConfig_t *cfg, trainingRng
 }
 
 /* trainingRun over the paper's recipe: the optimizer above, STEP_LR per epoch, validation after
- * every epoch and the test set once at the end. */
+ * every epoch and the test set once at the end. remat is the chosen scheduler or NULL. With
+ * TCR_DUMP_STATE the final training state goes to <dir>/state/ and the validation probabilities
+ * to <dir>/val_probs.npy, the layout of the same-start check, so two runs compare file by file. */
 static int runPaperTraining(const tcrModel_t *r, const runConfig_t *cfg, trainingRng_t *rng,
-                            size_t datasetBytes) {
+                            size_t datasetBytes, const rematSelection_t *sel,
+                            rematScheduler_t *remat) {
     const size_t stepSize = paperStepSizeEpochs(getTrainSize());
     const size_t epochs = cfg->epochsOverride > 0 ? cfg->epochsOverride : 3 * stepSize;
-    const lossConfig_t lossConfig = {
-        .funcType = CROSS_ENTROPY, .backwardReduction = REDUCTION_MEAN, .classWeights = NULL};
 
     dataLoader_t *trainLoader = dataLoaderInit(getTrainSample, getTrainSize, BATCH, NULL, NULL,
                                                /*shuffle*/ true, /*dropLast*/ true);
@@ -795,15 +853,17 @@ static int runPaperTraining(const tcrModel_t *r, const runConfig_t *cfg, trainin
     fprintf(g_log,
             "{\n"
             "  \"impl\": \"c\",\n"
-            "  \"example\": \"kws_tcresnet8\",\n"
+            "  \"example\": \"" EXAMPLE_NAME "\",\n"
             "  \"config\": {\"epochs\": %zu, \"batch\": %d, \"lr\": %.6f, \"momentum\": %.6f, "
             "\"seed\": %u, \"lr_schedule\": \"step\", \"gamma\": %.6f, \"step_size\": %zu, "
             "\"optimizer\": \"sgd\", \"weight_decay\": %.6f, \"reshuffle\": 1, "
-            "\"width\": \"%s\", \"micro_batch\": %zu, \"num_params\": %zu, "
-            "\"toolchain\": \"%s\"},\n"
-            "  \"epochs\": [\n",
+            "\"width\": \"%s\", \"micro_batch\": %zu, \"num_params\": %zu",
             epochs, BATCH, (double)BASE_LR, (double)MOMENTUM, cfg->seed, (double)LR_GAMMA, stepSize,
-            (double)WEIGHT_DECAY, cfg->halfWidth ? "half" : "full", cfg->microBatch, r->numParams,
+            (double)WEIGHT_DECAY, cfg->halfWidth ? "half" : "full", cfg->microBatch, r->numParams);
+    rematSelectPrintConfigKeys(g_log, sel);
+    fprintf(g_log,
+            ", \"toolchain\": \"%s\"},\n"
+            "  \"epochs\": [\n",
             __VERSION__);
     fflush(g_log);
 
@@ -811,13 +871,14 @@ static int runPaperTraining(const tcrModel_t *r, const runConfig_t *cfg, trainin
                                           .callback = epochCallback,
                                           .stopOnNonFiniteLoss = true,
                                           .microBatchSize = cfg->microBatch,
+                                          .remat = remat,
                                           .rng = rng};
     struct timespec runT0;
     clock_gettime(CLOCK_MONOTONIC, &runT0);
     g_epochT0 = runT0;
     const trainingRunResult_t result =
-        trainingRun(&r->model, lossConfig, trainLoader, valLoader, sgd, epochs,
-                    calculateGradsSequential, inferenceWithLoss, &options);
+        trainingRun(&r->model, LOSS, trainLoader, valLoader, sgd, epochs, calculateGradsSequential,
+                    inferenceWithLoss, &options);
     const size_t heapPeak = memProfilePeakBytes();
     /* Created after the training peak is read, so its index array stays out of that peak. */
     dataLoader_t *testLoader = dataLoaderInit(getTestSample, getTestSize, 1, NULL, NULL,
@@ -851,19 +912,44 @@ static int runPaperTraining(const tcrModel_t *r, const runConfig_t *cfg, trainin
     fclose(g_log);
     printf("FINAL test_loss=%.4f test_acc=%.4f wall_s=%.1f\n", (double)test.loss,
            (double)test.accuracy, wallS);
+    if (cfg->dumpStateDir != NULL) {
+        char stateDir[600];
+        snprintf(stateDir, sizeof(stateDir), "%s/state", cfg->dumpStateDir);
+        writeTrainingState(&r->model, sgd, stateDir);
+        writeValProbs(&r->model, cfg->dumpStateDir);
+        printf("TCR_DUMP_STATE: wrote state/ and val_probs.npy to %s\n", cfg->dumpStateDir);
+    }
     /* A diverged run is a recorded result (final.diverged), not a failed program. */
     return 0;
 }
 
+/* The scheduler is keyed to every training input, [microBatch, 40, T]; it reads the input's shape
+ * and dtype only, so a header without data serves in plan mode too. DUMP_PROBLEM and DRY_PLAN
+ * print nothing but the problem and its hash line, or the plan line: a planner reads both streams
+ * whole. */
 int main(void) {
-    const runConfig_t cfg = readConfig();
-    loadDatasets(cfg.dataDir);
-    const size_t datasetBytes = memProfileMark();
-    printf("data: train %zu, val %zu, test %zu, [%d, %zu], %zu classes\n", getTrainSize(),
-           getValSize(), getTestSize(), IN_CHANNELS, g_inputLen, g_numClasses);
+    rematSelection_t sel;
+    if (!rematSelectFromEnv(&sel, MAX_NODES)) {
+        return 1;
+    }
+    const runConfig_t cfg = readConfig(&sel);
+    const bool quiet = sel.dumpProblem || sel.dryPlan;
+    size_t datasetBytes = 0;
+    if (cfg.planWithoutData) {
+        g_inputLen = cfg.inputLen;
+        g_numClasses = cfg.numClasses;
+    } else {
+        loadDatasets(cfg.dataDir);
+        requireDataMatches(&cfg);
+        datasetBytes = memProfileMark();
+        if (!quiet) {
+            printf("data: train %zu, val %zu, test %zu, [%d, %zu], %zu classes\n", getTrainSize(),
+                   getValSize(), getTestSize(), IN_CHANNELS, g_inputLen, g_numClasses);
 #ifdef ODT_MEM_PROFILE
-    printf("MEMORY after load: live %zu, peak %zu\n", datasetBytes, memProfilePeakBytes());
+            printf("MEMORY after load: live %zu, peak %zu\n", datasetBytes, memProfilePeakBytes());
 #endif
+        }
+    }
 
     layerQuant_t lq;
     layerQuantInitUniform(&lq, quantizationInitFloat());
@@ -874,12 +960,38 @@ int main(void) {
     const float dropoutP = cfg.sameStartDir != NULL ? 0.0f : DROPOUT_P;
     tcrModel_t r = buildModel(cfg.halfWidth, g_numClasses, dropoutP, cfg.microBatch, &lq, &rng);
     r.numParams = walkCount(&r.model, countParameter);
-    checkModel(&r, cfg.halfWidth, g_inputLen, g_numClasses);
-    printf("parameter tensors: %zu, of them BN scale/shift (no weight decay): %zu\n",
-           walkCount(&r.model, countAllParameterTensors), walkCount(&r.model, countNormParameter));
+    checkModel(quiet, &r, cfg.halfWidth, g_inputLen, g_numClasses);
+    if (!quiet) {
+        printf("parameter tensors: %zu, of them BN scale/shift (no weight decay): %zu\n",
+               walkCount(&r.model, countAllParameterTensors),
+               walkCount(&r.model, countNormParameter));
+    }
 
     if (cfg.sameStartDir != NULL) {
         return runSameStart(&r, &cfg, &rng);
     }
-    return runPaperTraining(&r, &cfg, &rng, datasetBytes);
+
+    /* Zeroed, so the final deinit is a no-op when no scheduler was built. */
+    rematScheduler_t remat = {0};
+    if (sel.chosen) {
+        size_t dims[3] = {cfg.microBatch, IN_CHANNELS, g_inputLen};
+        size_t order[3] = {0, 1, 2};
+        shape_t shape = {.dimensions = dims, .orderOfDimensions = order, .numberOfDimensions = 3};
+        quantization_t q = {.type = FLOAT32};
+        const tensor_t inputLike = {.shape = &shape, .quantization = &q};
+        if (sel.dumpProblem) {
+            return rematSelectDumpProblem(stdout, stderr, &r.model, LOSS, &inputLike) ? 0 : 1;
+        }
+        if (!rematSelectInit(&remat, &sel, EXAMPLE_NAME, &r.model, LOSS, &inputLike)) {
+            return 1;
+        }
+        if (sel.dryPlan) {
+            rematSelectPrintPlan(stdout, EXAMPLE_NAME, &sel, &remat);
+            rematSchedulerDeinit(&remat);
+            return 0;
+        }
+    }
+    const int rc = runPaperTraining(&r, &cfg, &rng, datasetBytes, &sel, sel.chosen ? &remat : NULL);
+    rematSchedulerDeinit(&remat);
+    return rc;
 }

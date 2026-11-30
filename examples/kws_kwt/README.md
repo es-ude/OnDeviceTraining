@@ -41,7 +41,7 @@ reference's normaliser is the identity too (below).
 |---|---|---|
 | `KWS_DATA_DIR` | required | a directory with `{train,val,test}_{x,y}.npy` |
 | `KWT_SEED` | 42 | initialisation and sample order (the C trainer's keyed shuffle) |
-| `KWT_MICROBATCH` | C 64, twin 512 | rows per forward/backward call; must divide the batch of 512. LayerNorm has no batch statistics, so it changes only the summation order. C evaluates in stacks of 64 rows whatever this is; the attention layers hold their saved state for max(micro-batch, 64) samples |
+| `KWT_MICROBATCH` | C 64, twin 512 | rows per forward/backward call; must divide the batch of 512. LayerNorm has no batch statistics, so it changes only the summation order. C evaluates in chunks of the same size, so the attention layers hold their saved state for this many samples and the heap at micro-batch m is the memory of training at m |
 | `KWT_STEPS` | the schedule's total | stop after this many updates; the schedule keeps its full length, so a short run is a prefix of a full one (C: the whole epochs through `trainingRun`, the remainder as the first batches of the next epoch, then its evaluation). More than the schedule's total stops the run |
 | `KWT_OUT` | `examples/kws_kwt/logs` | where `c.json` / `pytorch.json` go (schema: `examples/_shared/log_schema.py`) |
 | `KWT_SPECAUG` | unset | a directory holding `masks_seed<KWT_SEED>.npy`, the SpecAugment stream of `examples/_shared/spec_augment.py`; a missing file, or one of another split size or with fewer epochs than the run, stops the program before training |
@@ -142,8 +142,8 @@ KWS_DATA_DIR=examples/kws_mfcc/data/12class_paper KWT_SPECAUG=<mask dir> \
   CE).
 - The attention layer runs under the STORE_ALL remat plan only, so the program builds one
   STORE_ALL heap scheduler for the training micro-batch and hands it to every training call
-  (logged as `remat_storage` "heap", `remat_plan` "store_all"). Evaluation shares it when its row
-  count matches; otherwise it runs on its own eval plan.
+  (logged as `remat_storage` "heap", `remat_plan` "store_all"). Evaluation runs in chunks of the
+  training micro-batch.
 - Output: `KWT_OUT/c.json` with one record per epoch (the tail epoch of a `KWT_STEPS` run has
   fewer `parameter_updates`) and the final test pass; an `ODT_MEM_PROFILE` build adds the
   `memory` keys `kws_tcresnet8` writes.

@@ -41,8 +41,10 @@ from examples.kws_kwt import run_sweep  # noqa: E402
 from examples.kws_kwt.run_sweep import MEM_MICRO_BATCHES, SEEDS, Run, is_complete  # noqa: E402
 
 TCR_LOGS = REPO_ROOT / "examples/kws_tcresnet8/logs/sweep"
-# The TC-ResNet8 twin on data A, full width, no augmentation (10 seeds, mean and std in %):
-# quoted when its sweep's logs are not at hand.
+# The TC-ResNet8 twin on data A, full width, no augmentation (10 seeds, mean and std in %), as
+# the KWT design spec quotes it (section 2, the odt-531 sweep's aggregation): printed only when
+# its sweep's logs are not at hand. The later workstation sweep in kws_tcresnet8/README.md has
+# 96.30 +- 0.19.
 TCR_TWIN_A_FULL = (96.18, 0.16, 10)
 # Training MACs per sample (forward + input gradient + weight gradient), design estimates.
 KWT_TRAIN_MACS = 221e6
@@ -53,7 +55,6 @@ K3_WORSE_SEEDS = 8  # of 10
 KWT_PARAMS = 607_308
 TOKENS, D_MODEL, MLP_DIM, BLOCKS, FRAMES, MFCC = 99, 64, 256, 12, 98, 40
 CLASSES = 12
-EVAL_MICROBATCH = 64
 F32 = 4
 
 
@@ -202,8 +203,8 @@ def twin_pair_report(root: Path, tcr_root: Path) -> None:
         print(f"  KWT-1 - TC-ResNet8: {fmt_welch(r0, tcr)}")
     else:
         mean, std, n = TCR_TWIN_A_FULL
-        print(f"  TC-ResNet8 twin    {mean:.2f} +- {std:.2f} (n={n}, quoted: no logs in "
-              f"{tcr_root})")
+        print(f"  TC-ResNet8 twin    {mean:.2f} +- {std:.2f} (n={n}, quoted from the KWT "
+              f"design spec section 2, odt-531 sweep aggregation: no logs in {tcr_root})")
         if r0:
             print(f"  KWT-1 - TC-ResNet8: {100 * np.mean(list(r0.values())) - mean:+.2f} pp")
 
@@ -258,13 +259,13 @@ def analytic_memory(micro_batch: int, recompute: bool, spec_aug: bool = True) ->
 
     - params, grads, m+v: 1, 1, 2 values per parameter;
     - saved activations: every node output for the micro-batch (the STORE_ALL plan), plus each
-      attention layer's qkv and context, sized for max(micro-batch, 64) rows (train_c.c sizes
-      the attention buffers for the larger of the training and evaluation micro-batch);
-    - score matrix: the attention probabilities, max(m, 64) x T x T per layer when stored, one
-      T x T slab when recomputed;
+      attention layer's qkv and context for the micro-batch (evaluation runs in chunks of the
+      training micro-batch, so nothing is sized for more rows);
+    - score matrix: the attention probabilities, m x T x T per layer when stored, one T x T slab
+      when recomputed;
     - scratch: each attention layer's backward buffers dQkv, dContext, dScores;
     - SpecAugment: the 512-sample masked ring and one epoch of mask rows."""
-    rows = max(micro_batch, EVAL_MICROBATCH)
+    rows = micro_batch
     t, d = TOKENS, D_MODEL
     node_outputs = (D_MODEL * FRAMES + t * d  # projection, tokens
                     + BLOCKS * (6 * t * d + 2 * t * MLP_DIM)  # att add ln ffn2 add ln; ffn1 gelu
@@ -285,7 +286,9 @@ def analytic_memory(micro_batch: int, recompute: bool, spec_aug: bool = True) ->
 def memory_report(root: Path) -> None:
     print("\nTraining heap (ODT_MEM_PROFILE: heap peak minus the dataset and the loader index; "
           "SpecAugment on, as kwt_c) next to the analytic split [MiB]; residual = measured - "
-          "analytic sum; scores share = scores / (saved act + scores):")
+          "analytic sum; scores share = scores / (saved act + scores). m is the training "
+          "micro-batch, and evaluation runs in chunks of m too, so each row is the memory of "
+          "training at m:")
     cols = list(analytic_memory(1, False))
     print(f"{'m':>3} {'probs':<9} {'measured':>9} " + " ".join(f"{c:>9}" for c in cols)
           + f" {'residual':>9} {'scores %':>9}")

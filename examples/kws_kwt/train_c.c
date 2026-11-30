@@ -60,8 +60,6 @@
 #define LN_EPS 1e-6f
 #define BATCH 512
 #define DEFAULT_MICROBATCH 64
-/* Evaluation stacks this many rows per forward, whatever the training micro-batch. */
-#define EVAL_MICROBATCH 64
 #define BASE_LR 1e-3f
 #define WEIGHT_DECAY 0.1
 #define ADAM_BETA1 0.9
@@ -371,8 +369,9 @@ typedef struct kwtModel {
     size_t selectNode;
 } kwtModel_t;
 
-/* maxRows: the largest stacked call any layer sees, max(training, evaluation micro-batch); the
- * attention layers size their saved state for it. */
+/* maxRows: the largest stacked call any layer sees, the micro-batch (evaluation stacks as many rows
+ * as training, so the heap at micro-batch m is the memory of training at m); the attention layers
+ * size their saved state for it. */
 static kwtModel_t buildModel(size_t classes, size_t maxRows, bool recomputeProbs, layerQuant_t *lq,
                              const trainingRng_t *rng) {
     kwtModel_t r = {0};
@@ -851,7 +850,7 @@ static bool runTailEpoch(const model_t *m, dataLoader_t *trainLoader, dataLoader
     info.trainLoss = trainingEpochDefault(m, g_loss, &window, adamW, calculateGradsSequential,
                                           REDUCTION_MEAN, microBatch, &call, lrSched);
     const epochStats_t val = evaluationEpochWithMetrics(
-        m, CROSS_ENTROPY, valLoader, inferenceWithLoss, REDUCTION_MEAN, EVAL_MICROBATCH);
+        m, CROSS_ENTROPY, valLoader, inferenceWithLoss, REDUCTION_MEAN, microBatch);
     trainingRngAdvanceEpoch(rng);
     epochCallback(info, val);
     return !isfinite(info.trainLoss) || !isfinite(val.loss);
@@ -888,9 +887,9 @@ static int runTraining(const kwtModel_t *r, const runConfig_t *cfg, trainingRng_
         fprintf(stderr, "ERROR: cannot open %s: %s\n", logPath, strerror(errno));
         return 1;
     }
-    printf("steps=%zu of %zu warmup=%zu epochs=%zu micro_batch=%zu eval_micro_batch=%d seed=%u "
+    printf("steps=%zu of %zu warmup=%zu epochs=%zu micro_batch=%zu eval_micro_batch=%zu seed=%u "
            "recompute_probs=%d log=%s\n",
-           steps, total, warmup, g_runEpochs, cfg->microBatch, EVAL_MICROBATCH, cfg->seed,
+           steps, total, warmup, g_runEpochs, cfg->microBatch, cfg->microBatch, cfg->seed,
            cfg->recomputeProbs ? 1 : 0, logPath);
     fprintf(g_log,
             "{\n"
@@ -914,7 +913,7 @@ static int runTraining(const kwtModel_t *r, const runConfig_t *cfg, trainingRng_
                                           .callback = epochCallback,
                                           .stopOnNonFiniteLoss = true,
                                           .microBatchSize = cfg->microBatch,
-                                          .evalMicroBatchSize = EVAL_MICROBATCH,
+                                          .evalMicroBatchSize = cfg->microBatch,
                                           .remat = remat,
                                           .rng = rng};
     struct timespec runT0;
@@ -936,7 +935,7 @@ static int runTraining(const kwtModel_t *r, const runConfig_t *cfg, trainingRng_
     dataLoader_t *testLoader = dataLoaderInit(getTestSample, getTestSize, 1, NULL, NULL,
                                               /*shuffle*/ false, /*dropLast*/ true);
     const epochStats_t test = evaluationEpochWithMetrics(
-        &r->model, CROSS_ENTROPY, testLoader, inferenceWithLoss, REDUCTION_MEAN, EVAL_MICROBATCH);
+        &r->model, CROSS_ENTROPY, testLoader, inferenceWithLoss, REDUCTION_MEAN, cfg->microBatch);
     const double wallS = secondsSince(&runT0);
 
     fprintf(g_log,
@@ -1001,8 +1000,7 @@ int main(void) {
     layerQuantInitUniform(&lq, quantizationInitFloat());
     trainingRng_t rng;
     trainingRngInit(&rng, cfg.seed);
-    const size_t maxRows = cfg.microBatch > EVAL_MICROBATCH ? cfg.microBatch : EVAL_MICROBATCH;
-    kwtModel_t r = buildModel(g_numClasses, maxRows, cfg.recomputeProbs, &lq, &rng);
+    kwtModel_t r = buildModel(g_numClasses, cfg.microBatch, cfg.recomputeProbs, &lq, &rng);
     r.numParams = walkCount(&r.model, countParameter);
     checkModel(&r, g_numClasses);
     printf("parameter tensors: %zu, of them without weight decay: %zu\n",

@@ -72,6 +72,14 @@ def test_the_training_log_follows_the_shared_schema(data, tmp_path):
     assert log["final"]["epochs_completed"] == len(log["epochs"]) == 1
 
 
+def test_evaluation_follows_the_training_micro_batch(data, tmp_path):
+    # The memory runs at micro-batch 1 must measure micro-batch-1 memory: no layer may be sized
+    # for a larger evaluation stack.
+    r = _run(data, tmp_path, KWT_STEPS="1", KWT_MICROBATCH="1")
+    assert r.returncode == 0, r.stderr
+    assert "micro_batch=1 eval_micro_batch=1 " in r.stdout
+
+
 def test_same_start_refuses_to_run_without_masks(data, tmp_path):
     # the check must cover the mask path the sweep trains on
     r = _run(data, tmp_path, KWT_SAME_START=str(data / "init"), KWT_SAME_START_STEPS="1")

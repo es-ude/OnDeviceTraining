@@ -34,7 +34,8 @@ downloaded once into `examples/_shared/data/speech_commands/`):
 | A | the paper's | 12: yes, no, up, down, left, right, on, off, stop, go, silence, unknown | 40 MFCC, 30 ms window, 10 ms hop, no centre padding: [40, 98] | `KWS_CLASSES=12 uv run examples/kws_mfcc/prepare_data.py` → `examples/kws_mfcc/data/12class_paper/` |
 | B | kws_mfcc's | 6: yes, no, up, down, silence, unknown | [40, 32] (hop 512) | `uv run examples/kws_mfcc/prepare_data.py` → `examples/kws_mfcc/data/6class/` |
 
-The C program reads T and the class count from the `.npy` files, so one binary serves both.
+The C program reads T and the class count from the `.npy` files, so one binary serves both
+(`DUMP_PROBLEM` and `DRY_PLAN` can take them from `TCR_INPUT_LEN` / `TCR_NUM_CLASSES` instead).
 
 ## Knobs (environment variables, the same on both sides)
 
@@ -48,6 +49,32 @@ The C program reads T and the class count from the `.npy` files, so one binary s
 | `TCR_OUT` | `examples/kws_tcresnet8/logs` | where `c.json` / `pytorch.json` go (schema: `examples/_shared/log_schema.py`) |
 | `TCR_SAME_START` | unset | C only: load the twin's exported initial state; used by `same_start.py` |
 | `TCR_SAME_START_STEPS` | 100 | C only, with `TCR_SAME_START`: steps to train (1 to 100); writes the losses, the state after the last step and the first 200 validation probabilities |
+| `TCR_INPUT_LEN`, `TCR_NUM_CLASSES` | unset | C only: T and the class count for `DUMP_PROBLEM` / `DRY_PLAN` without data (below). A run that loads data exits if one is set and differs: `ERROR: TCR_INPUT_LEN=99 does not match the data (98)` |
+| `TCR_DUMP_STATE` | unset | C only, paper run: after training, write the state (parameters, SGD momentum, BN running statistics) to `<dir>/state/` and the eval probabilities of the first 200 validation samples to `<dir>/val_probs.npy`, the same-start check's layout, so two runs compare byte by byte |
+| `REMAT_STORAGE`, `REMAT_PLAN`, `REMAT_BUDGET_B`, `DRY_PLAN`, `DUMP_PROBLEM` | unset | C only: the training call's memory scheme (`examples/_shared/remat_select.h`); not with `TCR_SAME_START` |
+
+## Recompute plans (remat)
+
+The `REMAT_*` variables pick how the training call stores activations, as in the other examples
+(`examples/_shared/remat_select.h`). The scheduler is keyed to the micro-batch: it is built for
+`[TCR_MICROBATCH, 40, T]`. A recompute plan on this model keeps every activation that a node other
+than the next one reads (each block's input, which feeds both branches, and the main branch's
+last BatchNorm output, which the Add reads) and every BatchNorm output (its training forward
+updates the running statistics, so it never runs twice). `retain:sqrt` and `retain:speed` add both
+on their own; an explicit `retain:<list>` that drops one stops at start-up with the reason.
+
+`DUMP_PROBLEM` and `DRY_PLAN` need no data when `TCR_INPUT_LEN` and `TCR_NUM_CLASSES` are both
+set (setup A: 98 and 12; setup B: 32 and 6); with neither set they read T and the classes from
+`KWS_DATA_DIR`, and with only one set the program exits naming the other. Both print only the
+problem (its hash line on stderr) or the plan, and nothing else. The problem is written at batch 1,
+so `DUMP_PROBLEM` needs `TCR_MICROBATCH=1`:
+
+```
+TCR_INPUT_LEN=98 TCR_NUM_CLASSES=12 TCR_MICROBATCH=1 DUMP_PROBLEM=1 \
+    build/examples/examples/kws_tcresnet8/train_c_kws_tcresnet8 > tcr.json
+TCR_INPUT_LEN=98 TCR_NUM_CLASSES=12 TCR_MICROBATCH=1 REMAT_STORAGE=arena REMAT_PLAN=retain:sqrt \
+    DRY_PLAN=1 build/examples/examples/kws_tcresnet8/train_c_kws_tcresnet8
+```
 
 ## Recipe
 

@@ -73,4 +73,5 @@ target_link_libraries(train_c_kws_tcresnet8 PRIVATE
         RNG
 
         examples_shared
+        RematScheduler
 )

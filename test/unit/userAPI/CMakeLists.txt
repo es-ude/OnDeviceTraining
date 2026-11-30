@@ -757,6 +757,11 @@ target_link_libraries(UnitTestDagTraining PRIVATE
         ReluApi
         SoftmaxApi
         BfpSoftmaxExp
+        Pool1dApi
+        MaxPool1d
+        AvgPool1d
+        DropoutApi
+        Dropout
         Conv1dApi
         BatchNorm1dApi
         BatchNorm1d

@@ -17,7 +17,7 @@ def golden_hash_line(model: str) -> str:
     return (GOLDENS / f"{model}.problem.hash").read_text()
 
 
-@pytest.mark.parametrize("model", MODELS)
+@pytest.mark.parametrize("model", MODELS + ("har_residual", "kws_tcresnet8"))
 def test_every_c_dump_loads_and_hashes_to_its_c_line(model):
     path = GOLDENS / f"{model}.problem.json"
     problem = load_problem(path)

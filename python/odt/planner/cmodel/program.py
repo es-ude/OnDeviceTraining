@@ -1,24 +1,22 @@
 """A retain plan's TRAIN program as C derives it: steps (rematFillRetainSteps) with the
-operands the deriver attaches to each, ranges (rematScanRanges over those operands, with the
-in-place dx rule), and the numbers DRY_PLAN prints. Chain models only."""
+operands the deriver attaches to each (RematDerive.c's slices), ranges (rematScanRanges over
+those operands, with the in-place dx rule), and the numbers DRY_PLAN prints."""
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import NamedTuple
 
-from odt.planner.cmodel.table import WireTable, placed
+from odt.planner.cmodel.table import ACC, NONE, READ, WRITE, WireTable, placed
 
 FORWARD = "FORWARD"
 LOSS_FORWARD = "LOSS_FORWARD"
 LOSS_BACKWARD = "LOSS_BACKWARD"
 BACKWARD = "BACKWARD"
 REFORWARD = "REFORWARD"
+SUM = "SUM"  # adds a node's PART into the GRAD of the same buffer, right after its BACKWARD
 IN_PLACE_TYPES = ("RELU", "RELU6", "DROPOUT", "FLATTEN")
 IN_PLACE_DTYPES = ("FLOAT32", "SYM_INT32")
 
-READ = "READ"
 META = "META"  # the step needs the wire's header only, so the wire's range is not extended
-WRITE = "WRITE"
-NONE = 0xFFFF  # the wire of a write nothing receives: the dx of the deepest backward
 
 
 class Operand(NamedTuple):
@@ -57,14 +55,17 @@ class PlanNumbers:
 
 
 def derive_steps(t: WireTable, retain: Sequence[bool]) -> list[Step]:
-    """retain[j]: ACT j is kept (index 0 is the input, always present)."""
+    """retain[j]: ACT j is kept (index 0 is the input, always present). On a DAG the caller
+    has checked rule F (the mask keeps every ACT j < n read by a node other than j): the
+    index-run recompute below is C's, and is correct only under it."""
     n = t.n
     if len(retain) != n + 1:
         raise ValueError(f"retain: {len(retain)} entries for a {n}-layer model; "
                          f"expected {n + 1} (ACT 0 to ACT {n})")
 
     def forward(kind: str, l: int) -> Step:
-        return Step(kind, l, (Operand(l, READ),), (Operand(l + 1, WRITE),))
+        return Step(kind, l, tuple(Operand(b, READ) for b in t.inputs[l]),
+                    (Operand(l + 1, WRITE),))
 
     steps = [forward(FORWARD, l) for l in range(n)]
     steps.append(Step(LOSS_FORWARD, n, (Operand(n, READ),), ()))
@@ -83,14 +84,19 @@ def derive_steps(t: WireTable, retain: Sequence[bool]) -> list[Step]:
         recomputed_from = k + 1
 
     recompute_if_dropped(n)
-    steps.append(Step(LOSS_BACKWARD, n, (Operand(n, READ),), (Operand(t.grad_id(n), WRITE),)))
-    for l in range(t.top, t.deepest - 1, -1):
+    steps.append(Step(LOSS_BACKWARD, n, (Operand(n, READ),), (Operand(t.grad_of[n], WRITE),)))
+    for l in range(n - 1, -1, -1):
+        if not t.runs_backward[l]:
+            continue
         if t.reads_input[l]:
             recompute_if_dropped(l)
-        dy = Operand(t.grad_id(l + 1), READ)
-        x = Operand(l, READ if t.reads_input[l] else META)
-        dx = Operand(t.grad_id(l) if l > t.deepest else NONE, WRITE)
-        steps.append(Step(BACKWARD, l, (dy, x), (dx,)))
+        dy = Operand(t.grad_of[l + 1], READ)
+        xs = tuple(Operand(b, READ if t.reads_input[l] else META) for b in t.inputs[l])
+        steps.append(Step(BACKWARD, l, (dy, *xs), tuple(Operand(*slot) for slot in t.dx[l])))
+        part = t.dx[l][0][0]
+        if part != NONE and t.wires[part].kind == "PART":
+            grad = t.grad_of[t.wires[part].index]
+            steps.append(Step(SUM, l, (Operand(part, READ),), (Operand(grad, ACC),)))
     return steps
 
 

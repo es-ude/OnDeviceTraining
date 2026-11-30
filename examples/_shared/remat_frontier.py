@@ -47,13 +47,17 @@ class FrontierError(Exception):
 
 
 def run_trainer(example: str, variables: dict[str, str], cwd: Path = ROOT) -> tuple[int, str, str]:
-    """One trainer run with only PATH, HOME and `variables` set, so a variable left in the
-    caller's shell (EPOCHS, REMAT_PLAN, ...) cannot change the run."""
+    """One trainer run with only PATH, HOME, KWS_DATA_DIR (when set: the KWS trainers read
+    their data from it) and `variables` set, so a variable left in the caller's shell (EPOCHS,
+    REMAT_PLAN, ...) cannot change the run."""
     binary = BUILD / TRAINERS[example]
     if not binary.is_file():
         raise FrontierError(f"{binary} does not exist: build the examples preset first "
                             f"(cmake --build --preset examples)")
-    env = {"PATH": os.environ.get("PATH", ""), "HOME": os.environ.get("HOME", ""), **variables}
+    env = {"PATH": os.environ.get("PATH", ""), "HOME": os.environ.get("HOME", "")}
+    if "KWS_DATA_DIR" in os.environ:
+        env["KWS_DATA_DIR"] = os.environ["KWS_DATA_DIR"]
+    env.update(variables)
     try:
         done = subprocess.run([str(binary)], cwd=cwd, env=env, capture_output=True,
                               timeout=TIMEOUT_S)

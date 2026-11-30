@@ -162,3 +162,28 @@ def test_a_trainer_past_the_timeout_is_one_named_error(tmp_path, monkeypatch):
     monkeypatch.setattr(subprocess, "run", hang)
     with pytest.raises(FrontierError, match=rf"{re.escape(str(binary))} ran past 3600 s"):
         run_trainer("har_classifier", {})
+
+
+@pytest.mark.parametrize("kws_dir", (None, "/data/kws"))
+def test_a_trainer_run_sees_kws_data_dir_when_set_and_nothing_else_from_the_shell(
+        tmp_path, monkeypatch, kws_dir):
+    monkeypatch.setattr(remat_frontier, "BUILD", tmp_path)
+    binary = tmp_path / remat_frontier.TRAINERS["har_classifier"]
+    binary.parent.mkdir(parents=True)
+    binary.touch()
+    monkeypatch.setenv("EPOCHS", "9")
+    if kws_dir is None:
+        monkeypatch.delenv("KWS_DATA_DIR", raising=False)
+    else:
+        monkeypatch.setenv("KWS_DATA_DIR", kws_dir)
+    seen = {}
+
+    def record(cmd, **kwargs):
+        seen.update(kwargs["env"])
+        return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+    monkeypatch.setattr(subprocess, "run", record)
+    run_trainer("har_classifier", {"DRY_PLAN": "1"})
+    assert sorted(seen) == sorted(["PATH", "HOME", "DRY_PLAN"]
+                                  + ([] if kws_dir is None else ["KWS_DATA_DIR"]))
+    assert seen.get("KWS_DATA_DIR") == kws_dir

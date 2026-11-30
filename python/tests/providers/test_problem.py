@@ -1,12 +1,11 @@
 import json
-import re
 from collections import OrderedDict
 
 import pytest
 import torch
 from torch import nn
 
-from odt.planner import UnsupportedProblem, parse_problem, require_supported
+from odt.planner import parse_problem, require_supported
 from odt.providers import UnsupportedLayerError, build_problem, problem_bytes
 from tests.planner_oracle import residual_doc
 
@@ -117,7 +116,7 @@ def test_a_residual_problem_carries_inputs_as_every_layers_last_key() -> None:
     assert problem_bytes(p) == problem_bytes(residual_doc())
 
 
-def test_a_residual_problem_loads_and_the_planner_refuses_it() -> None:
+def test_a_residual_problem_loads_and_the_planner_accepts_it() -> None:
     problem = parse_problem(
         problem_bytes(build_problem(_ResidualHead(), (1, 2, 8), "CROSS_ENTROPY"))
     )
@@ -129,11 +128,7 @@ def test_a_residual_problem_loads_and_the_planner_refuses_it() -> None:
         (4,),
         (5,),
     ]
-    with pytest.raises(
-        UnsupportedProblem,
-        match=re.escape("layers[2].inputs: [2, 0] has no C reference run"),
-    ):
-        require_supported(problem, 1)
+    assert require_supported(problem, 1) is None
 
 
 class _SharedRelu(nn.Module):

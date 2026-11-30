@@ -1,7 +1,8 @@
 """Rewrites the planner's C reference outputs (goldens) from the built example trainers.
 
 Run after `cmake --build --preset examples`, with the HAR and mnist_cnn data prepared (the
-trainers load their dataset before they dump or plan; they run from the repository root):
+trainers load their dataset before they dump or plan; they run from the repository root).
+kws_tcresnet8 needs no data: it dumps and plans from PLAN_MODE_VARIABLES alone.
 
     uv run python -B python/tests/planner_goldens/regenerate.py
 
@@ -24,12 +25,24 @@ TRAINERS = {
     "har": BUILD / "har_classifier/train_c_har_classifier",
     "har_finetune": BUILD / "har_classifier/train_c_har_classifier_finetune",
     "mnist_cnn": BUILD / "mnist_cnn/train_c_mnist_cnn",
+    "har_residual": BUILD / "har_classifier/train_c_har_residual",
+    "kws_tcresnet8": BUILD / "kws_tcresnet8/train_c_kws_tcresnet8",
+}
+# Every run of the model gets these: the TC-ResNet8 trainer's data-free plan mode (setup A's
+# input length and class count) at the batch of 1 the problem is written at.
+PLAN_MODE_VARIABLES = {
+    "kws_tcresnet8": {"TCR_INPUT_LEN": "98", "TCR_NUM_CLASSES": "12", "TCR_MICROBATCH": "1"},
 }
 
 
 def run_trainer(model: str, variables: dict[str, str]) -> subprocess.CompletedProcess:
-    """One trainer run with only PATH, HOME and the given variables set."""
-    env = {"PATH": os.environ.get("PATH", ""), "HOME": os.environ.get("HOME", ""), **variables}
+    """One trainer run with only PATH, HOME, KWS_DATA_DIR (when set), the model's plan-mode
+    variables and the given variables set."""
+    env = {"PATH": os.environ.get("PATH", ""), "HOME": os.environ.get("HOME", "")}
+    if "KWS_DATA_DIR" in os.environ:
+        env["KWS_DATA_DIR"] = os.environ["KWS_DATA_DIR"]
+    env.update(PLAN_MODE_VARIABLES.get(model, {}))
+    env.update(variables)
     done = subprocess.run([str(TRAINERS[model])], cwd=ROOT, env=env, capture_output=True,
                           timeout=600)
     if done.returncode != 0:
@@ -44,14 +57,34 @@ def write_problem(model: str) -> None:
     (HERE / f"{model}.problem.hash").write_bytes(done.stderr)
 
 
-def sample_plans(model: str, n: int) -> list[str]:
-    """Per in-place setting: keep all, keep only ACT n, each inner ACT kept alone, and 32
-    seeded random masks (ACT n is always kept)."""
+def forced_acts(doc: dict) -> set[int]:
+    """The ACTs every plan C runs keeps, read off the dumped problem: ACT n, every ACT j < n
+    whose readers are not exactly node j (C refuses a retain list that drops one), and every
+    output of a tracked, unfrozen BatchNorm1d (its forward must not run twice)."""
+    layers = doc["layers"]
+    n = len(layers)
+    readers = {j: set() for j in range(n + 1)}
+    for node, layer in enumerate(layers):
+        for b in layer.get("inputs", [node]):
+            readers[b].add(node)
+    forced = {j for j in range(1, n) if readers[j] != {j}}
+    forced |= {j + 1 for j, layer in enumerate(layers) if layer["type"] == "BATCHNORM1D"
+               and layer["trackRunningStats"] and not layer["frozen"]}
+    return forced | {n}
+
+
+def sample_plans(model: str, doc: dict) -> list[str]:
+    """Per in-place setting (a DAG has none: C refuses in-place dx on one): keep all, keep
+    only the forced ACTs, each other inner ACT kept with them, and 32 seeded random masks
+    (the forced ACTs always kept)."""
+    n = len(doc["layers"])
+    forced = forced_acts(doc)
+    dag = any("inputs" in layer for layer in doc["layers"])
     plans = []
-    for suffix in ("", "+inplace"):
+    for suffix in ("",) if dag else ("", "+inplace"):
         rng = random.Random(f"{model}{suffix}")
-        masks = [set(range(1, n + 1)), {n}] + [{j, n} for j in range(1, n)]
-        masks += [{j for j in range(1, n) if rng.random() < 0.5} | {n} for _ in range(32)]
+        masks = [set(range(1, n + 1)), forced] + [{j} | forced for j in range(1, n)]
+        masks += [{j for j in range(1, n) if rng.random() < 0.5} | forced for _ in range(32)]
         for kept in masks:
             plan = "retain:" + ",".join(map(str, sorted(kept))) + suffix
             if plan not in plans:
@@ -72,7 +105,8 @@ def write_dry_plans(model: str, plans: list[str]) -> None:
 
 def frontier_plans(model: str) -> list[str]:
     """Every frontier plan the planner computes from the problem just written, with and
-    without in-place dx: the parity tests need C's line for each. The planner chooses these
+    without in-place dx: the parity tests need C's line for each. Chain models only: the
+    planner does not solve a DAG's plan space yet. The planner chooses these
     plans itself; the FRONTIER table in test_planner_frontier.py, pinned from a second
     derivation, is what keeps that honest, so never replace it with this function's output."""
     sys.path.insert(0, str(ROOT / "python"))
@@ -87,9 +121,10 @@ def frontier_plans(model: str) -> list[str]:
 def main() -> None:
     for model in TRAINERS:
         write_problem(model)
-        n = len(json.loads((HERE / f"{model}.problem.json").read_bytes())["layers"])
-        plans = sample_plans(model, n)
-        plans += [p for p in frontier_plans(model) if p not in plans]
+        doc = json.loads((HERE / f"{model}.problem.json").read_bytes())
+        plans = sample_plans(model, doc)
+        if not any("inputs" in layer for layer in doc["layers"]):
+            plans += [p for p in frontier_plans(model) if p not in plans]
         write_dry_plans(model, plans)
         print(f"regenerate: {model}: problem and {len(plans)} DRY_PLAN lines written")
 

@@ -110,10 +110,11 @@ into it.
 ## What the planner accepts
 
 The schema is wider than the planner on purpose. The planner accepts only what a C
-reference run covers — the three example trainers: every dtype FLOAT32, `m` = 1, loss
-CROSS_ENTROPY, layer types CONV1D, RELU, MAXPOOL1D, AVGPOOL1D, FLATTEN, LINEAR, SOFTMAX,
-frozen or not, chain models only (a problem with `inputs` is refused naming its first
-non-chain layer; `ADD` is refused by type), at most 64 layers (the harness's
+reference run covers — the example trainers with goldens (HAR, HAR fine-tune, MNIST CNN,
+HAR residual, TC-ResNet8): every dtype FLOAT32, `m` = 1, loss CROSS_ENTROPY, layer types
+CONV1D, RELU, MAXPOOL1D, AVGPOOL1D, FLATTEN, LINEAR, SOFTMAX, ADD, BATCHNORM1D (affine,
+tracked or not), ADAPTIVE_AVGPOOL1D and DROPOUT, frozen or not, chain and DAG models (a
+problem with `inputs`), at most 64 layers (the harness's
 `REMAT_SELECT_MAX_LAYERS`), an input of rank at most 8 with the batch axis counted (C
 can neither dump nor train a higher one; `accept.py`), an ACT wire of at most `SIZE_MAX`
 elements and at most `SIZE_MAX` bytes and wires that total at most `SIZE_MAX` bytes, as
@@ -123,6 +124,17 @@ totalling at most `SIZE_MAX`, as C's plan build does (these four limits are in
 `cmodel/table.py`). Everything else raises `UnsupportedProblem` naming the field, before
 any plan is built. Widening it is one rule in `accept.py`, the matching rule in the
 copy of C (`cmodel/`), a C reference case and its goldens — never a schema change.
+
+On a DAG, two C rules bound the plans C runs:
+
+- **Rule F.** A retain plan keeps every ACT j < n that a node other than node j reads (a
+  skip or a branch point), and C refuses a list that drops one. Under it, C's index-run
+  recompute (each dropped run is recomputed from the kept ACT below it) never needs a
+  buffer of another branch.
+- **No in-place dx.** C refuses `+inplace` on a DAG.
+
+A tracked, unfrozen BatchNorm1d updates its running statistics in its forward, so C never
+recomputes it: every plan keeps its output.
 
 ## How it is exact, in short
 
@@ -145,7 +157,12 @@ field on the plan: a medium change, not one more class.
 `cmodel/` is the planner's only copy of C rules: the wire table, the retain steps and
 buffer ranges (with and without in-place dx), the costs, the peaks and ARENA's five
 placement orders. `python/tests/test_planner_cmodel.py` checks it against committed C
-output in `python/tests/planner_goldens/`: the three trainers' problem files and their
-`DRY_PLAN` lines for a fixed sample of plans and for every frontier plan. Those files are
-written only by `python/tests/planner_goldens/regenerate.py` (it runs the built trainers;
-see its docstring); after a C change to plans or placement, rerun it and review the diff.
+output in `python/tests/planner_goldens/`: the trainers' problem files and their
+`DRY_PLAN` lines for a fixed sample of plans (on a DAG, each keeps F and every tracked
+BatchNorm1d output, and none is in-place) and, for the chain models, every frontier plan.
+Those files are written only by `python/tests/planner_goldens/regenerate.py` (it runs the
+built trainers; see its docstring); after a C change to plans or placement, rerun it and
+review the diff. The TC-ResNet8 trainer dumps and plans without its dataset: the script
+runs it with `TCR_INPUT_LEN=98`, `TCR_NUM_CLASSES=12` and `TCR_MICROBATCH=1` (the
+problem is written at batch 1), and passes `KWS_DATA_DIR` through when it is set, as
+`examples/_shared/remat_frontier.py` does.

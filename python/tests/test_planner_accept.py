@@ -1,4 +1,5 @@
-"""The planner accepts only what the three C trainers exercise, and refuses the rest by name."""
+"""The planner accepts only what the C trainers with goldens exercise; it refuses the rest by
+name."""
 import dataclasses
 import json
 import re
@@ -11,7 +12,8 @@ from tests.planner_oracle import residual_doc
 
 GOLDENS = Path(__file__).resolve().parent / "planner_goldens"
 HAR = load_problem(GOLDENS / "har.problem.json")
-TYPES = "CONV1D, RELU, MAXPOOL1D, AVGPOOL1D, FLATTEN, LINEAR, SOFTMAX"
+TYPES = ("CONV1D, RELU, MAXPOOL1D, AVGPOOL1D, FLATTEN, LINEAR, SOFTMAX, ADD, BATCHNORM1D, "
+         "ADAPTIVE_AVGPOOL1D, DROPOUT")
 
 
 def refused(problem, m, message):
@@ -19,8 +21,9 @@ def refused(problem, m, message):
         require_supported(problem, m)
 
 
-@pytest.mark.parametrize("model", ("har", "har_finetune", "mnist_cnn"))
-def test_the_three_c_trainers_are_accepted_at_a_micro_batch_of_1(model):
+@pytest.mark.parametrize("model", ("har", "har_finetune", "mnist_cnn", "har_residual",
+                                   "kws_tcresnet8"))
+def test_the_c_trainers_are_accepted_at_a_micro_batch_of_1(model):
     assert require_supported(load_problem(GOLDENS / f"{model}.problem.json"), 1) is None
 
 
@@ -59,9 +62,7 @@ def test_a_non_float32_layer_dtype_is_refused_naming_the_layer(field, attr):
             f"layers[4].{field}: BFP has no C reference run; the planner accepts FLOAT32")
 
 
-@pytest.mark.parametrize("kind", ("BATCHNORM1D", "LAYERNORM", "GROUPNORM", "DROPOUT",
-                                  "CONV1D_TRANSPOSED", "ADAPTIVE_AVGPOOL1D", "QUANTIZATION",
-                                  "ADD"))
+@pytest.mark.parametrize("kind", ("LAYERNORM", "GROUPNORM", "CONV1D_TRANSPOSED", "QUANTIZATION"))
 def test_a_layer_type_without_a_c_reference_run_is_refused_naming_the_layer(kind):
     layers = list(HAR.layers)
     layers[1] = dataclasses.replace(layers[1], type=kind)
@@ -69,18 +70,15 @@ def test_a_layer_type_without_a_c_reference_run_is_refused_naming_the_layer(kind
             f"layers[1].type: {kind} has no C reference run; the planner accepts {TYPES}")
 
 
-def test_a_dag_problem_is_refused_naming_its_first_non_chain_layer_before_its_types():
-    # layers[2] is also an ADD: the wiring rule comes before the type rule
-    p = parse_problem(json.dumps(residual_doc()).encode())
-    refused(p, 1, "layers[2].inputs: [2, 0] has no C reference run; the planner accepts chain "
-                  "models only (no 'inputs' key)")
+def test_a_dag_problem_is_accepted():
+    assert require_supported(parse_problem(json.dumps(residual_doc()).encode()), 1) is None
 
 
 def test_a_problem_of_more_than_64_layers_is_refused_before_its_layers_are_checked():
     relu = HAR.layers[1]
     assert require_supported(dataclasses.replace(HAR, layers=(relu,) * 64), 1) is None
-    dropout_first = (dataclasses.replace(relu, type="DROPOUT"),) + (relu,) * 64
-    refused(dataclasses.replace(HAR, layers=dropout_first), 1,
+    layernorm_first = (dataclasses.replace(relu, type="LAYERNORM"),) + (relu,) * 64
+    refused(dataclasses.replace(HAR, layers=layernorm_first), 1,
             "layers: 65 has no C reference run; the planner accepts at most 64 layers (the "
             "example harness's REMAT_SELECT_MAX_LAYERS)")
 

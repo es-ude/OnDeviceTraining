@@ -1,11 +1,13 @@
-"""What the planner accepts: only inputs a C reference run checks (the three example trainers).
+"""What the planner accepts: only inputs a C reference run checks (the example trainers whose
+goldens live in python/tests/planner_goldens).
 
 Widening it is one rule here plus its C reference case and its copy-of-C rule, never a
 schema change: the schema already holds every dtype, loss and layer type.
 """
 from odt.planner.schema import Problem, is_int
 
-ACCEPTED_TYPES = ("CONV1D", "RELU", "MAXPOOL1D", "AVGPOOL1D", "FLATTEN", "LINEAR", "SOFTMAX")
+ACCEPTED_TYPES = ("CONV1D", "RELU", "MAXPOOL1D", "AVGPOOL1D", "FLATTEN", "LINEAR", "SOFTMAX",
+                  "ADD", "BATCHNORM1D", "ADAPTIVE_AVGPOOL1D", "DROPOUT")
 # REMAT_SELECT_MAX_LAYERS in examples/_shared/remat_select.h: the harness refuses a retain plan
 # for a longer model, so no plan for one could run.
 MAX_LAYERS = 64
@@ -41,10 +43,6 @@ def require_supported(problem: Problem, m: int) -> None:
     if len(problem.layers) > MAX_LAYERS:
         _refuse("layers", len(problem.layers),
                 f"at most {MAX_LAYERS} layers (the example harness's REMAT_SELECT_MAX_LAYERS)")
-    for j, layer in enumerate(problem.layers):
-        if layer.inputs is not None and layer.inputs != (j,):
-            _refuse(f"layers[{j}].inputs", list(layer.inputs),
-                    "chain models only (no 'inputs' key)")
     for j, layer in enumerate(problem.layers):
         if layer.type not in ACCEPTED_TYPES:
             _refuse(f"layers[{j}].type", layer.type, ", ".join(ACCEPTED_TYPES))

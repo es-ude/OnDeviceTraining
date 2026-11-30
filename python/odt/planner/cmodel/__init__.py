@@ -20,10 +20,8 @@ from odt.planner.cmodel.program import (
     LOSS_BACKWARD,
     LOSS_FORWARD,
     META,
-    NONE,
-    READ,
     REFORWARD,
-    WRITE,
+    SUM,
     Operand,
     PlanNumbers,
     Range,
@@ -35,4 +33,5 @@ from odt.planner.cmodel.program import (
     scan_ranges,
     step_live,
 )
-from odt.planner.cmodel.table import ALIGN, Wire, WireTable, placed, wire_table
+from odt.planner.cmodel.table import (ACC, ALIGN, NONE, READ, WRITE, Wire, WireTable, placed,
+                                      wire_table)

@@ -37,8 +37,6 @@ class Wire:
 @dataclass(frozen=True)
 class WireTable:
     n: int
-    deepest: int  # the first layer with parameters that trains; n when none does
-    top: int  # the last layer the backward runs: n - 2 under cross entropy
     has_backward: bool
     wires: tuple[Wire, ...]
     layer_types: tuple[str, ...]
@@ -46,17 +44,16 @@ class WireTable:
     layer_cost: tuple[int, ...]  # the forward's multiply-accumulate count
     # Node j's input buffers; entry n is the loss, which reads ACT n (C's loss slices sit at
     # node n too). A chain has inputs[j] == (j,) throughout.
-    inputs: tuple[tuple[int, ...], ...] = ()
-    readers: tuple[tuple[int, ...], ...] = ()  # buffer b: the distinct nodes reading it, ascending
-    needs_grad: tuple[bool, ...] = ()  # [n + 1] modelGradFlags: d loss / d ACT b is computed
-    runs_backward: tuple[bool, ...] = ()  # [n] modelGradFlags: BACKWARD(j) runs
-    grad_of: tuple[int, ...] = ()  # [n + 1] gradIdOf: buffer b's GRAD wire, or NONE
-    dx: tuple[tuple[tuple[int, str], ...], ...] = ()  # [n][slot] (wire, WRITE/ACC/READ)
-    updates_state: tuple[bool, ...] = ()  # [n] layerForwardUpdatesState: never recompute it
-    is_chain: bool = True
-
-    def grad_id(self, l: int) -> int:
-        return self.grad_of[l]
+    inputs: tuple[tuple[int, ...], ...]
+    # buffer b: the distinct nodes reading it, ascending. readers[n] == (n,), the loss: skip
+    # node n before indexing a per-node array, which has n entries
+    readers: tuple[tuple[int, ...], ...]
+    needs_grad: tuple[bool, ...]  # [n + 1] modelGradFlags: d loss / d ACT b is computed
+    runs_backward: tuple[bool, ...]  # [n] modelGradFlags: BACKWARD(j) runs
+    grad_of: tuple[int, ...]  # [n + 1] gradIdOf: buffer b's GRAD wire, or NONE
+    dx: tuple[tuple[tuple[int, str], ...], ...]  # [n][slot] (wire, WRITE/ACC/READ)
+    updates_state: tuple[bool, ...]  # [n] layerForwardUpdatesState: never recompute it
+    is_chain: bool
 
 
 def placed(nbytes: int) -> int:
@@ -136,10 +133,7 @@ def wire_table(problem: Problem, m: int) -> WireTable:
     shapes = [problem.input.shape] + [layer.out_shape for layer in layers]
     elements = [m * math.prod(shape[1:]) for shape in shapes]
     act_dtype = [problem.input.dtype.kind] + [layer.output_dtype.kind for layer in layers]
-    deepest = next((j for j, layer in enumerate(layers)
-                    if layer.type in PARAM_TYPES and not layer.frozen), n)
     cross_entropy = problem.loss == "CROSS_ENTROPY"
-    top = n - 1 - (1 if cross_entropy else 0)
     needs_grad, runs_backward = grad_flags(layers, inputs, cross_entropy)
     has_backward = needs_grad[n - 1 if cross_entropy else n]
     wires = [Wire("ACT", j, elements[j] * FLOAT32_BYTES, act_dtype[j]) for j in range(n + 1)]
@@ -187,7 +181,7 @@ def wire_table(problem: Problem, m: int) -> WireTable:
                 f"layers: more than {SIZE_MAX} forward cost in total (passed at layers[{j}]) "
                 f"has no C reference run; the planner accepts layers whose forward costs total "
                 f"at most {SIZE_MAX}, as C's plan build does")
-    return WireTable(n, deepest, top, has_backward, tuple(wires),
+    return WireTable(n, has_backward, tuple(wires),
                      tuple(layer.type for layer in layers),
                      tuple(backward_reads_input(layer) for layer in layers), costs,
                      inputs, readers, needs_grad, runs_backward, tuple(grad_of), dx,

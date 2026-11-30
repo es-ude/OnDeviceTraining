@@ -24,7 +24,7 @@ def _layer(
     layer: dict[str, object] = {
         "type": block["odt_type"],
         "frozen": bool(block["frozen"]),
-        "trackRunningStats": False,
+        "trackRunningStats": bool(block["track_running_stats"]),
         "outShape": _plain(block["out_shape"]),
         "outputDtype": _plain(block["output_q"]),
         "propLossDtype": _plain(block["prop_loss_q"]),

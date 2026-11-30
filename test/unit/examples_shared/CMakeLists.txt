@@ -62,6 +62,11 @@ target_link_libraries(UnitTestRematSelect PRIVATE
         SoftmaxApi
         FlattenApi
         Pool1dApi
+        AdaptivePool1dApi
+        BatchNorm1dApi
+        BatchNorm1d
+        DropoutApi
+        Dropout
         LayerQuant
         LayerCommon
         Kernel

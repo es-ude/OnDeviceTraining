@@ -7,9 +7,12 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "AdaptivePool1dApi.h"
 #include "AddApi.h"
+#include "BatchNorm1dApi.h"
 #include "Conv1dApi.h"
 #include "DeathTest.h"
+#include "DropoutApi.h"
 #include "FlattenApi.h"
 #include "Layer.h"
 #include "LayerQuant.h"
@@ -130,8 +133,14 @@ void testTheRetainPresetsResolveAgainstTheModel(void) {
     rematSelection_t sqrt12 = selectFor("retain:sqrt", HAR_N);
     rematSelectRetainMask(&sqrt12, &MODEL_CHAIN(model, HAR_N), mask);
     assertKeeps(mask, HAR_N, (const size_t[]){4, 8, 12}, 3, "retain:sqrt, n = 12");
+    layer_t relus[16];
+    layer_t *relu16[16];
+    for (size_t l = 0; l < 16u; l++) {
+        relus[l] = (layer_t){.type = RELU, .config = NULL};
+        relu16[l] = &relus[l];
+    }
     rematSelection_t sqrt16 = selectFor("retain:sqrt", 16);
-    rematSelectRetainMask(&sqrt16, &MODEL_CHAIN(NULL, 16), mask);
+    rematSelectRetainMask(&sqrt16, &MODEL_CHAIN(relu16, 16), mask);
     assertKeeps(mask, 16, (const size_t[]){4, 8, 12, 16}, 4, "retain:sqrt, n = 16");
     rematSelection_t speed = selectFor("retain:speed", HAR_N);
     rematSelectRetainMask(&speed, &MODEL_CHAIN(model, HAR_N), mask);
@@ -148,6 +157,50 @@ void testTheRetainPresetsResolveAgainstTheModel(void) {
                              configKeysOf(&sqrt12));
     TEST_ASSERT_EQUAL_STRING(", \"remat_storage\": \"heap\", \"remat_plan\": \"retain:speed\"",
                              configKeysOf(&speed));
+}
+
+/* The presets keep what C refuses to drop: an ACT a node other than the next one reads (rule F,
+ * on a DAG) and a tracked BatchNorm1d's output, which C never recomputes. An explicit list is the
+ * user's plan and passes through as written. */
+void testTheRetainPresetsKeepFAndEveryStatefulOutput(void) {
+    /* n0 ReLU(b0); n1 Linear(b1); n2 ReLU(b2); n3 ADD(b1, b3); n4 Linear(b4): node 3 reads ACT 1.
+     * Without F, sqrt (k = 3) keeps {3, 5} and speed {2, 5}. */
+    static const layerType_t dagTypes[5] = {RELU, LINEAR, RELU, ADD, LINEAR};
+    static const uint16_t dagStart[6] = {0, 1, 2, 3, 5, 6};
+    static const uint16_t dagIds[6] = {0, 1, 2, 1, 3, 4};
+    layer_t dagLayers[5];
+    layer_t *dag[5];
+    for (size_t l = 0; l < 5u; l++) {
+        dagLayers[l] = (layer_t){.type = dagTypes[l], .config = NULL};
+        dag[l] = &dagLayers[l];
+    }
+    const model_t dagModel = {dag, 5u, dagStart, dagIds};
+    bool mask[6];
+    rematSelection_t sqrt = selectFor("retain:sqrt", 5u);
+    rematSelectRetainMask(&sqrt, &dagModel, mask);
+    assertKeeps(mask, 5u, (const size_t[]){1, 3, 5}, 3, "retain:sqrt on the DAG");
+    rematSelection_t speed = selectFor("retain:speed", 5u);
+    rematSelectRetainMask(&speed, &dagModel, mask);
+    assertKeeps(mask, 5u, (const size_t[]){1, 2, 5}, 3, "retain:speed on the DAG");
+
+    /* Conv -> tracked BN -> ReLU -> Linear: sqrt (k = 2) keeps ACT 2 anyway; speed keeps only
+     * the GEMM outputs {1, 4} without the stateful rule. */
+    batchNorm1dConfig_t bnConfig = {.trackRunningStats = true, .frozen = false};
+    layerConfig_t bnUnion = {.batchNorm1d = &bnConfig};
+    layer_t chainLayers[4] = {{.type = CONV1D, .config = NULL},
+                              {.type = BATCHNORM1D, .config = &bnUnion},
+                              {.type = RELU, .config = NULL},
+                              {.type = LINEAR, .config = NULL}};
+    layer_t *chain[4] = {&chainLayers[0], &chainLayers[1], &chainLayers[2], &chainLayers[3]};
+    rematSelection_t chainSqrt = selectFor("retain:sqrt", 4u);
+    rematSelectRetainMask(&chainSqrt, &MODEL_CHAIN(chain, 4u), mask);
+    assertKeeps(mask, 4u, (const size_t[]){2, 4}, 2, "retain:sqrt on the BN chain");
+    rematSelection_t chainSpeed = selectFor("retain:speed", 4u);
+    rematSelectRetainMask(&chainSpeed, &MODEL_CHAIN(chain, 4u), mask);
+    assertKeeps(mask, 4u, (const size_t[]){1, 2, 4}, 3, "retain:speed on the BN chain");
+    rematSelection_t list = selectFor("retain:4", 4u);
+    rematSelectRetainMask(&list, &MODEL_CHAIN(chain, 4u), mask);
+    assertKeeps(mask, 4u, (const size_t[]){4}, 1, "retain:4 on the BN chain");
 }
 
 void testTheOtherPlansKeepTheirNames(void) {
@@ -626,6 +679,117 @@ void testTheProblemOfAResidualModelIsThePythonSchemasBytes(void) {
     freeConv1dLayer(conv);
 }
 
+static size_t occurrencesIn(const char *text, const char *needle) {
+    size_t count = 0;
+    for (const char *p = text; (p = strstr(p, needle)) != NULL; p++) {
+        count++;
+    }
+    return count;
+}
+
+/* TC-ResNet8's layer types in one chain, input [1, 2, 8]: Conv1d 2->4 k3 SAME, a tracked
+ * BatchNorm1d, ReLU, AdaptiveAvgPool1d to 1, Flatten, Dropout, Linear 4->3, Softmax. The planner
+ * reads trackRunningStats to never recompute the BN, so only node 1 carries true. */
+void testTheProblemOfABatchNormModelMarksItsTrackedNorm(void) {
+    static quantization_t floatQ;
+    static quantization_t boolQ;
+    initFloat32Quantization(&floatQ);
+    initBoolQuantization(&boolQ);
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, &floatQ);
+    const rngKey_t key = rngKeyFromSeed(1u);
+    inputHeader_t maskHeader;
+    tensor_t *mask = (tensor_t *)makeInputHeader(&maskHeader, (const size_t[]){1, 4}, 2u, &boolQ);
+    layer_t *model[8] = {
+        conv1dLayerInit(&(conv1dInit_t){.inChannels = 2,
+                                        .outChannels = 4,
+                                        .kernelSize = 3,
+                                        .padding = SAME,
+                                        .weightInit.key = &key},
+                        &lq),
+        batchNorm1dLayerInit(&(batchNorm1dInit_t){.numChannels = 4}, &lq),
+        reluLayerInit(&lq),
+        adaptiveAvgPool1dLayerInit(&(adaptiveAvgPool1dInit_t){.outputSize = 1}, &lq),
+        flattenLayerInit(),
+        dropoutLayerInit(0.5f, mask, lq.outputQ, lq.propLossQ),
+        linearLayerInit(&(linearInit_t){.inFeatures = 4, .outFeatures = 3, .weightInit.key = &key},
+                        &lq),
+        softmaxLayerInit(&lq)};
+    inputHeader_t in;
+    const tensor_t *x = makeInputHeader(&in, (const size_t[]){1, 2, 8}, 3u, &floatQ);
+    TEST_ASSERT_TRUE(dumpOf(model, 8u, g_crossEntropy, x));
+    TEST_ASSERT_NOT_NULL(
+        strstr(g_printed, "{\"type\":\"BATCHNORM1D\",\"frozen\":false,\"trackRunningStats\":true,"
+                          "\"outShape\":[1,4,8],"));
+    TEST_ASSERT_EQUAL_size_t(1, occurrencesIn(g_printed, "\"trackRunningStats\":true"));
+    TEST_ASSERT_EQUAL_size_t(7, occurrencesIn(g_printed, "\"trackRunningStats\":false"));
+    TEST_ASSERT_NOT_NULL(strstr(g_printed, "{\"type\":\"ADAPTIVE_AVGPOOL1D\",\"frozen\":false,"
+                                           "\"trackRunningStats\":false,\"outShape\":[1,4,1],"));
+    TEST_ASSERT_NOT_NULL(strstr(g_printed, "{\"type\":\"DROPOUT\",\"frozen\":false,"
+                                           "\"trackRunningStats\":false,\"outShape\":[1,4],"));
+    freeSoftmaxLayer(model[7]);
+    freeLinearLayer(model[6]);
+    freeDropoutLayer(model[5]);
+    freeFlattenLayer(model[4]);
+    freeAdaptiveAvgPool1dLayer(model[3]);
+    freeReluLayer(model[2]);
+    freeBatchNorm1dLayer(model[1]);
+    freeConv1dLayer(model[0]);
+}
+
+/* The providers twin's bytes for nn.Sequential(Conv1d(2, 4, 3, padding=1), BatchNorm1d(4), ReLU(),
+ * Flatten(), Linear(32, 3)) at [1, 2, 8], CROSS_ENTROPY: python/tests/providers/test_problem.py
+ * pins the same line. */
+static const char g_bnChainProblem[] =
+    "{\"schema_version\":0,\"input\":{\"shape\":[1,2,8],\"dtype\":{\"kind\":\"FLOAT32\"}},"
+    "\"loss\":\"CROSS_ENTROPY\",\"layers\":["
+    "{\"type\":\"CONV1D\",\"frozen\":false,\"trackRunningStats\":false,\"outShape\":[1,4,8],"
+    "\"outputDtype\":{\"kind\":\"FLOAT32\"},\"propLossDtype\":{\"kind\":\"FLOAT32\"},"
+    "\"cost\":{\"macPerElement\":6}},"
+    "{\"type\":\"BATCHNORM1D\",\"frozen\":false,\"trackRunningStats\":true,\"outShape\":[1,4,8],"
+    "\"outputDtype\":{\"kind\":\"FLOAT32\"},\"propLossDtype\":{\"kind\":\"FLOAT32\"}},"
+    "{\"type\":\"RELU\",\"frozen\":false,\"trackRunningStats\":false,\"outShape\":[1,4,8],"
+    "\"outputDtype\":{\"kind\":\"FLOAT32\"},\"propLossDtype\":{\"kind\":\"FLOAT32\"}},"
+    "{\"type\":\"FLATTEN\",\"frozen\":false,\"trackRunningStats\":false,\"outShape\":[1,32],"
+    "\"outputDtype\":{\"kind\":\"FLOAT32\"},\"propLossDtype\":{\"kind\":\"FLOAT32\"}},"
+    "{\"type\":\"LINEAR\",\"frozen\":false,\"trackRunningStats\":false,\"outShape\":[1,3],"
+    "\"outputDtype\":{\"kind\":\"FLOAT32\"},\"propLossDtype\":{\"kind\":\"FLOAT32\"},"
+    "\"cost\":{\"macPerElement\":32}},"
+    "{\"type\":\"SOFTMAX\",\"frozen\":false,\"trackRunningStats\":false,\"outShape\":[1,3],"
+    "\"outputDtype\":{\"kind\":\"FLOAT32\"},\"propLossDtype\":{\"kind\":\"FLOAT32\"}}"
+    "]}\n";
+
+void testTheProblemOfABatchNormChainIsTheProvidersBytes(void) {
+    static quantization_t floatQ;
+    initFloat32Quantization(&floatQ);
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, &floatQ);
+    const rngKey_t key = rngKeyFromSeed(1u);
+    layer_t *model[6] = {
+        conv1dLayerInit(&(conv1dInit_t){.inChannels = 2,
+                                        .outChannels = 4,
+                                        .kernelSize = 3,
+                                        .padding = SAME,
+                                        .weightInit.key = &key},
+                        &lq),
+        batchNorm1dLayerInit(&(batchNorm1dInit_t){.numChannels = 4}, &lq),
+        reluLayerInit(&lq),
+        flattenLayerInit(),
+        linearLayerInit(&(linearInit_t){.inFeatures = 32, .outFeatures = 3, .weightInit.key = &key},
+                        &lq),
+        softmaxLayerInit(&lq)};
+    inputHeader_t in;
+    const tensor_t *x = makeInputHeader(&in, (const size_t[]){1, 2, 8}, 3u, &floatQ);
+    TEST_ASSERT_TRUE(dumpOf(model, 6u, g_crossEntropy, x));
+    TEST_ASSERT_EQUAL_STRING(g_bnChainProblem, g_printed);
+    freeSoftmaxLayer(model[5]);
+    freeLinearLayer(model[4]);
+    freeFlattenLayer(model[3]);
+    freeReluLayer(model[2]);
+    freeBatchNorm1dLayer(model[1]);
+    freeConv1dLayer(model[0]);
+}
+
 /* The reason goes to stderr, here moved onto the harness's stdout. Exit 0 =
  * dumped, 1 = refused with nothing written, 2 = refused after writing. */
 static void exitWithTheDumpVerdict(FILE *json, layer_t **model, size_t n, lossConfig_t loss,
@@ -651,9 +815,9 @@ void testTheProblemDumpRefusesWhatTheProblemCannotHold(void) {
     symOut.outputQ = &symQ;
     layerQuant_t symDx = lq;
     symDx.propLossQ = &symQ;
-    layer_t dropout = {.type = DROPOUT, .config = NULL};
+    layer_t conv2d = {.type = CONV2D, .config = NULL};
     layer_t unknown = {.type = (layerType_t)99, .config = NULL};
-    layer_t *relu[2] = {reluLayerInit(&lq), &dropout};
+    layer_t *relu[2] = {reluLayerInit(&lq), &conv2d};
     layer_t *bad[2] = {&unknown, NULL};
     layer_t *reluSymOut[1] = {reluLayerInit(&symOut)};
     layer_t *reluSymDx[1] = {reluLayerInit(&symDx)};
@@ -681,14 +845,16 @@ void testTheProblemDumpRefusesWhatTheProblemCannotHold(void) {
     ASSERT_EXITS_WITH_OUTPUT(1, "ERROR: DUMP_PROBLEM: unknown lossFuncType_t 7",
                              exitWithTheDumpVerdict(tmpfile(), relu, 1u, unknownLoss, x));
     ASSERT_EXITS_WITH_OUTPUT(1,
-                             "ERROR: DUMP_PROBLEM: layer 1 has layerType_t 10, which the problem "
+                             "ERROR: DUMP_PROBLEM: layer 1 has layerType_t 15, which the problem "
                              "dump does not write (it writes CONV1D, RELU, MAXPOOL1D, AVGPOOL1D, "
-                             "FLATTEN, LINEAR, SOFTMAX and ADD)",
+                             "ADAPTIVE_AVGPOOL1D, BATCHNORM1D, DROPOUT, FLATTEN, LINEAR, SOFTMAX "
+                             "and ADD)",
                              exitWithTheDumpVerdict(tmpfile(), relu, 2u, g_crossEntropy, x));
     ASSERT_EXITS_WITH_OUTPUT(1,
                              "ERROR: DUMP_PROBLEM: layer 0 has layerType_t 99, which the problem "
                              "dump does not write (it writes CONV1D, RELU, MAXPOOL1D, AVGPOOL1D, "
-                             "FLATTEN, LINEAR, SOFTMAX and ADD)",
+                             "ADAPTIVE_AVGPOOL1D, BATCHNORM1D, DROPOUT, FLATTEN, LINEAR, SOFTMAX "
+                             "and ADD)",
                              exitWithTheDumpVerdict(tmpfile(), bad, 1u, g_crossEntropy, x));
     ASSERT_EXITS_WITH_OUTPUT(
         1,
@@ -703,6 +869,27 @@ void testTheProblemDumpRefusesWhatTheProblemCannotHold(void) {
     freeReluLayer(relu[0]);
     freeReluLayer(reluSymOut[0]);
     freeReluLayer(reluSymDx[0]);
+}
+
+/* A BatchNorm1d without gamma and beta trains nothing, so it runs no backward, which the problem
+ * cannot say; no C reference run has one. Refused before a byte, naming the node. */
+void testTheProblemDumpRefusesABatchNormWithoutAffine(void) {
+    static quantization_t floatQ;
+    initFloat32Quantization(&floatQ);
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, &floatQ);
+    layer_t *model[2] = {
+        reluLayerInit(&lq),
+        batchNorm1dLayerInit(&(batchNorm1dInit_t){.numChannels = 4, .noAffine = true}, &lq)};
+    inputHeader_t in;
+    const tensor_t *x = makeInputHeader(&in, (const size_t[]){1, 4, 8}, 3u, &floatQ);
+    ASSERT_EXITS_WITH_OUTPUT(1,
+                             "ERROR: DUMP_PROBLEM: layer 1 is a BatchNorm1d without affine "
+                             "parameters, which the problem dump does not write (no C reference "
+                             "run has one)",
+                             exitWithTheDumpVerdict(tmpfile(), model, 2u, g_crossEntropy, x));
+    freeBatchNorm1dLayer(model[1]);
+    freeReluLayer(model[0]);
 }
 
 /* The trainers write the hash line to stderr, so a failure there has no
@@ -878,6 +1065,7 @@ int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testARetainListKeepsItsActsAndTheLastOne);
     RUN_TEST(testTheRetainPresetsResolveAgainstTheModel);
+    RUN_TEST(testTheRetainPresetsKeepFAndEveryStatefulOutput);
     RUN_TEST(testTheOtherPlansKeepTheirNames);
     RUN_TEST(testAMistypedRetainListStopsBeforeTraining);
     RUN_TEST(testTheInPlaceSuffixParsesOnEveryPlan);
@@ -897,7 +1085,10 @@ int main(void) {
     RUN_TEST(testTheProblemOfTheFinetuneModelMarksItsFrozenConvs);
     RUN_TEST(testABuilderMadeChainDumpsAsTheChain);
     RUN_TEST(testTheProblemOfAResidualModelIsThePythonSchemasBytes);
+    RUN_TEST(testTheProblemOfABatchNormModelMarksItsTrackedNorm);
+    RUN_TEST(testTheProblemOfABatchNormChainIsTheProvidersBytes);
     RUN_TEST(testTheProblemDumpRefusesWhatTheProblemCannotHold);
+    RUN_TEST(testTheProblemDumpRefusesABatchNormWithoutAffine);
     RUN_TEST(testAFailedHashLineFailsTheDump);
     RUN_TEST(testAFailedProblemWriteIsNamed);
     RUN_TEST(testTheDumpValidatesTheWiring);

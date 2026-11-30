@@ -234,3 +234,29 @@ def test_runs_set_their_own_knobs_only(tmp_path, monkeypatch):
         # the twin keeps its own default micro-batch (512), as in its R0/R1 rung runs
         assert ("KWT_MICROBATCH" in env) == (run.impl == "c")
     assert Run("mem", 0, micro_batch=1, recompute=True).env(tmp_path)["KWT_MICROBATCH"] == "1"
+
+
+def test_memory_table_labels_the_store_all_upper_bound(tmp_path, capsys):
+    # Under LIVENESS the analytic activation column (every node output) is an upper bound, not a
+    # split of the measured heap; each row names the plan its log ran, so a folder that mixes
+    # STORE_ALL and LIVENESS runs shows it.
+    from examples._shared.log_schema import dump_log
+    from examples.kws_kwt.compare import memory_report
+    from examples.kws_kwt.run_sweep import Run
+
+    for recompute, plan in ((False, "liveness"), (True, "store_all")):
+        run = Run("mem", 0, micro_batch=64, recompute=recompute)
+        run.out_dir(tmp_path).mkdir(parents=True)
+        dump_log(run.log_path(tmp_path), {
+            "impl": "c", "example": "kws_kwt", "config": {"epochs": 1, "remat_plan": plan},
+            "epochs": [], "final": {"test_loss": 1.0, "test_acc": 0.5, "test_auc": None,
+                                    "diverged": 0, "epochs_completed": 1},
+            "memory": {"dataset_b": 1, "loader_index_b": 1, "heap_peak_b": 3,
+                       "train_heap_peak_b": 400 * 2**20}})
+    memory_report(tmp_path)
+    out = capsys.readouterr().out
+    assert "saved act (store_all)" in out
+    assert any("upper bound" in line and "liveness" in line for line in out.splitlines())
+    rows = {line.split()[1]: line for line in out.splitlines() if line.startswith(" 64 ")}
+    assert "liveness" in rows["store"].split()
+    assert "store_all" in rows["recompute"].split()

@@ -14,7 +14,10 @@
   SpecAugment: mem_64_store and this sweep's tcr_mem_100), training wall time per run (the sum of
   the logged epoch times: load and test excluded; workstation runs only).
 - The memory table: the training heap (heap peak minus the dataset and the loader index) of the
-  mem_* runs next to an analytic split (analytic_memory) and the residual.
+  mem_* runs, with the remat plan each run logged, next to an analytic split (analytic_memory)
+  and the residual. The split's activation part counts every node output (the STORE_ALL set):
+  under LIVENESS it is an upper bound, the measured heap is the real number, and the residual
+  can be negative.
 - Loss and validation curves, mean over seeds.
 
 Diverged seeds are listed and kept out of every statistic. Only complete logs count.
@@ -276,7 +279,7 @@ def analytic_memory(micro_batch: int, recompute: bool, spec_aug: bool = True) ->
         "params": KWT_PARAMS * F32,
         "grads": KWT_PARAMS * F32,
         "m+v": 2 * KWT_PARAMS * F32,
-        "saved act": (micro_batch * node_outputs + BLOCKS * rows * t * 4 * d) * F32,
+        "saved act (store_all)": (micro_batch * node_outputs + BLOCKS * rows * t * 4 * d) * F32,
         "scores": BLOCKS * (1 if recompute else rows) * t * t * F32,
         "scratch": BLOCKS * (rows * t * 4 * d + t * t) * F32,
     }
@@ -285,25 +288,39 @@ def analytic_memory(micro_batch: int, recompute: bool, spec_aug: bool = True) ->
     return parts
 
 
+def remat_plan(path: Path) -> str:
+    try:
+        return str(load_log(path)["config"].get("remat_plan", "-"))
+    except (OSError, ValueError, KeyError):
+        return "-"
+
+
 def memory_report(root: Path) -> None:
     print("\nTraining heap (ODT_MEM_PROFILE: heap peak minus the dataset and the loader index; "
           "SpecAugment on, as kwt_c) next to the analytic split [MiB]; residual = measured - "
           "analytic sum; scores share = scores / (saved act + scores). m is the training "
           "micro-batch, and evaluation runs in chunks of m too, so each row is the memory of "
           "training at m:")
+    print("'saved act (store_all)' counts every node output: an upper bound under the liveness "
+          "plan, which frees outputs early; there the measured heap is the real number, the "
+          "residual can be negative and 'scores %' is a lower bound.")
     cols = list(analytic_memory(1, False))
-    print(f"{'m':>3} {'probs':<9} {'measured':>9} " + " ".join(f"{c:>9}" for c in cols)
+    widths = [max(9, len(c)) for c in cols]
+    print(f"{'m':>3} {'probs':<9} {'plan':<10} {'measured':>9} "
+          + " ".join(f"{c:>{w}}" for c, w in zip(cols, widths))
           + f" {'residual':>9} {'scores %':>9}")
     for m in MEM_MICRO_BATCHES:
         for recompute in (False, True):
             parts = analytic_memory(m, recompute)
-            measured = train_heap(Run("mem", 0, micro_batch=m, recompute=recompute).log_path(root))
+            path = Run("mem", 0, micro_batch=m, recompute=recompute).log_path(root)
+            measured = train_heap(path)
             mib = lambda b: f"{b / 2**20:>9.2f}"  # noqa: E731
             residual = "-" if measured is None else mib(measured - sum(parts.values()))
-            share = 100 * parts["scores"] / (parts["saved act"] + parts["scores"])
-            print(f"{m:>3} {'recompute' if recompute else 'store':<9} "
+            share = 100 * parts["scores"] / (parts["saved act (store_all)"] + parts["scores"])
+            print(f"{m:>3} {'recompute' if recompute else 'store':<9} {remat_plan(path):<10} "
                   f"{'-' if measured is None else mib(measured):>9} "
-                  + " ".join(mib(parts[c]) for c in cols) + f" {residual:>9} {share:>9.1f}")
+                  + " ".join(f"{parts[c] / 2**20:>{w}.2f}" for c, w in zip(cols, widths))
+                  + f" {residual:>9} {share:>9.1f}")
 
 
 def plot_curves(out_path: Path, root: Path) -> None:

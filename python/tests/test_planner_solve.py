@@ -1,6 +1,7 @@
 """The exact retain-list solver equals brute force, and its plan object runs in C."""
 import dataclasses
 import math
+import re
 from functools import cache
 from pathlib import Path
 
@@ -8,11 +9,15 @@ import pytest
 
 from odt.planner import (ExactRetainStrategy, NothingFits, Plan, PlanSpace, UnsupportedProblem,
                          load_problem, peak_floor)
-from odt.planner.cmodel import derive_steps, plan_numbers
-from tests.planner_oracle import all_plans, best, frontier, random_chain
+from odt.planner.cmodel import (LOSS_BACKWARD, LOSS_FORWARD, derive_steps, plan_numbers,
+                                step_live)
+from tests.planner_oracle import (DAG_DOCS, admissible_masks, all_plans, best, doc_problem,
+                                  frontier, random_chain, recomputes_state, retain_from,
+                                  skip_ladder_doc)
 
 GOLDENS = Path(__file__).resolve().parent / "planner_goldens"
 MODELS = ("har", "har_finetune", "mnist_cnn")
+X1_MODELS = MODELS + ("har_residual",) + tuple(DAG_DOCS)
 SOLVER = ExactRetainStrategy()
 # The peak floors: the DP's binary search here, the brute-force minimum placed peak in
 # test_the_peak_floor_is_the_smallest_placed_peak_of_any_plan, and the minimum
@@ -70,9 +75,9 @@ def test_the_plan_space_tables_are_read_only():
     with pytest.raises(TypeError):
         sp.seg[(0, 1)] = (0, 0, False)
     with pytest.raises(TypeError):
-        sp.local[(0, 1, True)] = 0
-    with pytest.raises(TypeError):
         sp.out_edges[(0, True)] = ()
+    with pytest.raises(TypeError):
+        space("har_residual", True).edge_reads[(3, 4)] = frozenset()
 
 
 @pytest.mark.parametrize("model", MODELS)
@@ -99,24 +104,88 @@ def test_the_solver_equals_brute_force_on_random_chains(seed):
                                budget, floor), (seed, allow_inplace, budget)
 
 
-@pytest.mark.parametrize("model", MODELS)
+def x1_space(model: str) -> PlanSpace:
+    if model in DAG_DOCS:
+        return PlanSpace.build(doc_problem(DAG_DOCS[model]()), 1)
+    return space(model, True)
+
+
+def edge_step_peaks(t, steps, live, path) -> list[int]:
+    """Per edge (k, k2] of the path, the most live placed bytes over its steps: FORWARD,
+    REFORWARD, BACKWARD and SUM of nodes k .. k2 - 1, and the loss steps on the top edge."""
+    peaks = []
+    for k, k2 in zip(path, path[1:]):
+        peaks.append(max(live[s] for s, step in enumerate(steps)
+                         if (step.kind in (LOSS_FORWARD, LOSS_BACKWARD) and k2 == t.n)
+                         or (step.kind not in (LOSS_FORWARD, LOSS_BACKWARD)
+                             and k <= step.layer < k2)))
+    return peaks
+
+
+@pytest.mark.parametrize("model", X1_MODELS)
 def test_the_segment_numbers_reproduce_every_mask(model):
-    sp = space(model, True)
-    top = 1 << (sp.n - 1)
+    """X1: on every mask C runs, each edge's S + local is the most live placed bytes of the
+    real plan over that edge's steps, so the max over edges is the plan's placed peak."""
+    sp = x1_space(model)
+    t = sp.table
     by_program = {}
-    for low in range(top):
-        mask = top | low
+    for mask in admissible_masks(sp):
         path = sp.effective_path(mask)
-        assert all(sp.allowed(k, k2) for k, k2 in zip(path, path[1:]))
+        assert all(sp.allowed(k, k2) for k, k2 in zip(path, path[1:])), (model, mask)
+        retain = retain_from(t.n, mask)
+        steps = derive_steps(t, retain)
         for ip in sp.settings:
-            raw = plan_numbers(sp.table, sp.retain_of(mask), ip)
-            reduced = plan_numbers(sp.table, sp.retain_of(sp.plan(mask, ip).mask), ip)
+            raw = plan_numbers(t, retain, ip)
+            reduced = plan_numbers(t, sp.retain_of(sp.plan(mask, ip).mask), ip)
             assert raw.ranges == reduced.ranges
+            live = step_live(t, raw.ranges, len(steps), True)
+            assert sp.edge_peaks(path, ip) == edge_step_peaks(t, steps, live, path), (
+                model, hex(mask), ip, path)
             assert sp.decomposed_peak(path, ip) == raw.placed_peak_b
-        program = tuple(derive_steps(sp.table, sp.retain_of(mask)))
-        by_program[program] = min(by_program.get(program, mask), mask)
+        by_program.setdefault(tuple(steps), mask)
     for program, smallest in by_program.items():
         assert sp.plan(smallest, False).mask == smallest
+
+
+def test_a_dag_plan_space_keeps_f_and_offers_no_in_place():
+    sp = space("har_residual", True)
+    assert [j for j in range(sp.n + 1) if sp.forced[j]] == [3]
+    assert sp.settings == (False,)
+    full = (1 << sp.n) - 1
+    with pytest.raises(ValueError, match=r"^RETAIN_LIST drops ACT 3, which node 6 reads \(not only "
+                                         r"node 3\); keep it \(retain\[3\] = true\): on a DAG "
+                                         r"every ACT read by a node other than its next node "
+                                         r"stays$"):
+        sp.retain_of(full & ~(1 << 2))
+    with pytest.raises(ValueError, match=r"^inPlaceDx on a DAG model is not supported \(the alias "
+                                         r"rules read chain positions\)$"):
+        sp.plan(full, True)
+    kws = space("kws_tcresnet8", True)
+    assert [j for j in range(kws.n + 1) if kws.forced[j]] == [3, 8, 13, 18, 23, 28]
+    assert kws.settings == (False,)
+
+
+def test_no_allowed_edge_recomputes_a_tracked_batchnorm():
+    """Read on the steps C derives for the edge's own plan, not on the edge filter's run."""
+    sp = x1_space("bn_block")
+    t = sp.table
+    refused = 0
+    for k in range(sp.n):
+        for k2 in range(k + 1, sp.n + 1):
+            retain = tuple(not k < j < k2 for j in range(sp.n + 1))
+            if sp.allowed(k, k2):
+                assert not recomputes_state(t, retain), (k, k2)
+            elif recomputes_state(t, retain) and not any(sp.forced[k + 1:k2]):
+                refused += 1
+    assert refused > 0
+
+
+def test_a_problem_with_more_than_8_open_skips_is_refused():
+    message = ("layers: 9 skip buffers (ACT 1, 2, 3, 4, 5, 6, 7, 8, 9) are open at ACT 10; the "
+               "planner's plan space holds at most 8")
+    with pytest.raises(UnsupportedProblem, match=f"^{re.escape(message)}$"):
+        PlanSpace.build(doc_problem(skip_ladder_doc(9)), 1)
+    assert max(map(len, PlanSpace.build(doc_problem(skip_ladder_doc(8)), 1).open_at)) == 8
 
 
 @pytest.mark.parametrize("model", MODELS)

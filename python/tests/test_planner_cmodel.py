@@ -80,15 +80,15 @@ def golden_rows(model: str) -> list[dict]:
 
 def test_the_wire_tables_number_acts_then_the_seed_then_the_dx_wires_top_down():
     t = table("har")
-    assert (t.n, t.deepest, t.top, t.has_backward) == (12, 0, 10, True)
+    assert (t.n, t.has_backward, t.runs_backward) == (12, True, (True,) * 11 + (False,))
     assert [(w.kind, w.index) for w in t.wires] == (
         [("ACT", j) for j in range(13)] + [("GRAD", 12)] + [("GRAD", l) for l in range(10, 0, -1)])
     assert [w.bytes for w in t.wires[:13]] == [4608, 8192, 8192, 4096, 8192, 8192, 4096, 8192,
                                                8192, 256, 256, 24, 24]
-    assert all(t.wires[t.grad_id(l)].bytes == t.wires[l].bytes for l in range(1, 11))
-    assert t.wires[t.grad_id(12)].bytes == 24
-    assert (table("har_finetune").deepest, table("har_finetune").top) == (10, 10)
-    assert (table("mnist_cnn").n, table("mnist_cnn").deepest, table("mnist_cnn").top) == (10, 0, 8)
+    assert all(t.wires[t.grad_of[l]].bytes == t.wires[l].bytes for l in range(1, 11))
+    assert t.wires[t.grad_of[12]].bytes == 24
+    assert table("har_finetune").runs_backward == (False,) * 10 + (True, False)
+    assert (table("mnist_cnn").n, table("mnist_cnn").runs_backward) == (10, (True,) * 9 + (False,))
 
 
 def test_reads_and_costs_follow_c_per_layer():
@@ -145,7 +145,7 @@ def test_in_place_dx_folds_the_relu_and_flatten_gradients_into_their_upstream_ra
     assert len(scan_ranges(t, steps, False)) == 23
     folded = scan_ranges(t, steps, True)
     assert len(folded) == 19
-    assert not {t.grad_id(l) for l in (9, 7, 4, 1)} & {r.wire for r in folded}
+    assert not {t.grad_of[l] for l in (9, 7, 4, 1)} & {r.wire for r in folded}
 
 
 def test_in_place_dx_folds_a_relu6_gradient_as_it_folds_a_relu_one():
@@ -292,7 +292,7 @@ def hand_plan(spec):
     """spec: (bytes, begin, end, kind) per range in begin order; range r is wire r + 1."""
     wires = (Wire("ACT", 0, 0, "FLOAT32"),) + tuple(
         Wire(kind, r + 1, nbytes, "FLOAT32") for r, (nbytes, _, _, kind) in enumerate(spec))
-    t = WireTable(0, 0, 0, True, wires, (), (), ())
+    t = WireTable(0, True, wires, (), (), (), (), (), (), (), (), (), (), True)
     return t, [Range(r + 1, begin, end) for r, (_, begin, end, _) in enumerate(spec)]
 
 

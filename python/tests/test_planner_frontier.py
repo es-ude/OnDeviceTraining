@@ -14,12 +14,13 @@ from odt.planner import (ExactRetainStrategy, NothingFits, PlanSpace, Unsupporte
                          load_problem, peak_floor)
 from odt.planner.__main__ import nothing_fits_message
 from odt.planner.frontier import FrontierPoint, frontier
-from tests.planner_oracle import (all_plans, chain_doc, chain_problem, frontier as oracle_frontier,
-                                  random_chain, random_chain_spec)
+from tests.planner_oracle import (all_plans, c_accepts, chain_doc, chain_problem,
+                                  frontier as oracle_frontier, random_chain, random_chain_spec)
 
 GOLDENS = Path(__file__).resolve().parent / "planner_goldens"
 PYTHON_DIR = Path(__file__).resolve().parents[1]
 MODELS = ("har", "har_finetune", "mnist_cnn")
+DAG_MODELS = ("har_residual", "kws_tcresnet8")
 # (plan, arena) per breakpoint, largest budget first. Derived twice: the brute-force oracle
 # over every mask (the walk test below), and C DRY_PLAN runs of every mask of both settings
 # walked with the same tie order; the C lines of these plans are goldens.
@@ -134,6 +135,31 @@ def test_the_solver_handles_64_layers():
     assert (sp.n, top.recompute_cost) == (64, 0)
     assert 0 < mid.recompute_cost < sum(sp.table.layer_cost)
     print(f"64-layer ramp: space and three solves in {time.perf_counter() - t0:.1f} s")
+
+
+def retain_named(name: str, n: int) -> tuple[tuple[bool, ...], bool]:
+    body, _, setting = name.partition("+")
+    kept = {int(j) for j in body.removeprefix("retain:").split(",")}
+    return tuple(j in kept for j in range(n + 1)), setting == "inplace"
+
+
+@pytest.mark.parametrize("model", DAG_MODELS)
+def test_every_frontier_plan_of_a_dag_model_is_one_c_accepts(model):
+    """The mirror accepts every plan C ran for the golden and refuses the two kinds C refuses
+    (UnitTestRematPlan pins those exits); every frontier plan, through the API and the CLI's
+    default (in-place allowed), passes it."""
+    t = space(model, True).table
+    assert all(c_accepts(t, *retain_named(plan, t.n)) for plan in golden(model))
+    if model == "har_residual":
+        for refused in ("retain:1,4,5,7,10,12", "retain:3,5,7,10,12+inplace"):
+            assert not c_accepts(t, *retain_named(refused, t.n)), refused
+    points = frontier(space(model, True))
+    assert points and all(c_accepts(t, *retain_named(p.plan.to_remat_plan(), t.n))
+                          for p in points)
+    done = run_cli("frontier", str(GOLDENS / f"{model}.problem.json"), "--m", "1")
+    assert (done.returncode, done.stderr) == (0, "")
+    plans = [re.search(r" plan=(\S+)", line).group(1) for line in done.stdout.splitlines()[1:]]
+    assert plans == [p.plan.to_remat_plan() for p in points]
 
 
 def run_cli(*args):

@@ -36,11 +36,18 @@ from odt.planner.schema import Problem
 MAX_OPEN = 8  # the solver's states per kept ACT grow as 2^(open ACTs of F)
 
 
+def _recomputed_stateful(seg: Mapping, updates_state, k: int, k2: int) -> int | None:
+    """The lowest layer that updates its state among those edge (k, k2] recomputes, else None:
+    C never recomputes such a layer."""
+    _, refwd, _ = seg[(k, k2)]
+    return next((r for r in range(k, k + refwd) if updates_state[r]), None)
+
+
 def _edge_allowed(forced, needed, seg: Mapping, updates_state, k: int, k2: int) -> bool:
     """k -> k2 can be an edge of an effective path C runs."""
-    _, refwd, recomputes = seg[(k, k2)]
+    recomputes = seg[(k, k2)][2]
     return (not any(forced[k + 1:k2]) and (k == 0 or needed[k] or forced[k] or recomputes)
-            and not any(updates_state[k:k + refwd]))
+            and _recomputed_stateful(seg, updates_state, k, k2) is None)
 
 
 @dataclass(frozen=True)
@@ -225,11 +232,22 @@ class PlanSpace:
         return max(self.edge_peaks(path, in_place))
 
     def plan(self, mask: int, in_place: bool) -> Plan:
-        """Any mask keeping ACT n and F, as C would run and place it."""
+        """The plan of a mask C runs, as C would run and place it. Raises ValueError in C's
+        words where C's plan build exits: a mask that drops ACT n or an ACT of F, one whose
+        recompute would run a layer that updates its state, and in-place dx on a DAG."""
         if in_place and not self.table.is_chain:
             raise ValueError("inPlaceDx on a DAG model is not supported (the alias rules read "
                              "chain positions)")
-        numbers = plan_numbers(self.table, self.retain_of(mask), in_place)
+        retain = self.retain_of(mask)
+        kept = [j for j in range(self.n + 1) if retain[j]]
+        # the backward runs top-down: C names the first such REFORWARD it meets
+        for k, k2 in reversed(list(zip(kept, kept[1:]))):
+            layer = _recomputed_stateful(self.seg, self.table.updates_state, k, k2)
+            if layer is not None:
+                raise ValueError(f"grammar rule 6: layer {layer} updates its state in every "
+                                 f"training forward (a tracked, unfrozen BatchNorm1d), so it is "
+                                 f"never recomputed; keep ACT {layer + 1}")
+        numbers = plan_numbers(self.table, retain, in_place)
         canonical = sum(1 << (j - 1) for j in self.effective_path(mask)[1:])
         return Plan(n=self.n, mask=canonical, in_place=in_place,
                     arena_b=place_portfolio(self.table, numbers.ranges).bytes,

@@ -353,6 +353,15 @@ static void softmaxForwardKernelBfp(tensor_t **ops, size_t n, tensor_t *rawOut, 
     softmaxForwardBfpRaw(ops[0], kctx->cfg->bfpExpShiftRounding, kctx->shift, rawOut);
 }
 
+/* No SYM arm: a SYM_INT32 slot executes as ARITH_FLOAT32 (softmaxForwardOps). */
+static const opDesc_t softmaxForwardOp = {
+    .name = "Softmax forward",
+    .arm = {[ARITH_FLOAT32] = {.fn = softmaxForwardKernel},
+            /* Forward raw contract: the backward op never sets it. */
+            [ARITH_BFP] = {.fn = softmaxForwardKernelBfp, .rawOut = BFP_RAW_FORWARD}},
+    .stage = OP_STAGE_AT_ANCHOR,
+};
+
 /* The native BFP pipeline runs one alignment grid and one partition sum over the whole wire. */
 static void softmaxBfpRequireSingleRow(const tensor_t *t, const char *where) {
     size_t rows;
@@ -395,57 +404,47 @@ static void softmaxRequireInput(const tensor_t *input) {
     tensorRequireRowOrder(input->shape, "Softmax");
 }
 
-void softmaxForward(layer_t *softmaxLayer, tensor_t *input, tensor_t *output,
-                    const layerExec_t *exec) {
+static void softmaxForwardOps(layer_t *softmaxLayer, tensor_t *input, tensor_t *output,
+                              const layerExec_t *exec) {
     rngKey_t opKey;
     softmaxConfig_t *cfg = softmaxLayer->config->softmax;
     softmaxRequireInput(input);
     softmaxRequireWire(input, output, "Softmax forward", "output");
-    switch (cfg->forwardMath.type) {
-    case ARITH_BFP: {
-        softmaxBfpRequireSingleRow(input, "Softmax forward");
-        const bfpQConfig_t *anchor = cfg->outputQ->qConfig;
-        bfpQConfig_t stage = {.exponents = NULL,
-                              .numGroups = 1,
-                              .groupSize = 0,
-                              .roundingMode = cfg->forwardMath.roundingMode,
-                              .mantissaBits = anchor->mantissaBits,
-                              .exponentBits = anchor->exponentBits};
-        rngStream_t shiftStorage;
-        softmaxKernelCtx_t kctx = {.cfg = cfg,
-                                   .shift = layerExecPurposeStream(exec, RNG_TAG_FORWARD,
-                                                                   RNG_TAG_SOFTMAX_SHIFT,
-                                                                   &shiftStorage)};
-        softmaxRequireShiftStream(cfg, kctx.shift);
-        executeOp(
-            &(opSpec_t){.kernel = softmaxForwardKernelBfp,
-                        .ctx = &kctx,
-                        .inputs = (tensor_t *[]){input},
-                        .nInputs = 1,
-                        .arithmetic = cfg->forwardMath,
-                        .key = layerExecOpKey(exec, RNG_TAG_FORWARD, SOFTMAX_OP_FORWARD, &opKey),
-                        .mode = OUT_WRITE,
-                        .bfpStage = {input->quantization->type == FLOAT32 ? &stage : NULL},
-                        /* Forward raw contract: the backward op never sets it. */
-                        .bfpRawOut = BFP_RAW_FORWARD},
-            output);
-        return;
-    }
-    case ARITH_FLOAT32:
-    case ARITH_SYM_INT32:
+    arithmetic_t math = cfg->forwardMath;
+    const bfpQConfig_t *anchor = NULL;
+    rngStream_t shiftStorage;
+    softmaxKernelCtx_t kctx;
+    const void *ctx = NULL;
+    if (math.type == ARITH_FLOAT32 || math.type == ARITH_SYM_INT32) {
         /* Fake-quant SYM: the op stays ARITH_FLOAT32, since ARITH_SYM_INT32 would unpack int32
-         * scratch the float kernel misreads. */
-        executeOp(
-            &(opSpec_t){.kernel = softmaxForwardKernel,
-                        .key = layerExecOpKey(exec, RNG_TAG_FORWARD, SOFTMAX_OP_FORWARD, &opKey),
-                        .inputs = (tensor_t *[]){input},
-                        .nInputs = 1,
-                        .arithmetic =
-                            (arithmetic_t){.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY},
-                        .mode = OUT_WRITE},
-            output);
-        return;
+         * scratch the float kernel misreads. Any other slot passes through unchanged, so an
+         * unsupported scheme is named, never run on the float arm. */
+        math = (arithmetic_t){.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY};
+    } else if (math.type == ARITH_BFP) {
+        softmaxBfpRequireSingleRow(input, "Softmax forward");
+        anchor = cfg->outputQ->qConfig;
+        kctx =
+            (softmaxKernelCtx_t){.cfg = cfg,
+                                 .shift = layerExecPurposeStream(
+                                     exec, RNG_TAG_FORWARD, RNG_TAG_SOFTMAX_SHIFT, &shiftStorage)};
+        softmaxRequireShiftStream(cfg, kctx.shift);
+        ctx = &kctx;
     }
+    executeOpDesc(
+        &softmaxForwardOp,
+        &(opBind_t){.inputs = {input},
+                    .nInputs = 1,
+                    .arithmetic = math,
+                    .mode = OUT_WRITE,
+                    .bfpAnchor = anchor,
+                    .ctx = ctx,
+                    .key = layerExecOpKey(exec, RNG_TAG_FORWARD, SOFTMAX_OP_FORWARD, &opKey)},
+        output);
+}
+
+void softmaxForward(layer_t *softmaxLayer, tensor_t *input, tensor_t *output,
+                    const layerExec_t *exec) {
+    softmaxForwardOps(softmaxLayer, input, output, exec);
 }
 
 /* The Jacobian-vector product s * (dLds - <s, dLds>) per row: the Jacobian is block-diagonal
@@ -640,6 +639,13 @@ static void softmaxBackwardKernelBfp(tensor_t **ops, size_t nOps, tensor_t *rawO
     }
 }
 
+/* The integer VJP raw. Both FLOAT32 operands stage at propLossQ's widths. */
+static const opDesc_t softmaxPropLossOp = {
+    .name = "Softmax backward (propLoss)",
+    .arm = {[ARITH_BFP] = {.fn = softmaxBackwardKernelBfp, .rawOut = BFP_RAW_BACKWARD_DX}},
+    .stage = OP_STAGE_AT_ANCHOR,
+};
+
 /* The BFP arm's walks run the input's flat count over loss and the raw out. */
 static void softmaxBfpRequireCount(tensor_t *t, size_t n, const char *what) {
     size_t got = calcNumberOfElementsByTensor(t);
@@ -682,30 +688,22 @@ void softmaxBackward(layer_t *softmaxLayer, tensor_t *input, tensor_t *loss, ten
          * kctx below), but s matches the forward's only when both stagings
          * agree: always for a BFP-stored input, and for a FLOAT32 one only
          * when the two modes are the same deterministic mode. */
-        bfpQConfig_t stage = {.exponents = NULL,
-                              .numGroups = 1,
-                              .groupSize = 0,
-                              .roundingMode = cfg->propLossMath.roundingMode,
-                              .mantissaBits = anchor->mantissaBits,
-                              .exponentBits = anchor->exponentBits};
         rngStream_t shiftStorage;
         softmaxKernelCtx_t kctx = {.cfg = cfg,
                                    .shift = layerExecPurposeStream(exec, RNG_TAG_FORWARD,
                                                                    RNG_TAG_SOFTMAX_SHIFT,
                                                                    &shiftStorage)};
         softmaxRequireShiftStream(cfg, kctx.shift);
-        executeOp(
-            &(opSpec_t){.kernel = softmaxBackwardKernelBfp,
-                        .ctx = &kctx,
-                        .inputs = (tensor_t *[]){input, loss},
-                        .nInputs = 2,
-                        .arithmetic = cfg->propLossMath,
-                        .key = layerExecOpKey(exec, RNG_TAG_BACKWARD, SOFTMAX_OP_PROP_LOSS, &opKey),
-                        .mode = OUT_WRITE,
-                        .bfpStage = {input->quantization->type == FLOAT32 ? &stage : NULL,
-                                     loss->quantization->type == FLOAT32 ? &stage : NULL},
-                        .bfpRawOut = BFP_RAW_BACKWARD_DX}, /* the integer VJP raw */
-            propLoss);
+        executeOpDesc(&softmaxPropLossOp,
+                      &(opBind_t){.inputs = {input, loss},
+                                  .nInputs = 2,
+                                  .arithmetic = cfg->propLossMath,
+                                  .mode = OUT_WRITE,
+                                  .bfpAnchor = anchor,
+                                  .ctx = &kctx,
+                                  .key = layerExecOpKey(exec, RNG_TAG_BACKWARD,
+                                                        SOFTMAX_OP_PROP_LOSS, &opKey)},
+                      propLoss);
         break;
     }
     }

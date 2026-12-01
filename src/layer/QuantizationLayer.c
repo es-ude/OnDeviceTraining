@@ -139,6 +139,13 @@ static void quantizationBackwardKernelBfp(tensor_t **ops, size_t n, tensor_t *ra
                                  "Quantization backward BFP");
 }
 
+/* No template: the BFP -> BFP pair has no FLOAT32 operand to stage. */
+static const opDesc_t quantizationPropLossOp = {
+    .name = "Quantization backward (propLoss)",
+    .arm = {[ARITH_BFP] = {.fn = quantizationBackwardKernelBfp, .rawOut = BFP_RAW_BACKWARD_DX}},
+    .stage = OP_STAGE_AT_ANCHOR,
+};
+
 void quantizationBackward(layer_t *layer, tensor_t *forwardInput, tensor_t *loss,
                           tensor_t *propLoss, const layerExec_t *exec) {
     (void)layer;
@@ -152,16 +159,14 @@ void quantizationBackward(layer_t *layer, tensor_t *forwardInput, tensor_t *loss
          * stream. Every other pair (FLOAT32 export, SYM, ...) converts below. */
         const bfpQConfig_t *target = propLoss->quantization->qConfig;
         rngKey_t opKey;
-        executeOp(
-            &(opSpec_t){
-                .kernel = quantizationBackwardKernelBfp,
-                .ctx = NULL,
-                .inputs = (tensor_t *[]){loss},
+        executeOpDesc(
+            &quantizationPropLossOp,
+            &(opBind_t){
+                .inputs = {loss},
                 .nInputs = 1,
                 .arithmetic = {.type = ARITH_BFP, .roundingMode = target->roundingMode},
-                .key = layerExecOpKey(exec, RNG_TAG_BACKWARD, QUANTIZATION_OP_PROP_LOSS, &opKey),
                 .mode = OUT_WRITE,
-                .bfpRawOut = BFP_RAW_BACKWARD_DX,
+                .key = layerExecOpKey(exec, RNG_TAG_BACKWARD, QUANTIZATION_OP_PROP_LOSS, &opKey),
             },
             propLoss);
         return;

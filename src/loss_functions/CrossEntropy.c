@@ -383,6 +383,14 @@ void crossEntropySoftmaxBackwardKernelBfp(tensor_t **ops, size_t n, tensor_t *ra
     }
 }
 
+/* No template: p is BFP and a FLOAT32 label rides in the context, so nothing stages. */
+static const opDesc_t crossEntropyGradOp = {
+    .name = "crossEntropySoftmaxBackward (integer head)",
+    .arm = {[ARITH_BFP] = {.fn = crossEntropySoftmaxBackwardKernelBfp,
+                           .rawOut = BFP_RAW_BACKWARD_DX}},
+    .stage = OP_STAGE_AT_ANCHOR,
+};
+
 /* The integer head (ruling R2): p - y with no float. One funnel op: p is
  * borrowed as unpacked codes, a FLOAT32 label rides in the kernel context (no
  * staging) and a BFP label is the second operand (unpacked like p: a dataset
@@ -408,21 +416,18 @@ static void crossEntropySoftmaxBackwardBfp(tensor_t *softmaxOutput, tensor_t *di
         exit(1);
     }
     bool bfpLabel = (labelType == BFP);
-    tensor_t *inputs[2] = {softmaxOutput, distribution};
     const bfpQConfig_t *target = loss->quantization->qConfig;
     rngKey_t opKey;
-    executeOp(
-        &(opSpec_t){
-            .kernel = crossEntropySoftmaxBackwardKernelBfp,
-            .ctx = bfpLabel ? NULL : distribution,
-            .inputs = inputs,
-            .nInputs = bfpLabel ? 2 : 1,
-            .arithmetic = {.type = ARITH_BFP, .roundingMode = target->roundingMode},
-            .key = layerExecOpKey(exec, RNG_TAG_BACKWARD, CROSS_ENTROPY_OP_GRAD, &opKey),
-            .mode = OUT_WRITE,
-            .bfpRawOut = BFP_RAW_BACKWARD_DX,
-        },
-        loss);
+    executeOpDesc(&crossEntropyGradOp,
+                  &(opBind_t){
+                      .inputs = {softmaxOutput, distribution},
+                      .nInputs = bfpLabel ? 2 : 1,
+                      .arithmetic = {.type = ARITH_BFP, .roundingMode = target->roundingMode},
+                      .mode = OUT_WRITE,
+                      .ctx = bfpLabel ? NULL : distribution,
+                      .key = layerExecOpKey(exec, RNG_TAG_BACKWARD, CROSS_ENTROPY_OP_GRAD, &opKey),
+                  },
+                  loss);
 }
 
 /* The combined Softmax + CrossEntropy gradient p - y: the training loop skips

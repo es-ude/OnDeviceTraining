@@ -264,6 +264,14 @@ void maxPool1dForwardKernelBfpRaw(tensor_t **ops, size_t n, tensor_t *rawOut, te
     }
 }
 
+static const opDesc_t maxPool1dForwardOp = {
+    .name = "MaxPool1d forward",
+    .arm = {[ARITH_FLOAT32] = {.fn = maxPool1dForwardKernel},
+            [ARITH_SYM_INT32] = {.fn = maxPool1dForwardKernelSymInt32},
+            [ARITH_BFP] = {.fn = maxPool1dForwardKernelBfpRaw, .rawOut = BFP_RAW_FORWARD}},
+    .stage = OP_STAGE_AT_ANCHOR,
+};
+
 /* Grow argmax storage for this batch before any arm runs, preserving capacity
  * on smaller calls. Check allocation-size overflow before reserving, and
  * reserve the new block before freeing the old one so a failed reservation
@@ -310,7 +318,8 @@ enum {
     MAXPOOL1D_OP_PROP_LOSS = 1,
 };
 
-void maxPool1dForward(layer_t *layer, tensor_t *input, tensor_t *output, const layerExec_t *exec) {
+static void maxPool1dForwardOps(layer_t *layer, tensor_t *input, tensor_t *output,
+                                const layerExec_t *exec) {
     rngKey_t opKey;
     maxPool1dConfig_t *cfg = layer->config->maxPool1d;
 
@@ -322,48 +331,28 @@ void maxPool1dForward(layer_t *layer, tensor_t *input, tensor_t *output, const l
     maxPoolEnsureArgmaxRows(cfg, &outExpected);
     layerRequireDenseWire(cfg->argmaxIndices, &outExpected, "MaxPool1d forward", "argmaxIndices");
 
+    /* FLOAT32 operands are staged at the produced wire's widths; BFP operands
+     * are borrowed without reblocking. */
+    const bfpQConfig_t *bfpAnchor = NULL;
     if (cfg->forwardMath.type == ARITH_BFP) {
-        const bfpQConfig_t *anchor = bfpWireAnchor(cfg->outputQ, "MaxPool1d forward");
-        /* Stage FLOAT32 operands per-tensor at the produced-wire widths; borrow
-         * BFP operands without reblocking. The stack template lives through
-         * the executeOp call. */
-        bfpQConfig_t stage = {.exponents = NULL,
-                              .numGroups = 1,
-                              .groupSize = 0,
-                              .roundingMode = cfg->forwardMath.roundingMode,
-                              .mantissaBits = anchor->mantissaBits,
-                              .exponentBits = anchor->exponentBits};
-        executeOp(
-            &(opSpec_t){
-                .kernel = maxPool1dForwardKernelBfpRaw,
-                .ctx = cfg,
-                .inputs = (tensor_t *[]){input},
-                .nInputs = 1,
-                .arithmetic = cfg->forwardMath,
-                .key = layerExecOpKey(exec, RNG_TAG_FORWARD, MAXPOOL1D_OP_FORWARD, &opKey),
-                .mode = OUT_WRITE,
-                .auxOut = cfg->argmaxIndices,
-                .bfpStage = {input->quantization->type == FLOAT32 ? &stage : NULL, NULL, NULL},
-                .bfpRawOut = BFP_RAW_FORWARD, /* the integer forward raw */
-            },
-            output);
-        return;
+        bfpAnchor = bfpWireAnchor(cfg->outputQ, "MaxPool1d forward");
     }
+    executeOpDesc(&maxPool1dForwardOp,
+                  &(opBind_t){
+                      .inputs = {input},
+                      .nInputs = 1,
+                      .arithmetic = cfg->forwardMath,
+                      .mode = OUT_WRITE,
+                      .bfpAnchor = bfpAnchor,
+                      .ctx = cfg,
+                      .auxOut = cfg->argmaxIndices,
+                      .key = layerExecOpKey(exec, RNG_TAG_FORWARD, MAXPOOL1D_OP_FORWARD, &opKey),
+                  },
+                  output);
+}
 
-    opKernelFn_t kernel = cfg->forwardMath.type == ARITH_SYM_INT32 ? maxPool1dForwardKernelSymInt32
-                                                                   : maxPool1dForwardKernel;
-    executeOp(
-        &(opSpec_t){
-            .kernel = kernel,
-            .ctx = cfg,
-            .inputs = (tensor_t *[]){input},
-            .nInputs = 1,
-            .arithmetic = cfg->forwardMath,
-            .key = layerExecOpKey(exec, RNG_TAG_FORWARD, MAXPOOL1D_OP_FORWARD, &opKey),
-            .mode = OUT_WRITE,
-            .auxOut = cfg->argmaxIndices,
-        },
-        output);
+void maxPool1dForward(layer_t *layer, tensor_t *input, tensor_t *output, const layerExec_t *exec) {
+    maxPool1dForwardOps(layer, input, output, exec);
 }
 
 /* Scatter dy to the forward's argmax positions; argmax arrives via ctx. rawOut may be the
@@ -562,10 +551,16 @@ void maxPool1dBackwardKernelBfpRaw(tensor_t **ops, size_t n, tensor_t *rawOut, t
     bfpRawEmitFromRows(acc, nOut, eAccOfRow, inputLength, rawQC, "MaxPool1d backward BFP");
 }
 
-/* forwardInput is unused (the forward's argmax carries the routing) and may be
- * NULL. */
-void maxPool1dBackward(layer_t *layer, tensor_t *forwardInput, tensor_t *lossGrad,
-                       tensor_t *propLoss, const layerExec_t *exec) {
+static const opDesc_t maxPool1dPropLossOp = {
+    .name = "MaxPool1d backward (propLoss)",
+    .arm = {[ARITH_FLOAT32] = {.fn = maxPool1dBackwardKernelFloat},
+            [ARITH_SYM_INT32] = {.fn = maxPool1dBackwardKernelSymInt32},
+            [ARITH_BFP] = {.fn = maxPool1dBackwardKernelBfpRaw, .rawOut = BFP_RAW_BACKWARD_DX}},
+    .stage = OP_STAGE_AT_ANCHOR,
+};
+
+static void maxPool1dBackwardOps(layer_t *layer, tensor_t *forwardInput, tensor_t *lossGrad,
+                                 tensor_t *propLoss, const layerExec_t *exec) {
     (void)forwardInput;
     rngKey_t opKey;
     maxPool1dConfig_t *cfg = layer->config->maxPool1d;
@@ -577,50 +572,31 @@ void maxPool1dBackward(layer_t *layer, tensor_t *forwardInput, tensor_t *lossGra
     layerRequireDenseWire(lossGrad, &lossExpected, "MaxPool1d backward", "loss");
     layerRequireDenseWire(cfg->argmaxIndices, &lossExpected, "MaxPool1d backward", "argmaxIndices");
 
-    switch (cfg->propLossMath.type) {
-    case ARITH_FLOAT32:
+    const bfpQConfig_t *bfpAnchor = NULL;
+    if (cfg->propLossMath.type == ARITH_FLOAT32) {
         bfpRequireNoBfpWire(lossGrad, "MaxPool1d backward (lossGrad)");
         bfpRequireNoBfpWire(propLoss, "MaxPool1d backward (propLoss)");
-        /* fall through */
-    case ARITH_SYM_INT32:
-        executeOp(
-            &(opSpec_t){
-                .kernel = cfg->propLossMath.type == ARITH_SYM_INT32
-                              ? maxPool1dBackwardKernelSymInt32
-                              : maxPool1dBackwardKernelFloat,
-                .ctx = cfg,
-                .inputs = (tensor_t *[]){lossGrad},
-                .nInputs = 1,
-                .arithmetic = cfg->propLossMath,
-                .key = layerExecOpKey(exec, RNG_TAG_BACKWARD, MAXPOOL1D_OP_PROP_LOSS, &opKey),
-                .mode = OUT_WRITE,
-            },
-            propLoss);
-        break;
-    case ARITH_BFP: {
-        const bfpQConfig_t *anchor = bfpWireAnchor(cfg->propLossQ, "MaxPool1d backward");
-        bfpQConfig_t stage = {.exponents = NULL,
-                              .numGroups = 1,
-                              .groupSize = 0,
-                              .roundingMode = cfg->propLossMath.roundingMode,
-                              .mantissaBits = anchor->mantissaBits,
-                              .exponentBits = anchor->exponentBits};
-        executeOp(
-            &(opSpec_t){
-                .kernel = maxPool1dBackwardKernelBfpRaw,
-                .ctx = cfg,
-                .inputs = (tensor_t *[]){lossGrad},
-                .nInputs = 1,
-                .arithmetic = cfg->propLossMath,
-                .key = layerExecOpKey(exec, RNG_TAG_BACKWARD, MAXPOOL1D_OP_PROP_LOSS, &opKey),
-                .mode = OUT_WRITE,
-                .bfpStage = {lossGrad->quantization->type == FLOAT32 ? &stage : NULL, NULL, NULL},
-                .bfpRawOut = BFP_RAW_BACKWARD_DX, /* the integer dx raw */
-            },
-            propLoss);
-        break;
+    } else if (cfg->propLossMath.type == ARITH_BFP) {
+        bfpAnchor = bfpWireAnchor(cfg->propLossQ, "MaxPool1d backward");
     }
-    }
+    executeOpDesc(&maxPool1dPropLossOp,
+                  &(opBind_t){
+                      .inputs = {lossGrad},
+                      .nInputs = 1,
+                      .arithmetic = cfg->propLossMath,
+                      .mode = OUT_WRITE,
+                      .bfpAnchor = bfpAnchor,
+                      .ctx = cfg,
+                      .key = layerExecOpKey(exec, RNG_TAG_BACKWARD, MAXPOOL1D_OP_PROP_LOSS, &opKey),
+                  },
+                  propLoss);
+}
+
+/* forwardInput is unused (the forward's argmax carries the routing) and may be
+ * NULL. */
+void maxPool1dBackward(layer_t *layer, tensor_t *forwardInput, tensor_t *lossGrad,
+                       tensor_t *propLoss, const layerExec_t *exec) {
+    maxPool1dBackwardOps(layer, forwardInput, lossGrad, propLoss, exec);
 }
 
 void maxPool1dCalcOutputShape(layer_t *layer, shape_t *inputShape, shape_t *outputShape) {

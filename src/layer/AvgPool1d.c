@@ -247,6 +247,14 @@ void avgPool1dForwardKernelBfpRaw(tensor_t **ops, size_t n, tensor_t *rawOut, te
     }
 }
 
+static const opDesc_t avgPool1dForwardOp = {
+    .name = "AvgPool1d forward",
+    .arm = {[ARITH_FLOAT32] = {.fn = avgPool1dForwardKernel},
+            [ARITH_SYM_INT32] = {.fn = avgPool1dForwardKernelSymInt32},
+            [ARITH_BFP] = {.fn = avgPool1dForwardKernelBfpRaw, .rawOut = BFP_RAW_FORWARD}},
+    .stage = OP_STAGE_AT_ANCHOR,
+};
+
 /* OP(k) of each funnel op of this layer, for layerExecOpKey. Part of the
  * value contract: append, never renumber. */
 enum {
@@ -254,7 +262,8 @@ enum {
     AVGPOOL1D_OP_PROP_LOSS = 1,
 };
 
-void avgPool1dForward(layer_t *layer, tensor_t *input, tensor_t *output, const layerExec_t *exec) {
+static void avgPool1dForwardOps(layer_t *layer, tensor_t *input, tensor_t *output,
+                                const layerExec_t *exec) {
     rngKey_t opKey;
     avgPool1dConfig_t *cfg = layer->config->avgPool1d;
 
@@ -264,46 +273,27 @@ void avgPool1dForward(layer_t *layer, tensor_t *input, tensor_t *output, const l
     avgPool1dCalcOutputShape(layer, input->shape, &outExpected);
     layerRequireDenseWire(output, &outExpected, "AvgPool1d forward", "output");
 
+    /* FLOAT32 operands are staged at the produced wire's widths; BFP operands
+     * are borrowed without reblocking. */
+    const bfpQConfig_t *bfpAnchor = NULL;
     if (cfg->forwardMath.type == ARITH_BFP) {
-        const bfpQConfig_t *anchor = bfpWireAnchor(cfg->outputQ, "AvgPool1d forward");
-        /* Stage FLOAT32 operands per-tensor at the produced-wire widths; borrow
-         * BFP operands without reblocking. The stack template lives through
-         * the executeOp call. */
-        bfpQConfig_t stage = {.exponents = NULL,
-                              .numGroups = 1,
-                              .groupSize = 0,
-                              .roundingMode = cfg->forwardMath.roundingMode,
-                              .mantissaBits = anchor->mantissaBits,
-                              .exponentBits = anchor->exponentBits};
-        executeOp(
-            &(opSpec_t){
-                .kernel = avgPool1dForwardKernelBfpRaw,
-                .ctx = cfg,
-                .inputs = (tensor_t *[]){input},
-                .nInputs = 1,
-                .arithmetic = cfg->forwardMath,
-                .key = layerExecOpKey(exec, RNG_TAG_FORWARD, AVGPOOL1D_OP_FORWARD, &opKey),
-                .mode = OUT_WRITE,
-                .bfpStage = {input->quantization->type == FLOAT32 ? &stage : NULL, NULL, NULL},
-                .bfpRawOut = BFP_RAW_FORWARD, /* the integer forward raw */
-            },
-            output);
-        return;
+        bfpAnchor = bfpWireAnchor(cfg->outputQ, "AvgPool1d forward");
     }
+    executeOpDesc(&avgPool1dForwardOp,
+                  &(opBind_t){
+                      .inputs = {input},
+                      .nInputs = 1,
+                      .arithmetic = cfg->forwardMath,
+                      .mode = OUT_WRITE,
+                      .bfpAnchor = bfpAnchor,
+                      .ctx = cfg,
+                      .key = layerExecOpKey(exec, RNG_TAG_FORWARD, AVGPOOL1D_OP_FORWARD, &opKey),
+                  },
+                  output);
+}
 
-    opKernelFn_t kernel = cfg->forwardMath.type == ARITH_SYM_INT32 ? avgPool1dForwardKernelSymInt32
-                                                                   : avgPool1dForwardKernel;
-    executeOp(
-        &(opSpec_t){
-            .kernel = kernel,
-            .ctx = cfg,
-            .inputs = (tensor_t *[]){input},
-            .nInputs = 1,
-            .arithmetic = cfg->forwardMath,
-            .key = layerExecOpKey(exec, RNG_TAG_FORWARD, AVGPOOL1D_OP_FORWARD, &opKey),
-            .mode = OUT_WRITE,
-        },
-        output);
+void avgPool1dForward(layer_t *layer, tensor_t *input, tensor_t *output, const layerExec_t *exec) {
+    avgPool1dForwardOps(layer, input, output, exec);
 }
 
 /* rawOut may be the target or uninitialized scratch: clear before accumulating overlapping
@@ -496,9 +486,16 @@ void avgPool1dBackwardKernelBfpRaw(tensor_t **ops, size_t n, tensor_t *rawOut, t
     bfpRawEmitFromRows(acc, nOut, eAccOfRow, inputLength, rawQC, "AvgPool1d backward BFP");
 }
 
-/* forwardInput is unused and may be NULL. */
-void avgPool1dBackward(layer_t *layer, tensor_t *forwardInput, tensor_t *lossGrad,
-                       tensor_t *propLoss, const layerExec_t *exec) {
+static const opDesc_t avgPool1dPropLossOp = {
+    .name = "AvgPool1d backward (propLoss)",
+    .arm = {[ARITH_FLOAT32] = {.fn = avgPool1dBackwardKernelFloat},
+            [ARITH_SYM_INT32] = {.fn = avgPool1dBackwardKernelSymInt32},
+            [ARITH_BFP] = {.fn = avgPool1dBackwardKernelBfpRaw, .rawOut = BFP_RAW_BACKWARD_DX}},
+    .stage = OP_STAGE_AT_ANCHOR,
+};
+
+static void avgPool1dBackwardOps(layer_t *layer, tensor_t *forwardInput, tensor_t *lossGrad,
+                                 tensor_t *propLoss, const layerExec_t *exec) {
     (void)forwardInput;
     rngKey_t opKey;
     avgPool1dConfig_t *cfg = layer->config->avgPool1d;
@@ -509,50 +506,30 @@ void avgPool1dBackward(layer_t *layer, tensor_t *forwardInput, tensor_t *lossGra
     avgPool1dCalcOutputShape(layer, propLoss->shape, &lossExpected);
     layerRequireDenseWire(lossGrad, &lossExpected, "AvgPool1d backward", "loss");
 
-    switch (cfg->propLossMath.type) {
-    case ARITH_FLOAT32:
+    const bfpQConfig_t *bfpAnchor = NULL;
+    if (cfg->propLossMath.type == ARITH_FLOAT32) {
         bfpRequireNoBfpWire(lossGrad, "AvgPool1d backward (lossGrad)");
         bfpRequireNoBfpWire(propLoss, "AvgPool1d backward (propLoss)");
-        /* fall through */
-    case ARITH_SYM_INT32:
-        executeOp(
-            &(opSpec_t){
-                .kernel = cfg->propLossMath.type == ARITH_SYM_INT32
-                              ? avgPool1dBackwardKernelSymInt32
-                              : avgPool1dBackwardKernelFloat,
-                .ctx = cfg,
-                .inputs = (tensor_t *[]){lossGrad},
-                .nInputs = 1,
-                .arithmetic = cfg->propLossMath,
-                .key = layerExecOpKey(exec, RNG_TAG_BACKWARD, AVGPOOL1D_OP_PROP_LOSS, &opKey),
-                .mode = OUT_WRITE,
-            },
-            propLoss);
-        break;
-    case ARITH_BFP: {
-        const bfpQConfig_t *anchor = bfpWireAnchor(cfg->propLossQ, "AvgPool1d backward");
-        bfpQConfig_t stage = {.exponents = NULL,
-                              .numGroups = 1,
-                              .groupSize = 0,
-                              .roundingMode = cfg->propLossMath.roundingMode,
-                              .mantissaBits = anchor->mantissaBits,
-                              .exponentBits = anchor->exponentBits};
-        executeOp(
-            &(opSpec_t){
-                .kernel = avgPool1dBackwardKernelBfpRaw,
-                .ctx = cfg,
-                .inputs = (tensor_t *[]){lossGrad},
-                .nInputs = 1,
-                .arithmetic = cfg->propLossMath,
-                .key = layerExecOpKey(exec, RNG_TAG_BACKWARD, AVGPOOL1D_OP_PROP_LOSS, &opKey),
-                .mode = OUT_WRITE,
-                .bfpStage = {lossGrad->quantization->type == FLOAT32 ? &stage : NULL, NULL, NULL},
-                .bfpRawOut = BFP_RAW_BACKWARD_DX, /* the integer dx raw */
-            },
-            propLoss);
-        break;
+    } else if (cfg->propLossMath.type == ARITH_BFP) {
+        bfpAnchor = bfpWireAnchor(cfg->propLossQ, "AvgPool1d backward");
     }
-    }
+    executeOpDesc(&avgPool1dPropLossOp,
+                  &(opBind_t){
+                      .inputs = {lossGrad},
+                      .nInputs = 1,
+                      .arithmetic = cfg->propLossMath,
+                      .mode = OUT_WRITE,
+                      .bfpAnchor = bfpAnchor,
+                      .ctx = cfg,
+                      .key = layerExecOpKey(exec, RNG_TAG_BACKWARD, AVGPOOL1D_OP_PROP_LOSS, &opKey),
+                  },
+                  propLoss);
+}
+
+/* forwardInput is unused and may be NULL. */
+void avgPool1dBackward(layer_t *layer, tensor_t *forwardInput, tensor_t *lossGrad,
+                       tensor_t *propLoss, const layerExec_t *exec) {
+    avgPool1dBackwardOps(layer, forwardInput, lossGrad, propLoss, exec);
 }
 
 void avgPool1dCalcOutputShape(layer_t *layer, shape_t *inputShape, shape_t *outputShape) {

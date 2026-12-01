@@ -11,25 +11,42 @@ from odt.planner import (ExactRetainStrategy, NothingFits, Plan, PlanSpace, Unsu
                          load_problem, peak_floor)
 from odt.planner.cmodel import (LOSS_BACKWARD, LOSS_FORWARD, derive_steps, plan_numbers,
                                 step_live)
-from tests.planner_oracle import (DAG_DOCS, admissible_masks, all_plans, best, doc_problem,
-                                  frontier, random_chain, recomputes_state, retain_from,
-                                  skip_ladder_doc)
+from tests.planner_oracle import (DAG_DOCS, admissible_masks, all_plans, best, dag_doc,
+                                  doc_problem, frontier, random_chain, random_dag_spec,
+                                  recomputes_state, retain_from, skip_ladder_doc)
 
 GOLDENS = Path(__file__).resolve().parent / "planner_goldens"
 MODELS = ("har", "har_finetune", "mnist_cnn")
-X1_MODELS = MODELS + ("har_residual",) + tuple(DAG_DOCS)
+DAG_MODELS = ("har_residual",) + tuple(DAG_DOCS)
+X1_MODELS = MODELS + DAG_MODELS
+# (model, allow_inplace) of the brute-force tests: a DAG has no in-place arm (C refuses it).
+SETTINGS = [(m, ip) for m in MODELS for ip in (True, False)] + [(m, False) for m in DAG_MODELS]
 SOLVER = ExactRetainStrategy()
 # The peak floors: the DP's binary search here, the brute-force minimum placed peak in
 # test_the_peak_floor_is_the_smallest_placed_peak_of_any_plan, and the minimum
-# wires_peak_b + arena_pad_b over C DRY_PLAN runs of every mask.
+# wires_peak_b + arena_pad_b over C DRY_PLAN runs of every mask (for har_residual: the 1024
+# masks that keep F = {3} and ACT 12, each also equal to the copy of C in every DRY_PLAN number).
 PEAK_FLOOR = {("har", True): 24576, ("har", False): 32768, ("har_finetune", True): 16384,
               ("har_finetune", False): 16384, ("mnist_cnn", True): 62720,
-              ("mnist_cnn", False): 87808}
+              ("mnist_cnn", False): 87808, ("har_residual", False): 24576}
+
+
+def fresh_space(model: str, allow_inplace: bool) -> PlanSpace:
+    if model in DAG_DOCS:
+        return PlanSpace.build(doc_problem(DAG_DOCS[model]()), 1, allow_inplace)
+    return PlanSpace.build(load_problem(GOLDENS / f"{model}.problem.json"), 1, allow_inplace)
 
 
 @cache
 def space(model: str, allow_inplace: bool) -> PlanSpace:
-    return PlanSpace.build(load_problem(GOLDENS / f"{model}.problem.json"), 1, allow_inplace)
+    return fresh_space(model, allow_inplace)
+
+
+def brute_floor(model: str, allow_inplace: bool) -> int:
+    """The smallest placed peak of any plan; equal to the C-derived floor where there is one."""
+    floor = min(p.placed_peak_b for p in oracle(model, allow_inplace))
+    assert floor == PEAK_FLOOR.get((model, allow_inplace), floor)
+    return floor
 
 
 @cache
@@ -80,13 +97,10 @@ def test_the_plan_space_tables_are_read_only():
         space("har_residual", True).edge_reads[(3, 4)] = frozenset()
 
 
-@pytest.mark.parametrize("model", MODELS)
-@pytest.mark.parametrize("allow_inplace", (True, False))
+@pytest.mark.parametrize("model, allow_inplace", SETTINGS)
 def test_the_solver_equals_brute_force_at_every_arena_and_one_byte_below(model, allow_inplace):
     plans = oracle(model, allow_inplace)
-    floor = min(p.placed_peak_b for p in plans)
-    if model in ("har", "mnist_cnn"):
-        assert floor == PEAK_FLOOR[(model, allow_inplace)]
+    floor = brute_floor(model, allow_inplace)
     for budget in sorted({p.arena_b for p in plans} | {p.arena_b - 1 for p in plans}):
         assert same_answer(SOLVER.solve(space(model, allow_inplace), budget), best(plans, budget),
                            budget, floor), (model, allow_inplace, budget)
@@ -104,9 +118,21 @@ def test_the_solver_equals_brute_force_on_random_chains(seed):
                                budget, floor), (seed, allow_inplace, budget)
 
 
+# 70 seeds: about one doc in twenty has two paths to one (ACT, S) that differ only in an open
+# skip's bit, which is the case the solver's memo key must tell apart (seeds 22 and 68 here).
+@pytest.mark.parametrize("seed", range(70))
+def test_the_solver_equals_brute_force_on_random_residual_dags(seed):
+    sp = PlanSpace.build(doc_problem(dag_doc(*random_dag_spec(seed, 8 + seed % 5))), 1)
+    assert any(sp.forced) and sp.settings == (False,)
+    plans = all_plans(sp)
+    floor = min(p.placed_peak_b for p in plans)
+    assert peak_floor(sp) == floor
+    for budget in sorted({p.arena_b for p in plans} | {p.arena_b - 1 for p in plans}):
+        assert same_answer(SOLVER.solve(sp, budget), best(plans, budget), budget, floor), (
+            seed, budget)
+
+
 def x1_space(model: str) -> PlanSpace:
-    if model in DAG_DOCS:
-        return PlanSpace.build(doc_problem(DAG_DOCS[model]()), 1)
     return space(model, True)
 
 
@@ -188,25 +214,40 @@ def test_a_problem_with_more_than_8_open_skips_is_refused():
     assert max(map(len, PlanSpace.build(doc_problem(skip_ladder_doc(8)), 1).open_at)) == 8
 
 
-@pytest.mark.parametrize("model", MODELS)
-@pytest.mark.parametrize("allow_inplace", (True, False))
+@pytest.mark.parametrize("model, allow_inplace", SETTINGS)
 def test_the_peak_floor_is_the_smallest_placed_peak_of_any_plan(model, allow_inplace):
     floor = min(p.placed_peak_b for p in oracle(model, allow_inplace))
-    assert peak_floor(space(model, allow_inplace)) == floor == PEAK_FLOOR[(model, allow_inplace)]
+    assert peak_floor(space(model, allow_inplace)) == floor
+    assert floor == PEAK_FLOOR.get((model, allow_inplace), floor)
+    if model in MODELS + ("har_residual",):
+        assert (model, allow_inplace) in PEAK_FLOOR
 
 
-@pytest.mark.parametrize("model", MODELS)
+def widest(model: str) -> bool:
+    """The in-place setting the model's plan space allows: none on a DAG."""
+    return model in MODELS
+
+
+@pytest.mark.parametrize("model", MODELS + DAG_MODELS)
 def test_below_the_peak_floor_nothing_fits_and_the_floor_is_reported(model):
-    floor = PEAK_FLOOR[(model, True)]
-    assert SOLVER.solve(space(model, True), floor - 1) == NothingFits(floor - 1, floor)
-    assert SOLVER.solve(space(model, True), 0) == NothingFits(0, floor)
+    ip = widest(model)
+    floor = brute_floor(model, ip)
+    assert SOLVER.solve(space(model, ip), floor - 1) == NothingFits(floor - 1, floor)
+    assert SOLVER.solve(space(model, ip), 0) == NothingFits(0, floor)
 
 
-@pytest.mark.parametrize("model", MODELS)
+@pytest.mark.parametrize("model", MODELS + DAG_MODELS)
 def test_a_budget_equal_to_a_plans_arena_returns_that_plan(model):
-    for p in frontier(oracle(model, True)):
-        assert SOLVER.solve(space(model, True), p.arena_b) == p
-        assert cost_of(SOLVER.solve(space(model, True), p.arena_b - 1)) > p.recompute_cost
+    ip = widest(model)
+    for p in frontier(oracle(model, ip)):
+        assert SOLVER.solve(space(model, ip), p.arena_b) == p
+        below = SOLVER.solve(space(model, ip), p.arena_b - 1)
+        if model in MODELS:
+            assert cost_of(below) > p.recompute_cost
+        else:
+            # One byte less loses p: what fits is later in the tie order (on two_branch, the
+            # same recompute cost with one more REFORWARD), or nothing does.
+            assert isinstance(below, NothingFits) or below.tie_key() > p.tie_key()
 
 
 def test_one_plan_space_answers_each_budget_on_its_own():
@@ -221,11 +262,11 @@ def test_one_plan_space_answers_each_budget_on_its_own():
                                floor), budget
 
 
-@pytest.mark.parametrize("model", MODELS)
+@pytest.mark.parametrize("model", MODELS + DAG_MODELS)
 def test_the_best_cost_never_rises_as_the_budget_grows(model):
-    shared = PlanSpace.build(load_problem(GOLDENS / f"{model}.problem.json"), 1)
+    shared = fresh_space(model, True)
     costs = [cost_of(SOLVER.solve(shared, b))
-             for b in sorted({p.arena_b for p in oracle(model, True)})]
+             for b in sorted({p.arena_b for p in oracle(model, widest(model))})]
     assert costs == sorted(costs, reverse=True)
     assert costs[-1] == 0
 

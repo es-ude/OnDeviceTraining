@@ -23,7 +23,8 @@ MODELS = ("har", "har_finetune", "mnist_cnn")
 DAG_MODELS = ("har_residual", "kws_tcresnet8")
 # (plan, arena) per breakpoint, largest budget first. Derived twice: the brute-force oracle
 # over every mask (the walk test below), and C DRY_PLAN runs of every mask of both settings
-# walked with the same tie order; the C lines of these plans are goldens.
+# walked with the same tie order; the C lines of these plans are goldens. har_residual has no
+# in-place setting; its C runs are the 1024 masks that keep F = {3} and ACT 12.
 FRONTIER = {
     ("har", True): [("retain:1,3,4,6,7,10,12+inplace", 41216),
                     ("retain:1,4,6,7,10,12+inplace", 37120), ("retain:1,4,7,10,12+inplace", 36864), ("retain:3,4,6,7,10,12+inplace", 33024),
@@ -38,7 +39,10 @@ FRONTIER = {
                           ("retain:3,4,8,10+inplace", 75264), ("retain:3,8,10+inplace", 62720)],
     ("mnist_cnn", False): [("retain:1,3,4,8,10", 112896), ("retain:1,4,8,10", 100352),
                            ("retain:3,4,8,10", 87808)],
+    ("har_residual", False): [("retain:1,3,4,5,7,10,12", 32768), ("retain:1,3,5,7,10,12", 28672),
+                              ("retain:3,4,5,7,10,12", 24576)],
 }
+FRONTIER_SETTINGS = [(m, ip) for m in MODELS for ip in (True, False)] + [("har_residual", False)]
 
 
 @cache
@@ -73,8 +77,7 @@ def wide_chain(width: int) -> list[tuple]:
             ("SOFTMAX", [1, 2], False, None)]
 
 
-@pytest.mark.parametrize("model", MODELS)
-@pytest.mark.parametrize("allow_inplace", (True, False))
+@pytest.mark.parametrize("model, allow_inplace", FRONTIER_SETTINGS)
 def test_the_frontier_is_every_breakpoint_of_brute_force(model, allow_inplace):
     points = frontier(space(model, allow_inplace))
     assert [p.plan for p in points] == oracle_frontier(all_plans(space(model, allow_inplace)))
@@ -108,6 +111,20 @@ def test_c_measured_every_frontier_plan_at_its_arena_with_no_gap(model):
             assert (row["arena_b"], row["arena_gap_b"], row["wires_peak_b"], row["recompute_cost"],
                     row["refwd_steps"], row["steps"]) == (
                 p.arena_b, 0, p.wires_peak_b, p.recompute_cost, p.refwd_steps, p.steps)
+
+
+@pytest.mark.parametrize("model", DAG_MODELS)
+def test_c_ran_every_frontier_plan_of_a_dag_model_with_the_planners_numbers(model):
+    """regenerate.py runs every frontier plan through C and stops on a refusal, so a golden row
+    is C's acceptance of the plan. Unlike the chain frontiers, a placement gap occurs (kws):
+    the planner's arena is C's, gap included."""
+    rows = golden(model)
+    for point in frontier(space(model, False)):
+        p, row = point.plan, rows[point.plan.to_remat_plan()]
+        assert (row["arena_b"], row["arena_gap_b"], row["wires_peak_b"], row["recompute_cost"],
+                row["refwd_steps"], row["steps"]) == (
+            p.arena_b, p.arena_b - p.placed_peak_b, p.wires_peak_b, p.recompute_cost,
+            p.refwd_steps, p.steps)
 
 
 def test_every_plan_prints_ascending_and_keeps_act_n():

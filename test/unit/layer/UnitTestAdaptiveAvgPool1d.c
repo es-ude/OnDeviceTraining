@@ -828,6 +828,147 @@ void testAdaptiveAvgPool1dFloatBackwardConvertsPackedWires(void) {
     freeQuantization(r.q);
 }
 
+/* ---- keyed stochastic rounding of the backward and the BFP staging -------------------------- */
+
+/* Off-grid values, read from tables: a computed fixture could be contracted into an FMA on one
+ * host and not on another. */
+static const float kAdaptiveKeyedDy[16] = {1.37f,  -2.91f, 0.55f,  2.03f, -0.82f, 1.66f,
+                                           -1.19f, 2.71f,  -2.38f, 0.13f, 1.94f,  -0.47f,
+                                           2.29f,  -1.73f, 0.91f,  -2.62f};
+static const float kAdaptiveKeyedX[28] = {-0.61f, 1.08f, -1.87f, 0.34f,  2.46f,  -2.15f, 0.79f,
+                                          -0.28f, 1.51f, -1.42f, 2.88f,  -0.96f, 0.17f,  1.23f,
+                                          -2.74f, 0.66f, 1.12f,  -0.39f, -2.07f, 2.57f,  -1.31f,
+                                          0.48f,  1.79f, -2.44f, 0.93f,  -1.64f, 2.22f,  -0.71f};
+
+static tensor_t *adaptiveKeyedWire(const size_t *dims, quantization_t *q) {
+    size_t *ownedDims = reserveMemory(3 * sizeof(size_t));
+    memcpy(ownedDims, dims, 3 * sizeof(size_t));
+    size_t *order = reserveMemory(3 * sizeof(size_t));
+    setOrderOfDimsForNewTensor(3, order);
+    shape_t *shape = reserveMemory(sizeof(shape_t));
+    setShape(shape, ownedDims, 3, order);
+    return initTensor(shape, q, NULL);
+}
+
+/* A keyedRun_t: one SYM_INT32 backward of a FLOAT32 dy [1, 4, 4] into a fresh 8-bit SYM_INT32
+ * dx [1, 4, 7]; out = the dx codes, then the scale. */
+static size_t adaptiveKeyedBackwardRun(void *ctx, uint64_t seed, bool stochastic,
+                                       uint8_t out[KEYED_DRAW_MAX_BYTES]) {
+    tensor_t *dy = ctx;
+    const roundingMode_t mode = stochastic ? SR_HALF_AWAY : HALF_AWAY;
+    adaptiveAvgPool1dConfig_t cfg;
+    initAdaptiveAvgPool1dConfig(&cfg, 4, NULL, NULL);
+    cfg.propLossMath = (arithmetic_t){ARITH_SYM_INT32, mode};
+    layerConfig_t lc = {.adaptiveAvgPool1d = &cfg};
+    layer_t layer = {.type = ADAPTIVE_AVGPOOL1D, .config = &lc};
+    tensor_t *dx =
+        adaptiveKeyedWire((size_t[]){1, 4, 7}, quantizationInitSymInt32WithBits(HALF_AWAY, 8));
+    const layerExec_t exec = {.key = rngKeyFromSeed(seed)};
+
+    adaptiveAvgPool1dBackward(&layer, NULL, dy, dx, &exec);
+
+    memcpy(out, dx->data, 28 * sizeof(int32_t));
+    memcpy(out + 28 * sizeof(int32_t), &((symInt32QConfig_t *)dx->quantization->qConfig)->scale,
+           sizeof(odtScale_t));
+    freeTensor(dx);
+    return 28 * sizeof(int32_t) + sizeof(odtScale_t);
+}
+
+/* The SR backward rounds in the OUT_WRITE epilogue of its dx op: OP 1 under the BACKWARD phase
+ * of the layer key. The state from the Python mirror (BACKWARD 5, OP 7, OUT 10):
+ *   uv run python -c "from examples._shared.keyed_rng import fold, key_from_seed as kfs,
+ *   open_stream as o; print(hex(o(fold(fold(fold(kfs(0xa004), 5, 0), 7, 1), 10, 0))))" */
+#define ADAPTIVE_KEYED_BACKWARD_SEED 0xa004u
+#define ADAPTIVE_KEYED_BACKWARD_OUT_STATE 0xcee4b7e3u
+
+/* AdaptiveAvgPool1d(4) backward onto length 7: windows of 2 and 3 overlap, 28 dx elements, each
+ * rounded SR into 8 bits by its own draw. */
+void testAdaptiveAvgPool1dSrBackwardDrawsFromItsOpKey(void) {
+    tensor_t *dy = makeFloatTensor((size_t[]){1, 4, 4}, 3, kAdaptiveKeyedDy);
+    uint8_t sr[KEYED_DRAW_MAX_BYTES];
+    uint8_t ha[KEYED_DRAW_MAX_BYTES];
+
+    keyedCellInstall(SYM_INT32, SYM_INT32);
+    size_t n = adaptiveKeyedBackwardRun(dy, ADAPTIVE_KEYED_BACKWARD_SEED, true, sr);
+    keyedCellRestore();
+
+    assertKeyedCellSawOneStream(keyedOpOutState(ADAPTIVE_KEYED_BACKWARD_SEED, RNG_TAG_BACKWARD, 1u),
+                                ADAPTIVE_KEYED_BACKWARD_OUT_STATE);
+    assertKeyedRunIsPure(adaptiveKeyedBackwardRun, dy, ADAPTIVE_KEYED_BACKWARD_SEED);
+    adaptiveKeyedBackwardRun(dy, ADAPTIVE_KEYED_BACKWARD_SEED, false, ha);
+    TEST_ASSERT_FALSE_MESSAGE(memcmp(sr, ha, n) == 0, "SR rounds otherwise than HALF_AWAY");
+    freeTensor(dy);
+}
+
+#define ADAPTIVE_KEYED_BFP_SEED 0xa005u
+
+/* Recorded once from this code: the characterization of the keyed SR prologue and epilogue. */
+static const int32_t kAdaptiveKeyedYCodes[16] = {8,   -16, 11, -40, 20, 34, 24, 24,
+                                                 -32, 13,  -3, 16,  36, 3,  16, 24};
+static const uint8_t kAdaptiveKeyedYExponents[4] = {121, 122, 122, 122};
+static const int32_t kAdaptiveKeyedDxCodes[28] = {44,  -17, -62, -50, 10,  78,  68,  -24, 11, 35,
+                                                  8,   -26, 62,  88,  -76, -73, 3,   42,  40, 28,
+                                                  -12, 72,  34,  -38, -18, 19,  -66, -84};
+static const uint8_t kAdaptiveKeyedDxExponents[4] = {121, 121, 121, 121};
+
+typedef struct {
+    int32_t yCodes[16];
+    uint8_t yExponents[4];
+    int32_t dxCodes[28];
+    uint8_t dxExponents[4];
+} adaptiveKeyedBfp_t;
+
+/* ARITH_BFP forward and backward over FLOAT32 x and dy. Each stages per tensor at its anchor's
+ * width (outputQ m 5, propLossQ m 6), not at its wire's (y m 7, dx m 8), and rounds its float
+ * raw onto the wire's groups in the OUT_WRITE epilogue. Windows of 3 make that raw inexact on the
+ * wire grid, so both streams of each op draw. */
+static void adaptiveKeyedBfpRun(roundingMode_t mode, adaptiveKeyedBfp_t *got) {
+    quantization_t *outputQ = quantizationInitBfp(5, 8, HALF_AWAY);
+    quantization_t *propLossQ = quantizationInitBfp(6, 8, HALF_AWAY);
+    adaptiveAvgPool1dConfig_t cfg;
+    initAdaptiveAvgPool1dConfig(&cfg, 4, outputQ, propLossQ);
+    cfg.forwardMath = (arithmetic_t){ARITH_BFP, mode};
+    cfg.propLossMath = (arithmetic_t){ARITH_BFP, mode};
+    layerConfig_t lc = {.adaptiveAvgPool1d = &cfg};
+    layer_t layer = {.type = ADAPTIVE_AVGPOOL1D, .config = &lc};
+    tensor_t *x = makeFloatTensor((size_t[]){1, 4, 7}, 3, kAdaptiveKeyedX);
+    tensor_t *dy = makeFloatTensor((size_t[]){1, 4, 4}, 3, kAdaptiveKeyedDy);
+    tensor_t *y =
+        adaptiveKeyedWire((size_t[]){1, 4, 4}, quantizationInitBfpGrouped(7, 8, HALF_AWAY, 4, 4));
+    tensor_t *dx =
+        adaptiveKeyedWire((size_t[]){1, 4, 7}, quantizationInitBfpGrouped(8, 8, HALF_AWAY, 4, 7));
+    const layerExec_t exec = {.key = rngKeyFromSeed(ADAPTIVE_KEYED_BFP_SEED)};
+
+    adaptiveAvgPool1dForward(&layer, x, y, &exec);
+    adaptiveAvgPool1dBackward(&layer, NULL, dy, dx, &exec);
+
+    unpackSignExtend(y->data, 7, 0, got->yCodes, 16);
+    memcpy(got->yExponents, ((bfpQConfig_t *)y->quantization->qConfig)->exponents, 4);
+    unpackSignExtend(dx->data, 8, 0, got->dxCodes, 28);
+    memcpy(got->dxExponents, ((bfpQConfig_t *)dx->quantization->qConfig)->exponents, 4);
+    freeTensor(dx);
+    freeTensor(y);
+    freeTensor(dy);
+    freeTensor(x);
+    freeQuantization(propLossQ);
+    freeQuantization(outputQ);
+}
+
+void testAdaptiveAvgPool1dBfpSrStagesFloatWiresAtTheWireAnchor(void) {
+    adaptiveKeyedBfp_t sr;
+    adaptiveKeyedBfp_t ha;
+    adaptiveKeyedBfpRun(SR_HALF_AWAY, &sr);
+    adaptiveKeyedBfpRun(HALF_AWAY, &ha);
+    TEST_ASSERT_EQUAL_INT32_ARRAY(kAdaptiveKeyedYCodes, sr.yCodes, 16);
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(kAdaptiveKeyedYExponents, sr.yExponents, 4);
+    TEST_ASSERT_EQUAL_INT32_ARRAY(kAdaptiveKeyedDxCodes, sr.dxCodes, 28);
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(kAdaptiveKeyedDxExponents, sr.dxExponents, 4);
+    TEST_ASSERT_FALSE_MESSAGE(memcmp(sr.yCodes, ha.yCodes, sizeof sr.yCodes) == 0,
+                              "SR rounds the forward otherwise than HALF_AWAY");
+    TEST_ASSERT_FALSE_MESSAGE(memcmp(sr.dxCodes, ha.dxCodes, sizeof sr.dxCodes) == 0,
+                              "SR rounds the backward otherwise than HALF_AWAY");
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testForwardBasic);
@@ -857,5 +998,7 @@ int main(void) {
     RUN_TEST(testAdaptiveAvgPool1dSrForwardIsAPureFunctionOfItsForwardOpKey);
     RUN_TEST(testAdaptiveAvgPool1dInitConfigClearsOwnsQuantizations);
     RUN_TEST(testAdaptiveAvgPool1dFloatBackwardConvertsPackedWires);
+    RUN_TEST(testAdaptiveAvgPool1dSrBackwardDrawsFromItsOpKey);
+    RUN_TEST(testAdaptiveAvgPool1dBfpSrStagesFloatWiresAtTheWireAnchor);
     return UNITY_END();
 }

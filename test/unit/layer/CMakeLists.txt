@@ -679,6 +679,7 @@ add_elastic_ai_unit_test(
         Common
         odt_test_death
         odt_test_assert
+        odt_test_keyed_draw
         odt_test_bfp_raw_fixture
         m
 )

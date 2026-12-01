@@ -9,6 +9,7 @@
 #include "DeathTest.h"
 #include "DyadicScale.h"
 #include "ExecuteOp.h"
+#include "KeyedDrawCheck.h"
 #include "Layer.h"
 #include "OpTable.h"
 #include "Quantization.h"
@@ -389,6 +390,203 @@ void testAddSymKernelAcceptsAsymInputs(void) {
     freeTensor(out);
 }
 
+/* ---- keyed stochastic rounding (characterization of today's op keys) ------------------------ */
+
+#define ADD_KEYED_N 16
+
+/* Off-grid values, read from tables: a computed fixture could be contracted into an FMA on one
+ * host and not on another. dy grows by about a binade per group of 4, so BFP groups differ. */
+static const float kAddKeyedA[ADD_KEYED_N] = {1.37f,  -2.91f, 0.55f,  2.03f, -0.82f, 1.66f,
+                                              -1.19f, 2.71f,  -2.38f, 0.13f, 1.94f,  -0.47f,
+                                              2.29f,  -1.73f, 0.91f,  -2.62f};
+static const float kAddKeyedB[ADD_KEYED_N] = {-0.61f, 1.08f,  -1.87f, 0.34f,  2.46f, -2.15f,
+                                              0.79f,  -0.28f, 1.51f,  -1.42f, 2.88f, -0.96f,
+                                              0.17f,  1.23f,  -2.74f, 0.66f};
+static const float kAddKeyedDy[ADD_KEYED_N] = {0.137f, -0.291f, 0.055f, 0.203f, -1.82f, 1.66f,
+                                               -1.19f, 2.71f,   -23.8f, 10.3f,  19.4f,  -4.7f,
+                                               229.f,  -173.f,  91.f,   -262.f};
+
+/* Appends the codes and the scale of a SYM_INT32 tensor to out at *used. */
+static void addKeyedAppendSym(tensor_t *t, uint8_t *out, size_t *used) {
+    size_t n = calcNumberOfElementsByTensor(t);
+    TEST_ASSERT_TRUE(*used + n * sizeof(int32_t) + sizeof(odtScale_t) <= KEYED_DRAW_MAX_BYTES);
+    memcpy(out + *used, t->data, n * sizeof(int32_t));
+    *used += n * sizeof(int32_t);
+    memcpy(out + *used, &((symInt32QConfig_t *)t->quantization->qConfig)->scale,
+           sizeof(odtScale_t));
+    *used += sizeof(odtScale_t);
+}
+
+/* SR and HALF_AWAY differ: the draws, not the key alone, move the result. */
+static void assertAddRunDraws(keyedRun_t run, void *ctx, uint64_t seed) {
+    uint8_t sr[KEYED_DRAW_MAX_BYTES];
+    uint8_t ha[KEYED_DRAW_MAX_BYTES];
+    size_t n = run(ctx, seed, true, sr);
+    run(ctx, seed, false, ha);
+    TEST_ASSERT_FALSE_MESSAGE(memcmp(sr, ha, n) == 0, "SR rounds otherwise than HALF_AWAY");
+}
+
+typedef struct {
+    tensor_t *a;
+    tensor_t *b;
+} addKeyedForward_t;
+
+/* A keyedRun_t: one SYM_INT32 forward of a + b into a fresh 8-bit SYM_INT32 output. */
+static size_t addKeyedForwardRun(void *ctx, uint64_t seed, bool stochastic,
+                                 uint8_t out[KEYED_DRAW_MAX_BYTES]) {
+    addKeyedForward_t *f = ctx;
+    const roundingMode_t mode = stochastic ? SR_HALF_AWAY : HALF_AWAY;
+    float zeros[ADD_KEYED_N] = {0};
+    tensor_t *sum = tensorOf(quantizationInitSymInt32WithBits(HALF_AWAY, 8), zeros, ADD_KEYED_N);
+    addConfig_t cfg;
+    layerConfig_t lc;
+    layer_t add = addOf(&cfg, &lc, ARITH_SYM_INT32);
+    cfg.forwardMath.roundingMode = mode;
+    const layerExec_t exec = {.key = rngKeyFromSeed(seed)};
+    addForward(&add, (tensor_t *const[]){f->a, f->b}, 2, sum, &exec);
+    size_t used = 0;
+    addKeyedAppendSym(sum, out, &used);
+    freeTensor(sum);
+    return used;
+}
+
+/* The SR forward rounds in the OUT_WRITE epilogue of its forward op: OP 0 under the FORWARD
+ * phase of the layer key. The state from the Python mirror, tags as numbers (FORWARD 4, OP 7,
+ * OUT 10):
+ *   uv run python -c "from examples._shared.keyed_rng import fold, key_from_seed as kfs,
+ *   open_stream as o; print(hex(o(fold(fold(fold(kfs(0xadd0), 4, 0), 7, 0), 10, 0))))" */
+#define ADD_KEYED_FORWARD_SEED 0xadd0u
+#define ADD_KEYED_FORWARD_OUT_STATE 0x55010c07u
+
+/* Two 8-bit SYM_INT32 inputs of 16 elements: the 17-bit raw sum is rounded SR into an 8-bit
+ * output, one draw per element. */
+void testAddSrForwardDrawsFromItsOpKey(void) {
+    addKeyedForward_t f = {
+        .a = tensorOf(quantizationInitSymInt32WithBits(HALF_AWAY, 8), kAddKeyedA, ADD_KEYED_N),
+        .b = tensorOf(quantizationInitSymInt32WithBits(HALF_AWAY, 8), kAddKeyedB, ADD_KEYED_N)};
+    uint8_t bytes[KEYED_DRAW_MAX_BYTES];
+
+    keyedCellInstall(SYM_INT32, SYM_INT32);
+    addKeyedForwardRun(&f, ADD_KEYED_FORWARD_SEED, true, bytes);
+    keyedCellRestore();
+
+    assertKeyedCellSawOneStream(keyedOpOutState(ADD_KEYED_FORWARD_SEED, RNG_TAG_FORWARD, 0u),
+                                ADD_KEYED_FORWARD_OUT_STATE);
+    assertKeyedRunIsPure(addKeyedForwardRun, &f, ADD_KEYED_FORWARD_SEED);
+    assertAddRunDraws(addKeyedForwardRun, &f, ADD_KEYED_FORWARD_SEED);
+    freeTensor(f.a);
+    freeTensor(f.b);
+}
+
+/* A keyedRun_t: one SYM_INT32 backward of a 12-bit dy into two fresh 8-bit dx, both written. */
+static size_t addKeyedBackwardRun(void *ctx, uint64_t seed, bool stochastic,
+                                  uint8_t out[KEYED_DRAW_MAX_BYTES]) {
+    tensor_t *dy = ctx;
+    const roundingMode_t mode = stochastic ? SR_HALF_AWAY : HALF_AWAY;
+    float zeros[ADD_KEYED_N] = {0};
+    tensor_t *d0 = tensorOf(quantizationInitSymInt32WithBits(HALF_AWAY, 8), zeros, ADD_KEYED_N);
+    tensor_t *d1 = tensorOf(quantizationInitSymInt32WithBits(HALF_AWAY, 8), zeros, ADD_KEYED_N);
+    addConfig_t cfg;
+    layerConfig_t lc;
+    layer_t add = addOf(&cfg, &lc, ARITH_SYM_INT32);
+    cfg.propLossMath.roundingMode = mode;
+    const layerExec_t exec = {.key = rngKeyFromSeed(seed)};
+    addBackward(&add, NULL, 2, dy, (tensor_t *const[]){d0, d1},
+                (uint8_t[]){OP_MODE_WRITE, OP_MODE_WRITE}, &exec);
+    size_t used = 0;
+    addKeyedAppendSym(d0, out, &used);
+    addKeyedAppendSym(d1, out, &used);
+    freeTensor(d0);
+    freeTensor(d1);
+    return used;
+}
+
+/* Every written dx rounds in the OUT_WRITE epilogue of the one dx op: OP 1 under the BACKWARD
+ * phase of the layer key, opened afresh per dx. The state from the Python mirror (BACKWARD 5,
+ * OP 7, OUT 10):
+ *   uv run python -c "from examples._shared.keyed_rng import fold, key_from_seed as kfs,
+ *   open_stream as o; print(hex(o(fold(fold(fold(kfs(0xadd1), 5, 0), 7, 1), 10, 0))))" */
+#define ADD_KEYED_BACKWARD_SEED 0xadd1u
+#define ADD_KEYED_BACKWARD_OUT_STATE 0xa6516905u
+
+void testAddSrBackwardWritesEveryDxFromTheOneDxOpKey(void) {
+    tensor_t *dy =
+        tensorOf(quantizationInitSymInt32WithBits(HALF_AWAY, 12), kAddKeyedDy, ADD_KEYED_N);
+    uint8_t bytes[KEYED_DRAW_MAX_BYTES];
+
+    keyedCellInstall(SYM_INT32, SYM_INT32);
+    size_t n = addKeyedBackwardRun(dy, ADD_KEYED_BACKWARD_SEED, true, bytes);
+    keyedCellRestore();
+
+    const keyedCellRecord_t *r = keyedCellRecord();
+    TEST_ASSERT_EQUAL_size_t_MESSAGE(2, r->calls, "the cell runs once per dx");
+    TEST_ASSERT_TRUE_MESSAGE(r->hasStream, "the cell gets a stream");
+    const uint32_t chain = keyedOpOutState(ADD_KEYED_BACKWARD_SEED, RNG_TAG_BACKWARD, 1u);
+    TEST_ASSERT_EQUAL_HEX32_MESSAGE(ADD_KEYED_BACKWARD_OUT_STATE, chain,
+                                    "the chain matches the mirror");
+    TEST_ASSERT_EQUAL_HEX32_MESSAGE(chain, r->state, "the cell gets the documented stream");
+    TEST_ASSERT_EQUAL_MEMORY_MESSAGE(bytes, bytes + n / 2, n / 2, "both dx draw the same stream");
+    assertKeyedRunIsPure(addKeyedBackwardRun, dy, ADD_KEYED_BACKWARD_SEED);
+    assertAddRunDraws(addKeyedBackwardRun, dy, ADD_KEYED_BACKWARD_SEED);
+    freeTensor(dy);
+}
+
+#define ADD_KEYED_BFP_SEED 0xadd2u
+
+/* Recorded once from this code: the characterization of the keyed SR prologue. */
+static const int32_t kAddKeyedBfpCodes[ADD_KEYED_N] = {17,  -37, 7,  26, -29, 27,  -19, 43,
+                                                       -47, 20,  38, -9, 29,  -21, 11,  -33};
+static const uint8_t kAddKeyedBfpExponents[4] = {120, 123, 126, 130};
+static const float kAddKeyedFloatDx[ADD_KEYED_N] = {0.f,   -0.25f, 0.f,  0.25f, -1.75f, 1.75f,
+                                                    -1.f,  2.75f,  0.f,  0.f,   0.f,    0.f,
+                                                    224.f, -160.f, 96.f, -256.f};
+
+typedef struct {
+    int32_t bfpCodes[ADD_KEYED_N];
+    uint8_t bfpExponents[4];
+    float floatDx[ADD_KEYED_N];
+} addKeyedBfpDx_t;
+
+/* One ARITH_BFP backward of a FLOAT32 dy into a BFP dx (m 7, four groups of 4) and a FLOAT32 dx
+ * (staged at propLossQ's m 5, two groups of 8). Both dx stage dy with the STAGE 0 stream of the
+ * one dx op; their grids differ, so does each result. */
+static void addKeyedBfpBackward(roundingMode_t mode, uint64_t seed, addKeyedBfpDx_t *got) {
+    tensor_t *dy = tensorOf(quantizationInitFloat(), kAddKeyedDy, ADD_KEYED_N);
+    float zeros[ADD_KEYED_N] = {0};
+    tensor_t *d0 = tensorOf(quantizationInitBfpGrouped(7, 8, HALF_AWAY, 4, 4), zeros, ADD_KEYED_N);
+    tensor_t *d1 = tensorOf(quantizationInitFloat(), zeros, ADD_KEYED_N);
+    quantization_t *propLossQ = quantizationInitBfpGrouped(5, 8, HALF_AWAY, 2, 8);
+    addConfig_t cfg;
+    layerConfig_t lc;
+    layer_t add = addOf(&cfg, &lc, ARITH_BFP);
+    cfg.propLossMath.roundingMode = mode;
+    cfg.propLossQ = propLossQ;
+    const layerExec_t exec = {.key = rngKeyFromSeed(seed)};
+    addBackward(&add, NULL, 2, dy, (tensor_t *const[]){d0, d1},
+                (uint8_t[]){OP_MODE_WRITE, OP_MODE_WRITE}, &exec);
+    unpackSignExtend(d0->data, 7, 0, got->bfpCodes, ADD_KEYED_N);
+    memcpy(got->bfpExponents, ((bfpQConfig_t *)d0->quantization->qConfig)->exponents, 4);
+    memcpy(got->floatDx, d1->data, sizeof(got->floatDx));
+    freeQuantization(propLossQ);
+    freeTensor(dy);
+    freeTensor(d0);
+    freeTensor(d1);
+}
+
+void testAddBfpSrBackwardStagesFloatDyOnTheDxGrid(void) {
+    addKeyedBfpDx_t sr;
+    addKeyedBfpDx_t ha;
+    addKeyedBfpBackward(SR_HALF_AWAY, ADD_KEYED_BFP_SEED, &sr);
+    addKeyedBfpBackward(HALF_AWAY, ADD_KEYED_BFP_SEED, &ha);
+    TEST_ASSERT_EQUAL_INT32_ARRAY(kAddKeyedBfpCodes, sr.bfpCodes, ADD_KEYED_N);
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(kAddKeyedBfpExponents, sr.bfpExponents, 4);
+    TEST_ASSERT_EQUAL_MEMORY(kAddKeyedFloatDx, sr.floatDx, sizeof sr.floatDx);
+    TEST_ASSERT_FALSE_MESSAGE(memcmp(sr.bfpCodes, ha.bfpCodes, sizeof sr.bfpCodes) == 0,
+                              "SR stages the BFP dx otherwise than HALF_AWAY");
+    TEST_ASSERT_FALSE_MESSAGE(memcmp(sr.floatDx, ha.floatDx, sizeof sr.floatDx) == 0,
+                              "SR stages the FLOAT32 dx otherwise than HALF_AWAY");
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testAddForwardSumsElementwise);
@@ -408,5 +606,8 @@ int main(void) {
     RUN_TEST(testAddAccumulateBfpEqualsTheForwardRuleAndAliasesSafely);
     RUN_TEST(testAddBackwardBfpWriteCopiesDyOntoTheDxGrid);
     RUN_TEST(testAddSymKernelAcceptsAsymInputs);
+    RUN_TEST(testAddSrForwardDrawsFromItsOpKey);
+    RUN_TEST(testAddSrBackwardWritesEveryDxFromTheOneDxOpKey);
+    RUN_TEST(testAddBfpSrBackwardStagesFloatDyOnTheDxGrid);
     return UNITY_END();
 }

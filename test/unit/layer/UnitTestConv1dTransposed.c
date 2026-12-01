@@ -2679,6 +2679,208 @@ void testConv1dTransposedLayerWeightGradGolden(void) {
     GOLD_U32_SCALAR(kWgGoldSymBits, gQC->qMaxBits);
 }
 
+/* ---- keyed stochastic rounding of the backward ---------------------------------------------
+ *
+ * ConvTranspose1d(2 -> 4, K = 3) with bias over x [2, 2, 4] and dy [2, 4, 6]: every operand that
+ * stages and every dx has >= 16 elements. Values come from tables, not formulas: a computed
+ * fixture could be contracted into an FMA on one host and not on another. Grads are FLOAT32,
+ * zeroed before each run and written once, so each recorded grad is one raw times one scale (or
+ * an exact BFP fold) with no add a compiler could fuse. */
+static const float kConvTKeyedX[16] = {1.37f,  -2.91f, 0.55f,  2.03f, -0.82f, 1.66f,
+                                       -1.19f, 2.71f,  -2.38f, 0.13f, 1.94f,  -0.47f,
+                                       2.29f,  -1.73f, 0.91f,  -2.62f};
+static const float kConvTKeyedW[24] = {
+    -0.61f, 1.08f, -1.87f, 0.34f, 2.46f, -2.15f, 0.79f,  -0.28f, 1.51f,  -1.42f, 2.88f, -0.96f,
+    0.17f,  1.23f, -2.74f, 0.66f, 1.12f, -0.39f, -2.07f, 2.57f,  -1.31f, 0.48f,  1.79f, -2.44f};
+static const float kConvTKeyedDy[48] = {
+    0.93f,  -1.64f, 2.22f,  -0.71f, 1.46f,  -2.83f, 0.27f,  1.95f,  -1.08f, 2.61f,  -0.36f, 0.58f,
+    -2.19f, 1.72f,  -0.89f, 2.37f,  -1.53f, 0.12f,  2.74f,  -1.27f, 0.64f,  -2.48f, 1.31f,  -0.15f,
+    1.86f,  -0.97f, 2.05f,  -1.69f, 0.42f,  -2.31f, 1.18f,  2.93f,  -0.54f, 0.77f,  -1.91f, 2.12f,
+    -0.23f, 1.59f,  -2.66f, 0.85f,  -1.36f, 2.49f,  -0.68f, 1.03f,  -2.02f, 0.31f,  1.67f,  -2.88f};
+
+typedef struct {
+    parameter_t *weights;
+    parameter_t *bias;
+    kernel_t kernel;
+    conv1dTransposedConfig_t cfg;
+    layerConfig_t lc;
+    layer_t layer;
+    quantization_t *floatQ;
+    tensor_t *x;
+    tensor_t *dy;
+} convTKeyed_t;
+
+/* bfpWeight: the weight is requantized to grouped BFP (m 6, two groups of 12), the staging
+ * anchor of the ARITH_BFP slots; otherwise it stays FLOAT32 and stages like x and dy. */
+static void convTKeyedBuild(convTKeyed_t *f, bool bfpWeight) {
+    tensor_t *w = makeFloatTensor((size_t[]){2, 4, 3}, 3, kConvTKeyedW);
+    if (bfpWeight) {
+        quantization_t *bfpQ = quantizationInitBfpGrouped(6, 8, HALF_AWAY, 2, 12);
+        requantizeTensorInPlace(w, bfpQ);
+        freeQuantization(bfpQ);
+    }
+    f->weights = parameterInit(w, gradInitFloat(w, NULL));
+    tensor_t *b = makeFloatTensor((size_t[]){4}, 1, (float[]){0.5f, -1.f, 0.25f, 2.f});
+    f->bias = parameterInit(b, gradInitFloat(b, NULL));
+    initKernel(&f->kernel, 3, VALID, 1, 1);
+    f->floatQ = quantizationInitFloat();
+    initConv1dTransposedConfigWithWeightsAndBias(&f->cfg, &f->kernel, f->weights, f->bias, 1, 0,
+                                                 f->floatQ, f->floatQ, f->floatQ, f->floatQ);
+    f->lc.conv1dTransposed = &f->cfg;
+    f->layer = (layer_t){.type = CONV1D_TRANSPOSED, .config = &f->lc};
+    f->x = makeFloatTensor((size_t[]){2, 2, 4}, 3, kConvTKeyedX);
+    f->dy = makeFloatTensor((size_t[]){2, 4, 6}, 3, kConvTKeyedDy);
+}
+
+static void convTKeyedFree(convTKeyed_t *f) {
+    freeTensor(f->dy);
+    freeTensor(f->x);
+    freeParameter(f->bias);
+    freeParameter(f->weights);
+    freeQuantization(f->floatQ);
+}
+
+/* Sets every backward slot to type under mode, zeroes the grads and runs one keyed backward
+ * into dx. */
+static void convTKeyedBackward(convTKeyed_t *f, arithmeticType_t type, roundingMode_t mode,
+                               uint64_t seed, tensor_t *dx) {
+    const arithmetic_t math = {type, mode};
+    f->cfg.weightGradMath = math;
+    f->cfg.biasGradMath = math;
+    f->cfg.propLossMath = math;
+    memset(f->weights->grad->data, 0, 24 * sizeof(float));
+    memset(f->bias->grad->data, 0, 4 * sizeof(float));
+    const layerExec_t exec = {.key = rngKeyFromSeed(seed)};
+    conv1dTransposedBackward(&f->layer, f->x, f->dy, dx, &exec);
+}
+
+/* A keyedRun_t over SYM_INT32 slots into a fresh 8-bit SYM_INT32 dx; out = the weight grad, the
+ * bias grad, the dx codes, then the dx scale. */
+static size_t convTKeyedSymRun(void *ctx, uint64_t seed, bool stochastic,
+                               uint8_t out[KEYED_DRAW_MAX_BYTES]) {
+    convTKeyed_t *f = ctx;
+    tensor_t *dx = buildSymTensor(3, (size_t[]){2, 2, 4}, NULL);
+    ((symInt32QConfig_t *)dx->quantization->qConfig)->qMaxBits = 8;
+    convTKeyedBackward(f, ARITH_SYM_INT32, stochastic ? SR_HALF_AWAY : HALF_AWAY, seed, dx);
+    size_t used = 0;
+    memcpy(out + used, f->weights->grad->data, 24 * sizeof(float));
+    used += 24 * sizeof(float);
+    memcpy(out + used, f->bias->grad->data, 4 * sizeof(float));
+    used += 4 * sizeof(float);
+    memcpy(out + used, dx->data, 16 * sizeof(int32_t));
+    used += 16 * sizeof(int32_t);
+    memcpy(out + used, &((symInt32QConfig_t *)dx->quantization->qConfig)->scale,
+           sizeof(odtScale_t));
+    used += sizeof(odtScale_t);
+    freeTensor(dx);
+    return used;
+}
+
+/* The dx rounds in the OUT_WRITE epilogue of OP 3 under the BACKWARD phase of the layer key. The
+ * state from the Python mirror (BACKWARD 5, OP 7, OUT 10):
+ *   uv run python -c "from examples._shared.keyed_rng import fold, key_from_seed as kfs,
+ *   open_stream as o; print(hex(o(fold(fold(fold(kfs(0xc0d3), 5, 0), 7, 3), 10, 0))))" */
+#define CONVT1D_KEYED_BACKWARD_SEED 0xc0d3u
+#define CONVT1D_KEYED_BACKWARD_OUT_STATE 0xf2582c07u
+
+/* Recorded once from this code: the characterization of the keyed SR prologue. x and dy stage
+ * through the STAGE streams of OP 1 (weightGrad) and OP 2 (biasGrad), dy and the FLOAT32 weight
+ * through those of OP 3 (dx). Several cells run per call, so the STAGE draws are pinned through
+ * these results, not through a cell hook. */
+static const float kConvTKeyedSymWeightGrad[24] = {
+    6.03948975f,  -7.03144979f, -3.03228211f, -4.44192553f, 1.86760473f,  -11.4072599f,
+    -8.49117756f, 1.29925001f,  -6.0830617f,  0.454180241f, -5.20000792f, 17.950489f,
+    4.18113613f,  1.42336106f,  1.64752185f,  6.499547f,    5.87576056f,  -2.63832808f,
+    4.21059561f,  2.7259016f,   -8.51344967f, -17.8338299f, 10.3702469f,  -2.70870638f,
+};
+static const float kConvTKeyedSymBiasGrad[4] = {-1.20810628f, 8.52258873f, 0.280555487f,
+                                                -1.7806685f};
+static const int32_t kConvTKeyedSymDx[16] = {-88, 66, -88, 127, 20, 9,   4,  24,
+                                             32,  -2, -3,  70,  97, -56, 26, 46};
+
+void testConv1dTransposedSrBackwardDrawsFromItsOpKeys(void) {
+    convTKeyed_t f;
+    convTKeyedBuild(&f, false);
+    uint8_t sr[KEYED_DRAW_MAX_BYTES];
+    uint8_t ha[KEYED_DRAW_MAX_BYTES];
+
+    keyedCellInstall(SYM_INT32, SYM_INT32);
+    size_t n = convTKeyedSymRun(&f, CONVT1D_KEYED_BACKWARD_SEED, true, sr);
+    keyedCellRestore();
+
+    TEST_ASSERT_EQUAL_MEMORY(kConvTKeyedSymWeightGrad, sr, sizeof kConvTKeyedSymWeightGrad);
+    TEST_ASSERT_EQUAL_MEMORY(kConvTKeyedSymBiasGrad, sr + 24 * sizeof(float),
+                             sizeof kConvTKeyedSymBiasGrad);
+    TEST_ASSERT_EQUAL_INT32_ARRAY(kConvTKeyedSymDx, (const int32_t *)(sr + 28 * sizeof(float)), 16);
+    assertKeyedCellSawOneStream(keyedOpOutState(CONVT1D_KEYED_BACKWARD_SEED, RNG_TAG_BACKWARD, 3u),
+                                CONVT1D_KEYED_BACKWARD_OUT_STATE);
+    assertKeyedRunIsPure(convTKeyedSymRun, &f, CONVT1D_KEYED_BACKWARD_SEED);
+    convTKeyedSymRun(&f, CONVT1D_KEYED_BACKWARD_SEED, false, ha);
+    TEST_ASSERT_FALSE_MESSAGE(memcmp(sr, ha, 24 * sizeof(float)) == 0,
+                              "SR stages the weightGrad otherwise than HALF_AWAY");
+    TEST_ASSERT_FALSE_MESSAGE(
+        memcmp(sr + 24 * sizeof(float), ha + 24 * sizeof(float), 4 * sizeof(float)) == 0,
+        "SR stages the biasGrad otherwise than HALF_AWAY");
+    TEST_ASSERT_FALSE_MESSAGE(
+        memcmp(sr + 28 * sizeof(float), ha + 28 * sizeof(float), n - 28 * sizeof(float)) == 0,
+        "SR rounds the dx otherwise than HALF_AWAY");
+    convTKeyedFree(&f);
+}
+
+#define CONVT1D_KEYED_BFP_SEED 0xc0d4u
+
+/* Recorded once from this code: the characterization of the keyed SR prologue. x and dy stage
+ * through STAGE 0 and STAGE 1 of OP 1, dy through STAGE 0 of OP 2 and of OP 3. */
+static const float kConvTKeyedBfpWeightGrad[24] = {
+    5.984375f, -6.890625f, -2.9375f,  -5.171875f, 1.578125f,  -10.546875f, -8.5625f,   1.90625f,
+    -6.375f,   0.84375f,   -5.71875f, 18.28125f,  4.65625f,   0.84375f,    2.5625f,    5.765625f,
+    6.25f,     -2.9375f,   4.171875f, 2.859375f,  -8.453125f, -18.015625f, 10.578125f, -2.75f,
+};
+static const float kConvTKeyedBfpBiasGrad[4] = {-1.25f, 8.375f, 0.375f, -2.f};
+static const int32_t kConvTKeyedBfpDxCodes[16] = {-41, 34, -45, 63, 12, 5,   1,  11,
+                                                  17,  0,  -1,  37, 49, -30, 13, 25};
+static const uint8_t kConvTKeyedBfpDxExponents[2] = {125, 125};
+
+typedef struct {
+    float weightGrad[24];
+    float biasGrad[4];
+    int32_t dxCodes[16];
+    uint8_t dxExponents[2];
+} convTKeyedBfp_t;
+
+/* ARITH_BFP in every slot: x and dy stage per tensor at the BFP weight's m 6; the dx's float raw
+ * rounds onto its own grid (m 7, two groups of 8) in the OUT_WRITE epilogue. */
+static void convTKeyedBfpRun(convTKeyed_t *f, roundingMode_t mode, convTKeyedBfp_t *got) {
+    tensor_t *dx =
+        buildBfpStoredTensor(3, (size_t[]){2, 2, 4}, (int32_t[16]){0}, (uint8_t[2]){0}, 7, 8, 2, 8);
+    convTKeyedBackward(f, ARITH_BFP, mode, CONVT1D_KEYED_BFP_SEED, dx);
+    memcpy(got->weightGrad, f->weights->grad->data, sizeof(got->weightGrad));
+    memcpy(got->biasGrad, f->bias->grad->data, sizeof(got->biasGrad));
+    unpackSignExtend(dx->data, 7, 0, got->dxCodes, 16);
+    memcpy(got->dxExponents, ((bfpQConfig_t *)dx->quantization->qConfig)->exponents, 2);
+    freeTensor(dx);
+}
+
+void testConv1dTransposedBfpSrBackwardStagesOnItsOpKeys(void) {
+    convTKeyed_t f;
+    convTKeyedBuild(&f, true);
+    convTKeyedBfp_t sr;
+    convTKeyedBfp_t ha;
+    convTKeyedBfpRun(&f, SR_HALF_AWAY, &sr);
+    convTKeyedBfpRun(&f, HALF_AWAY, &ha);
+    TEST_ASSERT_EQUAL_MEMORY(kConvTKeyedBfpWeightGrad, sr.weightGrad, sizeof sr.weightGrad);
+    TEST_ASSERT_EQUAL_MEMORY(kConvTKeyedBfpBiasGrad, sr.biasGrad, sizeof sr.biasGrad);
+    TEST_ASSERT_EQUAL_INT32_ARRAY(kConvTKeyedBfpDxCodes, sr.dxCodes, 16);
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(kConvTKeyedBfpDxExponents, sr.dxExponents, 2);
+    TEST_ASSERT_FALSE_MESSAGE(memcmp(sr.weightGrad, ha.weightGrad, sizeof sr.weightGrad) == 0,
+                              "SR stages the weightGrad otherwise than HALF_AWAY");
+    TEST_ASSERT_FALSE_MESSAGE(memcmp(sr.biasGrad, ha.biasGrad, sizeof sr.biasGrad) == 0,
+                              "SR stages the biasGrad otherwise than HALF_AWAY");
+    TEST_ASSERT_FALSE_MESSAGE(memcmp(sr.dxCodes, ha.dxCodes, sizeof sr.dxCodes) == 0,
+                              "SR rounds the dx otherwise than HALF_AWAY");
+    convTKeyedFree(&f);
+}
+
 int main() {
     UNITY_BEGIN();
     RUN_TEST(testConv1dTransposedLayerWeightGradGolden);
@@ -2738,6 +2940,8 @@ int main() {
     RUN_TEST(testConvT1dBackwardBfpDxPowerOfTwoBitIdenticalToGroupedSym);
     RUN_TEST(testConvT1dBackwardBfpDxConvGroups2MatchesGold);
     RUN_TEST(testConv1dTransposedSrForwardIsAPureFunctionOfItsForwardOpKey);
+    RUN_TEST(testConv1dTransposedSrBackwardDrawsFromItsOpKeys);
+    RUN_TEST(testConv1dTransposedBfpSrBackwardStagesOnItsOpKeys);
     RUN_TEST(testConv1dTransposedInitConfigClearsOwnsQuantizations);
     RUN_TEST(testConv1dTransposedForwardFloatRejectsWrongOutputShape);
     RUN_TEST(testConv1dTransposedForwardSymRejectsWrongOutputShape);

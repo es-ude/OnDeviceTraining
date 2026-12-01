@@ -480,6 +480,14 @@ static void groupNormForwardKernelSym(tensor_t **ops, size_t n, tensor_t *rawOut
     groupNormForwardSymInt32((groupNormConfig_t *)ctx, ops[1], ops[2], ops[0], rawOut, rs);
 }
 
+static const opDesc_t groupNormForwardOp = {
+    .name = "GroupNorm forward",
+    .arm = {[ARITH_FLOAT32] = {.fn = groupNormForwardKernelFloat},
+            [ARITH_SYM_INT32] = {.fn = groupNormForwardKernelSym},
+            [ARITH_BFP] = {.fn = groupNormForwardKernelBfp}},
+    .stage = OP_STAGE_AT_ANCHOR,
+};
+
 /* OP(k) of each funnel op of this layer, for layerExecOpKey. Part of the
  * value contract: append, never renumber. */
 enum {
@@ -489,7 +497,8 @@ enum {
     GROUPNORM_OP_PROP_LOSS = 3,
 };
 
-void groupNormForward(layer_t *layer, tensor_t *input, tensor_t *output, const layerExec_t *exec) {
+static void groupNormForwardOps(layer_t *layer, tensor_t *input, tensor_t *output,
+                                const layerExec_t *exec) {
     rngKey_t opKey;
     groupNormConfig_t *cfg = layer->config->groupNorm;
     size_t outDims[3];
@@ -498,47 +507,23 @@ void groupNormForward(layer_t *layer, tensor_t *input, tensor_t *output, const l
     groupNormCalcOutputShape(layer, input->shape, &outExpected);
     layerRequireDenseWire(output, &outExpected, "GroupNorm forward", "output");
 
-    if (cfg->forwardMath.type == ARITH_BFP) {
-        const bfpQConfig_t *anchor = cfg->outputQ->qConfig;
-        bfpQConfig_t stage = {.exponents = NULL,
-                              .numGroups = 1,
-                              .groupSize = 0,
-                              .roundingMode = cfg->forwardMath.roundingMode,
-                              .mantissaBits = anchor->mantissaBits,
-                              .exponentBits = anchor->exponentBits};
-        tensor_t *gammaT = getParamFromParameter(cfg->gamma);
-        tensor_t *betaT = getParamFromParameter(cfg->beta);
-        executeOp(
-            &(opSpec_t){
-                .kernel = groupNormForwardKernelBfp,
-                .ctx = cfg,
-                .inputs = (tensor_t *[]){input, gammaT, betaT},
-                .nInputs = 3,
-                .arithmetic = cfg->forwardMath,
-                .key = layerExecOpKey(exec, RNG_TAG_FORWARD, GROUPNORM_OP_FORWARD, &opKey),
-                .mode = OUT_WRITE,
-                .bfpStage = {input->quantization->type == FLOAT32 ? &stage : NULL,
-                             gammaT->quantization->type == FLOAT32 ? &stage : NULL,
-                             betaT->quantization->type == FLOAT32 ? &stage : NULL},
-            },
-            output);
-        return;
-    }
-
-    opKernelFn_t kernel = cfg->forwardMath.type == ARITH_SYM_INT32 ? groupNormForwardKernelSym
-                                                                   : groupNormForwardKernelFloat;
-    executeOp(
-        &(opSpec_t){
-            .kernel = kernel,
-            .ctx = cfg,
-            .inputs = (tensor_t *[]){input, getParamFromParameter(cfg->gamma),
-                                     getParamFromParameter(cfg->beta)},
+    const bfpQConfig_t *anchor = cfg->forwardMath.type == ARITH_BFP ? cfg->outputQ->qConfig : NULL;
+    executeOpDesc(
+        &groupNormForwardOp,
+        &(opBind_t){
+            .inputs = {input, getParamFromParameter(cfg->gamma), getParamFromParameter(cfg->beta)},
             .nInputs = 3,
             .arithmetic = cfg->forwardMath,
-            .key = layerExecOpKey(exec, RNG_TAG_FORWARD, GROUPNORM_OP_FORWARD, &opKey),
             .mode = OUT_WRITE,
+            .bfpAnchor = anchor,
+            .ctx = cfg,
+            .key = layerExecOpKey(exec, RNG_TAG_FORWARD, GROUPNORM_OP_FORWARD, &opKey),
         },
         output);
+}
+
+void groupNormForward(layer_t *layer, tensor_t *input, tensor_t *output, const layerExec_t *exec) {
+    groupNormForwardOps(layer, input, output, exec);
 }
 
 static void groupNormBackwardFloat(groupNormConfig_t *cfg, tensor_t *forwardInput, tensor_t *loss,
@@ -735,22 +720,22 @@ static void groupNormBackwardSymInt32(groupNormConfig_t *cfg, tensor_t *forwardI
         tensor_t dbetaT;
         setTensorValues(&dbetaT, (uint8_t *)dbetaInc, cfg->beta->grad->shape, &incQ,
                         cfg->beta->grad->sparsity);
-        executeOp(
-            &(opSpec_t){
-                .kernel = executeOpIdentityKernel,
-                .inputs = (tensor_t *[]){&dgammaT},
+        executeOpDesc(
+            &executeOpAccumulateOp,
+            &(opBind_t){
+                .inputs = {&dgammaT},
                 .nInputs = 1,
-                .arithmetic = (arithmetic_t){.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY},
+                .arithmetic = {ARITH_FLOAT32, HALF_AWAY},
                 .mode = cfg->weightGradAccMode,
                 .key = layerExecOpKey(exec, RNG_TAG_BACKWARD, GROUPNORM_OP_GAMMA_GRAD, &opKey),
             },
             cfg->gamma->grad);
-        executeOp(
-            &(opSpec_t){
-                .kernel = executeOpIdentityKernel,
-                .inputs = (tensor_t *[]){&dbetaT},
+        executeOpDesc(
+            &executeOpAccumulateOp,
+            &(opBind_t){
+                .inputs = {&dbetaT},
                 .nInputs = 1,
-                .arithmetic = (arithmetic_t){.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY},
+                .arithmetic = {ARITH_FLOAT32, HALF_AWAY},
                 .mode = cfg->biasGradAccMode,
                 .key = layerExecOpKey(exec, RNG_TAG_BACKWARD, GROUPNORM_OP_BETA_GRAD, &opKey),
             },
@@ -1015,6 +1000,22 @@ static void groupNormDxKernelBfp(tensor_t **operands, size_t nOperands, tensor_t
     groupNormCalcPropLossBfp(cfg, operands[0], operands[1], operands[2], rawOut);
 }
 
+static const opDesc_t groupNormGammaGradOp = {
+    .name = "GroupNorm backward (gammaGrad)",
+    .arm = {[ARITH_BFP] = {.fn = groupNormDgammaKernelBfp}},
+    .stage = OP_STAGE_AT_ANCHOR,
+};
+static const opDesc_t groupNormBetaGradOp = {
+    .name = "GroupNorm backward (betaGrad)",
+    .arm = {[ARITH_BFP] = {.fn = groupNormDbetaKernelBfp}},
+    .stage = OP_STAGE_AT_ANCHOR,
+};
+static const opDesc_t groupNormPropLossOp = {
+    .name = "GroupNorm backward (propLoss)",
+    .arm = {[ARITH_BFP] = {.fn = groupNormDxKernelBfp}},
+    .stage = OP_STAGE_AT_ANCHOR,
+};
+
 void groupNormBackward(layer_t *layer, tensor_t *forwardInput, tensor_t *loss, tensor_t *propLoss,
                        const layerExec_t *exec) {
     rngKey_t opKey;
@@ -1060,49 +1061,40 @@ void groupNormBackward(layer_t *layer, tensor_t *forwardInput, tensor_t *loss, t
         /* propLossQ anchors ALL THREE backward ops' staging, even when
          * the propLoss TENSOR is NULL (the grad ops still stage at it). */
         const bfpQConfig_t *anchor = cfg->propLossQ->qConfig;
-        bfpQConfig_t stage = {.exponents = NULL,
-                              .numGroups = 1,
-                              .groupSize = 0,
-                              .roundingMode = cfg->propLossMath.roundingMode,
-                              .mantissaBits = anchor->mantissaBits,
-                              .exponentBits = anchor->exponentBits};
         tensor_t *gammaT = getParamFromParameter(cfg->gamma);
-        const bfpQConfig_t *fiStage = forwardInput->quantization->type == FLOAT32 ? &stage : NULL;
-        const bfpQConfig_t *dyStage = loss->quantization->type == FLOAT32 ? &stage : NULL;
-        const bfpQConfig_t *gStage = gammaT->quantization->type == FLOAT32 ? &stage : NULL;
         if (!cfg->frozen) {
-            executeOp(&(opSpec_t){.kernel = groupNormDgammaKernelBfp,
-                                  .ctx = cfg,
-                                  .inputs = (tensor_t *[]){forwardInput, loss},
-                                  .nInputs = 2,
-                                  .arithmetic = cfg->propLossMath,
-                                  .mode = cfg->weightGradAccMode,
-                                  .key = layerExecOpKey(exec, RNG_TAG_BACKWARD,
-                                                        GROUPNORM_OP_GAMMA_GRAD, &opKey),
-                                  .bfpStage = {fiStage, dyStage, NULL}},
-                      cfg->gamma->grad);
-            executeOp(&(opSpec_t){.kernel = groupNormDbetaKernelBfp,
-                                  .ctx = cfg,
-                                  .inputs = (tensor_t *[]){loss},
-                                  .nInputs = 1,
-                                  .arithmetic = cfg->propLossMath,
-                                  .mode = cfg->biasGradAccMode,
-                                  .key = layerExecOpKey(exec, RNG_TAG_BACKWARD,
-                                                        GROUPNORM_OP_BETA_GRAD, &opKey),
-                                  .bfpStage = {dyStage, NULL, NULL}},
-                      cfg->beta->grad);
+            executeOpDesc(&groupNormGammaGradOp,
+                          &(opBind_t){.inputs = {forwardInput, loss},
+                                      .nInputs = 2,
+                                      .arithmetic = cfg->propLossMath,
+                                      .mode = cfg->weightGradAccMode,
+                                      .bfpAnchor = anchor,
+                                      .ctx = cfg,
+                                      .key = layerExecOpKey(exec, RNG_TAG_BACKWARD,
+                                                            GROUPNORM_OP_GAMMA_GRAD, &opKey)},
+                          cfg->gamma->grad);
+            executeOpDesc(&groupNormBetaGradOp,
+                          &(opBind_t){.inputs = {loss},
+                                      .nInputs = 1,
+                                      .arithmetic = cfg->propLossMath,
+                                      .mode = cfg->biasGradAccMode,
+                                      .bfpAnchor = anchor,
+                                      .ctx = cfg,
+                                      .key = layerExecOpKey(exec, RNG_TAG_BACKWARD,
+                                                            GROUPNORM_OP_BETA_GRAD, &opKey)},
+                          cfg->beta->grad);
         }
         if (propLoss != NULL) {
-            executeOp(&(opSpec_t){.kernel = groupNormDxKernelBfp,
-                                  .key = layerExecOpKey(exec, RNG_TAG_BACKWARD,
-                                                        GROUPNORM_OP_PROP_LOSS, &opKey),
-                                  .ctx = cfg,
-                                  .inputs = (tensor_t *[]){forwardInput, loss, gammaT},
-                                  .nInputs = 3,
-                                  .arithmetic = cfg->propLossMath,
-                                  .mode = OUT_WRITE,
-                                  .bfpStage = {fiStage, dyStage, gStage}},
-                      propLoss);
+            executeOpDesc(&groupNormPropLossOp,
+                          &(opBind_t){.inputs = {forwardInput, loss, gammaT},
+                                      .nInputs = 3,
+                                      .arithmetic = cfg->propLossMath,
+                                      .mode = OUT_WRITE,
+                                      .bfpAnchor = anchor,
+                                      .ctx = cfg,
+                                      .key = layerExecOpKey(exec, RNG_TAG_BACKWARD,
+                                                            GROUPNORM_OP_PROP_LOSS, &opKey)},
+                          propLoss);
         }
         break;
     }

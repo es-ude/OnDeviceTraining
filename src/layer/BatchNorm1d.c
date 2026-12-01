@@ -231,14 +231,20 @@ static void bnForwardKernelFloat(tensor_t **ops, size_t n, tensor_t *rawOut, ten
     }
 }
 
+static const opDesc_t batchNorm1dForwardOp = {
+    .name = "BatchNorm1d forward",
+    .arm = {[ARITH_FLOAT32] = {.fn = bnForwardKernelFloat}},
+    .stage = OP_STAGE_AT_ANCHOR,
+};
+
 /* OP(k) of each funnel op of this layer, for layerExecOpKey. Part of the
  * value contract: append, never renumber. */
 enum {
     BATCHNORM1D_OP_FORWARD = 0,
 };
 
-void batchNorm1dForward(layer_t *layer, tensor_t *input, tensor_t *output,
-                        const layerExec_t *exec) {
+static void batchNorm1dForwardOps(layer_t *layer, tensor_t *input, tensor_t *output,
+                                  const layerExec_t *exec) {
     rngKey_t opKey;
     batchNorm1dConfig_t *cfg = layer->config->batchNorm1d;
     size_t outDims[3];
@@ -274,15 +280,21 @@ void batchNorm1dForward(layer_t *layer, tensor_t *input, tensor_t *output,
         ops[2] = getParamFromParameter(cfg->beta);
         nOps = 3;
     }
-    executeOp(
-        &(opSpec_t){.kernel = bnForwardKernelFloat,
-                    .ctx = &ctx,
-                    .inputs = ops,
-                    .nInputs = nOps,
-                    .arithmetic = cfg->forwardMath,
-                    .key = layerExecOpKey(exec, RNG_TAG_FORWARD, BATCHNORM1D_OP_FORWARD, &opKey),
-                    .mode = OUT_WRITE},
-        output);
+    executeOpDesc(&batchNorm1dForwardOp,
+                  &(opBind_t){
+                      .inputs = {ops[0], ops[1], ops[2]},
+                      .nInputs = nOps,
+                      .arithmetic = cfg->forwardMath,
+                      .mode = OUT_WRITE,
+                      .ctx = &ctx,
+                      .key = layerExecOpKey(exec, RNG_TAG_FORWARD, BATCHNORM1D_OP_FORWARD, &opKey),
+                  },
+                  output);
+}
+
+void batchNorm1dForward(layer_t *layer, tensor_t *input, tensor_t *output,
+                        const layerExec_t *exec) {
+    batchNorm1dForwardOps(layer, input, output, exec);
 }
 
 void batchNorm1dBackward(layer_t *layer, tensor_t *forwardInput, tensor_t *loss, tensor_t *propLoss,

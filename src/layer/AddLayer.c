@@ -212,96 +212,100 @@ static void addBfpDxCopyKernel(tensor_t **ops, size_t n, tensor_t *rawOut, tenso
                                  "ADD backward BFP");
 }
 
-void addForward(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *out,
-                const layerExec_t *exec) {
+static const opDesc_t addForwardOp = {
+    .name = "ADD forward",
+    .arm = {[ARITH_FLOAT32] = {.fn = addFloatKernel},
+            [ARITH_SYM_INT32] = {.fn = addSymInt32Kernel},
+            [ARITH_BFP] = {.fn = addBfpRawKernel, .rawOut = BFP_RAW_FORWARD}},
+    .stage = OP_STAGE_AT_ANCHOR,
+};
+
+/* The identity kernel cannot read unpacked BFP, so ARITH_BFP copies through its own kernel. */
+static const opDesc_t addDxOp = {
+    .name = "ADD backward (propLoss)",
+    .arm = {[ARITH_FLOAT32] = {.fn = executeOpIdentityKernel},
+            [ARITH_SYM_INT32] = {.fn = executeOpIdentityKernel},
+            [ARITH_BFP] = {.fn = addBfpDxCopyKernel, .rawOut = BFP_RAW_BACKWARD_DX}},
+    .stage = OP_STAGE_ON_TARGET_GRID,
+};
+
+/* BFP_RAW_BACKWARD_DX, not _FORWARD: a FLOAT32 src stages at the target's widths. The target is
+ * input 0, unpacked into scratch before the epilogue writes it. */
+static const opDesc_t addAccumulateBfpOp = {
+    .name = "ADD accumulate (BFP)",
+    .arm = {[ARITH_BFP] = {.fn = addBfpRawKernel, .rawOut = BFP_RAW_BACKWARD_DX}},
+    .stage = OP_STAGE_ON_TARGET_GRID,
+};
+
+/* SYM_INT32, SYM, ASYM targets: the SYM fold; the OUT_WRITE requant re-fits the target's scale. */
+static const opDesc_t addAccumulateSymOp = {
+    .name = "ADD accumulate (SYM)",
+    .arm = {[ARITH_SYM_INT32] = {.fn = addSymInt32Kernel}},
+    .stage = OP_STAGE_AT_ANCHOR,
+};
+
+static void addForwardOps(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *out,
+                          const layerExec_t *exec) {
     (void)k;
     addConfig_t *cfg = layer->config->add;
-    tensor_t *ops[2] = {in[0], in[1]};
-    opKernelFn_t kernel = addFloatKernel;
-    bfpRawContract_t raw = BFP_RAW_NONE;
-    switch (cfg->forwardMath.type) {
-    case ARITH_FLOAT32:
-        break;
-    case ARITH_SYM_INT32:
-        kernel = addSymInt32Kernel;
-        break;
-    case ARITH_BFP:
-        /* Both inputs BFP-stored: the remat wire table refuses any other input at init. */
-        kernel = addBfpRawKernel;
-        raw = BFP_RAW_FORWARD;
-        break;
-    }
     rngKey_t opKey;
-    executeOp(
-        &(opSpec_t){
-            .kernel = kernel,
-            .inputs = ops,
-            .nInputs = 2,
-            .arithmetic = cfg->forwardMath,
-            .key = layerExecOpKey(exec, RNG_TAG_FORWARD, ADD_OP_FORWARD, &opKey),
-            .mode = OUT_WRITE,
-            .bfpRawOut = raw,
-        },
-        out);
+    /* ARITH_BFP: both inputs are BFP-stored (the remat wire table refuses any other input at
+     * init), so nothing stages. */
+    executeOpDesc(&addForwardOp,
+                  &(opBind_t){
+                      .inputs = {in[0], in[1]},
+                      .nInputs = 2,
+                      .arithmetic = cfg->forwardMath,
+                      .mode = OUT_WRITE,
+                      .key = layerExecOpKey(exec, RNG_TAG_FORWARD, ADD_OP_FORWARD, &opKey),
+                  },
+                  out);
+}
+
+void addForward(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *out,
+                const layerExec_t *exec) {
+    addForwardOps(layer, in, k, out, exec);
 }
 
 void addAccumulate(tensor_t *src, tensor_t *target) {
     switch (target->quantization->type) {
-    case FLOAT32: {
-        tensor_t *ops[1] = {src};
-        executeOp(
-            &(opSpec_t){
-                .kernel = executeOpIdentityKernel,
-                .inputs = ops,
-                .nInputs = 1,
-                .arithmetic = {ARITH_FLOAT32, HALF_AWAY},
-                .mode = OUT_ACC_DYNAMIC_RESCALE,
-            },
-            target);
+    case FLOAT32:
+        executeOpDesc(&executeOpAccumulateOp,
+                      &(opBind_t){
+                          .inputs = {src},
+                          .nInputs = 1,
+                          .arithmetic = {ARITH_FLOAT32, HALF_AWAY},
+                          .mode = OUT_ACC_DYNAMIC_RESCALE,
+                      },
+                      target);
         return;
-    }
-    case BFP: {
-        /* BFP_RAW_BACKWARD_DX, not _FORWARD: a FLOAT32 src stages at the target's widths. The
-         * target is input 0, unpacked into scratch before the epilogue writes it. */
-        tensor_t *ops[2] = {target, src};
-        executeOp(
-            &(opSpec_t){
-                .kernel = addBfpRawKernel,
-                .inputs = ops,
-                .nInputs = 2,
-                .arithmetic = {ARITH_BFP, HALF_AWAY},
-                .mode = OUT_WRITE,
-                .bfpStage = {NULL,
-                             src->quantization->type == FLOAT32 ? target->quantization->qConfig
-                                                                : NULL,
-                             NULL},
-                .bfpRawOut = BFP_RAW_BACKWARD_DX,
-            },
-            target);
+    case BFP:
+        executeOpDesc(&addAccumulateBfpOp,
+                      &(opBind_t){
+                          .inputs = {target, src},
+                          .nInputs = 2,
+                          .arithmetic = {ARITH_BFP, HALF_AWAY},
+                          .mode = OUT_WRITE,
+                      },
+                      target);
         return;
-    }
-    default: {
-        /* SYM_INT32, SYM, ASYM: the SYM fold; the OUT_WRITE requant re-fits the target's scale. */
-        tensor_t *ops[2] = {target, src};
-        executeOp(
-            &(opSpec_t){
-                .kernel = addSymInt32Kernel,
-                .inputs = ops,
-                .nInputs = 2,
-                .arithmetic = {ARITH_SYM_INT32, HALF_AWAY},
-                .mode = OUT_WRITE,
-            },
-            target);
+    default:
+        executeOpDesc(&addAccumulateSymOp,
+                      &(opBind_t){
+                          .inputs = {target, src},
+                          .nInputs = 2,
+                          .arithmetic = {ARITH_SYM_INT32, HALF_AWAY},
+                          .mode = OUT_WRITE,
+                      },
+                      target);
         return;
-    }
     }
 }
 
-void addBackward(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *dy, tensor_t *const *dx,
-                 const uint8_t *dxMode, const layerExec_t *exec) {
+static void addBackwardOps(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *dy,
+                           tensor_t *const *dx, const uint8_t *dxMode, const layerExec_t *exec) {
     (void)in;
     const addConfig_t *cfg = layer->config->add;
-    tensor_t *ops[1] = {dy};
     rngKey_t opKey;
     for (uint8_t i = 0; i < k; i++) {
         if (dx[i] == NULL) {
@@ -311,40 +315,28 @@ void addBackward(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *dy, t
             addAccumulate(dy, dx[i]);
             continue;
         }
-        if (cfg->propLossMath.type != ARITH_BFP) {
-            executeOp(
-                &(opSpec_t){
-                    .kernel = executeOpIdentityKernel,
-                    .inputs = ops,
-                    .nInputs = 1,
-                    .arithmetic = cfg->propLossMath,
-                    .key = layerExecOpKey(exec, RNG_TAG_BACKWARD, ADD_OP_DX, &opKey),
-                    .mode = OUT_WRITE,
-                },
-                dx[i]);
-            continue;
+        /* A FLOAT32 dy stages on dx's own grid, or at propLossQ's widths into a FLOAT32 dx. */
+        const bfpQConfig_t *bfpAnchor = NULL;
+        if (cfg->propLossMath.type == ARITH_BFP && dy->quantization->type == FLOAT32 &&
+            dx[i]->quantization->type != BFP) {
+            bfpAnchor = bfpWireAnchor(cfg->propLossQ, "ADD backward");
         }
-        /* The identity kernel cannot read unpacked BFP. A FLOAT32 dy stages on dx's own grid, or
-         * on propLossQ's widths when dx is FLOAT32 too. */
-        const bfpQConfig_t *stage = NULL;
-        if (dy->quantization->type == FLOAT32) {
-            stage = dx[i]->quantization->type == BFP
-                        ? dx[i]->quantization->qConfig
-                        : bfpWireAnchor(cfg->propLossQ, "ADD backward");
-        }
-        executeOp(
-            &(opSpec_t){
-                .kernel = addBfpDxCopyKernel,
-                .inputs = ops,
-                .nInputs = 1,
-                .arithmetic = cfg->propLossMath,
-                .key = layerExecOpKey(exec, RNG_TAG_BACKWARD, ADD_OP_DX, &opKey),
-                .mode = OUT_WRITE,
-                .bfpStage = {stage, NULL, NULL},
-                .bfpRawOut = BFP_RAW_BACKWARD_DX,
-            },
-            dx[i]);
+        executeOpDesc(&addDxOp,
+                      &(opBind_t){
+                          .inputs = {dy},
+                          .nInputs = 1,
+                          .arithmetic = cfg->propLossMath,
+                          .mode = OUT_WRITE,
+                          .bfpAnchor = bfpAnchor,
+                          .key = layerExecOpKey(exec, RNG_TAG_BACKWARD, ADD_OP_DX, &opKey),
+                      },
+                      dx[i]);
     }
+}
+
+void addBackward(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *dy, tensor_t *const *dx,
+                 const uint8_t *dxMode, const layerExec_t *exec) {
+    addBackwardOps(layer, in, k, dy, dx, dxMode, exec);
 }
 
 /* Truncates silently: the text only feeds an error message. */

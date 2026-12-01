@@ -571,3 +571,84 @@ void executeOp(const opSpec_t *spec, tensor_t *target) {
         break;
     }
 }
+
+typedef struct {
+    opSpec_t spec;
+    bfpQConfig_t stage; /* the AT_ANCHOR template; spec.bfpStage points here */
+} resolvedOp_t;
+
+static const char *const arithmeticTypeNames[ARITH_TYPE_COUNT] = {
+    [ARITH_FLOAT32] = "ARITH_FLOAT32",
+    [ARITH_SYM_INT32] = "ARITH_SYM_INT32",
+    [ARITH_BFP] = "ARITH_BFP",
+};
+
+/* Fills *out through the pointer, never by return: spec.bfpStage may point into *out. */
+static void resolveOp(const opDesc_t *desc, const opBind_t *bind, const tensor_t *target,
+                      resolvedOp_t *out) {
+    arithmeticType_t type = bind->arithmetic.type;
+    if ((unsigned)type >= ARITH_TYPE_COUNT) {
+        PRINT_ERROR("%s: arithmetic %d not implemented by this op", desc->name, (int)type);
+        exit(1);
+    }
+    const opArm_t *arm = &desc->arm[type];
+    if (arm->fn == NULL) {
+        PRINT_ERROR("%s: arithmetic %s not implemented by this op", desc->name,
+                    arithmeticTypeNames[type]);
+        exit(1);
+    }
+    bool rawAcc = arm->fnRawAcc != NULL && target->quantization->type == BFP &&
+                  bind->mode == OUT_ACC_DYNAMIC_RESCALE;
+    /* Field by field, not a compound literal: gcc builds the literal in a second stack copy,
+     * and this frame sits under every funnel op of a layer. */
+    memset(&out->spec, 0, sizeof out->spec);
+    out->spec.kernel = rawAcc ? arm->fnRawAcc : arm->fn;
+    out->spec.ctx = bind->ctx;
+    /* The funnel never writes spec.inputs; the cast only drops the bind's const. */
+    out->spec.inputs = (tensor_t **)bind->inputs;
+    out->spec.nInputs = bind->nInputs;
+    out->spec.arithmetic = bind->arithmetic;
+    out->spec.key = bind->key;
+    out->spec.mode = bind->mode;
+    out->spec.auxOut = bind->auxOut;
+    out->spec.writesInPlaceSafe = desc->writesInPlaceSafe;
+    out->spec.groupedSymOperandPos = arm->groupedOperand;
+    out->spec.bfpRawOut = rawAcc ? BFP_RAW_BACKWARD_ACC : arm->rawOut;
+    if (type != ARITH_BFP) {
+        return;
+    }
+    const bfpQConfig_t *source = bind->bfpAnchor;
+    if (desc->stage == OP_STAGE_AT_ANCHOR) {
+        if (source == NULL) {
+            return;
+        }
+        out->stage = (bfpQConfig_t){.exponents = NULL,
+                                    .numGroups = 1,
+                                    .groupSize = 0,
+                                    .mantissaBits = source->mantissaBits,
+                                    .exponentBits = source->exponentBits};
+        source = &out->stage;
+    } else if (target->quantization->type == BFP) {
+        source = target->quantization->qConfig;
+    }
+    if (source == NULL) {
+        return;
+    }
+    for (size_t i = 0; i < bind->nInputs; i++) {
+        if (bind->inputs[i]->quantization->type == FLOAT32) {
+            out->spec.bfpStage[i] = source;
+        }
+    }
+}
+
+void executeOpDesc(const opDesc_t *desc, const opBind_t *bind, tensor_t *target) {
+    resolvedOp_t resolved;
+    resolveOp(desc, bind, target, &resolved);
+    executeOp(&resolved.spec, target);
+}
+
+const opDesc_t executeOpAccumulateOp = {
+    .name = "accumulate increment",
+    .arm = {[ARITH_FLOAT32] = {.fn = executeOpIdentityKernel}},
+    .stage = OP_STAGE_AT_ANCHOR,
+};

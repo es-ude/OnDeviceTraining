@@ -9,6 +9,12 @@
  * dtypes (SYM/ASYM/BOOL/INT32) are expressed on tensors/storage configs. */
 typedef enum arithmeticType { ARITH_FLOAT32, ARITH_SYM_INT32, ARITH_BFP } arithmeticType_t;
 
+/* Sizes per-scheme tables such as opDesc_t.arm. A macro, not a fourth enumerator: several
+ * switches over arithmeticType_t cover all three schemes with no default, and -Werror=switch
+ * would reject an extra enumerator in each of them. */
+#define ARITH_TYPE_COUNT 3
+_Static_assert(ARITH_BFP + 1 == ARITH_TYPE_COUNT, "ARITH_TYPE_COUNT follows the last scheme");
+
 typedef struct arithmetic {
     arithmeticType_t type;
     /* The operation's rounding: governs the funnel's SYM compute intermediates and

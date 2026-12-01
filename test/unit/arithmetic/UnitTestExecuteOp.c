@@ -3408,6 +3408,796 @@ void testExecuteOpBackwardAccRawMisuseDies(void) {
                              accRawIntoFloatBody());
 }
 
+/* ---- descriptor entry: executeOpDesc against the hand-built opSpec_t ---- */
+
+/* Each twin runs the same inputs once through executeOpDesc and once through a hand-built
+ * opSpec_t, into fresh equal targets. A field resolveOp drops or derives
+ * wrongly shows up in the target or in what the capture kernel saw. */
+
+#define OPDESC_TEST_SEED 77u
+
+static const int32_t kOpDescZero8[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+/* Fractional on every grid below, so the rounding mode and the key decide the codes. */
+static const float kOpDescFloatA[8] = {14.f, 3.5f, -1.75f, 2.625f, 7.f, -10.5f, 0.875f, 5.25f};
+static const float kOpDescFloatB[8] = {100.f, -50.f, 25.f, 3.f, -7.5f, 12.25f, 0.6f, -33.f};
+
+static void assertSymTargetsEqual(tensor_t *a, tensor_t *b) {
+    size_t n = calcNumberOfElementsByTensor(a);
+    TEST_ASSERT_EQUAL_INT32_ARRAY(a->data, b->data, n);
+    symInt32QConfig_t *qcA = a->quantization->qConfig;
+    symInt32QConfig_t *qcB = b->quantization->qConfig;
+    TEST_ASSERT_EQUAL_MEMORY(&qcA->scale, &qcB->scale, sizeof qcA->scale);
+}
+
+static void assertFloatTargetsEqual(tensor_t *a, tensor_t *b) {
+    TEST_ASSERT_EQUAL_MEMORY(a->data, b->data, calcNumberOfElementsByTensor(a) * sizeof(float));
+}
+
+/* What captureBfpOperandKernel saw, copied out of its globals between the two runs. */
+typedef struct {
+    int qType;
+    size_t numGroups;
+    size_t groupSize;
+    uint8_t mantissaBits;
+    roundingMode_t rounding;
+    uint8_t exponents[2];
+    int32_t codes[8];
+} opDescBfpCapture_t;
+
+static void resetBfpCapture(void) {
+    g_bfpCapQType = -1;
+    g_bfpCapNumGroups = 0;
+    g_bfpCapGroupSize = 0;
+    g_bfpCapMantissaBits = 0;
+    memset(g_bfpCapExponents, 0, sizeof g_bfpCapExponents);
+    memset(g_bfpCapCodes, 0, sizeof g_bfpCapCodes);
+}
+
+static opDescBfpCapture_t takeBfpCapture(void) {
+    opDescBfpCapture_t c = {.qType = g_bfpCapQType,
+                            .numGroups = g_bfpCapNumGroups,
+                            .groupSize = g_bfpCapGroupSize,
+                            .mantissaBits = g_bfpCapMantissaBits,
+                            .rounding = g_bfpCapRounding};
+    memcpy(c.exponents, g_bfpCapExponents, sizeof c.exponents);
+    memcpy(c.codes, g_bfpCapCodes, sizeof c.codes);
+    resetBfpCapture();
+    return c;
+}
+
+static void assertBfpCapturesEqual(const opDescBfpCapture_t *a, const opDescBfpCapture_t *b) {
+    TEST_ASSERT_EQUAL_INT(a->qType, b->qType);
+    TEST_ASSERT_EQUAL_size_t(a->numGroups, b->numGroups);
+    TEST_ASSERT_EQUAL_size_t(a->groupSize, b->groupSize);
+    TEST_ASSERT_EQUAL_UINT8(a->mantissaBits, b->mantissaBits);
+    TEST_ASSERT_EQUAL_INT(a->rounding, b->rounding);
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(a->exponents, b->exponents, 2);
+    TEST_ASSERT_EQUAL_INT32_ARRAY(a->codes, b->codes, 8);
+}
+
+/* What captureTwoBfpOperandsKernel saw. */
+typedef struct {
+    size_t numGroups[2];
+    uint8_t exponents[2][2];
+    int32_t codes[2][8];
+} opDescTwoBfpCapture_t;
+
+static opDescTwoBfpCapture_t takeTwoBfpCapture(void) {
+    opDescTwoBfpCapture_t c;
+    memcpy(c.numGroups, g_bfpCap2NumGroups, sizeof c.numGroups);
+    memcpy(c.exponents, g_bfpCap2Exponents, sizeof c.exponents);
+    memcpy(c.codes, g_bfpCap2Codes, sizeof c.codes);
+    memset(g_bfpCap2NumGroups, 0, sizeof g_bfpCap2NumGroups);
+    memset(g_bfpCap2Exponents, 0, sizeof g_bfpCap2Exponents);
+    memset(g_bfpCap2Codes, 0, sizeof g_bfpCap2Codes);
+    return c;
+}
+
+static void assertTwoBfpCapturesEqual(const opDescTwoBfpCapture_t *a,
+                                      const opDescTwoBfpCapture_t *b) {
+    for (size_t k = 0; k < 2; k++) {
+        TEST_ASSERT_EQUAL_size_t(a->numGroups[k], b->numGroups[k]);
+        TEST_ASSERT_EQUAL_UINT8_ARRAY(a->exponents[k], b->exponents[k], 2);
+        TEST_ASSERT_EQUAL_INT32_ARRAY(a->codes[k], b->codes[k], 8);
+    }
+}
+
+/* A {2,4} BFP target at m = 6 on caller storage, all codes zero. */
+static void opDescBfpTarget(tensor_t *t, shape_t *shape, quantization_t *q, bfpQConfig_t *qc,
+                            uint8_t *exponents, uint8_t *data) {
+    exponents[0] = 127;
+    exponents[1] = 127;
+    *qc = (bfpQConfig_t){.exponents = exponents,
+                         .numGroups = 2,
+                         .groupSize = 4,
+                         .roundingMode = HALF_AWAY,
+                         .mantissaBits = 6,
+                         .exponentBits = 8};
+    buildBfpTarget(t, data, shape, q, qc, kOpDescZero8, 8);
+}
+
+static void assertBfpTargetsEqual(const tensor_t *a, const tensor_t *b) {
+    const bfpQConfig_t *qcA = a->quantization->qConfig;
+    const bfpQConfig_t *qcB = b->quantization->qConfig;
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(qcA->exponents, qcB->exponents, qcA->numGroups);
+    TEST_ASSERT_EQUAL_MEMORY(
+        a->data, b->data,
+        calcNumberOfBytesForData(a->quantization, qcA->numGroups * qcA->groupSize));
+}
+
+/* The FLOAT32 and SYM_INT32 arms under SR with a key: STAGE(0) (SYM arm), the identity
+ * kernel and the OUT(0) requant into the SYM_INT32 target all see the bind's key and
+ * rounding. */
+void testExecuteOpDescTwinRunFloatAndSymArms(void) {
+    const opDesc_t desc = {.name = "test op",
+                           .arm = {[ARITH_FLOAT32] = {.fn = executeOpIdentityKernel},
+                                   [ARITH_SYM_INT32] = {.fn = executeOpIdentityKernel}}};
+    const rngKey_t key = rngKeyFromSeed(OPDESC_TEST_SEED);
+    const arithmeticType_t types[2] = {ARITH_FLOAT32, ARITH_SYM_INT32};
+    for (size_t t = 0; t < 2; t++) {
+        const arithmetic_t arith = {.type = types[t], .roundingMode = SR_HALF_AWAY};
+        tensor_t *in = buildFloat(8, kOpDescFloatB);
+        tensor_t *viaDesc = buildSym(8, kOpDescZero8, 1.0f);
+        tensor_t *viaSpec = buildSym(8, kOpDescZero8, 1.0f);
+
+        executeOpDesc(
+            &desc,
+            &(opBind_t){
+                .inputs = {in}, .nInputs = 1, .arithmetic = arith, .mode = OUT_WRITE, .key = &key},
+            viaDesc);
+        executeOp(&(opSpec_t){.kernel = executeOpIdentityKernel,
+                              .inputs = (tensor_t *[]){in},
+                              .nInputs = 1,
+                              .arithmetic = arith,
+                              .key = &key,
+                              .mode = OUT_WRITE},
+                  viaSpec);
+
+        assertSymTargetsEqual(viaDesc, viaSpec);
+        freeTensor(viaSpec);
+        freeTensor(viaDesc);
+        freeTensor(in);
+    }
+}
+
+/* AT_ANCHOR: each FLOAT32 operand stages per tensor {1,0} at the anchor's widths; the
+ * anchor's own grouped geometry is not used. SR draws come from STAGE(0) and STAGE(1). */
+void testExecuteOpDescTwinRunStagesFloatOperandsAtTheAnchor(void) {
+    const opDesc_t desc = {.name = "test op",
+                           .arm = {[ARITH_BFP] = {.fn = captureTwoBfpOperandsKernel}},
+                           .stage = OP_STAGE_AT_ANCHOR};
+    const bfpQConfig_t anchor = {.exponents = NULL,
+                                 .numGroups = 2,
+                                 .groupSize = 4,
+                                 .roundingMode = HALF_AWAY,
+                                 .mantissaBits = 4,
+                                 .exponentBits = 8};
+    const bfpQConfig_t perTensor = {.exponents = NULL,
+                                    .numGroups = 1,
+                                    .groupSize = 0,
+                                    .roundingMode = HALF_AWAY,
+                                    .mantissaBits = 4,
+                                    .exponentBits = 8};
+    const rngKey_t key = rngKeyFromSeed(OPDESC_TEST_SEED);
+    const arithmetic_t arith = {.type = ARITH_BFP, .roundingMode = SR_HALF_AWAY};
+    tensor_t *a = buildFloat(8, kOpDescFloatA);
+    tensor_t *b = buildFloat(8, kOpDescFloatB);
+    tensor_t *viaDesc = buildFloat(8, (const float[8]){0});
+    tensor_t *viaSpec = buildFloat(8, (const float[8]){0});
+
+    takeTwoBfpCapture();
+    executeOpDesc(&desc,
+                  &(opBind_t){.inputs = {a, b},
+                              .nInputs = 2,
+                              .arithmetic = arith,
+                              .mode = OUT_WRITE,
+                              .bfpAnchor = &anchor,
+                              .key = &key},
+                  viaDesc);
+    opDescTwoBfpCapture_t gotDesc = takeTwoBfpCapture();
+    executeOp(&(opSpec_t){.kernel = captureTwoBfpOperandsKernel,
+                          .inputs = (tensor_t *[]){a, b},
+                          .nInputs = 2,
+                          .arithmetic = arith,
+                          .key = &key,
+                          .mode = OUT_WRITE,
+                          .bfpStage = {&perTensor, &perTensor}},
+              viaSpec);
+    opDescTwoBfpCapture_t gotSpec = takeTwoBfpCapture();
+
+    TEST_ASSERT_EQUAL_size_t(1, gotDesc.numGroups[0]);
+    TEST_ASSERT_EQUAL_size_t(1, gotDesc.numGroups[1]);
+    assertTwoBfpCapturesEqual(&gotSpec, &gotDesc);
+    assertFloatTargetsEqual(viaDesc, viaSpec);
+    freeTensor(viaSpec);
+    freeTensor(viaDesc);
+    freeTensor(b);
+    freeTensor(a);
+}
+
+/* ON_TARGET_GRID into a BFP target: the operand stages on the target's own grid, never on
+ * the anchor (a valid but different per-tensor m = 4 grid here). */
+void testExecuteOpDescTwinRunStagesOnTheBfpTargetGrid(void) {
+    const opDesc_t desc = {.name = "test op",
+                           .arm = {[ARITH_BFP] = {.fn = captureBfpOperandKernel}},
+                           .stage = OP_STAGE_ON_TARGET_GRID};
+    const bfpQConfig_t anchor = {.exponents = NULL,
+                                 .numGroups = 1,
+                                 .groupSize = 0,
+                                 .roundingMode = HALF_AWAY,
+                                 .mantissaBits = 4,
+                                 .exponentBits = 8};
+    const rngKey_t key = rngKeyFromSeed(OPDESC_TEST_SEED);
+    const arithmetic_t arith = {.type = ARITH_BFP, .roundingMode = SR_HALF_AWAY};
+    size_t dims[] = {8};
+    size_t order[] = {0};
+    shape_t shape = {.dimensions = dims, .numberOfDimensions = 1, .orderOfDimensions = order};
+    tensor_t viaDesc, viaSpec;
+    quantization_t qDesc, qSpec;
+    bfpQConfig_t qcDesc, qcSpec;
+    uint8_t eDesc[2], eSpec[2], dDesc[8], dSpec[8];
+    opDescBfpTarget(&viaDesc, &shape, &qDesc, &qcDesc, eDesc, dDesc);
+    opDescBfpTarget(&viaSpec, &shape, &qSpec, &qcSpec, eSpec, dSpec);
+    tensor_t *in = buildFloat(8, kOpDescFloatA);
+
+    resetBfpCapture();
+    executeOpDesc(&desc,
+                  &(opBind_t){.inputs = {in},
+                              .nInputs = 1,
+                              .arithmetic = arith,
+                              .mode = OUT_WRITE,
+                              .bfpAnchor = &anchor,
+                              .key = &key},
+                  &viaDesc);
+    opDescBfpCapture_t gotDesc = takeBfpCapture();
+    executeOp(&(opSpec_t){.kernel = captureBfpOperandKernel,
+                          .inputs = (tensor_t *[]){in},
+                          .nInputs = 1,
+                          .arithmetic = arith,
+                          .key = &key,
+                          .mode = OUT_WRITE,
+                          .bfpStage = {&qcSpec}},
+              &viaSpec);
+    opDescBfpCapture_t gotSpec = takeBfpCapture();
+
+    TEST_ASSERT_EQUAL_size_t(2, gotDesc.numGroups);
+    TEST_ASSERT_EQUAL_UINT8(6, gotDesc.mantissaBits);
+    assertBfpCapturesEqual(&gotSpec, &gotDesc);
+    assertBfpTargetsEqual(&viaDesc, &viaSpec);
+    freeTensor(in);
+}
+
+/* ON_TARGET_GRID into a FLOAT32 target: the operand stages on the anchor verbatim, its
+ * grouped {2,4} geometry included (unlike AT_ANCHOR's per-tensor {1,0}). */
+void testExecuteOpDescTwinRunStagesOnTheAnchorGridForAFloatTarget(void) {
+    const opDesc_t desc = {.name = "test op",
+                           .arm = {[ARITH_BFP] = {.fn = captureBfpOperandKernel}},
+                           .stage = OP_STAGE_ON_TARGET_GRID};
+    const bfpQConfig_t anchor = {.exponents = NULL,
+                                 .numGroups = 2,
+                                 .groupSize = 4,
+                                 .roundingMode = HALF_AWAY,
+                                 .mantissaBits = 4,
+                                 .exponentBits = 8};
+    const rngKey_t key = rngKeyFromSeed(OPDESC_TEST_SEED);
+    const arithmetic_t arith = {.type = ARITH_BFP, .roundingMode = SR_HALF_AWAY};
+    tensor_t *in = buildFloat(8, kOpDescFloatB);
+    tensor_t *viaDesc = buildFloat(8, (const float[8]){0});
+    tensor_t *viaSpec = buildFloat(8, (const float[8]){0});
+
+    resetBfpCapture();
+    executeOpDesc(&desc,
+                  &(opBind_t){.inputs = {in},
+                              .nInputs = 1,
+                              .arithmetic = arith,
+                              .mode = OUT_WRITE,
+                              .bfpAnchor = &anchor,
+                              .key = &key},
+                  viaDesc);
+    opDescBfpCapture_t gotDesc = takeBfpCapture();
+    executeOp(&(opSpec_t){.kernel = captureBfpOperandKernel,
+                          .inputs = (tensor_t *[]){in},
+                          .nInputs = 1,
+                          .arithmetic = arith,
+                          .key = &key,
+                          .mode = OUT_WRITE,
+                          .bfpStage = {&anchor}},
+              viaSpec);
+    opDescBfpCapture_t gotSpec = takeBfpCapture();
+
+    TEST_ASSERT_EQUAL_size_t(2, gotDesc.numGroups);
+    assertBfpCapturesEqual(&gotSpec, &gotDesc);
+    assertFloatTargetsEqual(viaDesc, viaSpec);
+    freeTensor(viaSpec);
+    freeTensor(viaDesc);
+    freeTensor(in);
+}
+
+static int g_opDescKernelRan; /* 1: the arm's fn, 2: its fnRawAcc */
+static int g_opDescRawQType;
+
+static void opDescRecordFnKernel(tensor_t **operands, size_t nOperands, tensor_t *rawOut,
+                                 tensor_t *auxOut, const void *ctx, rngStream_t *rs) {
+    g_opDescKernelRan = 1;
+    g_opDescRawQType = (int)rawOut->quantization->type;
+    captureBfpOperandKernel(operands, nOperands, rawOut, auxOut, ctx, rs);
+}
+
+static void opDescRecordRawAccKernel(tensor_t **operands, size_t nOperands, tensor_t *rawOut,
+                                     tensor_t *auxOut, const void *ctx, rngStream_t *rs) {
+    g_opDescKernelRan = 2;
+    g_opDescRawQType = (int)rawOut->quantization->type;
+    writeKnownRawKernel(operands, nOperands, rawOut, auxOut, ctx, rs);
+}
+
+/* withRawAcc false: a BFP grad arm that has no raw-ACC kernel (fnRawAcc NULL). */
+static void opDescRunRawAccCase(tensor_t *target, outputMode_t mode, bool withRawAcc) {
+    const opDesc_t desc = {
+        .name = "test op",
+        .arm = {[ARITH_BFP] = {.fn = opDescRecordFnKernel,
+                               .fnRawAcc = withRawAcc ? opDescRecordRawAccKernel : NULL,
+                               .rawOut = BFP_RAW_NONE}},
+        .stage = OP_STAGE_AT_ANCHOR};
+    const bfpQConfig_t anchor = {.exponents = NULL,
+                                 .numGroups = 1,
+                                 .groupSize = 0,
+                                 .roundingMode = HALF_AWAY,
+                                 .mantissaBits = 4,
+                                 .exponentBits = 8};
+    tensor_t *in = buildFloat(8, kOpDescFloatA);
+    g_rawProbeMant = kAccRawMant;
+    g_rawProbeE = kAccRawE;
+    g_opDescKernelRan = 0;
+    g_opDescRawQType = -1;
+    executeOpDesc(&desc,
+                  &(opBind_t){.inputs = {in},
+                              .nInputs = 1,
+                              .arithmetic = {.type = ARITH_BFP, .roundingMode = HALF_AWAY},
+                              .mode = mode,
+                              .bfpAnchor = &anchor},
+                  target);
+    freeTensor(in);
+}
+
+static void opDescRawAccLessArmIntoBfpGrad(void) {
+    size_t dims[] = {ACC_RAW_N};
+    size_t order[] = {0};
+    shape_t shape = {.dimensions = dims, .numberOfDimensions = 1, .orderOfDimensions = order};
+    uint8_t e[2];
+    uint8_t data[ACC_RAW_N];
+    bfpQConfig_t qc;
+    quantization_t q;
+    tensor_t grad;
+    accRawGradTarget(&grad, &shape, &q, &qc, e, data, HALF_AWAY);
+    opDescRunRawAccCase(&grad, OUT_ACC_DYNAMIC_RESCALE, false);
+}
+
+/* The raw-ACC kernel and its BFP_RAW_BACKWARD_ACC contract are chosen exactly for a BFP
+ * target under DYNAMIC_RESCALE; the fixed grid and a FLOAT32 grad keep fn and the FLOAT32
+ * raw, and so does an arm without a raw-ACC kernel (run through a fork first, so a NULL
+ * kernel call fails by name). The BFP x DYNAMIC case runs first: a flipped predicate sends
+ * the others into the funnel's ACC-contract exits. */
+void testExecuteOpDescPicksRawAccKernelOnlyForBfpTargetUnderDynamicRescale(void) {
+    size_t dims[] = {ACC_RAW_N};
+    size_t order[] = {0};
+    shape_t shape = {.dimensions = dims, .numberOfDimensions = 1, .orderOfDimensions = order};
+    const outputMode_t modes[2] = {OUT_ACC_DYNAMIC_RESCALE, OUT_ACC_FIXED_SCALE};
+    for (size_t m = 0; m < 2; m++) {
+        uint8_t e[2];
+        uint8_t data[ACC_RAW_N];
+        bfpQConfig_t qc;
+        quantization_t q;
+        tensor_t grad;
+        accRawGradTarget(&grad, &shape, &q, &qc, e, data, HALF_AWAY);
+        opDescRunRawAccCase(&grad, modes[m], true);
+        TEST_ASSERT_EQUAL_INT(m == 0 ? 2 : 1, g_opDescKernelRan);
+        TEST_ASSERT_EQUAL_INT(m == 0 ? BFP_RAW : FLOAT32, g_opDescRawQType);
+    }
+    for (size_t m = 0; m < 2; m++) {
+        tensor_t *grad = buildFloat(ACC_RAW_N, (const float[ACC_RAW_N]){0});
+        opDescRunRawAccCase(grad, modes[m], true);
+        TEST_ASSERT_EQUAL_INT(1, g_opDescKernelRan);
+        TEST_ASSERT_EQUAL_INT(FLOAT32, g_opDescRawQType);
+        freeTensor(grad);
+    }
+    ASSERT_EXITS_WITH(0, opDescRawAccLessArmIntoBfpGrad());
+    opDescRawAccLessArmIntoBfpGrad();
+    TEST_ASSERT_EQUAL_INT(1, g_opDescKernelRan);
+    TEST_ASSERT_EQUAL_INT(FLOAT32, g_opDescRawQType);
+}
+
+/* The SYM arm's view of a GEMM-style weight at inputs[1]. */
+static void opDescIdentityOfOperand1Kernel(tensor_t **operands, size_t nOperands, tensor_t *rawOut,
+                                           tensor_t *auxOut, const void *ctx, rngStream_t *rs) {
+    executeOpIdentityKernel(operands + 1, nOperands - 1, rawOut, auxOut, ctx, rs);
+}
+
+static void opDescCaptureGroupedOperand1Kernel(tensor_t **operands, size_t nOperands,
+                                               tensor_t *rawOut, tensor_t *auxOut, const void *ctx,
+                                               rngStream_t *rs) {
+    captureGroupedOperandKernel(operands + 1, nOperands - 1, rawOut, auxOut, ctx, rs);
+}
+
+/* The GEMM arms declare position 2 statically; for an ungrouped SYM weight that runs exactly
+ * like position 0, under both FLOAT32 and SYM_INT32. */
+void testExecuteOpDescGroupedPositionIsInertForUngroupedOperand(void) {
+    const opDesc_t desc = {
+        .name = "test op",
+        .arm = {[ARITH_FLOAT32] = {.fn = probeSum3Kernel, .groupedOperand = 2},
+                [ARITH_SYM_INT32] = {.fn = opDescIdentityOfOperand1Kernel, .groupedOperand = 2}}};
+    const arithmeticType_t types[2] = {ARITH_FLOAT32, ARITH_SYM_INT32};
+    for (size_t t = 0; t < 2; t++) {
+        const arithmetic_t arith = {.type = types[t], .roundingMode = HALF_AWAY};
+        tensor_t *x = buildFloat(8, kOpDescFloatA);
+        tensor_t *w = buildPackedSym(8, (const int32_t[8]){1, -2, 3, -4, 5, -6, 7, -8}, 6, 0.25f);
+        tensor_t *viaDesc = types[t] == ARITH_FLOAT32 ? buildFloat(8, (const float[8]){0})
+                                                      : buildSym(8, kOpDescZero8, 1.0f);
+        tensor_t *viaSpec = types[t] == ARITH_FLOAT32 ? buildFloat(8, (const float[8]){0})
+                                                      : buildSym(8, kOpDescZero8, 1.0f);
+
+        executeOpDesc(
+            &desc,
+            &(opBind_t){.inputs = {x, w}, .nInputs = 2, .arithmetic = arith, .mode = OUT_WRITE},
+            viaDesc);
+        executeOp(&(opSpec_t){.kernel = desc.arm[types[t]].fn,
+                              .inputs = (tensor_t *[]){x, w},
+                              .nInputs = 2,
+                              .arithmetic = arith,
+                              .mode = OUT_WRITE,
+                              .groupedSymOperandPos = 0},
+                  viaSpec);
+
+        if (types[t] == ARITH_FLOAT32) {
+            assertFloatTargetsEqual(viaDesc, viaSpec);
+        } else {
+            assertSymTargetsEqual(viaDesc, viaSpec);
+        }
+        freeTensor(viaSpec);
+        freeTensor(viaDesc);
+        freeTensor(w);
+        freeTensor(x);
+    }
+}
+
+static const int32_t kOpDescGroupedCodes[8] = {1, -2, 3, -4, 5, -6, 7, -8};
+
+static const opDesc_t opDescGroupedWeightOp = {
+    .name = "test op",
+    .arm = {[ARITH_FLOAT32] = {.fn = probeSum3Kernel, .groupedOperand = 2},
+            [ARITH_SYM_INT32] = {.fn = opDescCaptureGroupedOperand1Kernel, .groupedOperand = 2}}};
+
+/* One run of the grouped-weight op through executeOpDesc; the funnel exits if the resolved
+ * position does not declare inputs[1]. */
+static void opDescGroupedWeightRun(arithmeticType_t type, tensor_t *target) {
+    tensor_t *x = buildFloat(8, kOpDescFloatA);
+    tensor_t *w = buildPackedSymGrouped(8, kOpDescGroupedCodes, 6, 2, 4, (float[]){0.1f, 0.2f});
+    executeOpDesc(&opDescGroupedWeightOp,
+                  &(opBind_t){.inputs = {x, w},
+                              .nInputs = 2,
+                              .arithmetic = {.type = type, .roundingMode = HALF_AWAY},
+                              .mode = OUT_WRITE},
+                  target);
+    freeTensor(w);
+    freeTensor(x);
+}
+
+static void opDescGroupedWeightRunsBody(arithmeticType_t type) {
+    tensor_t *target = buildFloat(8, (const float[8]){0});
+    opDescGroupedWeightRun(type, target);
+    freeTensor(target);
+}
+
+/* A grouped SYM weight at inputs[1] runs under the static position 2 on both arms: the
+ * FLOAT32 arm dequantizes it per group, the SYM_INT32 kernel receives the unpacked codes
+ * with the poisoned scale 1 and the weight's qBits, as through the hand spec. */
+void testExecuteOpDescTwinRunGroupedSymWeight(void) {
+    ASSERT_EXITS_WITH(0, opDescGroupedWeightRunsBody(ARITH_FLOAT32));
+    ASSERT_EXITS_WITH(0, opDescGroupedWeightRunsBody(ARITH_SYM_INT32));
+
+    tensor_t *x = buildFloat(8, kOpDescFloatA);
+    tensor_t *w = buildPackedSymGrouped(8, kOpDescGroupedCodes, 6, 2, 4, (float[]){0.1f, 0.2f});
+    const arithmetic_t floatArith = {.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY};
+    tensor_t *floatDesc = buildFloat(8, (const float[8]){0});
+    tensor_t *floatSpec = buildFloat(8, (const float[8]){0});
+    opDescGroupedWeightRun(ARITH_FLOAT32, floatDesc);
+    executeOp(&(opSpec_t){.kernel = probeSum3Kernel,
+                          .inputs = (tensor_t *[]){x, w},
+                          .nInputs = 2,
+                          .arithmetic = floatArith,
+                          .mode = OUT_WRITE,
+                          .groupedSymOperandPos = 2},
+              floatSpec);
+    assertFloatTargetsEqual(floatDesc, floatSpec);
+
+    const arithmetic_t symArith = {.type = ARITH_SYM_INT32, .roundingMode = HALF_AWAY};
+    tensor_t *symDesc = buildSym(8, kOpDescZero8, 1.0f);
+    tensor_t *symSpec = buildSym(8, kOpDescZero8, 1.0f);
+    memset(g_capturedGroupedMantissas, 0, sizeof g_capturedGroupedMantissas);
+    g_capturedGroupedQMaxBits = 0;
+    opDescGroupedWeightRun(ARITH_SYM_INT32, symDesc);
+    int32_t descMant[8];
+    memcpy(descMant, g_capturedGroupedMantissas, sizeof descMant);
+    float descScale = g_capturedGroupedScale;
+    uint8_t descQMaxBits = g_capturedGroupedQMaxBits;
+    executeOp(&(opSpec_t){.kernel = opDescCaptureGroupedOperand1Kernel,
+                          .inputs = (tensor_t *[]){x, w},
+                          .nInputs = 2,
+                          .arithmetic = symArith,
+                          .mode = OUT_WRITE,
+                          .groupedSymOperandPos = 2},
+              symSpec);
+
+    TEST_ASSERT_EQUAL_INT32_ARRAY(kOpDescGroupedCodes, descMant, 8);
+    TEST_ASSERT_EQUAL_FLOAT(1.0f, descScale);
+    TEST_ASSERT_EQUAL_UINT8(6, descQMaxBits);
+    TEST_ASSERT_EQUAL_INT32_ARRAY(g_capturedGroupedMantissas, descMant, 8);
+    assertSymTargetsEqual(symDesc, symSpec);
+    freeTensor(symSpec);
+    freeTensor(symDesc);
+    freeTensor(floatSpec);
+    freeTensor(floatDesc);
+    freeTensor(w);
+    freeTensor(x);
+}
+
+/* ON_TARGET_GRID into a BFP target with no anchor: legal, the target grid is the source. */
+static void opDescNullAnchorTargetGridRun(tensor_t *in, tensor_t *target) {
+    const opDesc_t desc = {.name = "test op",
+                           .arm = {[ARITH_BFP] = {.fn = captureBfpOperandKernel}},
+                           .stage = OP_STAGE_ON_TARGET_GRID};
+    executeOpDesc(&desc,
+                  &(opBind_t){.inputs = {in},
+                              .nInputs = 1,
+                              .arithmetic = {.type = ARITH_BFP, .roundingMode = HALF_AWAY},
+                              .mode = OUT_WRITE,
+                              .bfpAnchor = NULL},
+                  target);
+}
+
+static void opDescNullAnchorTargetGridBody(void) {
+    size_t dims[] = {8};
+    size_t order[] = {0};
+    shape_t shape = {.dimensions = dims, .numberOfDimensions = 1, .orderOfDimensions = order};
+    tensor_t target;
+    quantization_t q;
+    bfpQConfig_t qc;
+    uint8_t e[2], d[8];
+    opDescBfpTarget(&target, &shape, &q, &qc, e, d);
+    tensor_t *in = buildFloat(8, kOpDescFloatA);
+    opDescNullAnchorTargetGridRun(in, &target);
+    freeTensor(in);
+}
+
+/* A NULL anchor adds no exit: AT_ANCHOR with BFP-stored operands only stages nothing, and
+ * ON_TARGET_GRID into a BFP target stages on the target grid. Both match the hand spec. */
+void testExecuteOpDescNullAnchorAddsNoExit(void) {
+    ASSERT_EXITS_WITH(0, opDescNullAnchorTargetGridBody());
+
+    size_t dims[] = {8};
+    size_t order[] = {0};
+    shape_t shape = {.dimensions = dims, .numberOfDimensions = 1, .orderOfDimensions = order};
+    const arithmetic_t arith = {.type = ARITH_BFP, .roundingMode = HALF_AWAY};
+
+    uint8_t eA[1] = {128}, eB[2] = {126, 129}, dA[8], dB[8];
+    bfpQConfig_t qcA = {.exponents = eA,
+                        .numGroups = 1,
+                        .groupSize = 0,
+                        .roundingMode = HALF_AWAY,
+                        .mantissaBits = 4,
+                        .exponentBits = 8};
+    bfpQConfig_t qcB = {.exponents = eB,
+                        .numGroups = 2,
+                        .groupSize = 4,
+                        .roundingMode = HALF_AWAY,
+                        .mantissaBits = 4,
+                        .exponentBits = 8};
+    quantization_t qA, qB;
+    tensor_t a, b;
+    buildBfpTarget(&a, dA, &shape, &qA, &qcA, (const int32_t[8]){7, -1, 0, 3, -8, 2, 5, -4}, 8);
+    buildBfpTarget(&b, dB, &shape, &qB, &qcB, (const int32_t[8]){-3, 6, 1, -7, 4, 0, -2, 7}, 8);
+    const opDesc_t atAnchor = {.name = "test op",
+                               .arm = {[ARITH_BFP] = {.fn = captureTwoBfpOperandsKernel}},
+                               .stage = OP_STAGE_AT_ANCHOR};
+    tensor_t *outDesc = buildFloat(8, (const float[8]){0});
+    tensor_t *outSpec = buildFloat(8, (const float[8]){0});
+    takeTwoBfpCapture();
+    executeOpDesc(&atAnchor,
+                  &(opBind_t){.inputs = {&a, &b},
+                              .nInputs = 2,
+                              .arithmetic = arith,
+                              .mode = OUT_WRITE,
+                              .bfpAnchor = NULL},
+                  outDesc);
+    opDescTwoBfpCapture_t gotDesc = takeTwoBfpCapture();
+    executeOp(&(opSpec_t){.kernel = captureTwoBfpOperandsKernel,
+                          .inputs = (tensor_t *[]){&a, &b},
+                          .nInputs = 2,
+                          .arithmetic = arith,
+                          .mode = OUT_WRITE},
+              outSpec);
+    opDescTwoBfpCapture_t gotSpec = takeTwoBfpCapture();
+    assertTwoBfpCapturesEqual(&gotSpec, &gotDesc);
+    assertFloatTargetsEqual(outDesc, outSpec);
+    freeTensor(outSpec);
+    freeTensor(outDesc);
+
+    tensor_t gridDesc, gridSpec;
+    quantization_t qDesc, qSpec;
+    bfpQConfig_t qcDesc, qcSpec;
+    uint8_t eDesc[2], eSpec[2], dDesc[8], dSpec[8];
+    opDescBfpTarget(&gridDesc, &shape, &qDesc, &qcDesc, eDesc, dDesc);
+    opDescBfpTarget(&gridSpec, &shape, &qSpec, &qcSpec, eSpec, dSpec);
+    tensor_t *in = buildFloat(8, kOpDescFloatA);
+    resetBfpCapture();
+    opDescNullAnchorTargetGridRun(in, &gridDesc);
+    opDescBfpCapture_t gridGotDesc = takeBfpCapture();
+    executeOp(&(opSpec_t){.kernel = captureBfpOperandKernel,
+                          .inputs = (tensor_t *[]){in},
+                          .nInputs = 1,
+                          .arithmetic = arith,
+                          .mode = OUT_WRITE,
+                          .bfpStage = {&qcSpec}},
+              &gridSpec);
+    opDescBfpCapture_t gridGotSpec = takeBfpCapture();
+    assertBfpCapturesEqual(&gridGotSpec, &gridGotDesc);
+    assertBfpTargetsEqual(&gridDesc, &gridSpec);
+    freeTensor(in);
+}
+
+typedef enum {
+    OPDESC_PASS_CTX,
+    OPDESC_PASS_AUX,
+    OPDESC_PASS_IN_PLACE,
+    OPDESC_PASS_RAW_OUT
+} opDescPassField_t;
+
+typedef struct {
+    float out[2];
+    int32_t aux[2];
+    float auxScale;
+    bool aliased;
+    float inPlace2;
+    int rawQType;
+    size_t rawNumGroups;
+} opDescPassResult_t;
+
+/* One op whose effect shows whether resolveOp carried one field over: the bind's ctx and
+ * auxOut, the descriptor's writesInPlaceSafe, the arm's rawOut contract. */
+static void opDescPassThroughRun(opDescPassField_t field, opDescPassResult_t *r) {
+    static const testCtx_t ctx = {.addend = 10.0f};
+    static const bfpQConfig_t anchor = {.numGroups = 1, .mantissaBits = 4, .exponentBits = 8};
+    const opDesc_t desc = {
+        .name = "test op",
+        .arm = {[ARITH_FLOAT32] = {.fn = field == OPDESC_PASS_CTX   ? kernelAddsCtx
+                                         : field == OPDESC_PASS_AUX ? kernelWritesAuxVerbatim
+                                                                    : probeAddOneKernel},
+                [ARITH_BFP] = {.fn = writeKnownRawKernel, .rawOut = BFP_RAW_BACKWARD_DX}},
+        .writesInPlaceSafe = field == OPDESC_PASS_IN_PLACE};
+    size_t dims[] = {8};
+    size_t order[] = {0};
+    shape_t shape = {.dimensions = dims, .numberOfDimensions = 1, .orderOfDimensions = order};
+    tensor_t bfpTarget;
+    quantization_t q;
+    bfpQConfig_t qc;
+    uint8_t e[2], d[8];
+    opDescBfpTarget(&bfpTarget, &shape, &q, &qc, e, d);
+    tensor_t *in = field == OPDESC_PASS_RAW_OUT
+                       ? buildFloat(8, kOpDescFloatA)
+                       : buildFloat(4, (const float[4]){1.f, -2.f, 3.f, 4.f});
+    tensor_t *floatOut = buildFloat(4, (const float[4]){0});
+    tensor_t *aux = buildSym(4, (const int32_t[4]){0}, 1.0f);
+    tensor_t *target = field == OPDESC_PASS_RAW_OUT    ? &bfpTarget
+                       : field == OPDESC_PASS_IN_PLACE ? in
+                                                       : floatOut;
+    g_rawProbeMant = (const int32_t[8]){60, 24, -24, 8, 3, -1, 2, 0};
+    g_rawProbeE = (const int16_t[2]){0, 0};
+    g_rawCapQType = -1;
+    g_rawCapNumGroups = 0;
+    g_probeRawOutData = NULL;
+    executeOpDesc(
+        &desc,
+        &(opBind_t){
+            .inputs = {in},
+            .nInputs = 1,
+            .arithmetic = {field == OPDESC_PASS_RAW_OUT ? ARITH_BFP : ARITH_FLOAT32, HALF_AWAY},
+            .mode = OUT_WRITE,
+            .bfpAnchor = &anchor,
+            .ctx = &ctx,
+            .auxOut = field == OPDESC_PASS_AUX ? aux : NULL},
+        target);
+    memcpy(r->out, floatOut->data, sizeof r->out);
+    memcpy(r->aux, aux->data, sizeof r->aux);
+    r->auxScale = odtScaleToFloat(((symInt32QConfig_t *)aux->quantization->qConfig)->scale);
+    r->aliased = g_probeRawOutData == in->data;
+    r->inPlace2 = ((float *)in->data)[2];
+    r->rawQType = g_rawCapQType;
+    r->rawNumGroups = g_rawCapNumGroups;
+    freeTensor(aux);
+    freeTensor(floatOut);
+    freeTensor(in);
+}
+
+static void opDescPassThroughBody(opDescPassField_t field) {
+    opDescPassResult_t r;
+    opDescPassThroughRun(field, &r);
+}
+
+/* The fields no staging or kernel choice depends on still reach executeOp: ctx and auxOut
+ * from the bind, writesInPlaceSafe from the descriptor, the arm's rawOut contract. Each run
+ * first goes through a fork, so a dropped pointer fails by name rather than crashing. */
+void testExecuteOpDescPassesBindAndArmFieldsThrough(void) {
+    for (int f = OPDESC_PASS_CTX; f <= OPDESC_PASS_RAW_OUT; f++) {
+        ASSERT_EXITS_WITH(0, opDescPassThroughBody((opDescPassField_t)f));
+    }
+    opDescPassResult_t r;
+    opDescPassThroughRun(OPDESC_PASS_CTX, &r);
+    TEST_ASSERT_EQUAL_FLOAT(11.0f, r.out[0]);
+    TEST_ASSERT_EQUAL_FLOAT(8.0f, r.out[1]);
+
+    opDescPassThroughRun(OPDESC_PASS_AUX, &r);
+    TEST_ASSERT_EQUAL_INT32(7, r.aux[0]);
+    TEST_ASSERT_EQUAL_INT32(8, r.aux[1]);
+    TEST_ASSERT_EQUAL_FLOAT(AUX_SENTINEL_SCALE, r.auxScale);
+
+    opDescPassThroughRun(OPDESC_PASS_IN_PLACE, &r);
+    TEST_ASSERT_TRUE_MESSAGE(r.aliased, "writesInPlaceSafe lets a self-target write in place");
+    TEST_ASSERT_EQUAL_FLOAT(4.0f, r.inPlace2);
+
+    opDescPassThroughRun(OPDESC_PASS_RAW_OUT, &r);
+    TEST_ASSERT_EQUAL_INT(BFP_RAW, r.rawQType);
+    TEST_ASSERT_EQUAL_size_t(2, r.rawNumGroups);
+}
+
+static void opDescMissingArmBody(arithmeticType_t type) {
+    const opDesc_t desc = {.name = "test op",
+                           .arm = {[ARITH_FLOAT32] = {.fn = executeOpIdentityKernel}}};
+    tensor_t *in = buildFloat(2, (const float[2]){1.f, 2.f});
+    tensor_t *out = buildFloat(2, (const float[2]){0});
+    executeOpDesc(&desc,
+                  &(opBind_t){.inputs = {in},
+                              .nInputs = 1,
+                              .arithmetic = {.type = type, .roundingMode = HALF_AWAY},
+                              .mode = OUT_WRITE},
+                  out);
+}
+
+/* The one check for a scheme an op does not implement: a NULL arm or an out-of-range scheme
+ * exits naming the op and the scheme. */
+void testExecuteOpDescMissingArmExitsNamingOpAndScheme(void) {
+    ASSERT_EXITS_WITH_OUTPUT(1, "test op: arithmetic ARITH_SYM_INT32 not implemented by this op",
+                             opDescMissingArmBody(ARITH_SYM_INT32));
+    ASSERT_EXITS_WITH_OUTPUT(1, "test op: arithmetic ARITH_BFP not implemented by this op",
+                             opDescMissingArmBody(ARITH_BFP));
+    ASSERT_EXITS_WITH_OUTPUT(1, "test op: arithmetic 3 not implemented by this op",
+                             opDescMissingArmBody((arithmeticType_t)3));
+}
+
+/* The shared accumulate descriptor runs the hand-built FLOAT32 identity accumulate. */
+void testExecuteOpAccumulateOpMatchesTheIdentityAccumulate(void) {
+    tensor_t *src = buildFloat(4, (const float[4]){0.5f, -1.25f, 3.f, 0.125f});
+    tensor_t *viaDesc = buildFloat(4, (const float[4]){1.f, 2.f, -3.f, 0.25f});
+    tensor_t *viaSpec = buildFloat(4, (const float[4]){1.f, 2.f, -3.f, 0.25f});
+
+    executeOpDesc(&executeOpAccumulateOp,
+                  &(opBind_t){.inputs = {src},
+                              .nInputs = 1,
+                              .arithmetic = {ARITH_FLOAT32, HALF_AWAY},
+                              .mode = OUT_ACC_DYNAMIC_RESCALE},
+                  viaDesc);
+    executeOp(&(opSpec_t){.kernel = executeOpIdentityKernel,
+                          .inputs = (tensor_t *[]){src},
+                          .nInputs = 1,
+                          .arithmetic = {ARITH_FLOAT32, HALF_AWAY},
+                          .mode = OUT_ACC_DYNAMIC_RESCALE},
+              viaSpec);
+
+    assertFloatTargetsEqual(viaDesc, viaSpec);
+    TEST_ASSERT_EQUAL_FLOAT(1.5f, ((float *)viaDesc->data)[0]);
+    freeTensor(viaSpec);
+    freeTensor(viaDesc);
+    freeTensor(src);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testProloguePassesMatchingOperandThroughUntouched);
@@ -3485,5 +4275,16 @@ int main(void) {
     RUN_TEST(testExecuteOpOpensTheSymInt32StageStreamFromTheOpKey);
     RUN_TEST(testExecuteOpOpensOneAccStreamPerRoundingPass);
     RUN_TEST(testExecuteOpWithoutAKeyHandsEveryPhaseANullStream);
+    RUN_TEST(testExecuteOpDescTwinRunFloatAndSymArms);
+    RUN_TEST(testExecuteOpDescTwinRunStagesFloatOperandsAtTheAnchor);
+    RUN_TEST(testExecuteOpDescTwinRunStagesOnTheBfpTargetGrid);
+    RUN_TEST(testExecuteOpDescTwinRunStagesOnTheAnchorGridForAFloatTarget);
+    RUN_TEST(testExecuteOpDescPicksRawAccKernelOnlyForBfpTargetUnderDynamicRescale);
+    RUN_TEST(testExecuteOpDescGroupedPositionIsInertForUngroupedOperand);
+    RUN_TEST(testExecuteOpDescTwinRunGroupedSymWeight);
+    RUN_TEST(testExecuteOpDescNullAnchorAddsNoExit);
+    RUN_TEST(testExecuteOpDescPassesBindAndArmFieldsThrough);
+    RUN_TEST(testExecuteOpDescMissingArmExitsNamingOpAndScheme);
+    RUN_TEST(testExecuteOpAccumulateOpMatchesTheIdentityAccumulate);
     return UNITY_END();
 }

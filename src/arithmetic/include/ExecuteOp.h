@@ -155,7 +155,66 @@ typedef struct opSpec {
     bfpRawContract_t bfpRawOut;
 } opSpec_t;
 
+/* The low-level form: the optimizer, PPCA and the funnel's own tests build an opSpec_t by
+ * hand. Layers and losses use executeOpDesc instead. */
 void executeOp(const opSpec_t *spec, tensor_t *target);
+
+/* One scheme's implementation of an op. fn == NULL means the op does not implement this
+ * scheme; executeOpDesc then exits naming the op. */
+typedef struct opArm {
+    opKernelFn_t fn;
+    /* BFP grad ops only: runs instead of fn iff the target is BFP and the mode is
+     * OUT_ACC_DYNAMIC_RESCALE, under BFP_RAW_BACKWARD_ACC. NULL keeps fn everywhere. */
+    opKernelFn_t fnRawAcc;
+    bfpRawContract_t rawOut; /* the contract for fn */
+    /* Becomes opSpec_t.groupedSymOperandPos. The funnel reads it only for a grouped operand,
+     * so a GEMM arm declares its weight position whether or not the weight is grouped. */
+    uint8_t groupedOperand;
+} opArm_t;
+
+/* Where an ARITH_BFP op stages its FLOAT32-stored operands. Only FLOAT32 operands get a
+ * template; BFP-stored ones are borrowed as they are. */
+typedef enum opStageKind {
+    /* Per tensor {1,0} at the widths of bind->bfpAnchor (the weight, or the produced wire's
+     * config). A NULL anchor gives no templates. */
+    OP_STAGE_AT_ANCHOR,
+    /* The target's BFP qConfig verbatim if the target is BFP, else bind->bfpAnchor verbatim,
+     * geometry included: numGroups * groupSize must equal the operand's element count. A
+     * NULL anchor is legal into a BFP target. */
+    OP_STAGE_ON_TARGET_GRID,
+} opStageKind_t;
+
+/* One funnel op of a layer or loss, as a static const next to its kernels. */
+typedef struct opDesc {
+    const char *name;              /* e.g. "Conv2d forward": prefixes the missing-scheme error */
+    opArm_t arm[ARITH_TYPE_COUNT]; /* indexed by the executed arithmetic (bind->arithmetic) */
+    opStageKind_t stage;
+    bool writesInPlaceSafe;
+} opDesc_t;
+
+/* The per-call part of an op, written as a compound literal at the emit site. inputs is an
+ * inline array, so nothing the bind points into can dangle. */
+typedef struct opBind {
+    tensor_t *inputs[EXECUTE_OP_MAX_INPUTS]; /* operand order indexes the STAGE streams */
+    uint8_t nInputs;
+    arithmetic_t arithmetic; /* what executes, which need not be the config slot */
+    outputMode_t mode;
+    /* The width source the layer validated, or NULL where it has none. Read only under
+     * ARITH_BFP, as desc->stage says. */
+    const bfpQConfig_t *bfpAnchor;
+    const void *ctx;
+    tensor_t *auxOut;
+    const rngKey_t *key; /* the op key, a local of the caller; NULL = keyless */
+} opBind_t;
+
+/* The layer and loss form of the funnel: builds the op's opSpec_t from the descriptor arm of
+ * the bind's arithmetic and runs it through executeOp. Its only own exit is the
+ * missing-scheme check. */
+void executeOpDesc(const opDesc_t *desc, const opBind_t *bind, tensor_t *target);
+
+/* An already-computed increment added into its target through executeOpIdentityKernel.
+ * FLOAT32 arm only. */
+extern const opDesc_t executeOpAccumulateOp;
 
 /* Validate consumed gradient accumulation modes at factory entry; OUT_WRITE is the
  * zero-initialized value. `context` names the factory and field. */

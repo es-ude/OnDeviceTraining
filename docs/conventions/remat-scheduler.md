@@ -504,8 +504,9 @@ decisions and those with nothing in force yet are left out.
   masks and, at both ends of every frontier step, the solver answers the
   step's plan and no sampled mask that fits (nor any one-bit change of a
   frontier plan) has less recompute than that plan. Its optimality is sampled, not proven. Two limits: dropping the
-  open-skip bits from the memo key leaves the TC-ResNet8 sample green (the
-  brute-force DAG tests catch it), and no C golden holds an ADD whose dx
+  open-skip bits from the memo key leaves the TC-ResNet8 sample green (only
+  the brute-force tests on `meta_skip` and on random DAG seeds 22 and 68
+  catch it), and no C golden holds an ADD whose dx
   adds into a gradient another reader already opened (an ACC write), so
   that rule of the planner's copy of C is checked by a hand-derived test
   only.

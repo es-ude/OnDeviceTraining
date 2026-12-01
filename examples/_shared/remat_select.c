@@ -521,7 +521,8 @@ static void emitCost(problemWriter_t *w, const layer_t *layer) {
     emit(w, "}");
 }
 
-/* Only a BatchNorm1d tracks running statistics; the planner never recomputes a tracked one.
+/* Only a BatchNorm1d tracks running statistics; the planner never recomputes a tracked, unfrozen
+ * one (it reads trackRunningStats together with frozen, as layerForwardUpdatesState does).
  * ids == NULL (a chain) writes no inputs, so a chain has one byte form; otherwise its k ids are
  * the last key. */
 static void emitLayer(problemWriter_t *w, const layer_t *layer, const shape_t *out,

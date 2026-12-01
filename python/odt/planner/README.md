@@ -68,8 +68,8 @@ uv run -m odt.planner frontier har.problem.json --m 1
 `examples/_shared/remat_frontier.py` writes an example's frontier as a CSV in which C
 measured every row (the planner's numbers sit next to C's and must match; `kws_tcresnet8`
 reads `KWS_DATA_DIR` and runs at `TCR_MICROBATCH=1`);
-`examples/_shared/remat_conformance.py` trains every frontier plan of the HAR trainers
-(`har_residual` included) and MNIST CNN against STORE_ALL. Both read each trainer's
+`examples/_shared/remat_conformance.py` trains every frontier plan of `har_classifier`,
+`har_residual` and `mnist_cnn` against STORE_ALL. Both read each trainer's
 binary, files and example name from one table, `WIRING` in `remat_frontier.py`.
 
 ## The problem file (schema v0)
@@ -155,10 +155,27 @@ reader, across runs; the program's state at a kept ACT then also holds, per skip
 still open there, one bit: whether a backward step below already reads it, which decides
 how long the buffer lives. The full argument is in `solve.py`.
 
-The evidence is brute force over every plan C runs on the chain trainers, HAR residual and
-small synthetic DAGs (`python/tests/planner_oracle.py`). TC-ResNet8 has too many plans for
-that: its check is a seeded sample of 2000 masks plus every one-bit change of each frontier
-plan, so its optimality is sampled, not proven.
+The evidence is brute force over every plan C runs on the chain trainers, HAR residual,
+five small DAG problems and 70 seeded random residual DAGs (`python/tests/planner_oracle.py`,
+`python/tests/test_planner_solve.py`). TC-ResNet8 has too many plans for that: its check is
+a seeded sample of 2000 masks plus every one-bit change of each frontier plan, at both ends
+of every frontier step.
+
+## Known limits
+
+- **TC-ResNet8 optimality is sampled, not proven.** At both ends of every frontier step the
+  solver answers the step's plan and no candidate that fits (the 2000 sampled masks and the
+  one-bit changes of the frontier plans) recomputes less; a better plan outside those
+  candidates would go unseen. Among DAGs, brute force covers only HAR residual and the
+  small and random ones.
+- **The open-skip bits of the memo key rest on few cases.** Dropping them from the key
+  leaves the TC-ResNet8 checks green; only the `meta_skip` problem and the random DAGs of
+  seeds 22 and 68 turn red. A change to the random-DAG generator can lose those two seeds,
+  and then `meta_skip` alone guards the bits.
+- **ACC writes have no C golden.** Neither DAG golden (HAR residual, TC-ResNet8) holds an
+  ADD whose dx adds into a gradient another reader already opened. That rule of `cmodel/`
+  is checked by a hand-derived test only, so on such models solver = brute force compares
+  Python with Python.
 
 The solver sits behind a `Strategy` interface, but that interface takes the retain-list
 plan space (`PlanSpace`) and returns a retain-only `Plan`. A second plan family, such as a
@@ -171,8 +188,8 @@ field on the plan: a medium change, not one more class.
 buffer ranges (with and without in-place dx), the costs, the peaks and ARENA's five
 placement orders. `python/tests/test_planner_cmodel.py` checks it against committed C
 output in `python/tests/planner_goldens/`: the trainers' problem files and their
-`DRY_PLAN` lines for a fixed sample of plans (on a DAG, each keeps F and every tracked
-BatchNorm1d output, and none is in-place) and every frontier plan.
+`DRY_PLAN` lines for a fixed sample of plans (each keeps every tracked, unfrozen
+BatchNorm1d output and, on a DAG, F; none on a DAG is in-place) and every frontier plan.
 Those files are written only by `python/tests/planner_goldens/regenerate.py` (it runs the
 built trainers; see its docstring); after a C change to plans or placement, rerun it and
 review the diff. The TC-ResNet8 trainer dumps and plans without its dataset: the script

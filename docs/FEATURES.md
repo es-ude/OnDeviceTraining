@@ -948,15 +948,18 @@ checkpointing, limitations, literature).
   and the plan's recompute count with the multiply-accumulate cost of its forwards
   and of its recomputes, from `layerForwardCost`, an analytic count per layer);
   every init reserves exactly what its report claims (a memory-counter test
-  pins it). The HAR main trainer, finetune stage 2 and `mnist_cnn`
-  choose the scheme at start-up (`REMAT_STORAGE=arena|heap`,
+  pins it). The HAR main trainer, finetune stage 2, the HAR residual trainer, `mnist_cnn`
+  and `kws_tcresnet8` choose the scheme at start-up (`REMAT_STORAGE=arena|heap`,
   `REMAT_PLAN=store_all|liveness|retain:<j>[,<j>...]|retain:sqrt|retain:speed`,
   each optionally followed by `+inplace`,
   `DRY_PLAN=1`) and log the choice (a retain list as it runs, the last output
   always kept); the HAR memory-profiling build also logs the numbers (`mnist_cnn`
   prints them only in its `DRY_PLAN` line). `DUMP_PROBLEM=1` writes the trainer's
-  model as a planner problem (one JSON line on stdout, its FNV-1a 64 hash on stderr)
-  and stops; `REMAT_BUDGET_B=<bytes>` (ARENA only) stops a run whose arena is larger,
+  model as a planner problem (one JSON line on stdout, its FNV-1a 64 hash on stderr;
+  the layer types the planner accepts, below, with each BatchNorm1d's `trackRunningStats`
+  and, on a DAG, each layer's input ids) and stops (`kws_tcresnet8` dumps and plans
+  without its dataset when `TCR_INPUT_LEN` and `TCR_NUM_CLASSES` are set);
+  `REMAT_BUDGET_B=<bytes>` (ARENA only) stops a run whose arena is larger,
   naming both numbers, and logs the budget (`wire_budget_b`, `wire_cost_model`).
   The budget planner (`python/odt/planner/`, host-only Python; remat D12, remat D18)
   reads a problem file from either source: `odt.providers.build_problem` on the
@@ -967,7 +970,8 @@ checkpointing, limitations, literature).
   (`uv run -m odt.planner solve <problem> --m 1 --budget <bytes>` → `REMAT_PLAN` and
   `REMAT_BUDGET_B`) or every budget breakpoint (`frontier`); it is exact over all
   retain plans C runs: ACT n kept, with or without in-place dx on a chain; on a DAG F
-  kept, no in-place dx, and no recompute through a tracked BatchNorm1d. Brute force over
+  kept and no in-place dx; on any model no recompute through a tracked, unfrozen
+  BatchNorm1d. Brute force over
   every mask checks it on the chain trainers, HAR residual and small DAGs; TC-ResNet8 is
   checked on a seeded sample of masks, not exhaustively. It accepts FLOAT32,
   micro-batch 1, CrossEntropy, the eleven layer types of the five trainers with goldens
@@ -976,7 +980,9 @@ checkpointing, limitations, literature).
   layer forward costs and their total each at most `SIZE_MAX`.
   `examples/_shared/remat_frontier.py` writes an example's frontier as a CSV whose
   rows C measured, and `examples/_shared/remat_conformance.py` trains every frontier
-  plan against STORE_ALL (a local check). Wire bytes are poisoned at bind/release
+  plan of HAR, HAR residual and MNIST CNN against STORE_ALL (a local check). The
+  planner's known limits on DAGs are in `python/odt/planner/README.md`. Wire bytes are
+  poisoned at bind/release
   under `ODT_REMAT_VERIFY` (ON in the `unit_test`/`unit_test_debug`/`unit_test_asan`
   presets and, by inheritance, `unit_test_ubsan` and `unit_test_nocheck`). A plan may recompute a
   layer's forward output during the backward phase (`REMAT_STEP_REFORWARD`,

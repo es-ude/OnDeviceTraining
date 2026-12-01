@@ -249,6 +249,19 @@ def test_no_allowed_edge_recomputes_a_tracked_batchnorm():
     assert refused > 0
 
 
+def test_a_plan_that_recomputes_a_tracked_batchnorm_is_refused_as_c_refuses_it():
+    """Node 1 of TC-ResNet8 is a tracked BatchNorm1d: dropping only ACT 2 would REFORWARD it."""
+    sp = space("kws_tcresnet8", False)
+    full = (1 << sp.n) - 1
+    with pytest.raises(ValueError, match=r"^grammar rule 6: layer 1 updates its state in every "
+                                         r"training forward \(a tracked, unfrozen BatchNorm1d\), "
+                                         r"so it is never recomputed; keep ACT 2$"):
+        sp.plan(full & ~(1 << 1), False)
+    assert sp.plan(full, False).refwd_steps == 0
+    recomputing = [p.plan for p in solver_frontier(sp) if p.plan.refwd_steps > 0]
+    assert sp.plan(recomputing[0].mask, False) == recomputing[0]
+
+
 def test_a_problem_with_more_than_8_open_skips_is_refused():
     message = ("layers: 9 skip buffers (ACT 1, 2, 3, 4, 5, 6, 7, 8, 9) are open at ACT 10; the "
                "planner's plan space holds at most 8")

@@ -2,18 +2,26 @@
 
 ExactRetainStrategy is exact for the retain-list space: over all masks C runs (ACT n and, on a
 DAG, F kept; space.py), times the allowed in-place settings, it returns the plan of least
-(recompute cost, REFORWARD count) whose arena, as C's placer packs it, is at most the budget; ties go to the
-lower raw peak, then without in-place, then the smaller canonical mask (Plan.tie_key).
+(recompute cost, REFORWARD count) whose arena, as C's placer packs it, is at most the budget;
+ties go to the lower raw peak, then without in-place, then the smaller canonical mask
+(Plan.tie_key).
 
-How. Cost and REFORWARD count add up over edges, and the placed peak of a plan is the max
-over its edges of S + local (space.py); on a DAG local and the next S also read the open-skip
-bits, so they are part of the state. A dynamic program h(k, S, bits, ip) gives the
-least (cost, REFORWARD count) of any completion from kept ACT k, with S bytes living
-through, whose every edge's placed peak fits the budget; None when none does. A
-best-first search over path prefixes keyed by g + h pops complete plans in nondecreasing
-(cost, REFORWARD count) tiers. Each complete plan is placed with the copy of C's placer;
-the first tier holding a plan whose arena fits is the answer tier, and the answer is its
-least plan by the remaining tie keys.
+The state on a DAG. At a kept ACT k the skip buffers of F that are still open (read at or above
+k) live on, and each carries one bit: whether a backward-phase step of an edge already taken
+reads it (those edges lie below k, so their backward steps run after the ones above). That bit
+decides whether the buffer stays live through the steps of the edges above and whether its
+bytes join S when it closes, so two prefixes reaching k with the same S but different bits have
+different completions: the bits are part of the key. On a chain no buffer is open and the bits
+are empty.
+
+How. Cost and REFORWARD count add up over edges, and the placed peak of a plan is the max over
+its edges of S + local (space.py), both read with the open-skip bits. A dynamic program h(k, S,
+bits, ip) gives the least (cost, REFORWARD count) of any completion from kept ACT k, with S
+bytes living through, whose every edge's placed peak fits the budget; None when none does. A
+best-first search over path prefixes keyed by g + h pops complete plans in nondecreasing (cost,
+REFORWARD count) tiers. Each complete plan is placed with the copy of C's placer; the first
+tier holding a plan whose arena fits is the answer tier, and the answer is its least plan by
+the remaining tie keys.
 
 Why it is exact. (i) Every plan whose placed peak fits is an effective path all of whose
 edges the program accepts, and every popped prefix has a peak-feasible completion of

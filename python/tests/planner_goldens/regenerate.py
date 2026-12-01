@@ -9,7 +9,8 @@ kws_tcresnet8 needs no data: it dumps and plans from PLAN_MODE_VARIABLES alone.
 Writes, per model, `<model>.problem.json` (the trainer's stdout under DUMP_PROBLEM=1),
 `<model>.problem.hash` (its stderr line) and `<model>.dry_plan.txt` (one DRY_PLAN line per
 plan of a fixed sample and of the planner's frontier, REMAT_STORAGE=arena). These files are
-C output: never edit them by hand.
+C output: never edit them by hand. A trainer that refuses a plan stops the run with its
+message, so every frontier plan in the goldens is one C accepts.
 """
 import json
 import os
@@ -46,8 +47,9 @@ def run_trainer(model: str, variables: dict[str, str]) -> subprocess.CompletedPr
     done = subprocess.run([str(TRAINERS[model])], cwd=ROOT, env=env, capture_output=True,
                           timeout=600)
     if done.returncode != 0:
-        sys.exit(f"regenerate: {model} {variables} exited {done.returncode}: "
-                 f"{done.stderr.decode(errors='replace').strip()}")
+        # C's error macros print to stdout.
+        said = (done.stdout + done.stderr).decode(errors="replace").strip()
+        sys.exit(f"regenerate: {model} {variables} exited {done.returncode}: {said}")
     return done
 
 
@@ -104,11 +106,11 @@ def write_dry_plans(model: str, plans: list[str]) -> None:
 
 
 def frontier_plans(model: str) -> list[str]:
-    """Every frontier plan the planner computes from the problem just written, with and
-    without in-place dx: the parity tests need C's line for each. Chain models only: the
-    planner does not solve a DAG's plan space yet. The planner chooses these
-    plans itself; the FRONTIER table in test_planner_frontier.py, pinned from a second
-    derivation, is what keeps that honest, so never replace it with this function's output."""
+    """Every frontier plan the planner computes from the problem just written, with and without
+    in-place dx (a DAG's space has no in-place setting, so both give one frontier): the parity
+    tests need C's line for each. The planner chooses these plans itself; the FRONTIER table in
+    test_planner_frontier.py, pinned from a second derivation, is what keeps that honest, so
+    never replace it with this function's output."""
     sys.path.insert(0, str(ROOT / "python"))
     from odt.planner import PlanSpace, load_problem
     from odt.planner.frontier import frontier
@@ -123,8 +125,7 @@ def main() -> None:
         write_problem(model)
         doc = json.loads((HERE / f"{model}.problem.json").read_bytes())
         plans = sample_plans(model, doc)
-        if not any("inputs" in layer for layer in doc["layers"]):
-            plans += [p for p in frontier_plans(model) if p not in plans]
+        plans += [p for p in dict.fromkeys(frontier_plans(model)) if p not in plans]
         write_dry_plans(model, plans)
         print(f"regenerate: {model}: problem and {len(plans)} DRY_PLAN lines written")
 

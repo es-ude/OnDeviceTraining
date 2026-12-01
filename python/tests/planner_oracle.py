@@ -230,3 +230,80 @@ def random_chain_spec(seed: int, n: int) -> tuple[list[int], list[tuple]]:
 def random_chain(seed: int, n: int) -> Problem:
     """The problem random_chain_spec describes."""
     return chain_problem(*random_chain_spec(seed, n))
+
+
+def random_dag_spec(seed: int, n: int) -> tuple[list[int], list[tuple]]:
+    """The dag_doc (input_shape, layers) of 8 <= n <= 12 layers: one or two residual blocks
+    among random conv/relu/pool/BatchNorm layers, then FLATTEN, LINEAR, SOFTMAX.
+    A block takes the last ACT s >= 1 as its skip (so F is not empty), runs a branch of three
+    or more layers that ends in s's shape, and ADDs the branch end to s or to a 1x1 skip conv
+    of s. Half the branches start with a kernel-1 AVGPOOL1D: then no backward reads s, and
+    whether s still lives depends on which later edge recomputes the branch (meta_skip_doc's
+    case, the one the solver's open-skip bits exist for). A tracked BatchNorm1d may appear."""
+    rng = random.Random(seed)
+    shapes = [[1, rng.randint(2, 3), rng.choice((16, 32))]]
+    layers = []
+    body = n - 3
+    merges = min(rng.randint(1, 2), (body - 1) // 4)
+    free = body - 4 * merges - 1
+
+    def emit(kind, shape, inputs, cost, flags=()):
+        layers.append((kind, list(shape), list(inputs), cost, set(flags)))
+        shapes.append(list(shape))
+        return len(shapes) - 1
+
+    def layer(kinds, channels=None):
+        """One layer on the last ACT; channels fixes a conv's output channels."""
+        cur = len(shapes) - 1
+        shape = shapes[cur]
+        kind = rng.choice(kinds)
+        if kind == "CONV1D" or channels is not None:
+            frozen = {"frozen"} if not layers and rng.random() < 0.3 else set()
+            out = channels if channels is not None else rng.randint(2, 4)
+            return emit("CONV1D", [1, out, shape[2]], [cur],
+                        {"macPerElement": shape[1] * rng.choice((1, 3))}, frozen)
+        if kind == "MAXPOOL1D" and shape[2] >= 8:
+            return emit(kind, [1, shape[1], shape[2] // 2], [cur], {"kernel": 2})
+        if kind == "AVGPOOL1D":
+            return emit(kind, shape, [cur], {"kernel": 1})
+        if kind == "BATCHNORM1D":
+            return emit(kind, shape, [cur], None, {"tracked"} if rng.random() < 0.5 else set())
+        return emit("RELU", shape, [cur], None)
+
+    def take() -> int:
+        nonlocal free
+        got = rng.randint(0, free)
+        free -= got
+        return got
+
+    anywhere = ("CONV1D", "CONV1D", "RELU", "MAXPOOL1D", "AVGPOOL1D", "BATCHNORM1D")
+    in_branch = ("CONV1D", "CONV1D", "RELU", "AVGPOOL1D", "AVGPOOL1D", "BATCHNORM1D")
+    for block in range(merges):
+        for _ in range((block == 0) + take()):
+            layer(anywhere)
+        s = len(shapes) - 1
+        branch = 3 + take()
+        skip_conv = rng.random() < 0.3
+        for i in range(branch - skip_conv):
+            kinds = ("AVGPOOL1D",) if i == 0 and rng.random() < 0.5 else in_branch
+            if i < branch - skip_conv - 1 or skip_conv:
+                layer(kinds)
+            elif shapes[-1] != shapes[s]:
+                layer(kinds, shapes[s][1])  # a conv back to s's channels
+            else:
+                layer(("RELU", "AVGPOOL1D", "BATCHNORM1D"))
+        end = len(shapes) - 1
+        other = s
+        if skip_conv:
+            other = emit("CONV1D", shapes[end], [s], {"macPerElement": shapes[s][1]})
+        emit("ADD", shapes[end], rng.sample([end, other], 2), None)
+    for _ in range(free):
+        layer(anywhere)
+    cur = len(shapes) - 1
+    flat = shapes[cur][1] * shapes[cur][2]
+    emit("FLATTEN", [1, flat], [cur], None)
+    emit("LINEAR", [1, 3], [cur + 1], {"macPerElement": flat})
+    emit("SOFTMAX", [1, 3], [cur + 2], None)
+    assert all(shapes[layer[2][0]] == shapes[layer[2][1]] for layer in layers
+               if layer[0] == "ADD")
+    return shapes[0], layers

@@ -70,9 +70,9 @@ void linearForwardBfpRaw(tensor_t *w, tensor_t *b, tensor_t *input, tensor_t *ou
  * {input, weights, bias} (bias omitted, not NULL-padded, when the layer has
  * no bias); ctx unused (matmul infers geometry from the tensors themselves),
  * EXCEPT linearForwardKernelSym: ctx carries the stored weight's
- * symGroupedWeight_t* (non-NULL) iff it is grouped SYM or ASYM (linearForward
- * sets ctx + groupedSymOperandPos together, see below) — that routes to the
- * grouped matmul entry instead of the scalar one. */
+ * symGroupedWeight_t* (non-NULL) iff it is grouped SYM or ASYM (the
+ * descriptor's grouped operand position lets the prologue unpack that weight)
+ * — that routes to the grouped matmul entry instead of the scalar one. */
 static void linearForwardKernelFloat(tensor_t **ops, size_t n, tensor_t *rawOut, tensor_t *auxOut,
                                      const void *ctx, rngStream_t *rs) {
     (void)auxOut;
@@ -99,6 +99,14 @@ static void linearForwardKernelBfpRaw(tensor_t **ops, size_t n, tensor_t *rawOut
     linearForwardBfpRaw(ops[1], bias, ops[0], rawOut);
 }
 
+static const opDesc_t linearForwardOp = {
+    .name = "Linear forward",
+    .arm = {[ARITH_FLOAT32] = {.fn = linearForwardKernelFloat, .groupedOperand = 2},
+            [ARITH_SYM_INT32] = {.fn = linearForwardKernelSym, .groupedOperand = 2},
+            [ARITH_BFP] = {.fn = linearForwardKernelBfpRaw, .rawOut = BFP_RAW_FORWARD}},
+    .stage = OP_STAGE_AT_ANCHOR,
+};
+
 /* OP(k) of each funnel op of this layer, for layerExecOpKey. Part of the
  * value contract: append, never renumber. */
 enum {
@@ -108,8 +116,8 @@ enum {
     LINEAR_OP_PROP_LOSS = 3,
 };
 
-void linearForward(layer_t *linearLayer, tensor_t *input, tensor_t *output,
-                   const layerExec_t *exec) {
+static void linearForwardOps(layer_t *linearLayer, tensor_t *input, tensor_t *output,
+                             const layerExec_t *exec) {
     rngKey_t opKey;
     linearConfig_t *linearConfig = linearLayer->config->linear;
 
@@ -122,8 +130,8 @@ void linearForward(layer_t *linearLayer, tensor_t *input, tensor_t *output,
     linearCalcOutputShape(linearLayer, input->shape, &outExpected);
     layerRequireDenseWire(output, &outExpected, "Linear forward", "output");
 
-    /* BFP-stored weights anchor FLOAT32 operand staging widths. The stack template lives
-     * through executeOp; executeOp owns exponents and applies each operation's rounding. */
+    /* BFP-stored weights anchor FLOAT32 operand staging widths. */
+    const bfpQConfig_t *bfpAnchor = NULL;
     if (linearConfig->forwardMath.type == ARITH_BFP) {
         if (weights->quantization->type != BFP) {
             PRINT_ERROR("Linear: ARITH_BFP forward requires BFP-stored weights (FLOAT32-init + "
@@ -132,55 +140,31 @@ void linearForward(layer_t *linearLayer, tensor_t *input, tensor_t *output,
                         (int)weights->quantization->type);
             exit(1);
         }
-        const bfpQConfig_t *wQC = weights->quantization->qConfig;
-        bfpQConfig_t stage = {.exponents = NULL,
-                              .numGroups = 1,
-                              .groupSize = 0,
-                              .roundingMode = linearConfig->forwardMath.roundingMode,
-                              .mantissaBits = wQC->mantissaBits,
-                              .exponentBits = wQC->exponentBits};
-        executeOp(
-            &(opSpec_t){
-                .kernel = linearForwardKernelBfpRaw,
-                .inputs = bias != NULL ? (tensor_t *[]){input, weights, bias}
-                                       : (tensor_t *[]){input, weights},
-                .nInputs = bias != NULL ? 3 : 2,
-                .arithmetic = linearConfig->forwardMath,
-                .key = layerExecOpKey(exec, RNG_TAG_FORWARD, LINEAR_OP_FORWARD, &opKey),
-                .mode = OUT_WRITE,
-                .groupedSymOperandPos = 0,
-                .bfpStage = {input->quantization->type == FLOAT32 ? &stage : NULL, NULL,
-                             (bias != NULL && bias->quantization->type == FLOAT32) ? &stage : NULL},
-                /* Forward raw contract (the forward marker); the backward
-                 * ops set their own (BACKWARD_DX / BACKWARD_ACC). */
-                .bfpRawOut = BFP_RAW_FORWARD,
-            },
-            output);
-        return;
+        bfpAnchor = weights->quantization->qConfig;
     }
 
-    /* Grouped weights require both grouped-kernel routing and prologue unpacking. The weight
-     * is operand 1, encoded as groupedSymOperandPos = 2. */
+    /* NULL for a BFP weight, so the BFP arm keeps a NULL ctx. */
     symQConfig_t asymWeightView; /* lifetime: this frame (SymGroupedWeight.h view doc) */
     symGroupedWeight_t groupedWeightCtx;
     const symGroupedWeight_t *groupedWeight =
         symGroupedWeightOrNull(weights, &asymWeightView, &groupedWeightCtx);
-    bool grouped = groupedWeight != NULL;
 
-    executeOp(
-        &(opSpec_t){
-            .kernel = linearConfig->forwardMath.type == ARITH_SYM_INT32 ? linearForwardKernelSym
-                                                                        : linearForwardKernelFloat,
-            .ctx = groupedWeight,
-            .inputs = bias != NULL ? (tensor_t *[]){input, weights, bias}
-                                   : (tensor_t *[]){input, weights},
-            .nInputs = bias != NULL ? 3 : 2,
-            .arithmetic = linearConfig->forwardMath,
-            .key = layerExecOpKey(exec, RNG_TAG_FORWARD, LINEAR_OP_FORWARD, &opKey),
-            .mode = OUT_WRITE,
-            .groupedSymOperandPos = grouped ? 2 : 0,
-        },
-        output);
+    executeOpDesc(&linearForwardOp,
+                  &(opBind_t){
+                      .inputs = {input, weights, bias},
+                      .nInputs = bias != NULL ? 3 : 2,
+                      .arithmetic = linearConfig->forwardMath,
+                      .mode = OUT_WRITE,
+                      .bfpAnchor = bfpAnchor,
+                      .ctx = groupedWeight,
+                      .key = layerExecOpKey(exec, RNG_TAG_FORWARD, LINEAR_OP_FORWARD, &opKey),
+                  },
+                  output);
+}
+
+void linearForward(layer_t *linearLayer, tensor_t *input, tensor_t *output,
+                   const layerExec_t *exec) {
+    linearForwardOps(linearLayer, input, output, exec);
 }
 
 void linearCalcWeightGradsFloat32(tensor_t *forwardInput, tensor_t *loss, tensor_t *weightGrads) {
@@ -414,7 +398,7 @@ void linearCalcBiasGradsBfpRaw(tensor_t *loss, tensor_t *biasGrad) {
  * bias-grad {loss}, propLoss {loss, weightsParam}. auxOut unused; ctx unused
  * EXCEPT propLossKernelSym, which mirrors linearForwardKernelSym: ctx carries
  * the stored weight's symGroupedWeight_t* (non-NULL iff grouped SYM or ASYM,
- * linearBackward sets ctx + groupedSymOperandPos together) and routes to the
+ * which the descriptor's grouped operand position admits) and routes to the
  * grouped matmul entry. */
 static void weightGradKernelFloat(tensor_t **ops, size_t n, tensor_t *rawOut, tensor_t *auxOut,
                                   const void *ctx, rngStream_t *rs) {
@@ -498,26 +482,34 @@ static void propLossKernelBfp(tensor_t **ops, size_t n, tensor_t *rawOut, tensor
     linearCalcPropLossBfp(ops[0], ops[1], rawOut);
 }
 
-/* The integer grad path (BFP_RAW_BACKWARD_ACC): an ARITH_BFP slot into a BFP
- * grad under OUT_ACC_DYNAMIC_RESCALE. FLOAT32 grads and the fixed grid keep
- * the float bridge (BFP_RAW_NONE). */
-static bool linearGradIntAcc(arithmetic_t math, const tensor_t *grad, outputMode_t mode) {
-    return math.type == ARITH_BFP && grad->quantization->type == BFP &&
-           mode == OUT_ACC_DYNAMIC_RESCALE;
-}
+static const opDesc_t linearWeightGradOp = {
+    .name = "Linear backward (weightGrad)",
+    .arm = {[ARITH_FLOAT32] = {.fn = weightGradKernelFloat},
+            [ARITH_SYM_INT32] = {.fn = weightGradKernelSym},
+            [ARITH_BFP] = {.fn = weightGradKernelBfp, .fnRawAcc = weightGradKernelBfpRaw}},
+    .stage = OP_STAGE_AT_ANCHOR,
+};
 
-/* The factory and the deserializer admit only these three arithmetic types. */
-static opKernelFn_t linearBackwardKernelForArithmetic(arithmetic_t math, opKernelFn_t floatKernel,
-                                                      opKernelFn_t symKernel,
-                                                      opKernelFn_t bfpKernel) {
-    if (math.type == ARITH_SYM_INT32) {
-        return symKernel;
-    }
-    return math.type == ARITH_BFP ? bfpKernel : floatKernel;
-}
+static const opDesc_t linearBiasGradOp = {
+    .name = "Linear backward (biasGrad)",
+    .arm = {[ARITH_FLOAT32] = {.fn = biasGradKernelFloat},
+            [ARITH_SYM_INT32] = {.fn = biasGradKernelSym},
+            [ARITH_BFP] = {.fn = biasGradKernelBfp, .fnRawAcc = biasGradKernelBfpRaw}},
+    .stage = OP_STAGE_AT_ANCHOR,
+};
 
-void linearBackward(layer_t *linearLayer, tensor_t *forwardInput, tensor_t *loss,
-                    tensor_t *propLoss, const layerExec_t *exec) {
+/* ARITH_BFP dx is integer end to end: the BFP_RAW, re-blocked into a BFP dx
+ * wire (or dequantized into a FLOAT32 one). */
+static const opDesc_t linearPropLossOp = {
+    .name = "Linear backward (propLoss)",
+    .arm = {[ARITH_FLOAT32] = {.fn = propLossKernelFloat, .groupedOperand = 2},
+            [ARITH_SYM_INT32] = {.fn = propLossKernelSym, .groupedOperand = 2},
+            [ARITH_BFP] = {.fn = propLossKernelBfp, .rawOut = BFP_RAW_BACKWARD_DX}},
+    .stage = OP_STAGE_AT_ANCHOR,
+};
+
+static void linearBackwardOps(layer_t *linearLayer, tensor_t *forwardInput, tensor_t *loss,
+                              tensor_t *propLoss, const layerExec_t *exec) {
     rngKey_t opKey;
     linearConfig_t *cfg = linearLayer->config->linear;
     tensor_t *weights = getParamFromParameter(cfg->weights);
@@ -538,15 +530,12 @@ void linearBackward(layer_t *linearLayer, tensor_t *forwardInput, tensor_t *loss
         layerRequireDenseWire(propLoss, &inExpected, "Linear backward", "propLoss");
     }
 
-    /* BFP-stored weights anchor FLOAT32 operand staging widths; only ops that run need them.
-     * The stack template lives through all three executeOp calls; executeOp owns exponents
-     * and applies each operation's rounding. Zero-init keeps it inert when no running op is
-     * ARITH_BFP, since the .bfpStage entries below point at it unconditionally. */
+    /* BFP-stored weights anchor FLOAT32 operand staging widths; only ops that run need them. */
     bool runsGrads = !cfg->frozen;
     bool anyBfpBackward = (runsGrads && cfg->weightGradMath.type == ARITH_BFP) ||
                           (runsGrads && cfg->bias != NULL && cfg->biasGradMath.type == ARITH_BFP) ||
                           (propLoss != NULL && cfg->propLossMath.type == ARITH_BFP);
-    bfpQConfig_t stage = {0};
+    const bfpQConfig_t *bfpAnchor = NULL;
     if (anyBfpBackward) {
         if (weights->quantization->type != BFP) {
             PRINT_ERROR("Linear backward: ARITH_BFP math slots require BFP-stored weights (the "
@@ -556,49 +545,34 @@ void linearBackward(layer_t *linearLayer, tensor_t *forwardInput, tensor_t *loss
                         (int)weights->quantization->type);
             exit(1);
         }
-        const bfpQConfig_t *wQC = weights->quantization->qConfig;
-        stage = (bfpQConfig_t){.exponents = NULL,
-                               .numGroups = 1,
-                               .groupSize = 0,
-                               .roundingMode = cfg->weightGradMath.roundingMode,
-                               .mantissaBits = wQC->mantissaBits,
-                               .exponentBits = wQC->exponentBits};
+        bfpAnchor = weights->quantization->qConfig;
     }
 
     if (runsGrads) {
         tensor_t *weightGrad = getGradFromParameter(cfg->weights);
-        bool wIntAcc = linearGradIntAcc(cfg->weightGradMath, weightGrad, cfg->weightGradAccMode);
-        executeOp(
-            &(opSpec_t){
-                .kernel = linearBackwardKernelForArithmetic(
-                    cfg->weightGradMath, weightGradKernelFloat, weightGradKernelSym,
-                    wIntAcc ? weightGradKernelBfpRaw : weightGradKernelBfp),
-                .inputs = (tensor_t *[]){loss, forwardInput},
+        executeOpDesc(
+            &linearWeightGradOp,
+            &(opBind_t){
+                .inputs = {loss, forwardInput},
                 .nInputs = 2,
                 .arithmetic = cfg->weightGradMath,
-                .key = layerExecOpKey(exec, RNG_TAG_BACKWARD, LINEAR_OP_WEIGHT_GRAD, &opKey),
                 .mode = cfg->weightGradAccMode,
-                .bfpStage = {loss->quantization->type == FLOAT32 ? &stage : NULL,
-                             forwardInput->quantization->type == FLOAT32 ? &stage : NULL, NULL},
-                .bfpRawOut = wIntAcc ? BFP_RAW_BACKWARD_ACC : BFP_RAW_NONE,
+                .bfpAnchor = bfpAnchor,
+                .key = layerExecOpKey(exec, RNG_TAG_BACKWARD, LINEAR_OP_WEIGHT_GRAD, &opKey),
             },
             weightGrad);
 
         if (cfg->bias != NULL) {
             tensor_t *biasGrad = getGradFromParameter(cfg->bias);
-            bool bIntAcc = linearGradIntAcc(cfg->biasGradMath, biasGrad, cfg->biasGradAccMode);
-            executeOp(
-                &(opSpec_t){
-                    .kernel = linearBackwardKernelForArithmetic(
-                        cfg->biasGradMath, biasGradKernelFloat, biasGradKernelSym,
-                        bIntAcc ? biasGradKernelBfpRaw : biasGradKernelBfp),
-                    .inputs = (tensor_t *[]){loss},
+            executeOpDesc(
+                &linearBiasGradOp,
+                &(opBind_t){
+                    .inputs = {loss},
                     .nInputs = 1,
                     .arithmetic = cfg->biasGradMath,
-                    .key = layerExecOpKey(exec, RNG_TAG_BACKWARD, LINEAR_OP_BIAS_GRAD, &opKey),
                     .mode = cfg->biasGradAccMode,
-                    .bfpStage = {loss->quantization->type == FLOAT32 ? &stage : NULL, NULL, NULL},
-                    .bfpRawOut = bIntAcc ? BFP_RAW_BACKWARD_ACC : BFP_RAW_NONE,
+                    .bfpAnchor = bfpAnchor,
+                    .key = layerExecOpKey(exec, RNG_TAG_BACKWARD, LINEAR_OP_BIAS_GRAD, &opKey),
                 },
                 biasGrad);
         }
@@ -606,34 +580,29 @@ void linearBackward(layer_t *linearLayer, tensor_t *forwardInput, tensor_t *loss
 
     /* NULL propLoss requests parameter gradients only. */
     if (propLoss != NULL) {
-        /* Grouped weights require both grouped-kernel routing and prologue unpacking. The
-         * weight is operand 1, encoded as groupedSymOperandPos = 2. */
         symQConfig_t asymWeightView; /* lifetime: this frame (SymGroupedWeight.h view doc) */
         symGroupedWeight_t groupedWeightCtx;
         const symGroupedWeight_t *groupedWeight =
             symGroupedWeightOrNull(weights, &asymWeightView, &groupedWeightCtx);
-        bool grouped = groupedWeight != NULL;
 
-        executeOp(
-            &(opSpec_t){
-                .kernel = linearBackwardKernelForArithmetic(cfg->propLossMath, propLossKernelFloat,
-                                                            propLossKernelSym, propLossKernelBfp),
-                .ctx = groupedWeight,
-                .inputs = (tensor_t *[]){loss, weights},
+        executeOpDesc(
+            &linearPropLossOp,
+            &(opBind_t){
+                .inputs = {loss, weights},
                 .nInputs = 2,
                 .arithmetic = cfg->propLossMath,
-                .key = layerExecOpKey(exec, RNG_TAG_BACKWARD, LINEAR_OP_PROP_LOSS, &opKey),
                 .mode = OUT_WRITE,
-                .groupedSymOperandPos = grouped ? 2 : 0,
-                /* Under ARITH_BFP the weights are BFP-stored (gate above): borrowed. */
-                .bfpStage = {loss->quantization->type == FLOAT32 ? &stage : NULL, NULL, NULL},
-                /* ARITH_BFP dx is integer end to end: the BFP_RAW, re-blocked
-                 * into a BFP dx wire (or dequantized into a FLOAT32 one). */
-                .bfpRawOut =
-                    cfg->propLossMath.type == ARITH_BFP ? BFP_RAW_BACKWARD_DX : BFP_RAW_NONE,
+                .bfpAnchor = bfpAnchor,
+                .ctx = groupedWeight,
+                .key = layerExecOpKey(exec, RNG_TAG_BACKWARD, LINEAR_OP_PROP_LOSS, &opKey),
             },
             propLoss);
     }
+}
+
+void linearBackward(layer_t *linearLayer, tensor_t *forwardInput, tensor_t *loss,
+                    tensor_t *propLoss, const layerExec_t *exec) {
+    linearBackwardOps(linearLayer, forwardInput, loss, propLoss, exec);
 }
 
 void linearCalcOutputShape(layer_t *linearLayer, shape_t *inputShape, shape_t *outputShape) {

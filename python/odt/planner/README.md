@@ -66,8 +66,11 @@ uv run -m odt.planner frontier har.problem.json --m 1
   `PYTHONPATH=python` (from the repository root).
 
 `examples/_shared/remat_frontier.py` writes an example's frontier as a CSV in which C
-measured every row (the planner's numbers sit next to C's and must match);
-`examples/_shared/remat_conformance.py` trains every frontier plan against STORE_ALL.
+measured every row (the planner's numbers sit next to C's and must match; `kws_tcresnet8`
+reads `KWS_DATA_DIR` and runs at `TCR_MICROBATCH=1`);
+`examples/_shared/remat_conformance.py` trains every frontier plan of the HAR trainers
+(`har_residual` included) and MNIST CNN against STORE_ALL. Both read each trainer's
+binary, files and example name from one table, `WIRING` in `remat_frontier.py`.
 
 ## The problem file (schema v0)
 
@@ -134,7 +137,9 @@ On a DAG, two C rules bound the plans C runs:
 - **No in-place dx.** C refuses `+inplace` on a DAG.
 
 A tracked, unfrozen BatchNorm1d updates its running statistics in its forward, so C never
-recomputes it: every plan keeps its output.
+recomputes it and refuses a plan whose recompute would run it. A plan may drop its output
+only where nothing recomputes it: no backward reads it and no recompute run passes through
+the BatchNorm1d. The plan space leaves every other plan out.
 
 ## How it is exact, in short
 
@@ -145,7 +150,15 @@ those runs' own peaks plus the kept outputs living through them. A dynamic progr
 that structure bounds every completion; a best-first search pops whole plans in order of
 cost, places each with the copy of C's placer, and stops at the first cost tier that holds
 a plan whose arena fits. An arena is never below its placed peak, so the search skips no
-plan that fits. The full argument is in `solve.py`.
+plan that fits. On a DAG a skip buffer of F stays live from its producer to its last
+reader, across runs; the program's state at a kept ACT then also holds, per skip buffer
+still open there, one bit: whether a backward step below already reads it, which decides
+how long the buffer lives. The full argument is in `solve.py`.
+
+The evidence is brute force over every plan C runs on the chain trainers, HAR residual and
+small synthetic DAGs (`python/tests/planner_oracle.py`). TC-ResNet8 has too many plans for
+that: its check is a seeded sample of 2000 masks plus every one-bit change of each frontier
+plan, so its optimality is sampled, not proven.
 
 The solver sits behind a `Strategy` interface, but that interface takes the retain-list
 plan space (`PlanSpace`) and returns a retain-only `Plan`. A second plan family, such as a
@@ -159,7 +172,7 @@ buffer ranges (with and without in-place dx), the costs, the peaks and ARENA's f
 placement orders. `python/tests/test_planner_cmodel.py` checks it against committed C
 output in `python/tests/planner_goldens/`: the trainers' problem files and their
 `DRY_PLAN` lines for a fixed sample of plans (on a DAG, each keeps F and every tracked
-BatchNorm1d output, and none is in-place) and, for the chain models, every frontier plan.
+BatchNorm1d output, and none is in-place) and every frontier plan.
 Those files are written only by `python/tests/planner_goldens/regenerate.py` (it runs the
 built trainers; see its docstring); after a C change to plans or placement, rerun it and
 review the diff. The TC-ResNet8 trainer dumps and plans without its dataset: the script

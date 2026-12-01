@@ -4,7 +4,7 @@ retain plan changes, each row measured by C.
     uv run examples/_shared/remat_frontier.py --example har_classifier --out frontier.csv
 
 Run from the repository root after `cmake --build --preset examples`, with the example's data
-prepared. The trainer writes its problem (DUMP_PROBLEM=1), the planner walks the frontier, and
+prepared (kws_tcresnet8: KWS_DATA_DIR set; every run of it is at TCR_MICROBATCH=1). The trainer writes its problem (DUMP_PROBLEM=1), the planner walks the frontier, and
 the trainer runs every frontier plan under DRY_PLAN=1 with REMAT_BUDGET_B set to the plan's
 arena, so C checks that the arena fits. The C columns are C's numbers; the py_ columns are the
 planner's prediction for the same plan, and any difference, or a plan C refuses, stops the
@@ -16,6 +16,7 @@ import os
 import subprocess
 import sys
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -27,10 +28,32 @@ from odt.planner.frontier import frontier  # noqa: E402
 
 BUILD = ROOT / "build/examples/examples"
 TIMEOUT_S = 3600
-TRAINERS = {
-    "har_classifier": "har_classifier/train_c_har_classifier",
-    "har_classifier_finetune": "har_classifier/train_c_har_classifier_finetune",
-    "mnist_cnn": "mnist_cnn/train_c_mnist_cnn",
+
+
+@dataclass(frozen=True)
+class Wiring:
+    """How the scripts run one example's trainer."""
+    binary: str  # below BUILD
+    name: str  # the example= of its DRY_PLAN line and the "example" of its run log
+    tree: str = ""  # below the repository root: the data/, logs/ and outputs/ it reads and writes
+    log: str = "logs/c.json"  # below tree
+    predictions: str = "outputs/c_predictions.npy"  # below tree
+    epochs: bool = False  # EPOCHS sets its epoch count
+    variables: dict[str, str] = field(default_factory=dict)  # every run of it gets these
+
+
+WIRING = {
+    "har_classifier": Wiring("har_classifier/train_c_har_classifier", "har_classifier",
+                             "examples/har_classifier", epochs=True),
+    "har_classifier_finetune": Wiring("har_classifier/train_c_har_classifier_finetune",
+                                      "har_classifier_finetune", "examples/har_classifier"),
+    "har_residual": Wiring("har_classifier/train_c_har_residual", "har_classifier_residual",
+                           "examples/har_classifier", "logs/c_residual.json",
+                           "outputs/c_residual_predictions.npy", epochs=True),
+    "mnist_cnn": Wiring("mnist_cnn/train_c_mnist_cnn", "mnist_cnn", "examples/mnist_cnn"),
+    # Its data comes from KWS_DATA_DIR; its problem is written at the micro-batch of 1.
+    "kws_tcresnet8": Wiring("kws_tcresnet8/train_c_kws_tcresnet8", "kws_tcresnet8",
+                            variables={"TCR_MICROBATCH": "1"}),
 }
 # Every C number of a row; CHECKED are those the planner predicts and must match.
 C_COLUMNS = ("arena_b", "arena_gap_b", "wires_peak_b", "wire_metadata_b", "recompute_cost",
@@ -48,15 +71,16 @@ class FrontierError(Exception):
 
 def run_trainer(example: str, variables: dict[str, str], cwd: Path = ROOT) -> tuple[int, str, str]:
     """One trainer run with only PATH, HOME, KWS_DATA_DIR (when set: the KWS trainers read
-    their data from it) and `variables` set, so a variable left in the caller's shell (EPOCHS,
-    REMAT_PLAN, ...) cannot change the run."""
-    binary = BUILD / TRAINERS[example]
+    their data from it), the example's own variables and `variables` set, so a variable left
+    in the caller's shell (EPOCHS, REMAT_PLAN, ...) cannot change the run."""
+    binary = BUILD / WIRING[example].binary
     if not binary.is_file():
         raise FrontierError(f"{binary} does not exist: build the examples preset first "
                             f"(cmake --build --preset examples)")
     env = {"PATH": os.environ.get("PATH", ""), "HOME": os.environ.get("HOME", "")}
     if "KWS_DATA_DIR" in os.environ:
         env["KWS_DATA_DIR"] = os.environ["KWS_DATA_DIR"]
+    env.update(WIRING[example].variables)
     env.update(variables)
     try:
         done = subprocess.run([str(binary)], cwd=cwd, env=env, capture_output=True,
@@ -94,8 +118,10 @@ def measure_point(example: str, row: int, budget: int, plan: Plan, runner: Runne
     if len(lines) != 1 or not lines[0].startswith("DRY_PLAN "):
         raise FrontierError(f"{where}: expected one DRY_PLAN line, C printed {out!r}")
     c = dry_plan_fields(lines[0])
-    if (c.get("example"), c.get("plan")) != (example, name):
-        raise FrontierError(f"{where}: C ran example={c.get('example')} plan={c.get('plan')}")
+    expected = WIRING[example].name
+    if (c.get("example"), c.get("plan")) != (expected, name):
+        raise FrontierError(f"{where}: C ran example={c.get('example')} plan={c.get('plan')}, "
+                            f"expected example={expected}")
     for key in CHECKED:
         if int(c[key]) != getattr(plan, key):
             raise FrontierError(f"{where}: C {key}={c[key]}, the planner predicted "
@@ -120,7 +146,7 @@ def write_csv(rows: list[dict], path: Path) -> None:
 
 def main(argv: list[str] | None = None, runner: Runner = run_trainer) -> int:
     parser = argparse.ArgumentParser(prog="remat_frontier.py", description=__doc__.split("\n\n")[0])
-    parser.add_argument("--example", required=True, choices=sorted(TRAINERS))
+    parser.add_argument("--example", required=True, choices=sorted(WIRING))
     parser.add_argument("--no-inplace", action="store_true", help="only plans without in-place dx")
     parser.add_argument("--out", required=True, type=Path, help="the CSV file to write")
     args = parser.parse_args(argv)

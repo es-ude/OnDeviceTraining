@@ -1,21 +1,22 @@
 """Every frontier plan trains like STORE_ALL (run log and test predictions equal): local, not CI.
 
-    uv run examples/_shared/remat_conformance.py --work <new dir> [--example mnist_cnn]
+    uv run examples/_shared/remat_conformance.py --work <new dir> [--example har_residual]
         [--samples 512] [--epochs 2] [--jobs 8]
 
 Run from the repository root after `cmake --build --preset examples` (the plain preset, never a
 build with other optimisation flags: the predictions check compares file bytes, which a
 build with other flags changes), with the data prepared. Per
-example (default: har_classifier and mnist_cnn) the planner's frontier with and without
-in-place dx gives the plans, each once. One reference run uses REMAT_PLAN=store_all; each
+example (default: har_classifier, har_residual and mnist_cnn) the planner's frontier with and
+without in-place dx (a DAG has no in-place setting: one frontier) gives the plans, each once. One reference run uses REMAT_PLAN=store_all; each
 plan's run uses REMAT_STORAGE=arena, REMAT_PLAN=<plan> and REMAT_BUDGET_B=<its arena>, so C
 also checks the budget in a real training run. Every run has its own directory under --work,
 because the trainers read and write fixed paths below their working directory; its data is
 the first --samples samples of each split, which keeps a run short (mnist_cnn always trains
-10 epochs; har_classifier trains --epochs). A plan conforms when its run log has the
-reference's numbers in config, every epoch and final (wall-clock times and the remat config
-keys aside) and its test predictions file has the same bytes. One line per plan; the exit is
-1 if any plan differs or a run fails. The log holds six decimals, so this is not a byte-level
+10 epochs; the HAR trainers train --epochs). A plan conforms when its run log names the
+example's model, has the reference's numbers in config, every epoch and final (wall-clock
+times and the remat config keys aside) and its test predictions file has the same bytes. One
+line per plan; the summary counts the plans that recompute (refwd_steps > 0); the exit is 1 if
+any plan differs or a run fails. The log holds six decimals, so this is not a byte-level
 check: the byte-level proof that a retain plan computes STORE_ALL's gradients is the C
 conformance suite (remat D9 in docs/conventions/remat-scheduler.md).
 """
@@ -31,11 +32,12 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from examples._shared.log_schema import load_log  # noqa: E402
-from examples._shared.remat_frontier import FrontierError, problem_of, run_trainer  # noqa: E402
+from examples._shared.remat_frontier import (WIRING, FrontierError, problem_of,  # noqa: E402
+                                             run_trainer)
 from odt.planner import PlanSpace  # noqa: E402  (remat_frontier put the package on the path)
 from odt.planner.frontier import frontier  # noqa: E402
 
-EXAMPLES = ("har_classifier", "mnist_cnn")
+EXAMPLES = ("har_classifier", "har_residual", "mnist_cnn")
 SPLITS = [f"{part}_{xy}.npy" for part in ("train", "val", "test") for xy in ("x", "y")]
 # The scheme a run chose; the reference and the plans differ in these by design.
 REMAT_CONFIG_KEYS = ("remat_storage", "remat_plan", "wire_budget_b", "wire_cost_model")
@@ -51,16 +53,18 @@ class MissingOutput(Exception):
 
 
 def data_dir_of(example: str) -> Path:
-    return ROOT / "examples" / example / "data"
+    return ROOT / WIRING[example].tree / "data"
 
 
-def plans_of(example: str, runner=run_trainer) -> list[tuple[str, int]]:
-    """(plan, its arena) for every frontier point, in-place allowed first, each plan once."""
+def plans_of(example: str, runner=run_trainer) -> list[tuple[str, int, int]]:
+    """(plan, its arena, its REFORWARD steps) for every frontier point, in-place allowed
+    first, each plan once."""
     problem, plans = problem_of(example, runner), {}
-    for allow_inplace in (True, False):
+    for allow_inplace in (True, False):  # a DAG has no in-place setting: both are one frontier
         for point in frontier(PlanSpace.build(problem, 1, allow_inplace)):
-            plans.setdefault(point.plan.to_remat_plan(), point.budget_lo_b)
-    return list(plans.items())
+            plans.setdefault(point.plan.to_remat_plan(),
+                             (point.budget_lo_b, point.plan.refwd_steps))
+    return [(plan, arena, refwd) for plan, (arena, refwd) in plans.items()]
 
 
 def differences(reference: dict, run: dict) -> list[str]:
@@ -92,22 +96,24 @@ def _prepare(example: str, work: Path, samples: int, data_dir: Path, runs: int) 
     dirs = []
     for k in range(runs):
         cwd = work / example / f"run-{k}"
+        tree = cwd / WIRING[example].tree
         for sub in ("logs", "outputs"):
-            (cwd / "examples" / example / sub).mkdir(parents=True)
-        (cwd / "examples" / example / "data").symlink_to(data)
+            (tree / sub).mkdir(parents=True)
+        (tree / "data").symlink_to(data)
         dirs.append(cwd)
     return dirs
 
 
 def check(example: str, work: Path, samples: int, epochs: int, jobs: int, runner=run_trainer,
-          data_dir: Path | None = None) -> list[tuple[str, str, list[str]]]:
-    """(example, plan, differences) per plan; no differences = run log and test predictions
-    equal STORE_ALL's."""
+          data_dir: Path | None = None) -> list[tuple[str, str, int, list[str]]]:
+    """(example, plan, its REFORWARD steps, differences) per plan; no differences = run log
+    and test predictions equal STORE_ALL's."""
+    wiring = WIRING[example]
     plans = plans_of(example, lambda e, v: runner(e, v, ROOT))
-    extra = {"EPOCHS": str(epochs)} if example == "har_classifier" else {}
+    extra = {"EPOCHS": str(epochs)} if wiring.epochs else {}
     variables = [{"REMAT_PLAN": "store_all", **extra}] + [
         {"REMAT_STORAGE": "arena", "REMAT_PLAN": plan, "REMAT_BUDGET_B": str(budget), **extra}
-        for plan, budget in plans]
+        for plan, budget, _ in plans]
     # Absolute, so each run's data/ symlink and working directory hold wherever it starts.
     work, data_dir = work.absolute(), (data_dir or data_dir_of(example)).absolute()
     dirs = _prepare(example, work, samples, data_dir, len(variables))
@@ -115,12 +121,17 @@ def check(example: str, work: Path, samples: int, epochs: int, jobs: int, runner
         done = list(pool.map(lambda kv: runner(example, *kv), zip(variables, dirs)))
 
     def outputs(k: int) -> tuple[dict, bytes]:
-        base = dirs[k] / "examples" / example
-        for relpath in ("logs/c.json", "outputs/c_predictions.npy"):
+        base = dirs[k] / wiring.tree
+        for relpath in (wiring.log, wiring.predictions):
             if not (base / relpath).is_file():
                 raise MissingOutput(relpath)
-        return (load_log(base / "logs/c.json"),
-                (base / "outputs/c_predictions.npy").read_bytes())
+        return load_log(base / wiring.log), (base / wiring.predictions).read_bytes()
+
+    def other_model(log: dict) -> str | None:
+        """The trainer can train another model (the residual one's SKIP=0); its log says so."""
+        if log["example"] != wiring.name:
+            return f"logged example={log['example']}, expected {wiring.name}"
+        return None
 
     if done[0][0] != 0:
         raise ConformanceError(f"{example}: the STORE_ALL run exited {done[0][0]}: "
@@ -129,21 +140,26 @@ def check(example: str, work: Path, samples: int, epochs: int, jobs: int, runner
         ref_log, ref_predictions = outputs(0)
     except MissingOutput as e:
         raise ConformanceError(f"{example}: the STORE_ALL run exited 0 but wrote no {e}") from None
+    if (other := other_model(ref_log)) is not None:
+        raise ConformanceError(f"{example}: the STORE_ALL run {other}")
     report = []
-    for k, (plan, _) in enumerate(plans, start=1):
+    for k, (plan, _, refwd) in enumerate(plans, start=1):
         rc, _, err = done[k]
         if rc != 0:
-            report.append((example, plan, [f"the run exited {rc}: {err.strip()}"]))
+            report.append((example, plan, refwd, [f"the run exited {rc}: {err.strip()}"]))
             continue
         try:
             log, predictions = outputs(k)
         except MissingOutput as e:
-            report.append((example, plan, [f"the run exited 0 but wrote no {e}"]))
+            report.append((example, plan, refwd, [f"the run exited 0 but wrote no {e}"]))
+            continue
+        if (other := other_model(log)) is not None:
+            report.append((example, plan, refwd, [f"the run {other}"]))
             continue
         found = differences(ref_log, log)
         if predictions != ref_predictions:
-            found.append("outputs/c_predictions.npy: the bytes differ")
-        report.append((example, plan, found))
+            found.append(f"{wiring.predictions}: the bytes differ")
+        report.append((example, plan, refwd, found))
     return report
 
 
@@ -181,13 +197,14 @@ def main(argv: list[str] | None = None, runner=run_trainer) -> int:
     except (ConformanceError, FrontierError) as e:
         print(f"remat_conformance: {e}", file=sys.stderr)
         return 1
-    for example, plan, found in report:
+    for example, plan, refwd, found in report:
         print(f"DIFFERS {example} {plan}: {'; '.join(found)}" if found
-              else f"conforms {example} {plan}")
+              else f"conforms {example} {plan} refwd_steps={refwd}")
     bad = sum(1 for *_, found in report if found)
+    recompute = sum(1 for _, _, refwd, _ in report if refwd > 0)
     print(f"remat_conformance: {bad} of {len(report)} plans differ from STORE_ALL" if bad else
-          f"remat_conformance: all {len(report)} plans: run log and test predictions equal "
-          f"STORE_ALL's")
+          f"remat_conformance: all {len(report)} plans ({recompute} recompute): run log and "
+          f"test predictions equal STORE_ALL's")
     (args.work / "report.json").write_text(json.dumps(report, indent=1))
     return 1 if bad else 0
 

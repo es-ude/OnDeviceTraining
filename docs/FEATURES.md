@@ -238,14 +238,21 @@ Notes on the qualified cells:
 - **Training** — a wire read by more than one node (fan-out) gets one gradient from
   each reader; the backward writes the first and sums the rest into it, so the
   gradient is complete before it flows past the fork.
-- **Remat on DAGs** — `REMAT_PLAN_STORE_ALL` and `REMAT_PLAN_LIVENESS` on `REMAT_HEAP`
-  and `REMAT_ARENA`. The planner and scheduler treat a wire's lifetime as ending at its
-  last reader. Refused by name on a DAG: `REMAT_PLAN_SEQUENCE`,
-  `REMAT_PLAN_RETAIN_LIST`, `inPlaceDx`, a merge or accumulate that mixes SYM-class and
-  BFP wires, and an `ARITH_BFP` ADD with a non-BFP input.
+- **Remat on DAGs** — every plan policy on `REMAT_HEAP` and `REMAT_ARENA`; a wire's
+  lifetime ends at its last reader. A recompute plan trains bit-identical to STORE_ALL.
+  `REMAT_PLAN_RETAIN_LIST` follows rule F (remat D64): it keeps every ACT that a node
+  other than the next one reads (a skip or a branch point), and the build exits naming the
+  ACT and its other reader when a mask drops one; under F a dropped run is recomputed from
+  the kept ACT below it, as on a chain. A hand-written `REMAT_PLAN_SEQUENCE` is judged by
+  the grammar and the checker only, so it may recompute outside F. Refused by name on a
+  DAG: `inPlaceDx`, a merge or accumulate that mixes SYM-class and BFP wires, and an
+  `ARITH_BFP` ADD with a non-BFP input.
 - **Example** — `examples/har_classifier/train_c_residual.c`
   (`train_c_har_residual`): HAR with one skip connection, bit-parity checked against
-  PyTorch in CI; its memory numbers are in `examples/har_classifier/README.md`.
+  PyTorch in CI; its memory numbers are in `examples/har_classifier/README.md`. Every
+  frontier plan of it trains like STORE_ALL (`remat_conformance.py --example
+  har_residual`); `kws_tcresnet8` (TC-ResNet8, three residual blocks with BatchNorm1d)
+  plans and trains under recompute too.
 - **2D CNN** — a MobileNetV2-style block (Conv2d stride 2 → ReLU6 → depthwise Conv2d →
   ReLU6 → pointwise Conv2d, residual ADD, GlobalAvgPool2d → Flatten → FLOAT32 Linear head,
   Softmax under CrossEntropy) trains end to end in FLOAT32 (matches PyTorch on every remat
@@ -955,15 +962,18 @@ checkpointing, limitations, literature).
   reads a problem file from either source: `odt.providers.build_problem` on the
   PyTorch model, written with `problem_bytes` (the primary source; rank-3 input,
   one uniform profile, FLOAT32 by default), or that dump, which stays as C's check (a test pins the IR-built
-  problems to the dumped goldens byte for byte). The planner takes chain models only:
-  `build_problem` on a residual model writes `inputs`, which the planner refuses by
-  name. The planner prints the retain plan of least recompute whose arena fits
+  problems to the dumped goldens byte for byte). The planner takes chain and DAG
+  models (remat D65). It prints the retain plan of least recompute whose arena fits
   (`uv run -m odt.planner solve <problem> --m 1 --budget <bytes>` → `REMAT_PLAN` and
   `REMAT_BUDGET_B`) or every budget breakpoint (`frontier`); it is exact over all
-  retain plans that keep ACT n, with or without in-place dx, and accepts FLOAT32,
-  micro-batch 1, CrossEntropy, the seven layer types of the three trainers, at most
-  64 layers, an input of rank at most 8, and wires, a wire total, layer forward
-  costs and their total each at most `SIZE_MAX`.
+  retain plans C runs: ACT n kept, with or without in-place dx on a chain; on a DAG F
+  kept, no in-place dx, and no recompute through a tracked BatchNorm1d. Brute force over
+  every mask checks it on the chain trainers, HAR residual and small DAGs; TC-ResNet8 is
+  checked on a seeded sample of masks, not exhaustively. It accepts FLOAT32,
+  micro-batch 1, CrossEntropy, the eleven layer types of the five trainers with goldens
+  (HAR, HAR fine-tune, MNIST CNN, HAR residual, TC-ResNet8), at most 64 layers, at most
+  8 skip buffers open at once, an input of rank at most 8, and wires, a wire total,
+  layer forward costs and their total each at most `SIZE_MAX`.
   `examples/_shared/remat_frontier.py` writes an example's frontier as a CSV whose
   rows C measured, and `examples/_shared/remat_conformance.py` trains every frontier
   plan against STORE_ALL (a local check). Wire bytes are poisoned at bind/release
@@ -1003,8 +1013,8 @@ checkpointing, limitations, literature).
 
 ## Known gaps / partial features
 
-- Recompute and in-place backward are not available on DAG models: only
-  `STORE_ALL`/`LIVENESS` plans plan a graph (#530).
+- In-place backward is not available on DAG models, and a RETAIN_LIST on one keeps
+  every ACT of F (remat D64); a recompute plan outside F is a hand-written SEQUENCE.
 - Linear/Conv factories allocate FLOAT32 params only — settled as by-design (#270);
   SYM_INT32/SYM/ASYM/BFP params on the GEMM family via post-init
   `requantizeTensorInPlace()` (mixed_width_mlp / HAR `_sym`/`_bfp` pattern).

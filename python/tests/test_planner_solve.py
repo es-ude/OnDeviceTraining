@@ -11,9 +11,10 @@ from odt.planner import (ExactRetainStrategy, NothingFits, Plan, PlanSpace, Unsu
                          load_problem, peak_floor)
 from odt.planner.cmodel import (LOSS_BACKWARD, LOSS_FORWARD, derive_steps, plan_numbers,
                                 step_live)
+from odt.planner.frontier import frontier as solver_frontier
 from tests.planner_oracle import (DAG_DOCS, admissible_masks, all_plans, best, dag_doc,
                                   doc_problem, frontier, random_chain, random_dag_spec,
-                                  recomputes_state, retain_from, skip_ladder_doc)
+                                  recomputes_state, retain_from, sampled_masks, skip_ladder_doc)
 
 GOLDENS = Path(__file__).resolve().parent / "planner_goldens"
 MODELS = ("har", "har_finetune", "mnist_cnn")
@@ -148,29 +149,71 @@ def edge_step_peaks(t, steps, live, path) -> list[int]:
     return peaks
 
 
+def check_edges(model: str, sp: PlanSpace, mask: int) -> tuple:
+    """X1 on one mask: each edge's S + local is the most live placed bytes of the real plan over
+    that edge's steps, so the max over edges is the plan's placed peak. Returns the steps."""
+    t = sp.table
+    path = sp.effective_path(mask)
+    assert all(sp.allowed(k, k2) for k, k2 in zip(path, path[1:])), (model, mask)
+    retain = retain_from(t.n, mask)
+    steps = derive_steps(t, retain)
+    for ip in sp.settings:
+        raw = plan_numbers(t, retain, ip)
+        reduced = plan_numbers(t, sp.retain_of(sp.plan(mask, ip).mask), ip)
+        assert raw.ranges == reduced.ranges
+        live = step_live(t, raw.ranges, len(steps), True)
+        assert sp.edge_peaks(path, ip) == edge_step_peaks(t, steps, live, path), (
+            model, hex(mask), ip, path)
+        assert sp.decomposed_peak(path, ip) == raw.placed_peak_b
+    return tuple(steps)
+
+
 @pytest.mark.parametrize("model", X1_MODELS)
 def test_the_segment_numbers_reproduce_every_mask(model):
-    """X1: on every mask C runs, each edge's S + local is the most live placed bytes of the
-    real plan over that edge's steps, so the max over edges is the plan's placed peak."""
+    """X1 on every mask C runs."""
     sp = x1_space(model)
-    t = sp.table
     by_program = {}
     for mask in admissible_masks(sp):
-        path = sp.effective_path(mask)
-        assert all(sp.allowed(k, k2) for k, k2 in zip(path, path[1:])), (model, mask)
-        retain = retain_from(t.n, mask)
-        steps = derive_steps(t, retain)
-        for ip in sp.settings:
-            raw = plan_numbers(t, retain, ip)
-            reduced = plan_numbers(t, sp.retain_of(sp.plan(mask, ip).mask), ip)
-            assert raw.ranges == reduced.ranges
-            live = step_live(t, raw.ranges, len(steps), True)
-            assert sp.edge_peaks(path, ip) == edge_step_peaks(t, steps, live, path), (
-                model, hex(mask), ip, path)
-            assert sp.decomposed_peak(path, ip) == raw.placed_peak_b
-        by_program.setdefault(tuple(steps), mask)
+        by_program.setdefault(check_edges(model, sp, mask), mask)
     for program, smallest in by_program.items():
         assert sp.plan(smallest, False).mask == smallest
+
+
+# X3 part 2. TC-ResNet8 keeps F and ACT 38 in 2^31 masks, too many to enumerate, so its
+# optimality is checked on a seeded sample, not proven.
+KWS_SAMPLE = 2000
+
+
+@cache
+def kws_sample() -> tuple[int, ...]:
+    return tuple(sampled_masks(space("kws_tcresnet8", False), KWS_SAMPLE, seed=8))
+
+
+def test_the_segment_numbers_reproduce_sampled_tcresnet8_masks():
+    sp = space("kws_tcresnet8", False)
+    for mask in kws_sample():
+        check_edges("kws_tcresnet8", sp, mask)
+
+
+def test_no_sampled_tcresnet8_plan_that_fits_beats_the_solver_at_a_frontier_budget():
+    """The sample, plus every one-bit change of each frontier plan that C runs, at both ends
+    of every frontier step (a point's arena up to the next larger point's minus one; the top
+    step up to the largest candidate arena): the solver answers the point's plan there, some
+    candidates fit, and none that fits has less (recompute cost, REFORWARD count)."""
+    sp = space("kws_tcresnet8", False)
+    t = sp.table
+    points = solver_frontier(sp)
+    near = {p.plan.mask ^ 1 << (j - 1) for p in points for j in range(1, t.n) if not sp.forced[j]}
+    near = {m for m in near if not recomputes_state(t, retain_from(t.n, m))}
+    plans = [sp.plan(mask, False) for mask in set(kws_sample()) | near]
+    tops = [max(p.arena_b for p in plans)] + [p.budget_lo_b - 1 for p in points[:-1]]
+    for point, top in zip(points, tops):
+        for budget in (point.budget_lo_b, top):
+            assert SOLVER.solve(sp, budget) == point.plan, budget
+            fits = [(p.recompute_cost, p.refwd_steps) for p in plans if p.arena_b <= budget]
+            assert fits, budget
+            assert min(fits) >= (point.plan.recompute_cost, point.plan.refwd_steps), (
+                budget, point.plan.to_remat_plan())
 
 
 def test_a_dag_plan_space_keeps_f_and_offers_no_in_place():

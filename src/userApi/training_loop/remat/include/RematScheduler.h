@@ -66,10 +66,13 @@ typedef enum rematPlanPolicy {
  * reads is recomputed just before that step from the nearest ACT below it
  * that is present; the build exits where no REFORWARD may run (a loss
  * backward and no backward layer step) and where that would recompute a
- * BatchNorm1d whose training forward updates its running statistics.
- * inPlaceDx, under every policy, lets the backward of a ReLU, Dropout or
- * Flatten write its dx into the bytes of the gradient it reads when both
- * wires have one dtype, FLOAT32 or SYM_INT32, and equal bytes (BFP wires
+ * BatchNorm1d whose training forward updates its running statistics. On a
+ * DAG, retain must keep every ACT j < n that a node other than node j reads
+ * (rule F), or the build exits naming it; a SEQUENCE is not bound by F.
+ * inPlaceDx exits on a DAG; on a chain, under every policy, it lets the
+ * backward of a ReLU, Dropout or Flatten write its dx into the bytes of the
+ * gradient it reads when both wires have one dtype, FLOAT32 or SYM_INT32,
+ * and equal bytes (BFP wires
  * never share bytes); the plan then keeps one range per chain of such steps.
  * It is a request, not a promise: a step that does not qualify keeps its own
  * bytes, and a model without such a step gets the steps and ranges it gets

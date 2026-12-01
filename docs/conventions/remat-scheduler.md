@@ -476,6 +476,39 @@ decisions and those with nothing in force yet are left out.
   GlobalAvgPool2d output [N, C, 1, 1] behind a Flatten [N, C]). The in-place
   rule (remat D41) is unchanged: a pair needs one dtype, FLOAT32 or SYM_INT32,
   and equal bytes, which an inherited dx now always has.
+- **remat D64** Rule F, RETAIN_LIST on a DAG. F is every ACT j (1 <= j < n)
+  that a node other than node j reads: a skip source or a branch point. A
+  retain mask keeps every ACT of F; `rematPlanBuild` exits naming the ACT
+  and its other reader when one is dropped. An ACT that no node reads is not
+  a case: the model validation refuses such a DAG first. Under F a dropped
+  ACT is read by its next node alone, so the chain's index-run generator
+  stays correct unchanged: each dropped run is recomputed from the kept ACT
+  below it, and every other input of a recomputed node is kept or is ACT 0.
+  No need-driven generator exists. A tracked, unfrozen BatchNorm1d is never
+  recomputed, on any model. F binds RETAIN_LIST only: a hand-written
+  SEQUENCE is judged by the grammar and the checker, and is the way to run a
+  plan outside F. In-place dx stays refused on a DAG.
+- **remat D65** The planner on DAGs. The plan space keeps F and ACT n and
+  offers no in-place setting. A plan's peak still decomposes over the runs
+  of dropped ACTs between kept ones, but an ACT of F stays open from its
+  producer up to its last reader. The dynamic program carries, per open ACT
+  of F, one bit: whether a backward step of an edge already taken reads it.
+  That bit decides whether the buffer lives through the higher edges and
+  whether its bytes join the floor when it closes, so it is part of the memo
+  key; at most 8 may be open at once (a problem with more is refused by
+  name). Evidence: the per-edge peak identity and the solver are checked
+  against brute force over every admissible mask on HAR residual, five small
+  DAG problems and 70 seeded random residual DAGs; HAR residual's peak floor
+  and frontier are C's own, from `DRY_PLAN` over all 1024 F-keeping masks.
+  TC-ResNet8 has too many masks for that: the identity runs on 2000 seeded
+  masks and, at both ends of every frontier step, the solver answers the
+  step's plan and no sampled mask that fits (nor any one-bit change of a
+  frontier plan) has less recompute than that plan. Its optimality is sampled, not proven. Two limits: dropping the
+  open-skip bits from the memo key leaves the TC-ResNet8 sample green (the
+  brute-force DAG tests catch it), and no C golden holds an ADD whose dx
+  adds into a gradient another reader already opened (an ACC write), so
+  that rule of the planner's copy of C is checked by a hand-derived test
+  only.
 
 **Row contract** (in full above).
 - **remat R1** A row writes a header's `data` pointer only through

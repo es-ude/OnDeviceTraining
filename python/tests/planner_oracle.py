@@ -42,6 +42,27 @@ def admissible_masks(space: PlanSpace) -> list[int]:
     return sorted(m for m in masks if not recomputes_state(t, retain_from(t.n, m)))
 
 
+def sampled_masks(space: PlanSpace, count: int, seed: int) -> list[int]:
+    """`count` distinct masks C runs, in draw order, for a model too large for
+    admissible_masks. Each draw keeps every free ACT with one probability, itself drawn per
+    mask, so dense masks (little recompute) and sparse ones (small arenas) both appear. Whether
+    C runs a mask is decided on its derived steps, as in admissible_masks; keeping the
+    stateful outputs a backward reads only saves draws (dropping one always REFORWARDs its
+    node)."""
+    t = space.table
+    kept = sum(1 << (j - 1) for j in chain_set(t)) | 1 << (t.n - 1)
+    kept |= sum(1 << r for r in range(t.n - 1) if t.updates_state[r] and any(
+        q < t.n and t.runs_backward[q] and t.reads_input[q] for q in t.readers[r + 1]))
+    free = [j for j in range(1, t.n) if not kept >> (j - 1) & 1]
+    rng, masks = random.Random(seed), {}
+    while len(masks) < count:
+        density = rng.random()
+        mask = kept | sum(1 << (j - 1) for j in free if rng.random() < density)
+        if mask not in masks and not recomputes_state(t, retain_from(t.n, mask)):
+            masks[mask] = None
+    return list(masks)
+
+
 def all_plans(space: PlanSpace) -> list[Plan]:
     masks = admissible_masks(space)
     return [space.plan(mask, ip) for ip in space.settings for mask in masks]

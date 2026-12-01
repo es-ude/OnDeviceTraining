@@ -20,7 +20,8 @@ from examples._shared.remat_frontier import (COLUMNS, FrontierError, main, measu
 
 GOLDENS = REPO_ROOT / "python/tests/planner_goldens"
 GOLDEN_OF = {"har_classifier": "har", "har_classifier_finetune": "har_finetune",
-             "mnist_cnn": "mnist_cnn"}
+             "mnist_cnn": "mnist_cnn", "har_residual": "har_residual",
+             "kws_tcresnet8": "kws_tcresnet8"}
 
 
 class GoldenTrainer:
@@ -89,6 +90,27 @@ def test_c_places_every_frontier_plan_of_every_example_at_its_peak(example, allo
         example == "har_classifier_finetune")
 
 
+def test_a_dag_examples_rows_are_cs_lines_under_its_trainers_example_name():
+    """The trainer prints example=har_classifier_residual for har_residual; no plan of a DAG
+    has in-place dx, whatever the flag."""
+    rows = measure("har_residual", True, GoldenTrainer("har_residual"))
+    assert [(r["plan"], r["arena_b"], r["refwd_steps"]) for r in rows] == [
+        ("retain:1,3,4,5,7,10,12", 32768, 0), ("retain:1,3,5,7,10,12", 28672, 1),
+        ("retain:3,4,5,7,10,12", 24576, 1)]
+    kws = measure("kws_tcresnet8", True, GoldenTrainer("kws_tcresnet8"))
+    assert len(kws) == 40 and not any(r["plan"].endswith("+inplace") for r in kws)
+
+
+def test_a_dry_plan_line_of_another_example_stops_naming_both():
+    trainer = GoldenTrainer("har_residual", edit=lambda line: line.replace(
+        "example=har_classifier_residual ", "example=har_classifier_residual_chain "))
+    with pytest.raises(FrontierError, match=re.escape(
+            "har_residual row 0 (retain:1,3,4,5,7,10,12, REMAT_BUDGET_B=32768): C ran "
+            "example=har_classifier_residual_chain plan=retain:1,3,4,5,7,10,12, expected "
+            "example=har_classifier_residual")):
+        measure("har_residual", True, trainer)
+
+
 def test_a_c_number_the_planner_did_not_predict_stops_naming_the_row():
     trainer = GoldenTrainer("har_classifier",
                             edit=lambda line: line.replace(" arena_b=37120 ", " arena_b=37128 "))
@@ -152,7 +174,7 @@ def test_a_missing_trainer_names_the_binary_and_the_build_command(tmp_path, monk
 
 def test_a_trainer_past_the_timeout_is_one_named_error(tmp_path, monkeypatch):
     monkeypatch.setattr(remat_frontier, "BUILD", tmp_path)
-    binary = tmp_path / remat_frontier.TRAINERS["har_classifier"]
+    binary = tmp_path / remat_frontier.WIRING["har_classifier"].binary
     binary.parent.mkdir(parents=True)
     binary.touch()
 
@@ -168,7 +190,7 @@ def test_a_trainer_past_the_timeout_is_one_named_error(tmp_path, monkeypatch):
 def test_a_trainer_run_sees_kws_data_dir_when_set_and_nothing_else_from_the_shell(
         tmp_path, monkeypatch, kws_dir):
     monkeypatch.setattr(remat_frontier, "BUILD", tmp_path)
-    binary = tmp_path / remat_frontier.TRAINERS["har_classifier"]
+    binary = tmp_path / remat_frontier.WIRING["har_classifier"].binary
     binary.parent.mkdir(parents=True)
     binary.touch()
     monkeypatch.setenv("EPOCHS", "9")
@@ -187,3 +209,24 @@ def test_a_trainer_run_sees_kws_data_dir_when_set_and_nothing_else_from_the_shel
     assert sorted(seen) == sorted(["PATH", "HOME", "DRY_PLAN"]
                                   + ([] if kws_dir is None else ["KWS_DATA_DIR"]))
     assert seen.get("KWS_DATA_DIR") == kws_dir
+
+
+def test_every_tcresnet8_run_is_at_micro_batch_1_the_batch_its_problem_is_written_at(
+        tmp_path, monkeypatch):
+    monkeypatch.setattr(remat_frontier, "BUILD", tmp_path)
+    binary = tmp_path / remat_frontier.WIRING["kws_tcresnet8"].binary
+    binary.parent.mkdir(parents=True)
+    binary.touch()
+    monkeypatch.setenv("KWS_DATA_DIR", "/data/kws")
+    monkeypatch.setenv("TCR_MICROBATCH", "100")
+    seen = []
+
+    def record(cmd, **kwargs):
+        seen.append(kwargs["env"])
+        return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+    monkeypatch.setattr(subprocess, "run", record)
+    run_trainer("kws_tcresnet8", {"DUMP_PROBLEM": "1"})
+    run_trainer("kws_tcresnet8", {"DRY_PLAN": "1"})
+    assert [env.get("TCR_MICROBATCH") for env in seen] == ["1", "1"]
+    assert seen[0]["KWS_DATA_DIR"] == "/data/kws"

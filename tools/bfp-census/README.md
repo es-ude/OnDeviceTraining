@@ -20,6 +20,8 @@ uv run tools/bfp-census/census.py --self-test      # + the step gate's negative 
 uv run tools/bfp-census/trace_step.py               # regenerate har_train_step_trace.txt (host build)
 ```
 
+On macOS run `trace_step.py` with `CC=clang`: it builds with `$CC`, and a gcc build there cannot be symbolized.
+
 - `har_forward_roots.txt` (default): the HAR classifier's integer forward, the gate set.
   `forward_roots.txt`: every BFP forward kernel, including ops not yet integer (report).
   `har_backward_roots.txt`: the HAR backward paths that are integer so far (today the

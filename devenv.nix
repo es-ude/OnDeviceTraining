@@ -205,6 +205,22 @@ in
 					echo "$matches"
 					exit 1
 				fi
+				# layer-op-descriptor-entry: the run block of the layer-op-descriptor-entry job in
+				# .github/workflows/ci.yml, verbatim but for indentation. Layers and losses run
+				# their funnel ops through executeOpDesc, never a raw executeOp().
+				set +e
+				matches=$(git grep -nE 'executeOp[[:space:]]*\(' \
+					-- 'src/layer/*.c' 'src/layer/*.h' 'src/loss_functions/*.c' 'src/loss_functions/*.h' \
+					| grep -vE '^[^:]+:[0-9]+:[[:space:]]*(//|\*|/\*)')
+				set -e
+				if [ -n "$matches" ]; then
+					echo "Layer-op-descriptor-entry violation: layers and losses run their funnel ops through executeOpDesc (src/arithmetic/include/ExecuteOp.h), not a raw executeOp()."
+					echo "Add the op's static opDesc_t next to its kernels and emit it with executeOpDesc."
+					echo
+					echo "Offending lines:"
+					echo "$matches"
+					exit 1
+				fi
 				# tracked files must not cite gitignored maintainer-local paths
 				set +e
 				matches=$(git grep -nE 'docs/superpower[s]/|\.claud[e]/|\.superpower[s]/' \

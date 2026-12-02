@@ -449,8 +449,10 @@ operands wider than 16 bits are the 1D grouped kernels' (see "Grouped
 backward & update" below). When the groups do not line up with a weight row,
 the segment walk treats the row as (Cin/g)·kH sub-rows of kW taps. A sub-row
 whose kh misses the window's valid rows contributes no tap, and a piece with
-no tap takes no SR draw. The layer sets `groupedSymOperandPos = 2` for a
-grouped SYM or ASYM weight on every forward and dx arm, FLOAT32 included.
+no tap takes no SR draw. The FLOAT32 and SYM_INT32 arms of the forward and
+dx descriptors carry a static `groupedOperand = 2` (the weight is
+`inputs[1]`); the funnel reads it only for a grouped SYM or ASYM weight, so it
+is inert for an ungrouped one.
 
 ### Conv1dTransposed SYM_INT32 (PR3)
 

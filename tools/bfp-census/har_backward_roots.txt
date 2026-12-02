@@ -54,8 +54,10 @@ CrossEntropy.c      crossEntropySoftmaxBackwardFloat
 # The float head's ONE float -> BFP conversion onto the loss-grad wire (reached from
 # its FakeQuant island through conversionMatrix; stops at itself like the island).
 TensorConversion.c  convertFloatTensorToBfpTensor
-# ReLU dx: dispatch (self), then the code-domain sign mask (walked).
+# ReLU dx: the entry and the shared ReLU / ReLU6 wire checks (self: their other
+# dtype pairs and ReLU6 run out of line, not walked), then plain ReLU's BFP mask (walked).
 Relu.c              reluBackward             self
+Relu.c              reluFamilyBackward       self
 Relu.c              reluBackwardBfp
 # MaxPool1d / AvgPool1d dx: the dispatch (self), then the integer kernels (each walks
 # its pre-pass, its noinline scatter walk and the raw emit); the re-block is the root

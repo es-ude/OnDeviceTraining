@@ -14,7 +14,6 @@ AvgPool1d.c     avgPool1dForwardKernelBfpRaw
 Softmax.c       softmaxForwardKernelBfp
 Softmax.c       softmaxForwardBfpRaw
 Relu.c          reluForward      self
-Relu.c          reluForwardBfp
 LayerNorm.c     layerNormForwardKernelBfp
 Reduce.c        meanOverTrailingAxesBfp
 Reduce.c        varianceBiasedOverTrailingAxesBfp

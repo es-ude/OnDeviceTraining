@@ -26,7 +26,9 @@ TensorConversion.c  unpackSignExtend
 Conv1d.c            conv1dForward        self
 Conv1d.c            forwardKernelBfpRaw
 Relu.c              reluForward          self
-Relu.c              reluForwardBfp
+Relu.c              reluRequireWireTypes
+Relu.c              bfpRequireSameGeometry
+Comparison.c        gteBfpZero
 MaxPool1d.c         maxPool1dForward     self
 MaxPool1d.c         maxPool1dForwardKernelBfpRaw
 AvgPool1d.c         avgPool1dForward     self

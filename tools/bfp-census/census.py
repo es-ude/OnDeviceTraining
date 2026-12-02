@@ -702,7 +702,7 @@ STEP_INJECTIONS = (
     + [("Linear.c", "linearForwardBfpRaw", "__aeabi_fmul"),
        ("LayerExec.c", "layerExecOpKey", "__aeabi_ldivmod"),
        ("OptimizerKeys.c", "optimizerScaleStream", "__aeabi_fadd"),
-       ("Softmax.c", "softmaxRequireInputDims", "__aeabi_lmul")]
+       ("Softmax.c", "softmaxRequireWire", "__aeabi_lmul")]
     # the pre-converted data path: the input layer's straight-through and the
     # integer head's BFP label read
     + [("QuantizationLayer.c", "quantizationForward", "__aeabi_fmul"),
@@ -791,8 +791,8 @@ def negative_controls(build, roots, allow):
     gate(graft(build, None, dup, ["__aeabi_fmul"]), roots,
          "static Relu.c:clampInt32 (fmul) in the step trace", True,
          "step trace: Relu.c:clampInt32 runs", extra=(dup,))
-    gate(graft(build, ("Relu.c", "reluForwardBfp"), dup, ["__aeabi_fmul"]), roots,
-         "static Relu.c:clampInt32 (fmul) called by the walked reluForwardBfp", True,
+    gate(graft(build, ("Relu.c", "reluBackwardBfp"), dup, ["__aeabi_fmul"]), roots,
+         "static Relu.c:clampInt32 (fmul) called by the walked reluBackwardBfp", True,
          re.compile(r"^  Relu\.c:clampInt32  .*__aeabi_fmul x1", re.M))
     return bad
 

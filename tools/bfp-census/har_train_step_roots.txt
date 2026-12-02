@@ -68,6 +68,11 @@ AvgPool1d.c                 avgPool1dCalcOutputShape
 Flatten.c                   flattenCalcOutputShape
 Linear.c                    linearCalcOutputShape
 Softmax.c                   softmaxCalcOutputShape
+# - the unary rows of the op table (opFunctions[], the interpreter's and the
+#   shape pass's dispatch), which index layerFunctions[] per call;
+OpTable.c                   opUnaryForward
+OpTable.c                   opUnaryBackward
+OpTable.c                   opUnaryShape
 # - the loader's batch assembly (dataLoader->getBatch, per batch); the samples
 #   come from the trainer's getSample, outside the objects;
 DataLoaderApi.c             getBatch
@@ -80,28 +85,26 @@ TensorConversion.c          dequantChunkToFloat
 # direct call out of a self root statically (a root, or a declared `boundary`
 # the step does not take); the `trace` line cross-checks the roots against an
 # instrumented run (keyed by translation unit, stale when the sources change):
-# - the layers' BFP arms and their checks (Linear, Softmax, ReLU, the pools' wire
-#   anchor; the grad-mode check of Conv1d / Linear);
+# - the layers' BFP arms and their checks (Linear, Softmax, the input layer, the
+#   pools' wire anchor);
 Linear.c                    linearForwardBfpRaw
 Linear.c                    linearCalcPropLossBfp
 Linear.c                    linearCalcWeightGradsBfpRaw
-Linear.c                    linearBackwardKernelForArithmetic
-Conv1d.c                    executeOpValidateAccMode
-Linear.c                    executeOpValidateAccMode
 Softmax.c                   softmaxBfpRequireSingleRow
-Softmax.c                   softmaxRequireInputDims
-Relu.c                      requireBfpWire
+Softmax.c                   softmaxRequireWire
+Softmax.c                   softmaxRequireShiftStream
+QuantizationLayer.c         quantizationRequireSameLayout
 AvgPool1d.c                 bfpWireAnchor
 MaxPool1d.c                 bfpWireAnchor
-Softmax.c                   bfpWireAnchor
 # - the funnel's raw-output setup (executeOp self) and the parameter accessors;
 Quantization.c              initBfpRawQuantization
 Quantization.c              initBfpQConfigGrouped
 Tensor.c                    setTensorValues
-Tensor.c                    copyShape
 Tensor.c                    getParamFromParameter
 Tensor.c                    getGradFromParameter
-TensorApi.c                 getSparsityLike
+# (the shape copy of the interpreter's getTensorLike, walked: inlined there in the
+#  arm build, out of line in the host trace)
+TensorApi.c                 getShapeLike
 # - the per-op / per-update RNG keys and streams (the layer and SGD helpers' own
 #   folds), the per-call key, the plan's step index;
 LayerExec.c                 layerExecOpKey
@@ -112,7 +115,6 @@ LayerExec.c                 layerExecPurposeStream
 OptimizerKeys.c             optimizerScaleStream
 OptimizerKeys.c             optimizerUpdateOpKey
 TrainingRng.c               trainingRngCallKey
-RematPlanPolicy.c           rematBackwardStep
 # - the loops' views and frees, and the trainer's first (wire-gated) step, which
 #   enters calculateGradsImpl through tracedGrads.
 BatchView.c                 batchViewOf

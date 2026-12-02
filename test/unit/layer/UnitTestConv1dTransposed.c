@@ -2811,7 +2811,9 @@ void testConv1dTransposedSrBackwardDrawsFromItsOpKeys(void) {
     TEST_ASSERT_EQUAL_MEMORY(kConvTKeyedSymWeightGrad, sr, sizeof kConvTKeyedSymWeightGrad);
     TEST_ASSERT_EQUAL_MEMORY(kConvTKeyedSymBiasGrad, sr + 24 * sizeof(float),
                              sizeof kConvTKeyedSymBiasGrad);
-    TEST_ASSERT_EQUAL_INT32_ARRAY(kConvTKeyedSymDx, (const int32_t *)(sr + 28 * sizeof(float)), 16);
+    int32_t dx[16];
+    memcpy(dx, sr + 28 * sizeof(float), sizeof dx);
+    TEST_ASSERT_EQUAL_INT32_ARRAY(kConvTKeyedSymDx, dx, 16);
     assertKeyedCellSawOneStream(keyedOpOutState(CONVT1D_KEYED_BACKWARD_SEED, RNG_TAG_BACKWARD, 3u),
                                 CONVT1D_KEYED_BACKWARD_OUT_STATE);
     assertKeyedRunIsPure(convTKeyedSymRun, &f, CONVT1D_KEYED_BACKWARD_SEED);

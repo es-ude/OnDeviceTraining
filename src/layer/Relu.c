@@ -286,32 +286,38 @@ static bool reluSameDomain(qtype_t a, qtype_t b) {
     return a == b || (codeWireIsSymClass(a) && codeWireIsSymClass(b));
 }
 
-static void reluFamilyBackward(tensor_t *x, tensor_t *dy, tensor_t *dx, bool hasCeiling,
-                               const char *where) {
-    size_t n = calcNumberOfElementsByTensor(x);
+/* Plain ReLU with BFP x and dy. Out of line so the integer-only training path can be checked
+ * apart from the float and ReLU6 arms of reluBackwardGeneral. The caller validates the wires. */
+static __attribute__((noinline)) void reluBackwardBfp(const tensor_t *x, const tensor_t *dy,
+                                                      tensor_t *dx, size_t n) {
+    const bfpQConfig_t *xQC = x->quantization->qConfig;
+    const bfpQConfig_t *dyQC = dy->quantization->qConfig;
+    const bfpQConfig_t *dxQC = dx->quantization->qConfig;
+    bool keep[ODT_CONVERSION_CHUNK_ELEMS];
+    int32_t buf[ODT_CONVERSION_CHUNK_ELEMS];
+    for (size_t off = 0; off < n; off += ODT_CONVERSION_CHUNK_ELEMS) {
+        size_t count = codeWireChunk(n, off);
+        unpackSignExtend((const uint8_t *)x->data + off * xQC->mantissaBits / 8, xQC->mantissaBits,
+                         0, buf, count);
+        for (size_t i = 0; i < count; i++) {
+            keep[i] = buf[i] > 0;
+        }
+        unpackSignExtend((const uint8_t *)dy->data + off * dyQC->mantissaBits / 8,
+                         dyQC->mantissaBits, 0, buf, count);
+        for (size_t i = 0; i < count; i++) {
+            buf[i] = keep[i] ? buf[i] : 0;
+        }
+        byteConversion((uint8_t *)buf, 32, (uint8_t *)dx->data + off * dxQC->mantissaBits / 8,
+                       dxQC->mantissaBits, count);
+    }
+    memcpy(((bfpQConfig_t *)dxQC)->exponents, dyQC->exponents, dyQC->numGroups);
+}
+
+/* Every other dtype pair, and ReLU6. Out of line so its float arms stay out of the caller. */
+static __attribute__((noinline)) void reluBackwardGeneral(tensor_t *x, tensor_t *dy, tensor_t *dx,
+                                                          size_t n, bool hasCeiling,
+                                                          const char *where) {
     qtype_t type = dy->quantization->type;
-    if (!reluSameDomain(type, dx->quantization->type)) {
-        PRINT_ERROR("%s: dy and dx must share a dtype (the SYM class pairs as codes), got dtypes "
-                    "%d and %d",
-                    where, (int)type, (int)dx->quantization->type);
-        exit(1);
-    }
-    if (calcNumberOfElementsByTensor(dy) != n) {
-        PRINT_ERROR("%s: dy has %zu elements, the forward input %zu", where,
-                    calcNumberOfElementsByTensor(dy), n);
-        exit(1);
-    }
-    if (codeWireIsSymClass(type)) {
-        codeWireRequire(dy, where, 1);
-        codeWireRequire(dx, where, 2);
-        codeWireRequirePair(dy, dx, where);
-    } else if (type == BFP) {
-        bfpRequireSameGeometry(dy->quantization->qConfig, n, dx->quantization->qConfig,
-                               calcNumberOfElementsByTensor(dx), where);
-    } else if (type != FLOAT32) {
-        PRINT_ERROR("%s: dy is FLOAT32, the SYM class or BFP, got dtype %d", where, (int)type);
-        exit(1);
-    }
     reluMask_t mk = reluMaskInit(x, hasCeiling, where);
     int32_t dyZero = codeWireIsSymClass(type) ? codeWireZero(dy) : 0;
     bool keep[ODT_CONVERSION_CHUNK_ELEMS];
@@ -351,6 +357,39 @@ static void reluFamilyBackward(tensor_t *x, tensor_t *dy, tensor_t *dx, bool has
     } else if (type != FLOAT32) {
         codeWireCopyGrid(dy, dx);
     }
+}
+
+static void reluFamilyBackward(tensor_t *x, tensor_t *dy, tensor_t *dx, bool hasCeiling,
+                               const char *where) {
+    size_t n = calcNumberOfElementsByTensor(x);
+    qtype_t type = dy->quantization->type;
+    if (!reluSameDomain(type, dx->quantization->type)) {
+        PRINT_ERROR("%s: dy and dx must share a dtype (the SYM class pairs as codes), got dtypes "
+                    "%d and %d",
+                    where, (int)type, (int)dx->quantization->type);
+        exit(1);
+    }
+    if (calcNumberOfElementsByTensor(dy) != n) {
+        PRINT_ERROR("%s: dy has %zu elements, the forward input %zu", where,
+                    calcNumberOfElementsByTensor(dy), n);
+        exit(1);
+    }
+    if (codeWireIsSymClass(type)) {
+        codeWireRequire(dy, where, 1);
+        codeWireRequire(dx, where, 2);
+        codeWireRequirePair(dy, dx, where);
+    } else if (type == BFP) {
+        bfpRequireSameGeometry(dy->quantization->qConfig, n, dx->quantization->qConfig,
+                               calcNumberOfElementsByTensor(dx), where);
+    } else if (type != FLOAT32) {
+        PRINT_ERROR("%s: dy is FLOAT32, the SYM class or BFP, got dtype %d", where, (int)type);
+        exit(1);
+    }
+    if (type == BFP && x->quantization->type == BFP && !hasCeiling) {
+        reluBackwardBfp(x, dy, dx, n);
+        return;
+    }
+    reluBackwardGeneral(x, dy, dx, n, hasCeiling, where);
 }
 
 void reluBackward(layer_t *reluLayer, tensor_t *forwardInput, tensor_t *loss, tensor_t *propLoss,

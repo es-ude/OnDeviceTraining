@@ -357,7 +357,6 @@ static void softmaxForwardKernelBfp(tensor_t **ops, size_t n, tensor_t *rawOut, 
 static const opDesc_t softmaxForwardOp = {
     .name = "Softmax forward",
     .arm = {[ARITH_FLOAT32] = {.fn = softmaxForwardKernel},
-            /* Forward raw contract: the backward op never sets it. */
             [ARITH_BFP] = {.fn = softmaxForwardKernelBfp, .rawOut = BFP_RAW_FORWARD}},
     .stage = OP_STAGE_AT_ANCHOR,
 };

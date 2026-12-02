@@ -387,7 +387,7 @@ static void conv2dBackwardOps(layer_t *layer, tensor_t *forwardInput, tensor_t *
     }
 
     if (propLoss != NULL) {
-        /* Same grouped-weight wiring as conv2dForward. */
+        /* Same grouped-weight wiring as conv2dForwardOps. */
         symQConfig_t asymWeightView; /* lifetime: this frame (SymGroupedWeight.h view doc) */
         symGroupedWeight_t groupedWeightCtx;
         const symGroupedWeight_t *groupedWeight =

@@ -265,6 +265,17 @@ section.
 
 ### 5.3 Kernel contract
 
+**How an op enters the funnel.** Layers and losses describe each funnel op once,
+as a `static const opDesc_t` next to its kernels: one arm per arithmetic
+(kernel, raw-output contract, grouped operand position) and the stage kind.
+Each call site passes an `opBind_t` (inputs, the arithmetic that executes, mode,
+ctx, key, and the BFP anchor config) to `executeOpDesc`, which picks the arm,
+builds the `opSpec_t` and its stage template, and runs `executeOp`
+(`ExecuteOp.h`). An arithmetic without an arm exits with "<op>: arithmetic
+<type> not implemented by this op". `opSpec_t` + `executeOp` stay the low-level
+form for the optimizer, PPCA and the funnel's own tests; CI rejects a raw
+`executeOp()` call in `src/layer/` and `src/loss_functions/`.
+
 Every `ARITH_BFP` kernel (`matmulBfpTensors`, `conv1dKernelBfp`,
 `convTranspose1dKernelBfpGather`) shares one contract, enforced by the funnel
 (`executeOp`'s prologue, `src/arithmetic/ExecuteOp.c`) before any kernel runs:
@@ -276,7 +287,8 @@ Every `ARITH_BFP` kernel (`matmulBfpTensors`, `conv1dKernelBfp`,
   writing through it corrupts the source tensor) and carry the source's own
   STORAGE `roundingMode`. FLOAT32-stored operands are **staged**: the funnel
   quantizes them into transient exponent-backed scratch at a caller-supplied
-  geometry template (`opSpec_t.bfpStage[i]`), carrying the OP's
+  geometry template (`opSpec_t.bfpStage[i]`; for a layer op `resolveOp`
+  builds it from the descriptor's stage kind and the bind's anchor), carrying the OP's
   `arithmetic.roundingMode` — this is the borrow/staged rounding-mode
   asymmetry: a borrowed config's rounding describes how the SOURCE was
   quantized (a historical fact), a staged config's rounding is a live choice
@@ -447,10 +459,10 @@ each carry a BFP arm keyed off the layer's `layerQuant_t` template (a
 Native `ARITH_BFP` backward ships for the three GEMM-family layers
 (Linear/Conv1d/Conv1dTransposed): `weightGrad`, `biasGrad`, and `dx`
 (`propLoss`) all run `ARITH_BFP` kernels when their math slot derives (or is
-explicitly configured) `ARITH_BFP`, gated by the layer-side dispatch
-(`linearBackwardKernelForArithmetic` and its Conv1d/Conv1dTransposed twins)
-the same way the forward is — any future arithmetic type must die at that
-dispatch, not fall through to the funnel: for BFP-STORED operands the
+explicitly configured) `ARITH_BFP`, gated by the op's descriptor (one arm per
+arithmetic; `resolveOp` exits on a missing arm) the same way the forward is —
+any future arithmetic type must die there, not fall through to a float
+kernel: for BFP-STORED operands the
 funnel's missing-`bfpStage` gate (§5.3) never fires, so a fall-through would
 hand a float kernel unpacked int32 mantissa scratch through a `float*` cast —
 silent wrong arithmetic, not a crash.
@@ -481,9 +493,8 @@ silent wrong arithmetic, not a crash.
   i.e. `min(n, reductionLen)`) — a same-exponent segment never accumulates
   more codes than one group holds, by the same "no walk visits more of one
   group than its `groupSize`" argument the product guard uses. All three
-  layers' `biasGrad` share this one bound
-  (`linearCalcBiasGradsBfp`/`conv1dCalcBiasGradsBfp`/
-  `conv1dTransposedCalcBiasGradsBfp`). Into BFP grads Conv1d and Linear
+  layers' `biasGrad` share this one bound (their `biasGradKernelBfp`
+  kernels). Into BFP grads Conv1d and Linear
   fold the segment partials in integers instead of `ldexpf` (§14).
 - **`dx` (`propLoss`) reuses the OTHER family's own forward kernel — the D9
   gather adjoint (§6), not a dedicated backward kernel** — except Conv1d.
@@ -1226,7 +1237,8 @@ without it there is no width source at all. The stage template is per-tensor `{1
 anchor's `mantissaBits`/`exponentBits`, rounded by the op's own
 `arithmetic.roundingMode`; a BFP-stored operand is borrowed zero-copy (D8) and
 never re-blocked. The backward's operands are `{x (logits), loss}`, both under
-that one template. Pinned by `unitTestSoftmaxForwardBfpStagedWidths` /
+that one template. The forward rejects a FLOAT32 input instead
+(`unitTestSoftmaxForwardBfpRejectsAFloat32Input`). Pinned by
 `unitTestSoftmaxBackwardBfpStagedLoss` (widths) and the factory and load
 rejection tests (the config gate).
 
@@ -1349,14 +1361,16 @@ THREE arms recompute `s` from the logits, because the training loop hands
 every backward the layer's INPUT — §11's correction 1 records why that had to
 be fixed first.
 
-**R-S5 — the non-BFP arms.** Dispatch is an explicit `switch` with a
-fail-fast default in BOTH directions (the PR2 Task 9 ruling: a ternary hands
-every unknown arithmetic to the float kernel). `ARITH_FLOAT32` is the exact
-float path. `ARITH_SYM_INT32` keeps its documented FAKE-QUANT meaning —
-softmax never had a native SYM kernel — and the forward's `opSpec` therefore
-hardcodes `ARITH_FLOAT32` rather than passing `cfg->forwardMath`: passing it
-would make the funnel prologue unpack into int32 scratch that the float kernel
-then misreads through a `float*` cast. Both backward arms run OUTSIDE the
+**R-S5 — the non-BFP arms.** No arithmetic falls through to the float kernel
+(the PR2 Task 9 ruling: a ternary hands every unknown arithmetic to it). The
+forward's descriptor has a FLOAT32 and a BFP arm, and any other slot exits with
+the missing-arm text. The backward stays a hand-written `switch` over the
+three slots.
+`ARITH_FLOAT32` is the exact float path. `ARITH_SYM_INT32` keeps its documented
+FAKE-QUANT meaning — softmax never had a native SYM kernel — so the forward's
+bind maps a SYM_INT32 slot to `ARITH_FLOAT32` rather than passing
+`cfg->forwardMath`: passing it would make the funnel prologue unpack into int32
+scratch that the float kernel then misreads through a `float*` cast. Both backward arms run OUTSIDE the
 funnel and raw-cast their wires, so each carries `bfpRequireNoBfpWire` on all
 three (`testSoftmaxBackward{Float,Sym}ArmRejectsBfpWire`). For the FLOAT32 arm
 that guard is memory safety (a ~4× over-read of a packed payload, an over-write

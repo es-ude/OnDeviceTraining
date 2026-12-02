@@ -10,7 +10,9 @@
 # is unreachable under BFP wires: every dx wire the Conv1d / Linear dx reads is BFP.
 # Every HAR backward op is here; the one float left is the loss boundary below.
 #
-# The funnel (prologue, raw setup, epilogue dispatch) and the conversion entry:
+# The layers' entry (self: it resolves the op's descriptor arm and calls executeOp),
+# the funnel (prologue, raw setup, epilogue dispatch) and the conversion entry:
+ExecuteOp.c         executeOpDesc        self
 ExecuteOp.c         executeOp            self
 ExecuteOp.c         writeOutConversion   self
 # Operand unpack (executeOp prologue, BFP-stored operands):

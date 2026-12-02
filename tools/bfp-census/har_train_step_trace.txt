@@ -2,16 +2,18 @@
 # executes (host, -finstrument-functions, both heads, three steps each), as
 # <translation unit> <function>. Do not edit; census.py --strict fails when
 # the sources no longer match the fingerprint.
-# fingerprint f89dfd9bc3eb27286c47733f328b80c2b6fae950a0a76cccd0a9145cd40e73ad
+# fingerprint d8bd11772afa3fb1e0db6d5fd5d1a12bae57039f29f7cb29638772ea5a9e4a58
 Arithmetic.c               calcElementIndexByIndices
 Arithmetic.c               getDimensionsByIndex
 AvgPool1d.c                avgPool1dBackward
 AvgPool1d.c                avgPool1dBackwardBfpWalk
 AvgPool1d.c                avgPool1dBackwardKernelBfpRaw
+AvgPool1d.c                avgPool1dBackwardOps
 AvgPool1d.c                avgPool1dBfpLog2Divisor
 AvgPool1d.c                avgPool1dCalcOutputShape
 AvgPool1d.c                avgPool1dForward
 AvgPool1d.c                avgPool1dForwardKernelBfpRaw
+AvgPool1d.c                avgPool1dForwardOps
 AvgPool1d.c                bfpAlignPartial
 AvgPool1d.c                bfpBitLength32
 AvgPool1d.c                bfpFoldGuardBits
@@ -54,10 +56,12 @@ Conv1d.c                   bfpSumSegmentLimit
 Conv1d.c                   bfpValidateSumHeadroom
 Conv1d.c                   biasGradKernelBfpRaw
 Conv1d.c                   conv1dBackward
-Conv1d.c                   conv1dCalcBiasGradsBfp
+Conv1d.c                   conv1dBackwardOps
+Conv1d.c                   conv1dBiasGradEmit
 Conv1d.c                   conv1dCalcOutputShape
-Conv1d.c                   conv1dCalcWeightGradsBfp
 Conv1d.c                   conv1dForward
+Conv1d.c                   conv1dForwardOps
+Conv1d.c                   conv1dWeightGradEmit
 Conv1d.c                   forwardKernelBfpRaw
 Conv1d.c                   layerRequireDenseWire
 Conv1d.c                   layerRequireRank
@@ -123,7 +127,9 @@ DataLoaderApi.c            getBatch
 DataLoaderApi.c            getSampleByIndex
 ExecuteOp.c                accumulateOut
 ExecuteOp.c                executeOp
+ExecuteOp.c                executeOpDesc
 ExecuteOp.c                openPhaseStream
+ExecuteOp.c                resolveOp
 ExecuteOp.c                storageRoundingSlot
 ExecuteOp.c                writeOut
 ExecuteOp.c                writeOutConversion
@@ -170,7 +176,7 @@ Linear.c                   biasGradKernelBfpRaw
 Linear.c                   layerRequireDenseWire
 Linear.c                   layerRequireRank
 Linear.c                   linearBackward
-Linear.c                   linearBackwardKernelForArithmetic
+Linear.c                   linearBackwardOps
 Linear.c                   linearCalcBiasGradsBfpRaw
 Linear.c                   linearCalcOutputShape
 Linear.c                   linearCalcPropLossBfp
@@ -178,7 +184,7 @@ Linear.c                   linearCalcWeightGradsBfpRaw
 Linear.c                   linearForward
 Linear.c                   linearForwardBfpRaw
 Linear.c                   linearForwardKernelBfpRaw
-Linear.c                   linearGradIntAcc
+Linear.c                   linearForwardOps
 Linear.c                   propLossKernelBfp
 Linear.c                   symGroupedWeightOrNull
 Linear.c                   weightGradKernelBfpRaw
@@ -217,9 +223,11 @@ MaxPool1d.c                layerRequireRank
 MaxPool1d.c                maxPool1dBackward
 MaxPool1d.c                maxPool1dBackwardBfpWalk
 MaxPool1d.c                maxPool1dBackwardKernelBfpRaw
+MaxPool1d.c                maxPool1dBackwardOps
 MaxPool1d.c                maxPool1dCalcOutputShape
 MaxPool1d.c                maxPool1dForward
 MaxPool1d.c                maxPool1dForwardKernelBfpRaw
+MaxPool1d.c                maxPool1dForwardOps
 MaxPool1d.c                maxPoolEnsureArgmaxRows
 Model.c                    modelGradFlags
 Model.c                    modelIsChain
@@ -443,6 +451,7 @@ Softmax.c                  softmaxForward
 Softmax.c                  softmaxForwardBfpRaw
 Softmax.c                  softmaxForwardKernel
 Softmax.c                  softmaxForwardKernelBfp
+Softmax.c                  softmaxForwardOps
 Softmax.c                  softmaxNormalizeRaw
 Softmax.c                  softmaxRequireInput
 Softmax.c                  softmaxRequireShiftStream

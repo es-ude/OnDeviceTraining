@@ -183,8 +183,6 @@ static void adaptiveAvgPool1dForwardOps(layer_t *layer, tensor_t *input, tensor_
     adaptiveAvgPool1dCalcOutputShape(layer, input->shape, &outExpected);
     layerRequireDenseWire(output, &outExpected, "AdaptiveAvgPool1d forward", "output");
 
-    /* FLOAT32 operands are staged at the produced wire's widths; BFP operands
-     * are borrowed without reblocking. */
     const bfpQConfig_t *bfpAnchor = NULL;
     if (cfg->forwardMath.type == ARITH_BFP) {
         bfpAnchor = bfpWireAnchor(cfg->outputQ, "AdaptiveAvgPool1d forward");

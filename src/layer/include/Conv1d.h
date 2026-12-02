@@ -52,14 +52,13 @@ void conv1dForward(layer_t *layer, tensor_t *input, tensor_t *output, const laye
 void conv1dBackward(layer_t *layer, tensor_t *forwardInput, tensor_t *lossGrad, tensor_t *propLoss,
                     const layerExec_t *exec);
 
+/* Weight / bias gradients without the rest of conv1dBackward. Both pairs run the config's own
+ * weightGradMath / biasGradMath slot (the name does not choose the arithmetic) and accumulate into
+ * cfg->weights->grad / cfg->bias->grad under the layer's accumulate modes. Under ARITH_BFP the
+ * weights must be BFP-stored: conv1dBackward checks it, these entries do not. */
 void conv1dCalcWeightGradsSymInt32(conv1dConfig_t *cfg, tensor_t *forwardInput, tensor_t *lossGrad,
                                    const rngKey_t *key);
 void conv1dCalcBiasGradsSymInt32(conv1dConfig_t *cfg, tensor_t *lossGrad, const rngKey_t *key);
-
-/* ARITH_BFP gradients, accumulated into cfg->weights->grad / cfg->bias->grad
- * under the layer's accumulate modes. Requires BFP-stored weights (the caller
- * guarantees it; conv1dBackward checks); FLOAT32 operands stage at their
- * widths. */
 void conv1dCalcWeightGradsBfp(conv1dConfig_t *cfg, tensor_t *forwardInput, tensor_t *lossGrad,
                               const rngKey_t *key);
 void conv1dCalcBiasGradsBfp(conv1dConfig_t *cfg, tensor_t *lossGrad, const rngKey_t *key);

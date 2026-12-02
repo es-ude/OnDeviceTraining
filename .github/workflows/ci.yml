@@ -224,6 +224,36 @@ jobs:
             exit 1
           fi
 
+  layer-op-descriptor-entry:
+    needs: gate
+    if: needs.gate.outputs.proceed == 'true'
+    runs-on: ubuntu-24.04
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Reject raw executeOp() calls in layers and losses
+        # A layer or loss op picks its kernel in one place: its static opDesc_t,
+        # run through executeOpDesc (ExecuteOp.h). The run path and the sizing
+        # path share that descriptor, so a raw opSpec_t + executeOp() in a layer
+        # would choose a kernel the sizing path never sees. The optimizer, PPCA
+        # and the funnel tests keep the low-level executeOp(). git wildcards
+        # cross '/', so the pathspecs include the include/ headers.
+        run: |
+          set +e
+          matches=$(git grep -nE 'executeOp[[:space:]]*\(' \
+            -- 'src/layer/*.c' 'src/layer/*.h' 'src/loss_functions/*.c' 'src/loss_functions/*.h' \
+            | grep -vE '^[^:]+:[0-9]+:[[:space:]]*(//|\*|/\*)')
+          set -e
+          if [ -n "$matches" ]; then
+            echo "Layer-op-descriptor-entry violation: layers and losses run their funnel ops through executeOpDesc (src/arithmetic/include/ExecuteOp.h), not a raw executeOp()."
+            echo "Add the op's static opDesc_t next to its kernels and emit it with executeOpDesc."
+            echo
+            echo "Offending lines:"
+            echo "$matches"
+            exit 1
+          fi
+
   private-paths:
     needs: gate
     if: needs.gate.outputs.proceed == 'true'

@@ -66,13 +66,13 @@ void linearForwardBfpRaw(tensor_t *w, tensor_t *b, tensor_t *input, tensor_t *ou
     transposeTensor(w, 0, 1);
 }
 
-/* executeOp forward kernel adapters — operands are {input, weights} or
+/* Funnel forward kernel adapters — operands are {input, weights} or
  * {input, weights, bias} (bias omitted, not NULL-padded, when the layer has
  * no bias); ctx unused (matmul infers geometry from the tensors themselves),
  * EXCEPT linearForwardKernelSym: ctx carries the stored weight's
  * symGroupedWeight_t* (non-NULL) iff it is grouped SYM or ASYM (the
- * descriptor's grouped operand position lets the prologue unpack that weight)
- * — that routes to the grouped matmul entry instead of the scalar one. */
+ * descriptor declares the weight at grouped operand 2, so the prologue unpacks
+ * it there) — that routes to the grouped matmul entry instead of the scalar one. */
 static void linearForwardKernelFloat(tensor_t **ops, size_t n, tensor_t *rawOut, tensor_t *auxOut,
                                      const void *ctx, rngStream_t *rs) {
     (void)auxOut;
@@ -394,12 +394,12 @@ void linearCalcBiasGradsBfpRaw(tensor_t *loss, tensor_t *biasGrad) {
                        "linearCalcBiasGradsBfpRaw");
 }
 
-/* executeOp kernel adapters — ops convention: weight-grad {loss, fwdIn},
+/* Funnel backward kernel adapters — ops convention: weight-grad {loss, fwdIn},
  * bias-grad {loss}, propLoss {loss, weightsParam}. auxOut unused; ctx unused
  * EXCEPT propLossKernelSym, which mirrors linearForwardKernelSym: ctx carries
- * the stored weight's symGroupedWeight_t* (non-NULL iff grouped SYM or ASYM,
- * which the descriptor's grouped operand position admits) and routes to the
- * grouped matmul entry. */
+ * the stored weight's symGroupedWeight_t* (non-NULL iff grouped SYM or ASYM;
+ * the descriptor declares the weight at grouped operand 2, so the prologue
+ * unpacks it there) and routes to the grouped matmul entry. */
 static void weightGradKernelFloat(tensor_t **ops, size_t n, tensor_t *rawOut, tensor_t *auxOut,
                                   const void *ctx, rngStream_t *rs) {
     (void)n;

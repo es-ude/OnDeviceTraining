@@ -482,8 +482,11 @@ As of PR1b (executeOp) and this design split, layer configs carry two conceptual
 roles for their quantization fields: **arithmetic** (by-value `arithmetic_t`,
 declares the compute representation `forwardMath`/`{weightGradMath, biasGradMath, propLossMath}`)
 and **storage** (pointer `quantization_t *`, specifies the dtype/scale/qMaxBits of
-produced wires: `outputQ`/`propLossQ`). The `executeOp` funnel reads arithmetic to
-dispatch float vs. SYM kernels and configure intermediate scratch; it then routes
+produced wires: `outputQ`/`propLossQ`). A layer or loss op reaches the funnel through
+its static `opDesc_t` (one kernel arm per arithmetic) and an `opBind_t` passed to
+`executeOpDesc`, which resolves the arm into an `opSpec_t` for `executeOp`; the
+optimizer, PPCA and the funnel tests build `opSpec_t` directly. The `executeOp` funnel
+reads arithmetic to dispatch float vs. SYM kernels and configure intermediate scratch; it then routes
 the result through `OUT_WRITE` or `OUT_ACC_*` epilogues that honor the storage config's
 dtype and qMaxBits on the produced wire. When input and output dtypes differ, a
 kernel-less form `executeConvert(input, target, rs)` performs the storage-to-storage
@@ -849,7 +852,7 @@ published; every cited ID is stated here. (Group-quant IDs: see
 
 | ID | Decision | Applied in |
 |---|---|---|
-| D1 | The `opSpec_t` descriptor API (kernel, ctx, inputs, arithmetic, mode) with `auxOut` for kernel-written secondary outputs (e.g. MaxPool's argmax). | `ExecuteOp.h`, `MaxPool1d.c` |
+| D1 | The `opSpec_t` descriptor API (kernel, ctx, inputs, arithmetic, mode) with `auxOut` for kernel-written secondary outputs (e.g. MaxPool's argmax). Amended: layers and losses now build it through a static `opDesc_t` + `opBind_t` and `executeOpDesc`; `opSpec_t` stays the low-level form (optimizer, PPCA, funnel tests). | `ExecuteOp.h`, `MaxPool1d.c` |
 | D2 | Every forward migrates into the funnel except the scale-transparent trio Relu/Dropout/Flatten, whose input-scale copy/fold the OUT_WRITE requant would corrupt; Conv1d/ConvT1d backward paths migrate too. | all layers' forwards |
 | D3 | Double requant is eliminated structurally: producers restore width at their wire, so a Quant node with an identical config directly after a restored wire is an anti-pattern; width changes, underfilled wires and dtype changes remain legitimate single requants. | §"Conv1d / Conv1dTransposed SYM_INT32", §"Validator retirement", `ModelValidationApi.c`, `mixed_width_mlp` |
 | D4 | `OUT_ACC_FIXED_SCALE` rescales by the TARGET's `roundingMode` via `rescaleIntoAccumulatorScale` (accumulate rounding belongs to the accumulator's grid). | `ExecuteOp.c`, `Conv1d.c`, `Conv1dTransposed.c` |

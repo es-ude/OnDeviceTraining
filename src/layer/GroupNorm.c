@@ -216,7 +216,7 @@ static void groupNormRequireSymWire(const tensor_t *t, const char *what) {
  *            |beta| <~ absmax_n * absmax_gamma.)
  * This writes a RAW, unrestored y_q (accumulator-range, same class as
  * Linear/Conv's matmul output) into the raw output's own scale field — the
- * executeOp OUT_WRITE epilogue (caller, groupNormForward) restores width at
+ * executeOp OUT_WRITE epilogue (caller, groupNormForwardOps) restores width at
  * the producer via the SYM->SYM diagonal requant. */
 static void groupNormAffineSymInt32(groupNormConfig_t *cfg, tensor_t *gamma, tensor_t *beta,
                                     tensor_t *output, float sNorm, rngStream_t *rs) {
@@ -461,10 +461,10 @@ static void groupNormForwardKernelBfp(tensor_t **operands, size_t nOperands, ten
     groupNormForwardBfp(cfg, operands[1], operands[2], operands[0], rawOut);
 }
 
-/* executeOp forward kernel adapters — operands {input, gamma, beta}; ctx =
+/* Funnel forward kernel adapters — operands {input, gamma, beta}; ctx =
  * cfg (eps/numGroups/numChannels geometry, not a tensor so it cannot travel
  * through the funnel's operand array). The SYM kernel emits a RAW, unrestored
- * producer scale: the OUT_WRITE epilogue (groupNormForward) restores width
+ * producer scale: the OUT_WRITE epilogue (groupNormForwardOps) restores width
  * via the SYM->SYM diagonal requant, same as Linear/Conv1d's matmul-family
  * forwards. */
 static void groupNormForwardKernelFloat(tensor_t **ops, size_t n, tensor_t *rawOut,
@@ -976,7 +976,7 @@ static void groupNormCalcPropLossBfp(const groupNormConfig_t *cfg, tensor_t *for
     }
 }
 
-/* executeOp backward kernel adapters for the ARITH_BFP arm -- dgamma
+/* Funnel backward kernel adapters for the ARITH_BFP arm -- dgamma
  * {forwardInput, loss}, dbeta {loss}, dx {forwardInput, loss, gamma}. */
 static void groupNormDgammaKernelBfp(tensor_t **operands, size_t nOperands, tensor_t *rawOut,
                                      tensor_t *auxOut, const void *ctx, rngStream_t *rs) {

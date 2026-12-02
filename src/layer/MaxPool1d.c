@@ -331,8 +331,6 @@ static void maxPool1dForwardOps(layer_t *layer, tensor_t *input, tensor_t *outpu
     maxPoolEnsureArgmaxRows(cfg, &outExpected);
     layerRequireDenseWire(cfg->argmaxIndices, &outExpected, "MaxPool1d forward", "argmaxIndices");
 
-    /* FLOAT32 operands are staged at the produced wire's widths; BFP operands
-     * are borrowed without reblocking. */
     const bfpQConfig_t *bfpAnchor = NULL;
     if (cfg->forwardMath.type == ARITH_BFP) {
         bfpAnchor = bfpWireAnchor(cfg->outputQ, "MaxPool1d forward");

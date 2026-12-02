@@ -31,7 +31,7 @@ void crossEntropySoftmaxBackward(tensor_t *softmaxOutput, tensor_t *distribution
 
 struct rngStream;
 
-/* The integer head's executeOp kernel (arithmetic-bfp.md section 14): ops[0]
+/* The integer head's funnel kernel (arithmetic-bfp.md section 14): ops[0]
  * = p as unpacked-BFP codes; the one-hot label is either ctx (FLOAT32, read
  * by bit pattern; n == 1) or ops[1] (BFP as unpacked codes, 1.0 exactly =
  * the class; n == 2); rawOut = BFP_RAW on the loss-grad wire's geometry. Exposed for

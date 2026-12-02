@@ -103,8 +103,8 @@ uv run tools/bfp-census/trace_step.py               # regenerate har_train_step_
   inject a float call into the input layer's straight-through and into the integer
   head's BFP-label read;
   each must fail `--strict` for its own reason.
-  The dtype dispatchers (`executeOp`, `writeOutConversion`, the layers' `*Forward`
-  switches) are `self` roots: a full walk from them reaches every dtype's arm. What a
+  The dtype dispatchers (`executeOpDesc`, `executeOp`, `writeOutConversion`, the layers'
+  `*Forward` entries) are `self` roots: a full walk from them reaches every dtype's arm. What a
   self root cannot see -- a float route through a callee -- is, on the BFP-wire forward,
   only the staging of a FLOAT32 operand, which is a run-time error in `executeOp`.
 - A boundary root whose allow-list entry stops at the root itself walks nothing: its row

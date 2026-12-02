@@ -51,8 +51,10 @@ static inline void symGroupedWeightRange(const symGroupedWeight_t *w, int32_t *m
  * else NULL. For ASYM, *asymView (caller's stack) becomes a symQConfig-shaped view:
  * the kernels read only scales/numGroups/groupSize/qBits, and the funnel already
  * shifted the codes by the zero points. The view borrows scales: never free
- * through it, and use it only within the executeOp call the ctx is passed to.
- * Set the op's groupedSymOperandPos whenever the ctx is used (both or neither). */
+ * through it, and use it only within the funnel call the ctx is passed to.
+ * A grouped weight needs both this ctx and the op's grouped operand position;
+ * an ungrouped weight ignores that position, so a descriptor may declare it
+ * for every weight. */
 static inline const symGroupedWeight_t *
 symGroupedWeightOrNull(const tensor_t *weights, symQConfig_t *asymView, symGroupedWeight_t *ctx) {
     if (weights->quantization->type == SYM) {

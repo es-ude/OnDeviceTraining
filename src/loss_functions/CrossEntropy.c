@@ -385,7 +385,7 @@ void crossEntropySoftmaxBackwardKernelBfp(tensor_t **ops, size_t n, tensor_t *ra
 
 /* No template: p is BFP and a FLOAT32 label rides in the context, so nothing stages. */
 static const opDesc_t crossEntropyGradOp = {
-    .name = "crossEntropySoftmaxBackward (integer head)",
+    .name = "CrossEntropy backward (propLoss)",
     .arm = {[ARITH_BFP] = {.fn = crossEntropySoftmaxBackwardKernelBfp,
                            .rawOut = BFP_RAW_BACKWARD_DX}},
     .stage = OP_STAGE_AT_ANCHOR,

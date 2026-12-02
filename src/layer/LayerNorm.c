@@ -242,7 +242,7 @@ static void layerNormRequireSymWire(const tensor_t *t, const char *what) {
  * gamma/beta are contiguous default-order rank-D tensors -> flat index j. This
  * writes a RAW, unrestored y_q (accumulator-range, same class as Linear/Conv's
  * matmul output) into rawOut's own scale field — the executeOp
- * OUT_WRITE epilogue (caller, layerNormForward) restores width at the
+ * OUT_WRITE epilogue (caller, layerNormForwardOps) restores width at the
  * producer via the SYM->SYM diagonal requant. */
 static void layerNormAffineSymInt32(size_t numNormDims, tensor_t *gamma, tensor_t *beta,
                                     tensor_t *output, float sNorm, rngStream_t *rs) {
@@ -461,7 +461,7 @@ static void layerNormForwardFloat(layerNormConfig_t *cfg, tensor_t *gamma, tenso
     }
 }
 
-/* executeOp forward kernel adapters — operands {input, gamma, beta}; ctx =
+/* Funnel forward kernel adapters — operands {input, gamma, beta}; ctx =
  * cfg (eps/normalizedShape/numNormDims geometry, not a tensor so it cannot
  * travel through the funnel's operand array). The SYM kernel emits a RAW,
  * unrestored producer scale: the OUT_WRITE epilogue
@@ -925,7 +925,7 @@ static void layerNormCalcPropLossBfp(const layerNormConfig_t *cfg, tensor_t *for
     }
 }
 
-/* executeOp backward kernel adapters for the ARITH_BFP arm -- dgamma
+/* Funnel backward kernel adapters for the ARITH_BFP arm -- dgamma
  * {forwardInput, loss}, dbeta {loss}, dx {forwardInput, loss, gamma}. */
 static void layerNormDgammaKernelBfp(tensor_t **operands, size_t nOperands, tensor_t *rawOut,
                                      tensor_t *auxOut, const void *ctx, rngStream_t *rs) {

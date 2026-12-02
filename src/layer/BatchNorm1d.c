@@ -213,7 +213,7 @@ typedef struct {
     size_t inner; /* T; 1 for rank 2 */
 } bnAffineCtx_t;
 
-/* executeOp kernel: operands {input[, gamma, beta]}; y = gamma*xhat + beta
+/* Funnel kernel: operands {input[, gamma, beta]}; y = gamma*xhat + beta
  * (xhat alone when nOperands == 1, i.e. !affine). */
 static void bnForwardKernelFloat(tensor_t **ops, size_t n, tensor_t *rawOut, tensor_t *auxOut,
                                  const void *ctx, rngStream_t *rs) {

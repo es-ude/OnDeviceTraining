@@ -4,7 +4,7 @@
 #   <source file> <function base name> self    the function's OWN call sites only
 # The kernels are reached through executeOp's function pointer and the conversion
 # cells through conversionMatrix, so each is its own root. The dtype dispatchers
-# (executeOp, the layers' forward switches) are `self` roots: a walk from them
+# (executeOpDesc, executeOp, the layers' forwards) are `self` roots: a walk from them
 # reaches every dtype's arm, so only their own bodies are checked. Their one float
 # route on this path -- staging a FLOAT32 operand -- is closed at run time by
 # executeOp's forward check.
@@ -17,7 +17,9 @@ QuantizationLayer.c quantizationForward  self
 # Boundary (allowed float, see allowlist.txt): the loss-facing dequant of p. It
 # stops at itself: its row documents the boundary and checks nothing.
 TensorConversion.c  convertBfpTensorToFloat32Tensor
-# The funnel (prologue, raw setup, epilogue dispatch) and the conversion entry:
+# The layers' entry (self: it resolves the op's descriptor arm and calls executeOp),
+# the funnel (prologue, raw setup, epilogue dispatch) and the conversion entry:
+ExecuteOp.c         executeOpDesc        self
 ExecuteOp.c         executeOp            self
 ExecuteOp.c         writeOutConversion   self
 # Operand unpack (executeOp prologue, BFP-stored operands):

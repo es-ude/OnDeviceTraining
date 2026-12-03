@@ -925,7 +925,7 @@ checkpointing, limitations, literature).
   `kaiming_uniform_(a=√5)`, plus kaiming/xavier schemes (`weightInit_t`). FLOAT32-only.
   `INIT_TRUNC_NORMAL` (the ViT/KWT init) draws N(0, `.std`) cut at ±2·std by redraw
   (TF/Keras `TruncatedNormal`; `.std` 0 → 0.02, no fan rule) and sets the bias to 0;
-  Linear, Conv1d and ConvTranspose1d take it.
+  Linear, Conv1d, ConvTranspose1d and Conv2d take it.
   The values come from the layer's init key (`weightInit_t.key`, from `trainingRngInitKey`);
   a factory without one stops at its first draw.
 - **userApi** — `inference` (single/batched/with-loss), `StateDictApi` (weight **load**

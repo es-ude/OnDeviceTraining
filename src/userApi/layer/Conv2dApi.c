@@ -125,7 +125,7 @@ static void allocateConv2dParameters(conv2dConfig_t *cfg, conv2dInit_t *init, la
     if (hasBias) {
         shape_t *biasShape = buildOwnedShape((size_t[]){init->outChannels}, 1);
         tensor_t *biasParam = initTensor(biasShape, getQLike(lq->biasStorage), NULL);
-        initBiasTensor(biasParam, fanIn, init->weightInit.key);
+        initBiasForScheme(biasParam, init->weightInit, fanIn);
         cfg->bias =
             parameterInit(biasParam, trainable ? gradInit(biasParam, biasGradQ, NULL) : NULL);
     }

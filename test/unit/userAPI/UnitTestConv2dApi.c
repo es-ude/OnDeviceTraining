@@ -82,6 +82,28 @@ void testConv2dLayerInitDefaultWeightsWithinPyTorchBound(void) {
     TEST_ASSERT_TRUE_MESSAGE(biasMaxAbs <= bound * 1.001f, "bias exceeds 1/sqrt(fan_in)");
 }
 
+/* The truncated-normal scheme sets the bias to 0 (no draw), as in every other factory. */
+void testConv2dInitTruncNormalZeroesTheBias(void) {
+    quantization_t *q = quantizationInitFloat();
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, q);
+
+    layer_t *layer =
+        conv2dLayerInit(&(conv2dInit_t){.inChannels = 3,
+                                        .outChannels = 16,
+                                        .kernelSize = 3,
+                                        .bias = BIAS_TRUE,
+                                        .weightInit = {INIT_TRUNC_NORMAL, .key = initKey()}},
+                        &lq);
+    float weightMaxAbs = maxAbsFloat(layer->config->conv2d->weights->param);
+    float biasMaxAbs = maxAbsFloat(layer->config->conv2d->bias->param);
+    freeConv2dLayer(layer);
+    freeQuantization(q);
+
+    TEST_ASSERT_EQUAL_FLOAT_MESSAGE(0.0f, biasMaxAbs, "trunc-normal bias must be 0");
+    TEST_ASSERT_TRUE_MESSAGE(weightMaxAbs > 0.0f, "weights are not drawn");
+}
+
 void testConv2dLayerInitPaddingDefaultIsValid(void) {
     quantization_t *q = quantizationInitFloat();
     layerQuant_t lq;
@@ -241,6 +263,7 @@ int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testConv2dLayerInitDepthwiseWeightShapeIsCx1xKxK);
     RUN_TEST(testConv2dLayerInitDefaultWeightsWithinPyTorchBound);
+    RUN_TEST(testConv2dInitTruncNormalZeroesTheBias);
     RUN_TEST(testConv2dLayerInitPaddingDefaultIsValid);
     RUN_TEST(testConv2dLayerInitRejectsGroupsNotDividingChannels);
     RUN_TEST(testConv2dLayerInitRejectsCausalPadding);

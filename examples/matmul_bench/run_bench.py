@@ -103,6 +103,8 @@ def main() -> None:
 
     repo = args.repo.resolve()
     work_root = (args.work_root or repo.parent).resolve()
+    # the bench writes its JSON from the workspace's cwd, this script reads it from its own
+    args.out = args.out.resolve()
     args.out.mkdir(parents=True, exist_ok=True)
     if args.fetch:
         run(["jj", "git", "fetch", "--remote", args.fetch], cwd=repo)

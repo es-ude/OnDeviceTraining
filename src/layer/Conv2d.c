@@ -67,7 +67,7 @@ void initConv2dConfigWithWeightsAndBias(conv2dConfig_t *cfg, kernel2d_t *kernel,
     cfg->propLossQ = propLossQ;
     cfg->ownsQuantizations = false;
     cfg->weightGradAccMode = OUT_ACC_DYNAMIC_RESCALE;
-    cfg->biasGradAccMode = OUT_ACC_FIXED_SCALE;
+    cfg->biasGradAccMode = OUT_ACC_DYNAMIC_RESCALE;
     cfg->frozen = false;
     conv2dValidateConfig(cfg, "Conv2d");
 }

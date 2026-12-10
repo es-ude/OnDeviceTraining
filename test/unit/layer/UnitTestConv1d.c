@@ -1169,6 +1169,7 @@ void testConv1dCalcBiasGradsSymPointwise() {
     conv1dConfig_t cfg;
     quantization_t *sq = quantizationInitSymInt32(HALF_AWAY);
     initConv1dConfigWithWeightsAndBias(&cfg, &kernel, weights, bias, 1, sq, sq, sq, sq);
+    cfg.biasGradAccMode = OUT_ACC_FIXED_SCALE; /* the bias golds model the fixed-grid scheme */
 
     conv1dCalcBiasGradsSymInt32(&cfg, lossGrad, NULL);
 
@@ -1210,6 +1211,7 @@ void testConv1dBackwardSymExplicitPadding() {
     static layerConfig_t lc;
     static layer_t layer;
     initConv1dConfigWithWeightsAndBias(&cfg, &kernel, weights, bias, 1, sq, sq, sq, sq);
+    cfg.biasGradAccMode = OUT_ACC_FIXED_SCALE; /* the bias golds model the fixed-grid scheme */
     layer.type = CONV1D;
     lc.conv1d = &cfg;
     layer.config = &lc;
@@ -1305,6 +1307,7 @@ void testConv1dBackwardSymCausalStride2(void) {
     quantization_t *q;
     layer_t *conv1d = buildSymCausalStride2Layer(&input, &q);
     conv1dConfig_t *cfg = conv1d->config->conv1d;
+    cfg->biasGradAccMode = OUT_ACC_FIXED_SCALE; /* the bias golds model the fixed-grid scheme */
     tensor_t *lossGrad = buildSymTensor(3, outputDims, lossGrad_conv1dSym_causalStride2);
     tensor_t *propLoss = buildSymTensor(3, inputDims, NULL);
 
@@ -1368,6 +1371,7 @@ void testConv1dBackwardSymGroupsGrouped() {
     static layerConfig_t lc;
     static layer_t layer;
     initConv1dConfigWithWeightsAndBias(&cfg, &kernel, weights, bias, 2, sq, sq, sq, sq);
+    cfg.biasGradAccMode = OUT_ACC_FIXED_SCALE; /* the bias golds model the fixed-grid scheme */
     layer.type = CONV1D;
     lc.conv1d = &cfg;
     layer.config = &lc;
@@ -3383,6 +3387,7 @@ static int32_t runConv1dSymBiasGradSum(size_t batch, size_t length, int32_t code
     quantization_t *sq = quantizationInitSymInt32(HALF_AWAY);
     conv1dConfig_t cfg;
     initConv1dConfigWithWeightsAndBias(&cfg, &kernel, weights, bias, 1, sq, sq, sq, sq);
+    cfg.biasGradAccMode = OUT_ACC_FIXED_SCALE; /* sum / 4 needs the fixed grid */
     conv1dCalcBiasGradsSymInt32(&cfg, lossGrad, NULL);
     return ((int32_t *)bias->grad->data)[0];
 }
@@ -4523,8 +4528,28 @@ void testConv1dBackwardSymInt32GradMathFloatWiresMatchesFloat(void) {
     charConvAssert("conv1d db", db, 1.0f / 512.0f);
 }
 
+/* Both grad accumulators re-fit their scale per add unless a caller opts the bias into
+ * OUT_ACC_FIXED_SCALE: the hand-built config must match layerQuantInitUniform. */
+void testConv1dConfigInitDefaultsBothGradAccModesToDynamicRescale() {
+    size_t weightDims[] = {1, 1, 2};
+    size_t biasDims[] = {1};
+    tensor_t *w = makeFloatTensor(weightDims, 3, NULL);
+    tensor_t *b = makeFloatTensor(biasDims, 1, NULL);
+    kernel_t kernel;
+    initKernel(&kernel, 2, VALID, 1, 1);
+    conv1dConfig_t cfg;
+    initConv1dConfigWithWeightsAndBias(&cfg, &kernel, parameterInit(w, gradInitFloat(w, NULL)),
+                                       parameterInit(b, gradInitFloat(b, NULL)), 1, NULL, NULL,
+                                       NULL, NULL);
+    TEST_ASSERT_EQUAL_INT(OUT_ACC_DYNAMIC_RESCALE, cfg.weightGradAccMode);
+    TEST_ASSERT_EQUAL_INT(OUT_ACC_DYNAMIC_RESCALE, cfg.biasGradAccMode);
+    freeParameter(cfg.bias);
+    freeParameter(cfg.weights);
+}
+
 int main() {
     UNITY_BEGIN();
+    RUN_TEST(testConv1dConfigInitDefaultsBothGradAccModesToDynamicRescale);
     RUN_TEST(testConv1dWgGuardProvenSafeN511RunsExact);
     RUN_TEST(testConv1dWgGuardDiesAtFirstWrappingNFullScaleCodes);
     RUN_TEST(testConv1dWgGuardDiesOnNegativeOverflow);

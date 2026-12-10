@@ -683,6 +683,7 @@ void testConv1dTransposedCalcBiasGradsSymMultiChannel() {
     quantization_t *sq = quantizationInitSymInt32(HALF_AWAY);
     initConv1dTransposedConfigWithWeightsAndBias(&cfg, &kernel, weights, bias, 1, 0, sq, sq, sq,
                                                  sq);
+    cfg.biasGradAccMode = OUT_ACC_FIXED_SCALE; /* the bias golds model the fixed-grid scheme */
 
     conv1dTransposedCalcBiasGradsSymInt32(&cfg, lossGrad, NULL);
 
@@ -724,6 +725,7 @@ void testConv1dTransposedBackwardSymStride2OutputPadding() {
     static layer_t layer;
     initConv1dTransposedConfigWithWeightsAndBias(&cfg, &kernel, weights, bias, 1, 1, sq, sq, sq,
                                                  sq);
+    cfg.biasGradAccMode = OUT_ACC_FIXED_SCALE; /* the bias golds model the fixed-grid scheme */
     layer.type = CONV1D_TRANSPOSED;
     lc.conv1dTransposed = &cfg;
     layer.config = &lc;
@@ -787,6 +789,7 @@ void testConv1dTransposedBackwardSymGroupsGrouped() {
     static layer_t layer;
     initConv1dTransposedConfigWithWeightsAndBias(&cfg, &kernel, weights, bias, 2, 0, sq, sq, sq,
                                                  sq);
+    cfg.biasGradAccMode = OUT_ACC_FIXED_SCALE; /* the bias golds model the fixed-grid scheme */
     layer.type = CONV1D_TRANSPOSED;
     lc.conv1dTransposed = &cfg;
     layer.config = &lc;
@@ -2583,6 +2586,7 @@ static int32_t runConv1dTransposedSymBiasGradSum(size_t batch, size_t length, in
     conv1dTransposedConfig_t cfg;
     initConv1dTransposedConfigWithWeightsAndBias(&cfg, &kernel, weights, bias, 1, 0, sq, sq, sq,
                                                  sq);
+    cfg.biasGradAccMode = OUT_ACC_FIXED_SCALE; /* sum / 4 needs the fixed grid */
     conv1dTransposedCalcBiasGradsSymInt32(&cfg, lossGrad, NULL);
     return ((int32_t *)bias->grad->data)[0];
 }
@@ -2883,8 +2887,28 @@ void testConv1dTransposedBfpSrBackwardStagesOnItsOpKeys(void) {
     convTKeyedFree(&f);
 }
 
+/* Both grad accumulators re-fit their scale per add unless a caller opts the bias into
+ * OUT_ACC_FIXED_SCALE: the hand-built config must match layerQuantInitUniform. */
+void testConv1dTransposedConfigInitDefaultsBothGradAccModesToDynamicRescale() {
+    size_t weightDims[] = {1, 1, 2};
+    size_t biasDims[] = {1};
+    tensor_t *w = makeFloatTensor(weightDims, 3, NULL);
+    tensor_t *b = makeFloatTensor(biasDims, 1, NULL);
+    kernel_t kernel;
+    initKernel(&kernel, 2, VALID, 1, 1);
+    conv1dTransposedConfig_t cfg;
+    initConv1dTransposedConfigWithWeightsAndBias(
+        &cfg, &kernel, parameterInit(w, gradInitFloat(w, NULL)),
+        parameterInit(b, gradInitFloat(b, NULL)), 1, 0, NULL, NULL, NULL, NULL);
+    TEST_ASSERT_EQUAL_INT(OUT_ACC_DYNAMIC_RESCALE, cfg.weightGradAccMode);
+    TEST_ASSERT_EQUAL_INT(OUT_ACC_DYNAMIC_RESCALE, cfg.biasGradAccMode);
+    freeParameter(cfg.bias);
+    freeParameter(cfg.weights);
+}
+
 int main() {
     UNITY_BEGIN();
+    RUN_TEST(testConv1dTransposedConfigInitDefaultsBothGradAccModesToDynamicRescale);
     RUN_TEST(testConv1dTransposedLayerWeightGradGolden);
     RUN_TEST(testConv1dTransposedWgGuardProvenSafeN511RunsExact);
     RUN_TEST(testConv1dTransposedWgGuardDiesAtFirstWrappingNFullScaleCodes);

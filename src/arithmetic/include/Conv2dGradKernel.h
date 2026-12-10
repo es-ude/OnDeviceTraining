@@ -54,7 +54,7 @@ void conv2dWeightGradKernelSymInt32(tensor_t const *input, tensor_t const *lossG
                                     kernel2d_t const *kernel, size_t groups, tensor_t *gradOut);
 
 /*! SYM_INT32 dL/db: the per-channel sum of dy codes at the loss scale; the
- *  OUT_ACC_FIXED_SCALE epilogue rescales it onto the bias grad. */
+ *  executeOp accumulate epilogue rescales it onto the bias grad. */
 void conv2dBiasGradKernelSymInt32(tensor_t const *lossGrad, tensor_t *gradOut);
 
 /*! BFP dx (arithmetic-bfp.md section 14, opSpec_t.bfpRawOut =

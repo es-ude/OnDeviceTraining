@@ -42,9 +42,9 @@ typedef struct layerQuant {
  *  DYNAMIC is the only accumulate mode valid for every layer's grad
  *  intermediate (FLOAT32 or SYM_INT32), so this convenience default can never
  *  break a layer — including LayerNorm, whose FLOAT32 beta-grad intermediate
- *  OUT_ACC_FIXED_SCALE would abort. Layers with a specialized
- *  fixed-scale-integer bias-grad scheme (Linear/Conv1d/ConvT1d, per their init
- *  functions) keep FIXED on the hand-wired path; opt back into it here by
+ *  OUT_ACC_FIXED_SCALE would abort. The Conv config inits default to DYNAMIC
+ *  too. Linear/Conv bias grads also offer ODT's fixed-scale-integer scheme (a
+ *  documented deviation from Deutel, arithmetic-sym.md); opt into it by
  *  setting biasGradAccMode = OUT_ACC_FIXED_SCALE explicitly (packed-grad D1).
  *  Convenience for the common all-same-quantization case.
  *  Caller retains ownership of `q`. */

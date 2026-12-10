@@ -80,7 +80,7 @@ void initConv1dTransposedConfigWithWeightsAndBias(
     cfg->propLossQ = propLossQ;
     cfg->ownsQuantizations = false;
     cfg->weightGradAccMode = OUT_ACC_DYNAMIC_RESCALE;
-    cfg->biasGradAccMode = OUT_ACC_FIXED_SCALE;
+    cfg->biasGradAccMode = OUT_ACC_DYNAMIC_RESCALE;
     cfg->frozen = false;
     conv1dTransposedValidateConfig(cfg, "Conv1dTransposed");
 }
@@ -209,7 +209,7 @@ void conv1dTransposedForward(layer_t *layer, tensor_t *input, tensor_t *output,
  * FLOAT32/SYM weight gradients accumulate into uninitialized executeOp scratch,
  * so clear it first. SYM weight gradients set the scale s_in*s_loss; SYM bias
  * gradients keep the loss scale and leave the rescale to the
- * OUT_ACC_FIXED_SCALE epilogue. */
+ * executeOp accumulate epilogue. */
 static void weightGradKernelFloat(tensor_t **ops, size_t n, tensor_t *rawOut, tensor_t *auxOut,
                                   const void *ctx, rngStream_t *rs) {
     (void)n;

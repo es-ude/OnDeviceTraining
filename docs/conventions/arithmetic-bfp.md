@@ -2355,10 +2355,12 @@ called by the backward cores exactly where the float fold
   of one sum, exponent from the data: each feature has its own `E_acc`).
   FLOAT32 grads and the fixed grid keep the float fold.
 - **Accumulate:** the engine above (§15) with the op's ACC(0) stream, op
-  keys `LINEAR_OP_WEIGHT_GRAD` / `LINEAR_OP_BIAS_GRAD`. Linear's factory
-  default bias mode is `OUT_ACC_FIXED_SCALE` (Conv1d's too): a BFP bias grad
-  there keeps the float bridge and the float fixed grid; the HAR trainer
-  sets `OUT_ACC_DYNAMIC_RESCALE` for both grads of every GEMM layer.
+  keys `LINEAR_OP_WEIGHT_GRAD` / `LINEAR_OP_BIAS_GRAD`. Every factory and
+  config init defaults the bias mode to `OUT_ACC_DYNAMIC_RESCALE` (the Conv
+  config inits too); a BFP bias grad under an explicit
+  `OUT_ACC_FIXED_SCALE` keeps the float bridge and the float fixed grid; the
+  HAR trainer sets `OUT_ACC_DYNAMIC_RESCALE` for both grads of every GEMM
+  layer.
 
 **Pools, ReLU, Flatten, input layer and the loss boundary (2026-11-05).**
 After this step the only float of a BFP training step (BFP wires, native

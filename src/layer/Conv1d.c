@@ -69,7 +69,7 @@ void initConv1dConfigWithWeightsAndBias(conv1dConfig_t *conv1dConfig, kernel_t *
     conv1dConfig->propLossQ = propLossQ;
     conv1dConfig->ownsQuantizations = false;
     conv1dConfig->weightGradAccMode = OUT_ACC_DYNAMIC_RESCALE;
-    conv1dConfig->biasGradAccMode = OUT_ACC_FIXED_SCALE;
+    conv1dConfig->biasGradAccMode = OUT_ACC_DYNAMIC_RESCALE;
     conv1dConfig->frozen = false;
     conv1dValidateConfig(conv1dConfig, "Conv1d");
 }
@@ -195,7 +195,7 @@ void conv1dForward(layer_t *layer, tensor_t *input, tensor_t *output, const laye
  * weight gradients (and their BFP twin, on int32 accumulators) accumulate into
  * uninitialized executeOp scratch, so clear it first. SYM weight gradients set
  * the scale s_in*s_loss; SYM bias gradients keep the loss scale and leave the
- * rescale to the OUT_ACC_FIXED_SCALE epilogue. */
+ * rescale to the executeOp accumulate epilogue. */
 static void weightGradKernelFloat(tensor_t **ops, size_t n, tensor_t *rawOut, tensor_t *auxOut,
                                   const void *ctx, rngStream_t *rs) {
     (void)n;

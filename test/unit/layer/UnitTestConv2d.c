@@ -347,8 +347,8 @@ static tensor_t *h1Grad(tensor_t *param, bool floatWires, roundingMode_t mode) {
 
 /* testConv2dMatchesConv1dWhenHeightIsOneFloat32's geometry under SYM_INT32
  * arithmetic for all four ops, one op key for both layers. FLOAT32 wires and
- * grads take the dynamic-rescale bias accumulate (the fixed-scale one needs a
- * SYM grad). */
+ * grads take the dynamic-rescale bias accumulate; SYM grads pin the
+ * fixed-scale one (it needs a SYM grad). */
 static void runH1SymCase(h1Weight_t weightKind, bool asymInput, bool floatWires,
                          roundingMode_t mode) {
     enum { B = 2, CIN = 4, COUT = 6, G = 2, L = 9, K = 3, LOUT = 5 };
@@ -368,9 +368,8 @@ static void runH1SymCase(h1Weight_t weightKind, bool asymInput, bool floatWires,
     parameter_t *w1 = parameterInit(wT1, h1Grad(wT1, floatWires, mode));
     parameter_t *b1 = parameterInit(bT1, h1Grad(bT1, floatWires, mode));
     layer_t *conv1 = buildBorrowedConv1dLayerGrouped(w1, b1, &k1, G, q);
-    if (floatWires) {
-        conv1->config->conv1d->biasGradAccMode = OUT_ACC_DYNAMIC_RESCALE;
-    }
+    conv1->config->conv1d->biasGradAccMode =
+        floatWires ? OUT_ACC_DYNAMIC_RESCALE : OUT_ACC_FIXED_SCALE;
 
     kernel2d_t k2 = {.h = {.size = 1, .paddingType = VALID, .stride = 1, .dilation = 1},
                      .w = {.size = K, .paddingType = SAME, .stride = 2, .dilation = 1}};
@@ -945,8 +944,24 @@ void testConv2dReadsAndWritesAsymWires(void) {
     freeQuantization(floatQ);
 }
 
+/* Both grad accumulators re-fit their scale per add unless a caller opts the bias into
+ * OUT_ACC_FIXED_SCALE: the hand-built config must match layerQuantInitUniform. */
+void testConv2dConfigInitDefaultsBothGradAccModesToDynamicRescale(void) {
+    kernel2d_t kernel = {.h = {.size = 1, .paddingType = VALID, .stride = 1, .dilation = 1},
+                         .w = {.size = 2, .paddingType = VALID, .stride = 1, .dilation = 1}};
+    conv2dConfig_t cfg;
+    initConv2dConfigWithWeightsAndBias(
+        &cfg, &kernel, makeFloatParam((size_t[]){1, 1, 1, 2}, 4, NULL),
+        makeFloatParam((size_t[]){1}, 1, NULL), 1, NULL, NULL, NULL, NULL);
+    TEST_ASSERT_EQUAL_INT(OUT_ACC_DYNAMIC_RESCALE, cfg.weightGradAccMode);
+    TEST_ASSERT_EQUAL_INT(OUT_ACC_DYNAMIC_RESCALE, cfg.biasGradAccMode);
+    freeParameter(cfg.bias);
+    freeParameter(cfg.weights);
+}
+
 int main(void) {
     UNITY_BEGIN();
+    RUN_TEST(testConv2dConfigInitDefaultsBothGradAccModesToDynamicRescale);
     RUN_TEST(testConv2dLayerForwardBackwardFloat32MatchesKernelGolds);
     RUN_TEST(testConv2dMatchesConv1dWhenHeightIsOneFloat32);
     RUN_TEST(testConv2dBackwardFrozenTwinPropLossIdenticalGradsNull);

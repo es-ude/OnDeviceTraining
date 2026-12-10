@@ -260,7 +260,9 @@ forward (above) — routes all three through the `executeOp` funnel:
   epilogue's `addSymInt32TensorsInplace` into the SYM grad accumulator (fresh
   absmax scale).
 - **biasGrad (SYM)** = an int32 `(batch × outputLength)` accumulator per output
-  channel, then the `OUT_ACC_FIXED_SCALE` epilogue's
+  channel at `s_loss`, then the accumulate epilogue: by default
+  `OUT_ACC_DYNAMIC_RESCALE` (fresh absmax scale, as the weight grad); under an
+  explicit `OUT_ACC_FIXED_SCALE`,
   `rescaleIntoAccumulatorScale(sum, s_loss, s_bg, mode)` at the bias-grad's
   fixed scale (the #218 scheme).
 - **dx / propLoss (SYM)** = `convTranspose1dKernelSymInt32(lossGrad, weights)`
@@ -780,9 +782,11 @@ quantized training know this is a known, expected limitation rather than a bug.
   gamma/beta grads: per-microbatch `addSymInt32TensorsInplace` (dequantize
   both operands with their own scales, float-add, requantize the running sum
   to a fresh absmax scale). Not float-free.
-- **Fixed-scale integer accumulation** — Linear SYM bias grads
-  (`linearCalcBiasGradsSymInt32`): increments are rescaled into the running
-  grad's EXISTING scale and added in integer arithmetic; the scale is never
+- **Fixed-scale integer accumulation** — opt-in per layer
+  (`biasGradAccMode = OUT_ACC_FIXED_SCALE`) for Linear/Conv SYM bias grads
+  (`linearCalcBiasGradsSymInt32`). Every factory and config init defaults the
+  bias to Strategy A instead. Under the opt-in, increments are rescaled into
+  the running grad's EXISTING scale and added in integer arithmetic; the scale is never
   re-derived during accumulation. The coarser resolution (LSB pinned by the
   running scale, which inits to 1.0) is inherent to the scheme.
 - **Merge accumulate** — a quantized gradient wire that a fan-out adds into

@@ -2,6 +2,7 @@ add_elastic_ai_unit_test(
         LIB_UNDER_TEST
         CalculateGradsSequential
         MORE_LIBS
+        Scratch
         CommonLayerLibs
         LinearApi
         ReluApi
@@ -48,6 +49,7 @@ add_elastic_ai_unit_test(
         LIB_UNDER_TEST
         RematPlan
         MORE_LIBS
+        Scratch
         MultiHeadAttentionApi
         odt_test_scale
         DyadicScale
@@ -103,6 +105,7 @@ add_elastic_ai_unit_test(
         LIB_UNDER_TEST
         RematScheduler
         MORE_LIBS
+        Scratch
         RematPlan
         CommonLayerLibs
         Conv1dApi
@@ -171,6 +174,7 @@ add_elastic_ai_unit_test(
         LIB_UNDER_TEST
         RematCheck
         MORE_LIBS
+        Scratch
         RematScheduler
         RematPlan
         CommonLayerLibs
@@ -215,6 +219,7 @@ endif()
 # listed for its PUBLIC ODT_REMAT_CHECK.
 add_executable(UnitTestCalculateGradsConformance UnitTestCalculateGradsConformance.c)
 target_link_libraries(UnitTestCalculateGradsConformance PRIVATE
+        Scratch
         CalculateGradsSequential
         unity
         RematCheck
@@ -265,6 +270,7 @@ __register_target_as_unit_test(UnitTestCalculateGradsConformance)
 # PUBLIC ODT_REMAT_CHECK, which gates the validator's deaths.
 add_executable(UnitTestCalculateGradsDeaths UnitTestCalculateGradsDeaths.c)
 target_link_libraries(UnitTestCalculateGradsDeaths PRIVATE
+        Scratch
         CalculateGradsSequential
         unity
         RematCheck

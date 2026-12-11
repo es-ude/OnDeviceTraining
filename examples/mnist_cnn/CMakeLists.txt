@@ -1,6 +1,7 @@
 add_executable(train_c_mnist_cnn train_c.c)
 
 target_link_libraries(train_c_mnist_cnn PRIVATE
+        Scratch
         DataLoaderApi
         DataLoader
         NPYLoaderApi

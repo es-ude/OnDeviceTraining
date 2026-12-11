@@ -1,6 +1,7 @@
 add_executable(train_c_kws_kwt train_c.c)
 
 target_link_libraries(train_c_kws_kwt PRIVATE
+        Scratch
         DataLoaderApi
         DataLoader
         NPYLoaderApi

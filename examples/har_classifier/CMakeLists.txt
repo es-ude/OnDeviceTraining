@@ -5,6 +5,7 @@
 add_library(har_mem_instrument STATIC mem_instrument.c)
 target_include_directories(har_mem_instrument PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(har_mem_instrument PUBLIC
+        Scratch
         StorageApi
         TensorApi
         MemProfile
@@ -28,6 +29,7 @@ target_link_libraries(har_mem_instrument PUBLIC
 add_executable(train_c_har_classifier train_c.c)
 
 target_link_libraries(train_c_har_classifier PRIVATE
+        Scratch
         DataLoaderApi
         DataLoader
         NPYLoaderApi
@@ -160,6 +162,7 @@ target_link_libraries(train_c_har_classifier_adamw PRIVATE
 add_executable(train_c_har_classifier_finetune train_c_finetune.c)
 
 target_link_libraries(train_c_har_classifier_finetune PRIVATE
+        Scratch
         DataLoaderApi
         DataLoader
         NPYLoaderApi
@@ -451,6 +454,7 @@ target_link_libraries(train_c_har_classifier_bfp PRIVATE
 add_executable(train_c_har_residual train_c_residual.c)
 
 target_link_libraries(train_c_har_residual PRIVATE
+        Scratch
         DataLoaderApi
         DataLoader
         NPYLoaderApi

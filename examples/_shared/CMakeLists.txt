@@ -10,6 +10,7 @@ target_include_directories(examples_shared PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 # bfp_dataset.c: Dataset.h, Serialize.h, SerialWire.h, TensorRecord.h;
 # spec_augment.c: NPYLoader.h, StorageApi.h).
 target_link_libraries(examples_shared PRIVATE
+        Scratch
         NPYLoader
         StorageApi
         Serialize

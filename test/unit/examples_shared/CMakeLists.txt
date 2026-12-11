@@ -47,6 +47,7 @@ __register_target_as_unit_test(UnitTestParamGate)
 # the HAR-shaped models the dump tests write.
 add_executable(UnitTestRematSelect UnitTestRematSelect.c)
 target_link_libraries(UnitTestRematSelect PRIVATE
+        Scratch
         unity
         examples_shared
         RematScheduler

@@ -1,6 +1,7 @@
 add_library(CalculateGradsSequential CalculateGradsSequential.c)
 target_include_directories(CalculateGradsSequential PUBLIC include)
 target_link_libraries(CalculateGradsSequential PRIVATE
+        Scratch
         RematScheduler
         RematCheck
         RematPlan

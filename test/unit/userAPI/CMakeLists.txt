@@ -82,6 +82,7 @@ add_elastic_ai_unit_test(
         LIB_UNDER_TEST
         InferenceApi
         MORE_LIBS
+        Scratch
         StorageApi
         AddApi
         AddLayer
@@ -117,6 +118,7 @@ add_elastic_ai_unit_test(
         LIB_UNDER_TEST
         TrainingLoopApi
         MORE_LIBS
+        Scratch
         RNG
         RematScheduler
         RematPlan
@@ -712,6 +714,7 @@ add_custom_target(generate_expected_microbatch DEPENDS ${GEN_MICROBATCH_HEADER})
 
 add_executable(UnitTestMicroBatchStacking UnitTestMicroBatchStacking.c)
 target_link_libraries(UnitTestMicroBatchStacking PRIVATE
+        Scratch
         unity
         TrainingLoopApi
         TrainingEpochDefault
@@ -780,6 +783,7 @@ add_custom_target(generate_expected_dag DEPENDS ${GEN_DAG_HEADER})
 
 add_executable(UnitTestDagTraining UnitTestDagTraining.c)
 target_link_libraries(UnitTestDagTraining PRIVATE
+        Scratch
         unity
         QuantLayerApi
         ModelGraphApi
@@ -980,6 +984,7 @@ add_custom_target(generate_expected_cnn2d DEPENDS ${GEN_CNN2D_HEADER})
 
 add_executable(UnitTestCnn2dTraining UnitTestCnn2dTraining.c)
 target_link_libraries(UnitTestCnn2dTraining PRIVATE
+        Scratch
         unity
         ModelGraphApi
         Model
@@ -1045,6 +1050,7 @@ add_custom_target(generate_expected_kwt DEPENDS ${GEN_KWT_HEADER})
 
 add_executable(UnitTestKwtTraining UnitTestKwtTraining.c)
 target_link_libraries(UnitTestKwtTraining PRIVATE
+        Scratch
         unity
         ModelGraphApi
         Model
@@ -1103,6 +1109,7 @@ __register_target_as_unit_test(UnitTestKwtTraining)
 # it has no library under test.
 add_executable(UnitTestScratchStack UnitTestScratchStack.c)
 target_link_libraries(UnitTestScratchStack PRIVATE
+        Scratch
         unity
         ModelGraphApi
         Model

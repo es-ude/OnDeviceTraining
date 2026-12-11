@@ -1,6 +1,7 @@
 add_executable(train_c_kws_tcresnet8 train_c.c)
 
 target_link_libraries(train_c_kws_tcresnet8 PRIVATE
+        Scratch
         DataLoaderApi
         DataLoader
         NPYLoaderApi

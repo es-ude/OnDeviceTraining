@@ -146,3 +146,34 @@ void globalAvgPool2dCalcOutputShape(layer_t *layer, shape_t *inputShape, shape_t
     outputShape->dimensions[3] = 1;
     setOrderOfDimsForNewTensor(4, outputShape->orderOfDimensions);
 }
+
+/* The AvgPool1d functions on the same plane pool and views the walks build. */
+size_t globalAvgPool2dForwardScratchBytes(layer_t *layer, tensor_t *const *in, uint8_t k,
+                                          tensor_t *out) {
+    (void)k;
+    const size_t *d = in[0]->shape->dimensions;
+    size_t area = d[2] * d[3];
+    planePool_t pool;
+    planePoolInit(&pool, layer->config->globalAvgPool2d, area);
+    rank3View_t x;
+    rank3View_t y;
+    rank3ViewInit(&x, in[0], d[0], d[1], area);
+    rank3ViewInit(&y, out, d[0], d[1], 1);
+    tensor_t *const views[1] = {&x.tensor};
+    return avgPool1dForwardScratchBytes(&pool.layer, views, 1, &y.tensor);
+}
+
+size_t globalAvgPool2dBackwardScratchBytes(layer_t *layer, tensor_t *const *in, uint8_t k,
+                                           tensor_t *dy, tensor_t *const *dx,
+                                           const uint8_t *dxMode) {
+    const size_t *d = dx[0]->shape->dimensions;
+    size_t area = d[2] * d[3];
+    planePool_t pool;
+    planePoolInit(&pool, layer->config->globalAvgPool2d, area);
+    rank3View_t dyView;
+    rank3View_t dxView;
+    rank3ViewInit(&dyView, dy, d[0], d[1], 1);
+    rank3ViewInit(&dxView, dx[0], d[0], d[1], area);
+    tensor_t *const views[1] = {&dxView.tensor};
+    return avgPool1dBackwardScratchBytes(&pool.layer, in, k, &dyView.tensor, views, dxMode);
+}

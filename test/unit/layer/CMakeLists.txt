@@ -950,6 +950,12 @@ target_link_libraries(UnitTestLayerScratchPoolNorm PRIVATE
         LayerNormApi
         GroupNormApi
         BatchNorm1dApi
+        GlobalPool2dApi
+        ReluApi
+        FlattenApi
+        DropoutApi
+        SelectTokenApi
+        Scratch
         LayerQuant
         LayerExec
         Kernel

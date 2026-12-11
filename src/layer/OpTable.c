@@ -10,6 +10,7 @@
 #include "Conv1dTransposed.h"
 #include "Conv2d.h"
 #include "Gelu.h"
+#include "GlobalAvgPool2d.h"
 #include "GroupNorm.h"
 #include "LayerNorm.h"
 #include "Linear.h"
@@ -77,7 +78,7 @@ size_t opNoScratchBackward(layer_t *layer, tensor_t *const *in, uint8_t k, tenso
      .forwardScratch = (fwdScratch),                                                               \
      .backwardScratch = (bwdScratch)}
 #define UNARY(reads, fwdScratch, bwdScratch) UNARY_ROW(reads, false, fwdScratch, bwdScratch)
-/* Until their sizing functions exist, these rows size 0. */
+/* A row whose calls run no funnel op and take nothing from a region. */
 #define UNARY_NO_SCRATCH(reads) UNARY(reads, opNoScratchForward, opNoScratchBackward)
 /* The scale-transparent layers: Relu, ReLU6 and Dropout mask dy, Flatten copies it. They take
  * nothing from a region. */
@@ -111,7 +112,8 @@ const opFunctions_t opFunctions[] = {
         UNARY(OP_READS_NEVER, avgPool1dForwardScratchBytes, avgPool1dBackwardScratchBytes),
     [ADAPTIVE_AVGPOOL1D] = UNARY(OP_READS_NEVER, adaptiveAvgPool1dForwardScratchBytes,
                                  adaptiveAvgPool1dBackwardScratchBytes),
-    [GLOBAL_AVGPOOL2D] = UNARY_NO_SCRATCH(OP_READS_NEVER),
+    [GLOBAL_AVGPOOL2D] = UNARY(OP_READS_NEVER, globalAvgPool2dForwardScratchBytes,
+                               globalAvgPool2dBackwardScratchBytes),
     [FLATTEN] = TRANSPARENT(OP_READS_NEVER),
     [QUANTIZATION] =
         UNARY(OP_READS_NEVER, quantizationForwardScratchBytes, quantizationBackwardScratchBytes),

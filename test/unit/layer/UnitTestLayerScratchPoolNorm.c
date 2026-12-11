@@ -5,14 +5,22 @@
 #include "AdaptivePool1dApi.h"
 #include "BatchNorm1d.h"
 #include "BatchNorm1dApi.h"
+#include "Dropout.h"
+#include "DropoutApi.h"
+#include "FlattenApi.h"
+#include "GlobalPool2dApi.h"
 #include "GroupNorm.h"
 #include "GroupNormApi.h"
 #include "LayerNorm.h"
 #include "LayerNormApi.h"
+#include "OpTable.h"
 #include "Pool1dApi.h"
 #include "QuantLayerApi.h"
 #include "QuantizationApi.h"
+#include "ReluApi.h"
+#include "Scratch.h"
 #include "ScratchCase.h"
+#include "SelectTokenApi.h"
 #include "SoftmaxApi.h"
 #include "TensorApi.h"
 #include "unity.h"
@@ -152,13 +160,13 @@ static scCount_t runWindowPool(const scFamily_t *fam) {
 
 void testMaxPool1dScratchFunctionsMatchRecordedPeak(void) {
     scCount_t n = runWindowPool(&maxPoolFamily);
-    TEST_ASSERT_TRUE(n.total >= 24);
+    TEST_ASSERT_TRUE(n.total >= 345);
     assertEveryArmRuns(&n);
 }
 
 void testAvgPool1dScratchFunctionsMatchRecordedPeak(void) {
     scCount_t n = runWindowPool(&avgPoolFamily);
-    TEST_ASSERT_TRUE(n.total >= 24);
+    TEST_ASSERT_TRUE(n.total >= 316);
     assertEveryArmRuns(&n);
 }
 
@@ -177,7 +185,7 @@ void testAdaptiveAvgPool1dScratchFunctionsMatchRecordedPeak(void) {
     };
     scCount_t n = scratchRunFamily(&adaptivePoolFamily, &ax);
     scratchPrintCount(adaptivePoolFamily.name, &n);
-    TEST_ASSERT_TRUE(n.total >= 24);
+    TEST_ASSERT_TRUE(n.total >= 172);
     assertEveryArmRuns(&n);
 }
 
@@ -237,7 +245,7 @@ void testSoftmaxScratchFunctionsMatchRecordedPeak(void) {
     };
     scCount_t n = scratchRunFamily(&softmaxFamily, &ax);
     scratchPrintCount(softmaxFamily.name, &n);
-    TEST_ASSERT_TRUE(n.total >= 24);
+    TEST_ASSERT_TRUE(n.total >= 43);
     assertArmsRun(&n, SOFTMAX_ARMS, 4);
 }
 
@@ -309,7 +317,7 @@ void testQuantizationLayerScratchFunctionsMatchRecordedPeak(void) {
     };
     scCount_t n = scratchRunFamily(&quantFamily, &ax);
     scratchPrintCount(quantFamily.name, &n);
-    TEST_ASSERT_TRUE(n.total >= 12);
+    TEST_ASSERT_TRUE(n.total >= 158);
 }
 
 /* ---- the BFP anchor: FLOAT32 wires under ARITH_BFP stage at the produced wire's widths ---- */
@@ -447,7 +455,8 @@ static bool normSupports(const scratchCase_t *c) {
     return trainFlagsSupported(c) && !(packed && c->train);
 }
 
-/* LayerNorm over C of [B, T, C]. */
+/* LayerNorm over C of [B, T, C]. An odd T gives an odd group count G = B * T, where each stats
+ * row rounds up on its own. */
 static void layerNormBuild(const scratchCase_t *c, scFixture_t *f) {
     layerQuant_t lq;
     normLayerQuant(c->arm, &lq);
@@ -478,8 +487,8 @@ void testLayerNormScratchFunctionsMatchRecordedPeak(void) {
     scratchAxes_t ax = {
         .batches = BATCHES,
         .nBatches = 2,
-        .lengths = (const size_t[]){8, 32},
-        .nLengths = 2,
+        .lengths = (const size_t[]){5, 8, 32},
+        .nLengths = 3,
         .channelsIns = (const size_t[]){4, 8},
         .nChannelsIns = 2,
         .frozens = SC_BOOLS,
@@ -491,7 +500,7 @@ void testLayerNormScratchFunctionsMatchRecordedPeak(void) {
     };
     scCount_t n = scratchRunFamily(&layerNormFamily, &ax);
     scratchPrintCount(layerNormFamily.name, &n);
-    TEST_ASSERT_TRUE(n.total >= 48);
+    TEST_ASSERT_TRUE(n.total >= 194);
     assertEveryArmRuns(&n);
 }
 
@@ -540,7 +549,7 @@ void testGroupNormScratchFunctionsMatchRecordedPeak(void) {
     };
     scCount_t n = scratchRunFamily(&groupNormFamily, &ax);
     scratchPrintCount(groupNormFamily.name, &n);
-    TEST_ASSERT_TRUE(n.total >= 48);
+    TEST_ASSERT_TRUE(n.total >= 388);
     assertEveryArmRuns(&n);
 }
 
@@ -609,7 +618,7 @@ void testBatchNorm1dScratchFunctionsMatchRecordedPeak(void) {
     };
     scCount_t n = scratchRunFamily(&batchNormFamily, &ax);
     scratchPrintCount(batchNormFamily.name, &n);
-    TEST_ASSERT_TRUE(n.total >= 24);
+    TEST_ASSERT_TRUE(n.total >= 72);
 }
 
 /* The BFP norms with FLOAT32 wires: every wire stages at propLossQ / outputQ's widths. */
@@ -659,6 +668,177 @@ void testBfpNormsSizeTheAnchorStageOfFloat32Wires(void) {
     }
 }
 
+/* ---- GlobalAvgPool2d [B, C, H, H]: one AvgPool1d over each flattened plane ---- */
+
+/* The BFP mean is an exponent shift: a power-of-two plane. */
+static bool globalPoolSupports(const scratchCase_t *c) {
+    return c->arm->arith != ARITH_BFP || c->height == 2;
+}
+
+static void globalPoolBuild(const scratchCase_t *c, scFixture_t *f) {
+    layerQuant_t lq;
+    poolLayerQuant(c, f, &lq);
+    f->layer = globalAvgPool2dLayerInit(&lq);
+    unaryWires(c, f, (const size_t[]){c->batch, c->channelsIn, c->height, c->height}, 4);
+}
+
+static void globalPoolRelease(scFixture_t *f) {
+    scFreeWires(f);
+    freeGlobalAvgPool2dLayer(f->layer);
+}
+
+static const scFamily_t globalPoolFamily = {.name = "GlobalAvgPool2d",
+                                            .supports = globalPoolSupports,
+                                            .build = globalPoolBuild,
+                                            .release = globalPoolRelease};
+
+void testGlobalAvgPool2dScratchFunctionsMatchRecordedPeak(void) {
+    scratchAxes_t ax = {
+        .batches = BATCHES,
+        .nBatches = 2,
+        .channelsIns = POOL_CHANNELS,
+        .nChannelsIns = 2,
+        .heights = (const size_t[]){2, 3},
+        .nHeights = 2,
+        .trains = SC_BOOLS,
+        .nTrains = 2,
+    };
+    scCount_t n = scratchRunFamily(&globalPoolFamily, &ax);
+    scratchPrintCount(globalPoolFamily.name, &n);
+    TEST_ASSERT_TRUE(n.total >= 79);
+    assertEveryArmRuns(&n);
+}
+
+/* ---- the layers that take nothing from a region: ReLU, ReLU6, Flatten, Dropout, SelectToken ----
+ */
+
+static const size_t TRANSPARENT_DIMS = 3; /* [B, 4, 6] */
+
+static void transparentWires(const scratchCase_t *c, scFixture_t *f) {
+    unaryWires(c, f, (const size_t[]){c->batch, 4, 6}, TRANSPARENT_DIMS);
+}
+
+/* Under FLOAT32 math ReLU reads FLOAT32 wires only; SYM math reads the SYM class as codes. */
+static bool reluSupports(const scratchCase_t *c) {
+    return !armIs(c, "FQ-SYM8P");
+}
+
+static void reluBuild(const scratchCase_t *c, scFixture_t *f) {
+    layerQuant_t lq;
+    poolLayerQuant(c, f, &lq);
+    f->layer = reluLayerInit(&lq);
+    transparentWires(c, f);
+}
+
+static void relu6Build(const scratchCase_t *c, scFixture_t *f) {
+    layerQuant_t lq;
+    poolLayerQuant(c, f, &lq);
+    f->layer = relu6LayerInit(&lq);
+    transparentWires(c, f);
+}
+
+static void reluRelease(scFixture_t *f) {
+    scFreeWires(f);
+    freeReluLayer(f->layer);
+}
+
+static bool everyArm(const scratchCase_t *c) {
+    (void)c;
+    return true;
+}
+
+static void flattenBuild(const scratchCase_t *c, scFixture_t *f) {
+    f->layer = flattenLayerInit();
+    transparentWires(c, f);
+}
+
+static void flattenRelease(scFixture_t *f) {
+    scFreeWires(f);
+    freeFlattenLayer(f->layer);
+}
+
+/* The wire's dtype picks the arithmetic; a training case masks. */
+static void dropoutBuild(const scratchCase_t *c, scFixture_t *f) {
+    const size_t dims[3] = {c->batch, 4, 6};
+    f->keep[0] = scWireQ(c->arm, 1);
+    tensor_t *mask = initTensor(buildOwnedShape(dims, 3), quantizationInitBool(), NULL);
+    f->layer = dropoutLayerInit(0.25f, mask, f->keep[0], f->keep[0]);
+    f->layer->config->dropout->training = c->train;
+    transparentWires(c, f);
+}
+
+static void dropoutRelease(scFixture_t *f) {
+    scFreeWires(f);
+    freeTensor(f->layer->config->dropout->mask);
+    freeDropoutLayer(f->layer);
+}
+
+/* FLOAT32 wires only; [B, T, D] -> [B, D]. */
+static bool selectTokenSupports(const scratchCase_t *c) {
+    return armIs(c, "F32");
+}
+
+static void selectTokenBuild(const scratchCase_t *c, scFixture_t *f) {
+    layerQuant_t lq;
+    poolLayerQuant(c, f, &lq);
+    f->layer = selectTokenLayerInit(1, &lq);
+    transparentWires(c, f);
+}
+
+static void selectTokenRelease(scFixture_t *f) {
+    scFreeWires(f);
+    freeSelectTokenLayer(f->layer);
+}
+
+static const scFamily_t transparentFamilies[] = {
+    {.name = "ReLU", .supports = reluSupports, .build = reluBuild, .release = reluRelease},
+    {.name = "ReLU6", .supports = reluSupports, .build = relu6Build, .release = reluRelease},
+    {.name = "Flatten", .supports = everyArm, .build = flattenBuild, .release = flattenRelease},
+    {.name = "Dropout", .supports = everyArm, .build = dropoutBuild, .release = dropoutRelease},
+    {.name = "SelectToken",
+     .supports = selectTokenSupports,
+     .build = selectTokenBuild,
+     .release = selectTokenRelease},
+};
+
+/* The arm of each transparent family's empty-region case: BFP runs Dropout's float bridge and
+ * the BFP code copies; SelectToken takes FLOAT32 only. */
+/* Each transparent family's case-count floor. */
+static const size_t TRANSPARENT_FLOOR[] = {18, 18, 21, 21, 4};
+
+static const char *const EMPTY_REGION_ARM[] = {"BFP-m8g16", "BFP-m8g16", "BFP-m8g16", "BFP-m8g16",
+                                               "F32"};
+
+/* Forward and backward of one training case run on a region with no memory: any take exits. */
+static void runOnAnEmptyRegion(const scFamily_t *fam, const scArm_t *arm) {
+    scratchCase_t c = {.arm = arm, .batch = 3, .train = true};
+    scFixture_t f = {0};
+    fam->build(&c, &f);
+    odtScratch_t s;
+    odtScratchInit(&s, NULL, 0);
+    const layerExec_t exec = {.key = rngKeyFromSeed(0x5c4a7c4u), .scratch = &s};
+    opFunctions[f.layer->type].forward(f.layer, f.in, f.k, f.out, &exec);
+    opFunctions[f.layer->type].backward(f.layer, f.in, f.k, f.dy, f.dx, f.dxMode, &exec);
+    fam->release(&f);
+    TEST_ASSERT_EQUAL_size_t_MESSAGE(0, s.peak, fam->name);
+}
+
+void testTransparentLayersScratchFunctionsMatchRecordedPeak(void) {
+    scratchAxes_t ax = {
+        .batches = BATCHES,
+        .nBatches = 2,
+        .trains = SC_BOOLS,
+        .nTrains = 2,
+    };
+    for (size_t i = 0; i < sizeof transparentFamilies / sizeof transparentFamilies[0]; i++) {
+        const scFamily_t *fam = &transparentFamilies[i];
+        scCount_t n = scratchRunFamily(fam, &ax);
+        scratchPrintCount(fam->name, &n);
+        TEST_ASSERT_TRUE_MESSAGE(n.total >= TRANSPARENT_FLOOR[i], fam->name);
+        runOnAnEmptyRegion(fam, scArmNamed(EMPTY_REGION_ARM[i]));
+    }
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testMaxPool1dScratchFunctionsMatchRecordedPeak);
@@ -671,5 +851,7 @@ int main(void) {
     RUN_TEST(testGroupNormScratchFunctionsMatchRecordedPeak);
     RUN_TEST(testBatchNorm1dScratchFunctionsMatchRecordedPeak);
     RUN_TEST(testBfpNormsSizeTheAnchorStageOfFloat32Wires);
+    RUN_TEST(testGlobalAvgPool2dScratchFunctionsMatchRecordedPeak);
+    RUN_TEST(testTransparentLayersScratchFunctionsMatchRecordedPeak);
     return UNITY_END();
 }

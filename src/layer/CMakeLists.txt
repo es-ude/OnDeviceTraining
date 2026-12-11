@@ -341,6 +341,7 @@ target_link_libraries(OpTable PRIVATE
         MaxPool1d
         AvgPool1d
         AdaptiveAvgPool1d
+        GlobalAvgPool2d
         Softmax
         QuantizationLayer
         LayerNorm

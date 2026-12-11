@@ -216,6 +216,21 @@ typedef struct rematNodeOps {
     uint16_t sum; /* always REMAT_NONE on a chain */
 } rematNodeOps_t;
 
+/* The operands of one step, looked up from the step's operand slice in the
+ * plan; the driver executes the step on exactly these, and the scratch sizing
+ * reads the same headers. NULL where the step has
+ * no such operand: dy outside BACKWARD, out for LOSS_FORWARD and BACKWARD, and
+ * dx[i] outside BACKWARD or where input i gets no gradient. */
+typedef struct rematOperands {
+    uint8_t k;                     /* node arity; 0 for LOSS_* and SUM */
+    tensor_t *in[MODEL_MAX_ARITY]; /* forward inputs; LOSS_*: in[0] = ACT n; SUM: in[0] = PART */
+    bool inMeta[MODEL_MAX_ARITY];  /* a BACKWARD input it does not read: its header may be dead */
+    tensor_t *dy;                  /* BACKWARD only */
+    tensor_t *out; /* FORWARD/REFORWARD: ACT j+1; LOSS_BACKWARD: the seed; SUM: the GRAD */
+    tensor_t *dx[MODEL_MAX_ARITY];   /* BACKWARD: one per input, NULL = no dx */
+    uint8_t dxMode[MODEL_MAX_ARITY]; /* opMode_t of dx[i] */
+} rematOperands_t;
+
 typedef struct rematProgram {
     size_t numSteps;
     rematStep_t *steps;
@@ -271,6 +286,13 @@ void rematPlanFree(rematPlan_t *p); /* NULL-safe */
 
 /* The program a call in `mode` walks. */
 const rematProgram_t *rematPlanProgram(const rematPlan_t *p, rematMode_t mode);
+
+/* The driver's view of a step's operand slice in p: a BACKWARD reads dy first,
+ * then its inputs, and writes one dx slot per input; every other kind reads its
+ * inputs and writes out, if anything. Trusts the step: its slice must lie in
+ * p's pool and belong to its node. */
+void rematStepOperands(const rematWireTable_t *t, const rematProgram_t *p, const rematStep_t *st,
+                       rematOperands_t *ops);
 
 /* The activation-only peak of a program: the maximum over its steps of the
  * live bytes of ACT wires (ACT 0, the caller's input, has no range); the

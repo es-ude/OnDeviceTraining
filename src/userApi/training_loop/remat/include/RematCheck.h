@@ -7,6 +7,7 @@
 
 #include "Layer.h"
 #include "Model.h"
+#include "RematPlan.h"
 #include "RematScheduler.h"
 #include "Tensor.h"
 
@@ -19,20 +20,6 @@
  * rematCheckStep only resolve, rematCheckFinish and rematCheckReleased are
  * empty, and the driver passes no producedGen or pending. Rows never link it, and it
  * links no RNG. */
-
-/* The operands of one step, looked up from the step's operand slice in the
- * plan; the driver executes the step on exactly these. NULL where the step has
- * no such operand: dy outside BACKWARD, out for LOSS_FORWARD and BACKWARD, and
- * dx[i] outside BACKWARD or where input i gets no gradient. */
-typedef struct rematOperands {
-    uint8_t k;                     /* node arity; 0 for LOSS_* and SUM */
-    tensor_t *in[MODEL_MAX_ARITY]; /* forward inputs; LOSS_*: in[0] = ACT n; SUM: in[0] = PART */
-    bool inMeta[MODEL_MAX_ARITY];  /* a BACKWARD input it does not read: its header may be dead */
-    tensor_t *dy;                  /* BACKWARD only */
-    tensor_t *out; /* FORWARD/REFORWARD: ACT j+1; LOSS_BACKWARD: the seed; SUM: the GRAD */
-    tensor_t *dx[MODEL_MAX_ARITY];   /* BACKWARD: one per input, NULL = no dx */
-    uint8_t dxMode[MODEL_MAX_ARITY]; /* opMode_t of dx[i] */
-} rematOperands_t;
 
 /* One call's state, on the driver's frame. The resolver reads sched, mode and
  * m; the rest is the validator's. */

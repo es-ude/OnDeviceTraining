@@ -1178,3 +1178,35 @@ void rematPlanFree(rematPlan_t *p) {
 const rematProgram_t *rematPlanProgram(const rematPlan_t *p, rematMode_t mode) {
     return (mode == REMAT_MODE_EVAL) ? &p->eval : &p->train;
 }
+
+static tensor_t *hdrOrNull(const rematWireTable_t *t, uint16_t w) {
+    return w == REMAT_NONE ? NULL : rematWireHdr(t, w);
+}
+
+void rematStepOperands(const rematWireTable_t *t, const rematProgram_t *p, const rematStep_t *st,
+                       rematOperands_t *ops) {
+    const rematOperand_t *slice = &p->operands[st->operands];
+    bool backward = st->kind == REMAT_STEP_BACKWARD;
+    *ops = (rematOperands_t){0};
+    if (st->kind == REMAT_STEP_FORWARD || st->kind == REMAT_STEP_REFORWARD || backward) {
+        ops->k = (uint8_t)(backward ? st->numWrites : st->numReads);
+    }
+    size_t first = 0;
+    if (backward) {
+        ops->dy = rematWireHdr(t, slice[0].wire);
+        first = 1u;
+    }
+    for (size_t i = first; i < st->numReads; i++) {
+        ops->in[i - first] = rematWireHdr(t, slice[i].wire);
+        ops->inMeta[i - first] = slice[i].mode == OP_MODE_META;
+    }
+    const rematOperand_t *writes = slice + st->numReads;
+    for (size_t i = 0; i < st->numWrites; i++) {
+        if (backward) {
+            ops->dx[i] = hdrOrNull(t, writes[i].wire);
+            ops->dxMode[i] = writes[i].mode;
+        } else {
+            ops->out = rematWireHdr(t, writes[i].wire);
+        }
+    }
+}

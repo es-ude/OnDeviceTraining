@@ -3,6 +3,7 @@ target_include_directories(CalculateGradsSequential PUBLIC include)
 target_link_libraries(CalculateGradsSequential PRIVATE
         RematScheduler
         RematCheck
+        RematPlan
         AddLayer
         TrainingLoopApi
         LayerExec

@@ -502,7 +502,7 @@ enabling per-op compute-dtype divergence (#218 knobs) without ownership complexi
 **Where the funnel's transient rows live, and how a layer's size is derived.**
 - `opBind_t.scratch` (from the call's `layerExec_t.scratch`) names the region; it becomes
   `opSpec_t.scratch`. The op takes `executeOpScratchBytes` in one take before it stages
-  anything (a short region exits there, naming the op), nests the ACC epilogue's rows on top
+  anything (a short region exits there, naming `executeOp`), nests the ACC epilogue's rows on top
   and releases all of it before it returns. `NULL` keeps the rows on the stack, where they grow
   with the tensor (the optimizer, PPCA and direct layer calls). Who reserves a region:
   [allocation.md](allocation.md) "Scratch regions".

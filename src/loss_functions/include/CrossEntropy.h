@@ -39,6 +39,11 @@ struct rngStream;
 void crossEntropySoftmaxBackwardKernelBfp(tensor_t **ops, size_t n, tensor_t *rawOut,
                                           tensor_t *auxOut, const void *ctx, struct rngStream *rs);
 
+/* The lossFunctions_t sizing functions (the contract is on lossFwdScratchFn_t). */
+size_t crossEntropyForwardScratchBytes(const tensor_t *softmaxOutput, const tensor_t *distribution);
+size_t crossEntropySoftmaxBackwardScratchBytes(const tensor_t *softmaxOutput,
+                                               const tensor_t *distribution, const tensor_t *loss);
+
 /* Per-loss MEAN-reduction scale factor (PyTorch parity).
  *
  * Returns 1 / totalSamples for CE. The modelOutput tensor is accepted for
@@ -46,11 +51,6 @@ void crossEntropySoftmaxBackwardKernelBfp(tensor_t **ops, size_t n, tensor_t *ra
  * aggregation in CE, not an independent loss-term axis.
  *
  * Caller must check backwardReduction == REDUCTION_MEAN before invoking. */
-/* The lossFunctions_t sizing functions (the contract is on lossFwdScratchFn_t). */
-size_t crossEntropyForwardScratchBytes(const tensor_t *softmaxOutput, const tensor_t *distribution);
-size_t crossEntropySoftmaxBackwardScratchBytes(const tensor_t *softmaxOutput,
-                                               const tensor_t *distribution, const tensor_t *loss);
-
 float computeMeanScaleCE(size_t totalSamples, tensor_t *modelOutput);
 /* The integer mean divisor totalSamples; computeMeanScaleCE = 1.0f / (float)it. */
 size_t computeMeanDivisorCE(size_t totalSamples, tensor_t *modelOutput);

@@ -25,8 +25,9 @@ void odtScratchInit(odtScratch_t *s, uint8_t *base, size_t bytes);
 
 /* The measure state: no memory, top and peak 0. executeOpDesc only raises peak to the bytes the
  * op would take and returns before staging and the kernel, so running a pure layer walk on it
- * sizes the walk. Any take exits with "<who>: scratch take while measuring": only a walk that
- * does work outside the funnel takes, and it must not run on a region without memory. */
+ * sizes the walk. Any non-empty take exits with "<who>: scratch take while measuring": only a
+ * walk that does work outside the funnel takes, and it must not run on a region without memory.
+ */
 void odtScratchInitMeasure(odtScratch_t *s);
 
 /* Whether a call's region is in the measure state; NULL (the stack) is not. */

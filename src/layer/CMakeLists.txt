@@ -349,10 +349,18 @@ target_link_libraries(OpTable PRIVATE
         LayerNorm
         GroupNorm
         BatchNorm1d
+        ExecuteOp
+        Kernel
+        SymGroupedWeight
+        SymAccumGuard
+        Mul
+        BfpSoftmaxExp
+        RNG
         ArithmeticType
         Layer
         Tensor
         Quantization
+        DyadicScale
         Rounding
         Common
 )

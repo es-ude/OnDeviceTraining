@@ -184,7 +184,7 @@ struct rematScheduler {
  * deinit and init the scheduler again before the next call. */
 void rematArenaInit(rematScheduler_t *s, const model_t *m, lossConfig_t loss,
                     const tensor_t *inputLike, const rematPlanSpec_t *spec);
-/* The peer row: table and plan only; one exactly-sized block per
+/* The peer row: table, plan and the scratch block at init; one exactly-sized block per
  * range, reserved when the range opens and freed when it closes. */
 void rematHeapInit(rematScheduler_t *s, const model_t *m, lossConfig_t loss,
                    const tensor_t *inputLike, const rematPlanSpec_t *spec);

@@ -1,7 +1,5 @@
 #define SOURCE_FILE "UNIT_TEST_LAYER_SCRATCH_KWT"
 
-#include <string.h>
-
 #include "ClsPosEmbed.h"
 #include "ClsPosEmbedApi.h"
 #include "GeluApi.h"
@@ -16,10 +14,6 @@ void tearDown(void) {}
 #define EMBED 8u
 /* Above every batch of the axes, so the saved-state buffers are larger than the call's rows. */
 #define MAX_ROWS 4u
-
-static bool isArm(const scratchCase_t *c, const char *name) {
-    return strcmp(c->arm->name, name) == 0;
-}
 
 /* The KWT layers run ARITH_FLOAT32 only; a FLOAT32-math arm may store its wires quantized. */
 static bool floatMath(const scratchCase_t *c) {
@@ -46,7 +40,7 @@ static void watchParam(scFixture_t *f, parameter_t *p) {
 /* ---- MultiHeadAttention on [B, T, EMBED] ---- */
 
 static bool mhaSupports(const scratchCase_t *c) {
-    return trainFlagsSupported(c) && isArm(c, "F32");
+    return trainFlagsSupported(c) && floatMath(c);
 }
 
 static void mhaBuild(const scratchCase_t *c, scFixture_t *f) {
@@ -64,6 +58,17 @@ static void mhaBuild(const scratchCase_t *c, scFixture_t *f) {
                            &lq);
     scLayerQuantFree(&lq);
     const mhaConfig_t *cfg = f->layer->config->mha;
+    /* The saved-state buffers stay FLOAT32 (mhaValidateConfig); the parameters take the arm's
+     * storage, so FQ-SYM8P stages them. */
+    parameter_t *weights[2] = {cfg->wQkv, cfg->wOut};
+    parameter_t *biases[2] = {cfg->bQkv, cfg->bOut};
+    for (size_t i = 0; i < 2; i++) {
+        scRequantize(weights[i]->param,
+                     scWeightQ(c->arm, 1, calcNumberOfElementsByTensor(weights[i]->param)));
+        if (biases[i] != NULL) {
+            scRequantize(biases[i]->param, scBiasQ(c->arm));
+        }
+    }
     watchParam(f, cfg->wQkv);
     watchParam(f, cfg->bQkv);
     watchParam(f, cfg->wOut);
@@ -110,7 +115,8 @@ void testMultiHeadAttentionScratchFunctionsMatchRecordedPeak(void) {
     };
     scCount_t n = scratchRunFamily(&mhaFamily, &ax);
     scratchPrintCount("MultiHeadAttention", &n);
-    TEST_ASSERT_TRUE(n.total >= 72);
+    TEST_ASSERT_TRUE(n.total >= 144);
+    assertFloatMathArmsRun(&n);
 }
 
 /* ---- GELU on [B, T, EMBED]; dx always (no parameters); in place: out = x, dx = dy ---- */

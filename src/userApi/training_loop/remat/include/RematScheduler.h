@@ -8,6 +8,7 @@
 #include "Layer.h"
 #include "LossFunction.h"
 #include "Model.h"
+#include "Scratch.h"
 #include "Tensor.h"
 
 /* The remat scheduler's public header: the step, policy, spec and walk types
@@ -76,13 +77,18 @@ typedef enum rematPlanPolicy {
  * never share bytes); the plan then keeps one range per chain of such steps.
  * It is a request, not a promise: a step that does not qualify keeps its own
  * bytes, and a model without such a step gets the steps and ranges it gets
- * without inPlaceDx. */
+ * without inPlaceDx.
+ * measureScratch sizes the scratch block by running each pure layer walk on a measuring region
+ * instead of calling its sizing function (opFunctions_t.measurable; every other step uses its
+ * function). Same size, a cross-check for the functions; a measured init skips executeOp's own
+ * operand and target checks, so it does not validate the configs. */
 typedef struct rematPlanSpec {
     rematPlanPolicy_t policy;
     const rematStep_t *sequence;
     size_t sequenceLen;
     const bool *retain;
     bool inPlaceDx;
+    bool measureScratch;
 } rematPlanSpec_t;
 
 /* Which of the plan's programs a call walks. TRAIN = 0: a zero-initialised
@@ -153,12 +159,24 @@ struct rematScheduler {
             size_t peakPlacedBytes; /* the peak of the placed (8-rounded) sums */
         } arena;
     } row;
+    /* The one transient region every step of a call takes from: sized at init for the plan's
+     * worst step, reserved beside the arena (base NULL when no step takes anything). */
+    odtScratch_t scratch;
+    size_t observedPeakScratchBytes; /* the current or last call's, folded in by rematDone */
+    bool measureScratch;             /* the spec's, for rematPlanScratchBytes */
+    /* Eval-only (rematHeapInitEval): the loss the block was sized for; the bind keys no loss
+     * there, so the eval driver checks it (rematRequireEvalLoss). */
+    bool hasEvalLoss;
+    lossFuncType_t evalLossType;
 };
 
 /* One init per row (the LrScheduler idiom). A model the table cannot describe,
  * or whose size arithmetic overflows, exits naming it. ARENA also exits on a
  * plan above ODT_REMAT_MAX_RANGES ranges. A successful init reserves exactly
- * its report's arenaBytes + metadataBytes.
+ * its report's arenaBytes + metadataBytes + scratchBytes: the scratch block is
+ * sized by rematPlanScratchBytes, from the parameter and grad storage and the
+ * BFP group geometry as they are at init, which the bind does not key (see
+ * below).
  * Every row (the eval one included) checks the layer configs' arithmetic and wire
  * rules once, here. A bind re-checks the model and wire keys (size, loss, each
  * wire's dtype, bytes and group capacity), not those rules: a changed arithmetic or
@@ -172,13 +190,27 @@ void rematHeapInit(rematScheduler_t *s, const model_t *m, lossConfig_t loss,
                    const tensor_t *inputLike, const rematPlanSpec_t *spec);
 /* The inference scheduler: a HEAP row for a model without a loss or gradients (a DAG
  * included), so it builds only the ACT wires and the EVAL program. Only rematBeginEval runs on
- * it (rematBegin exits); the loss type it is given is not keyed. The caller has validated the
+ * it (rematBegin exits); the loss type it is given is not keyed by the bind. lossType: the loss
+ * a caller will run on it, NULL = none (inference); its scratch block is sized for that loss,
+ * and a call that runs another loss exits. The caller has validated the
  * model (modelRequireValid, as the inference entries do); it refuses the merge wires
- * rematWireTableInitEval refuses and otherwise initialises like rematHeapInit; its report has the
- * TRAIN numbers 0 and metadataBytes as usual. */
-void rematHeapInitEval(rematScheduler_t *s, const model_t *m, const tensor_t *inputLike);
-/* NULL-safe and idempotent: the row's blocks (fns->deinit), then the plan and
- * the table. Exits inside a call. */
+ * rematWireTableInitEval refuses and otherwise initialises like rematHeapInit, always sizing by
+ * the functions; its report has the TRAIN numbers 0 and metadataBytes as usual. */
+void rematHeapInitEval(rematScheduler_t *s, const model_t *m, const tensor_t *inputLike,
+                       const lossFuncType_t *lossType);
+/* The scratch need of the plan built at init, against the configs and headers as they are now,
+ * in s's sizing mode: binds the table to inputLike, derives the inherited headers, sizes every
+ * TRAIN (if any) and EVAL step with the label unknown, and restores the table; the max. Init
+ * calls it. A caller may call it again between calls after a change the bind does not key (a
+ * requantized parameter, a BFP group size), to learn the size a re-init would reserve; this
+ * scheduler keeps its block. A keyed change (shape, frozen, wire dtype, loss) exits at the bind,
+ * as a call would. lt: the scheduler's loss (required on a training scheduler); on an eval-only
+ * one the loss it was sized for, NULL for none. Changes no scheduler field and reserves
+ * nothing; exits inside a call. */
+size_t rematPlanScratchBytes(rematScheduler_t *s, const model_t *m, const lossFuncType_t *lt,
+                             const tensor_t *inputLike);
+/* NULL-safe and idempotent: the row's blocks (fns->deinit), the scratch block,
+ * then the plan and the table. Exits inside a call. */
 void rematSchedulerDeinit(rematScheduler_t *s);
 
 /* Feeds the harness keys. A zeroed or deinitialised scheduler reports every
@@ -204,6 +236,8 @@ typedef struct rematReport {
     size_t refwdSteps;
     size_t forwardCost;
     size_t recomputeCost;
+    size_t scratchBytes;             /* the scratch block, the worst step's need at init */
+    size_t observedPeakScratchBytes; /* the largest step's take in the last call */
 } rematReport_t;
 void rematSchedulerReport(const rematScheduler_t *s, rematReport_t *out);
 
@@ -211,7 +245,9 @@ void rematSchedulerReport(const rematScheduler_t *s, rematReport_t *out);
  * fns-> calls only in unit tests. rematBegin binds the table (key check,
  * per-bind derivation, ACT 0 = input) before the row's begin; rematEnd
  * unbinds it after the row's end. rematBegin exits on an eval-only
- * scheduler (rematHeapInitEval). */
+ * scheduler (rematHeapInitEval). Both begins zero the call's observed scratch
+ * peak; rematDone folds each step's peak into it. A driver hands every step
+ * &s->scratch. */
 void rematBegin(rematScheduler_t *s, const model_t *m, lossConfig_t loss, tensor_t *input);
 /* An evaluation call on the same instance: the same guards and key check, then
  * the plan's EVAL program (FORWARD and LOSS_FORWARD only); no GRAD header is

@@ -6,9 +6,12 @@
 
 #include "Common.h"
 #include "LayerConfigAccess.h"
+#include "RematPlace.h"
 #include "RematPlan.h"
 #include "RematRows.h"
 #include "RematScheduler.h"
+#include "Scratch.h"
+#include "StorageApi.h"
 
 const rematSchedulerFunctions_t rematSchedulerFunctions[] = {
     [REMAT_ARENA] = {"arena", rematArenaBegin, rematArenaNext, rematArenaDone, rematArenaEnd,
@@ -77,6 +80,7 @@ static void beginCall(rematScheduler_t *s, const char *verb, const model_t *m, l
     s->wires->inPlace = (mode == REMAT_MODE_TRAIN) ? s->plan->inPlace : NULL;
     s->mode = mode;
     s->inCall = true;
+    s->observedPeakScratchBytes = 0;
     s->fns->begin(s);
 }
 
@@ -125,6 +129,8 @@ void rematDone(rematScheduler_t *s, const rematStep_t *st) {
     }
     s->fns->done(s, st);
     s->handedOut = false;
+    s->observedPeakScratchBytes = odtScratchMax(s->observedPeakScratchBytes, s->scratch.peak);
+    s->scratch.peak = 0;
 }
 
 void rematEnd(rematScheduler_t *s) {
@@ -143,9 +149,20 @@ void rematSchedulerDeinit(rematScheduler_t *s) {
         exit(1);
     }
     s->fns->deinit(s);
+    if (s->scratch.base != NULL) {
+        ODT_ASAN_UNPOISON(s->scratch.base, s->scratch.bytes);
+        freeReservedMemory(s->scratch.base);
+    }
     rematPlanFree(s->plan);
     rematWireTableFree(s->wires);
     *s = (rematScheduler_t){0};
+}
+
+void rematSchedulerReserveScratch(rematScheduler_t *s, const model_t *m, const lossFuncType_t *lt,
+                                  const tensor_t *inputLike, bool measure) {
+    s->measureScratch = measure;
+    size_t bytes = rematPlanScratchBytes(s, m, lt, inputLike);
+    odtScratchInit(&s->scratch, bytes > 0u ? reserveMemory(bytes) : NULL, bytes);
 }
 
 /* walk.open needs no check: grammar rule 6 keeps every range inside the
@@ -188,6 +205,8 @@ void rematSchedulerReport(const rematScheduler_t *s, rematReport_t *out) {
     out->observedPeakLiveBytes = s->wires->observedPeakLiveBytes;
     /* Sums of resident block sizes: they cannot wrap. */
     out->metadataBytes = s->wires->slabBytes + s->plan->blockBytes;
+    out->scratchBytes = s->scratch.bytes;
+    out->observedPeakScratchBytes = s->observedPeakScratchBytes;
     switch (s->type) {
     case REMAT_ARENA:
         reportArena(s, p, out);

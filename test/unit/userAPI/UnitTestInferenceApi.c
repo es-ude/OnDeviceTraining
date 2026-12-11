@@ -655,8 +655,9 @@ static void checkPackedChainMatchesSchedulerAndFloat(quantization_t *hiddenQ) {
     buildPackedChain(&c, hiddenQ);
     const model_t *m = &MODEL_CHAIN(c.model, 3);
 
+    const lossFuncType_t mse = MSE;
     rematScheduler_t s;
-    rematHeapInitEval(&s, m, c.input);
+    rematHeapInitEval(&s, m, c.input, &mse);
     const trainingCall_t call = {.remat = &s};
     inferenceStats_t *ref = inferenceWithLoss(m, c.input, c.label, MSE, REDUCTION_MEAN, &call);
 
@@ -725,8 +726,9 @@ void testChainInferenceCarriesASym8InputScale(void) {
     layer_t *model[] = {linear};
     const model_t *m = &MODEL_CHAIN(model, 1);
 
+    const lossFuncType_t mse = MSE;
     rematScheduler_t s;
-    rematHeapInitEval(&s, m, symInput);
+    rematHeapInitEval(&s, m, symInput, &mse);
     const trainingCall_t call = {.remat = &s};
     inferenceStats_t *ref = inferenceWithLoss(m, symInput, label, MSE, REDUCTION_MEAN, &call);
     ASSERT_EXITS_WITH_OUTPUT(0, "", freeTensor(inference(m, symInput)));
@@ -1151,8 +1153,10 @@ void testInferenceWithLossTakesACallWithoutAScheduler(void) {
 #define EVAL_CALL_KEY_SEED 0xd21fu
 #define EVAL_EXEC_RECORDS 12
 
+/* hasKey: the step's context derives op keys (a keyless context, which only carries the
+ * scheduler's scratch region, derives none). */
 typedef struct {
-    bool hasExec;
+    bool hasKey;
     rngKey_t key;
 } execRecord_t;
 
@@ -1164,8 +1168,9 @@ static lossFunctions_t g_savedMse;
 
 static void recordExec(const layerExec_t *exec) {
     if (g_execRecordCount < EVAL_EXEC_RECORDS) {
-        g_execRecords[g_execRecordCount].hasExec = exec != NULL;
-        if (exec != NULL) {
+        rngKey_t opKey;
+        g_execRecords[g_execRecordCount].hasKey = layerExecOpKey(exec, 0u, 0u, &opKey) != NULL;
+        if (g_execRecords[g_execRecordCount].hasKey) {
             g_execRecords[g_execRecordCount].key = exec->key;
         }
     }
@@ -1205,7 +1210,7 @@ static void assertThreeLayerKeys(rngKey_t callKey) {
     TEST_ASSERT_EQUAL_size_t(3, g_execRecordCount);
     for (uint32_t layer = 0; layer < 3u; layer++) {
         rngKey_t expected = rngFold(callKey, RNG_TAG_LAYER, layer);
-        TEST_ASSERT_TRUE(g_execRecords[layer].hasExec);
+        TEST_ASSERT_TRUE(g_execRecords[layer].hasKey);
         TEST_ASSERT_EQUAL_HEX32(expected.w[0], g_execRecords[layer].key.w[0]);
         TEST_ASSERT_EQUAL_HEX32(expected.w[1], g_execRecords[layer].key.w[1]);
         TEST_ASSERT_EQUAL_HEX32(python[layer][0], g_execRecords[layer].key.w[0]);
@@ -1239,8 +1244,8 @@ void testInferenceWithLossHandsEachLayerItsLayerKey(void) {
     freeEvalFixture(&f);
 }
 
-/* Without a key no layer gets a context, and inference() never hands one. */
-void testInferenceWithoutAKeyHandsNoLayerContext(void) {
+/* Without a key no layer gets a key, and inference() never hands one. */
+void testInferenceWithoutAKeyHandsNoLayerKey(void) {
     evalFixture_t f;
     buildEvalFixture(&f);
     installExecSpies();
@@ -1255,7 +1260,7 @@ void testInferenceWithoutAKeyHandsNoLayerContext(void) {
     freeEvalFixture(&f);
     TEST_ASSERT_EQUAL_size_t(8, g_execRecordCount);
     for (size_t r = 0; r < 8; r++) {
-        TEST_ASSERT_FALSE(g_execRecords[r].hasExec);
+        TEST_ASSERT_FALSE(g_execRecords[r].hasKey);
     }
 }
 
@@ -1424,7 +1429,7 @@ int main(void) {
     RUN_TEST(testInferenceWithLossRunsOnACallersScheduler);
     RUN_TEST(testInferenceWithLossTakesACallWithoutAScheduler);
     RUN_TEST(testInferenceWithLossHandsEachLayerItsLayerKey);
-    RUN_TEST(testInferenceWithoutAKeyHandsNoLayerContext);
+    RUN_TEST(testInferenceWithoutAKeyHandsNoLayerKey);
     RUN_TEST(testInferenceOnADrawingForwardExits);
     RUN_TEST(testInferenceRunsF3);
     RUN_TEST(testInferenceBatchedRunsF3PerSample);

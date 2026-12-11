@@ -81,6 +81,13 @@ target_include_directories(odt_test_packed_wire INTERFACE ${CMAKE_CURRENT_SOURCE
 add_library(odt_test_sum_bound INTERFACE)
 target_include_directories(odt_test_sum_bound INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
+# The models the scheduler scratch tests share (ScratchModels.h): the inverted residual block in
+# three arms and a tiny KWT. Header-only; a consumer also links the factories and layers it builds
+# (Conv2d, GlobalPool2d, Relu, Add, Flatten, Linear, Softmax, Conv1d, ClsPosEmbed, MHA, LayerNorm,
+# Gelu, SelectToken), QuantizationApi, TensorApi, ModelGraphApi, RNG and unity.
+add_library(odt_test_scratch_models INTERFACE)
+target_include_directories(odt_test_scratch_models INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+
 # The measured-vs-formula harness of the scratch sizing functions (ScratchCase.h). Compiled, not
 # header-only: every layer family test links one copy. Consumers also link the layer and factory
 # libraries of the families they build.

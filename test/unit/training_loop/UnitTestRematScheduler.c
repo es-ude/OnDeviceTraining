@@ -8,19 +8,25 @@
 #include <string.h>
 
 #include "AsanDeath.h"
+#include "BatchNorm1d.h"
+#include "BatchNorm1dApi.h"
 #include "CalculateGradsSequential.h"
 #include "Common.h"
+#include "Conv1d.h"
 #include "Conv1dApi.h"
+#include "Conv2d.h"
 #include "DagFixtures.h"
 #include "DeathTest.h"
 #include "FlattenApi.h"
 #include "InferenceApi.h"
 #include "Layer.h"
 #include "LayerConfigAccess.h"
+#include "LayerExec.h"
 #include "LayerQuant.h"
 #include "Linear.h"
 #include "LinearApi.h"
 #include "LossFunction.h"
+#include "OpTable.h"
 #include "Pool1dApi.h"
 #include "QuantLayerApi.h"
 #include "Quantization.h"
@@ -31,9 +37,12 @@
 #include "RematRows.h"
 #include "RematScheduler.h"
 #include "RematTestFixtures.h"
+#include "ScratchModels.h"
 #include "SoftmaxApi.h"
 #include "StorageApi.h"
 #include "Tensor.h"
+#include "TensorApi.h"
+#include "TensorConversion.h"
 #include "unity.h"
 
 /* Every HAR plan these tests build has 23 ranges: 12 ACTs, the seed, 10 dx. */
@@ -1170,7 +1179,7 @@ void testArenaOffsetsAlignedOnRandomMixedChains(void) {
 }
 
 #ifdef ODT_MEM_PROFILE
-/* Resident means exactly these blocks: table, plan, offsets, arena. */
+/* Resident means exactly these blocks: table, plan, offsets, arena, scratch. */
 void testArenaInitReservesExactlyMetadataPlusArena(void) {
     fixture_t f;
     buildHarModel(&f);
@@ -1178,7 +1187,9 @@ void testArenaInitReservesExactlyMetadataPlusArena(void) {
     rematScheduler_t s = initArena(&f, &g_liveness);
     rematReport_t r;
     rematSchedulerReport(&s, &r);
-    TEST_ASSERT_EQUAL_size_t(r.metadataBytes + r.arenaBytes, memProfileCurrentBytes() - before);
+    TEST_ASSERT_TRUE(r.scratchBytes > 0u);
+    TEST_ASSERT_EQUAL_size_t(r.metadataBytes + r.arenaBytes + r.scratchBytes,
+                             memProfileCurrentBytes() - before);
     freeFixture(&f, &s);
 }
 #endif
@@ -1966,7 +1977,7 @@ void testEvalOnlyHeapWalksF3sEvalProgram(void) {
     dagTensor_t xs;
     tensor_t *x = dagInput(&xs, 1.0f, 2.0f);
     rematScheduler_t s;
-    rematHeapInitEval(&s, &f.m, x);
+    rematHeapInitEval(&s, &f.m, x, NULL);
     TEST_ASSERT_EQUAL_size_t(5u, s.wires->numWires);
     rematBeginEval(&s, &f.m, CROSS_ENTROPY, x);
     const uint8_t kinds[] = {REMAT_STEP_FORWARD, REMAT_STEP_FORWARD, REMAT_STEP_FORWARD,
@@ -1986,7 +1997,7 @@ static void beginOnAnEvalOnlyScheduler(dagFixture_t *f) {
     dagTensor_t xs;
     tensor_t *x = dagInput(&xs, 1.0f, 2.0f);
     rematScheduler_t s;
-    rematHeapInitEval(&s, &f->m, x);
+    rematHeapInitEval(&s, &f->m, x, NULL);
     rematBegin(&s, &f->m, defaultLossConfig(MSE), x);
 }
 
@@ -2001,7 +2012,7 @@ static void walkEvalAfterFreezingN0(dagFixture_t *f) {
     dagTensor_t xs;
     tensor_t *x = dagInput(&xs, 1.0f, 2.0f);
     rematScheduler_t s;
-    rematHeapInitEval(&s, &f->m, x);
+    rematHeapInitEval(&s, &f->m, x, NULL);
     f->layers[0]->config->linear->frozen = true;
     rematBeginEval(&s, &f->m, CROSS_ENTROPY, x);
     for (rematStep_t st; rematNext(&s, &st);) {
@@ -2528,14 +2539,14 @@ void testHeapInitBuildsTheTableAndThePlan(void) {
 }
 
 #ifdef ODT_MEM_PROFILE
-/* HEAP holds no data between calls: init reserves the shared table and plan
- * blocks only. */
-void testHeapInitReservesOnlyTheTableAndThePlan(void) {
+/* HEAP holds no wire data between calls: init reserves the shared table and plan
+ * blocks and the scratch block only. */
+void testHeapInitReservesOnlyTheTablePlanAndScratch(void) {
     fixture_t f;
     buildHarModel(&f);
     size_t before = memProfileCurrentBytes();
     rematScheduler_t s = initHeap(&f, NULL);
-    TEST_ASSERT_EQUAL_size_t(s.wires->slabBytes + s.plan->blockBytes,
+    TEST_ASSERT_EQUAL_size_t(s.wires->slabBytes + s.plan->blockBytes + s.scratch.bytes,
                              memProfileCurrentBytes() - before);
     freeFixture(&f, &s);
 }
@@ -3110,6 +3121,515 @@ void testHeapReadOfAnInPlaceMemberAfterItsChainEndedTripsAsan(void) {
 }
 #endif
 
+/* ---- the scratch block: sized at init, handed to every step, reported ---- */
+
+/* One training call through the driver on s. */
+static void trainOnce(const model_t *m, lossConfig_t loss, tensor_t *x, tensor_t *y,
+                      rematScheduler_t *s) {
+    freeTrainingStats(
+        calculateGradsSequential(m, loss, REDUCTION_MEAN, x, y, &(trainingCall_t){.remat = s}));
+}
+
+static void evalOnce(const model_t *m, lossFuncType_t lt, tensor_t *x, tensor_t *y,
+                     rematScheduler_t *s) {
+    freeInferenceStats(
+        inferenceWithLoss(m, x, y, lt, REDUCTION_MEAN, &(trainingCall_t){.remat = s}));
+}
+
+static rematReport_t reportOf(const rematScheduler_t *s) {
+    rematReport_t r;
+    rematSchedulerReport(s, &r);
+    return r;
+}
+
+/* The worst step of the packed SYM8 block is a layer step, so one call reaches the size. */
+void testScratchReportEqualsObservedPeakAfterATrainingCall(void) {
+    for (size_t row = 0; row < 2u; row++) {
+        smBlock_t f;
+        smBlockBuild(&f, SM_SYM8, 4, 24, 8);
+        rematScheduler_t s;
+        if (row == 0u) {
+            rematArenaInit(&s, &f.m, defaultLossConfig(CROSS_ENTROPY), f.x, &g_liveness);
+        } else {
+            rematHeapInit(&s, &f.m, defaultLossConfig(CROSS_ENTROPY), f.x, &g_liveness);
+        }
+        TEST_ASSERT_TRUE(reportOf(&s).scratchBytes > 0u);
+        TEST_ASSERT_EQUAL_size_t(0, reportOf(&s).observedPeakScratchBytes);
+        trainOnce(&f.m, defaultLossConfig(CROSS_ENTROPY), f.x, f.y, &s);
+        rematReport_t r = reportOf(&s);
+        TEST_ASSERT_EQUAL_size_t(r.scratchBytes, r.observedPeakScratchBytes);
+        rematSchedulerDeinit(&s);
+        smBlockFree(&f);
+    }
+}
+
+/* On FLOAT32 wires the eval call's forward steps write in place and take nothing, while the
+ * training call's backward accumulates take: each report shows its own call's peak. */
+void testObservedScratchPeakIsPerCall(void) {
+    smBlock_t f;
+    smBlockBuild(&f, SM_FLOAT32, 4, 24, 8);
+    rematScheduler_t s;
+    rematArenaInit(&s, &f.m, defaultLossConfig(CROSS_ENTROPY), f.x, &g_liveness);
+    trainOnce(&f.m, defaultLossConfig(CROSS_ENTROPY), f.x, f.y, &s);
+    size_t trainPeak = reportOf(&s).observedPeakScratchBytes;
+    evalOnce(&f.m, CROSS_ENTROPY, f.x, f.y, &s);
+    size_t evalPeak = reportOf(&s).observedPeakScratchBytes;
+    TEST_ASSERT_TRUE(trainPeak > 0u);
+    TEST_ASSERT_TRUE(evalPeak < trainPeak);
+    trainOnce(&f.m, defaultLossConfig(CROSS_ENTROPY), f.x, f.y, &s);
+    TEST_ASSERT_EQUAL_size_t(trainPeak, reportOf(&s).observedPeakScratchBytes);
+    rematSchedulerDeinit(&s);
+    smBlockFree(&f);
+}
+
+/* An eval-only scheduler without a loss: walked by hand, every FORWARD on the block. */
+void testEvalOnlySchedulerSizesTheForwardProgram(void) {
+    smBlock_t f;
+    smBlockBuild(&f, SM_SYM8, 4, 24, 8);
+    rematScheduler_t s;
+    rematHeapInitEval(&s, &f.m, f.x, NULL);
+    TEST_ASSERT_TRUE(reportOf(&s).scratchBytes > 0u);
+    rematBeginEval(&s, &f.m, CROSS_ENTROPY, f.x);
+    for (rematStep_t st; rematNext(&s, &st);) {
+        if (st.kind == REMAT_STEP_FORWARD) {
+            layer_t *layer = f.m.layers[st.layer];
+            rematOperands_t op;
+            rematStepOperands(s.wires, &s.plan->eval, &st, &op);
+            layerExec_t ex;
+            opFunctions[layer->type].forward(layer, op.in, op.k, op.out,
+                                             layerExecForLayer(NULL, st.layer, &s.scratch, &ex));
+        }
+        rematDone(&s, &st);
+    }
+    rematEnd(&s);
+    rematReport_t r = reportOf(&s);
+    TEST_ASSERT_EQUAL_size_t(r.scratchBytes, r.observedPeakScratchBytes);
+    rematSchedulerDeinit(&s);
+    smBlockFree(&f);
+}
+
+/* Model R (ReLU, ADD) under MSE on FLOAT32 wires trains nothing and takes nothing: no block. */
+void testZeroScratchSchedulerReservesNoBlock(void) {
+    dagFixture_t f;
+    dagBuildR(&f);
+    dagTensor_t xs;
+    tensor_t *x = dagInput(&xs, 1.0f, -2.0f);
+    dagTensor_t ys;
+    tensor_t *y = dagInput(&ys, 0.5f, 0.5f);
+#ifdef ODT_MEM_PROFILE
+    size_t before = memProfileCurrentBytes();
+#endif
+    rematScheduler_t s;
+    rematHeapInit(&s, &f.m, defaultLossConfig(MSE), x, &g_liveness);
+    rematReport_t r = reportOf(&s);
+    TEST_ASSERT_EQUAL_size_t(0, r.scratchBytes);
+    TEST_ASSERT_NULL(s.scratch.base);
+#ifdef ODT_MEM_PROFILE
+    TEST_ASSERT_EQUAL_size_t(r.metadataBytes, memProfileCurrentBytes() - before);
+#endif
+    trainOnce(&f.m, defaultLossConfig(MSE), x, y, &s);
+    TEST_ASSERT_EQUAL_size_t(0, reportOf(&s).observedPeakScratchBytes);
+    rematSchedulerDeinit(&s);
+    dagFree(&f);
+}
+
+/* A FLOAT32 F3 under cross-entropy: its forwards take nothing, the loss with a label it must
+ * stage does. Sized with a label unknown, the bound is that of a quantized label. */
+void testEvalOnlySchedulerWithALossSizesItsLossStep(void) {
+    dagFixture_t f;
+    dagBuildF3(&f, false);
+    dagTensor_t xs;
+    tensor_t *x = dagInput(&xs, 1.0f, 2.0f);
+    dagTensor_t ys;
+    tensor_t *yFloat = dagInput(&ys, 0.0f, 1.0f);
+    tensor_t *y = getTensorLike(yFloat);
+    convertTensor(yFloat, y, NULL);
+    quantization_t *q = quantizationInitSymInt32WithBits(HALF_AWAY, 8);
+    requantizeTensorInPlace(y, q);
+    rematScheduler_t lossFree;
+    rematHeapInitEval(&lossFree, &f.m, x, NULL);
+    TEST_ASSERT_EQUAL_size_t(0, reportOf(&lossFree).scratchBytes);
+    rematSchedulerDeinit(&lossFree);
+    const lossFuncType_t ce = CROSS_ENTROPY;
+    rematScheduler_t s;
+    rematHeapInitEval(&s, &f.m, x, &ce);
+    TEST_ASSERT_TRUE(reportOf(&s).scratchBytes > 0u);
+    evalOnce(&f.m, CROSS_ENTROPY, x, y, &s);
+    rematReport_t r = reportOf(&s);
+    TEST_ASSERT_EQUAL_size_t(r.scratchBytes, r.observedPeakScratchBytes);
+    rematSchedulerDeinit(&s);
+    freeTensor(y);
+    freeQuantization(q);
+    dagFree(&f);
+}
+
+static void evalWithALossItWasNotSizedFor(dagFixture_t *f, const lossFuncType_t *sizedFor) {
+    dagTensor_t xs;
+    tensor_t *x = dagInput(&xs, 1.0f, 2.0f);
+    dagTensor_t ys;
+    tensor_t *y = dagInput(&ys, 0.0f, 1.0f);
+    rematScheduler_t s;
+    rematHeapInitEval(&s, &f->m, x, sizedFor);
+    evalOnce(&f->m, CROSS_ENTROPY, x, y, &s);
+}
+
+void testEvalOnlySchedulerRefusesALossItWasNotSizedFor(void) {
+    dagFixture_t f;
+    dagBuildF3(&f, false);
+    const lossFuncType_t mse = MSE;
+    ASSERT_EXITS_WITH_OUTPUT(1, "sized for no loss", evalWithALossItWasNotSizedFor(&f, NULL));
+    ASSERT_EXITS_WITH_OUTPUT(1, "sized for loss type 0, the call runs loss type 1",
+                             evalWithALossItWasNotSizedFor(&f, &mse));
+    dagFree(&f);
+}
+
+#ifdef ODT_MEM_PROFILE
+/* A call without a scheduler builds an ephemeral HEAP one with its own block and returns it. */
+void testEphemeralSchedulerFreesItsScratch(void) {
+    smBlock_t f;
+    smBlockBuild(&f, SM_SYM8, 4, 24, 8);
+    size_t before = memProfileCurrentBytes();
+    freeTrainingStats(calculateGradsSequential(&f.m, defaultLossConfig(CROSS_ENTROPY),
+                                               REDUCTION_MEAN, f.x, f.y, NULL));
+    TEST_ASSERT_EQUAL_size_t(before, memProfileCurrentBytes());
+    smBlockFree(&f);
+}
+#endif
+
+#ifdef ODT_REMAT_VERIFY
+/* An emit site that lost its region: the Conv2d forward runs under the call's key but on the
+ * stack, so its step's observed peak misses the planned bytes. */
+static void conv2dForwardWithoutScratch(layer_t *layer, tensor_t *in, tensor_t *out,
+                                        const layerExec_t *exec) {
+    layerExec_t lost = (exec != NULL) ? *exec : (layerExec_t){.keyless = true};
+    lost.scratch = NULL;
+    conv2dForward(layer, in, out, &lost);
+}
+
+static void trainTheBlockWithoutConvScratch(smBlock_t *f) {
+    rematScheduler_t s;
+    rematArenaInit(&s, &f->m, defaultLossConfig(CROSS_ENTROPY), f->x, &g_liveness);
+    layerFunctions[CONV2D].forward = conv2dForwardWithoutScratch;
+    trainOnce(&f->m, defaultLossConfig(CROSS_ENTROPY), f->x, f->y, &s);
+}
+
+void testVerifyBuildExitsWhenAStepMissesItsPlannedScratch(void) {
+    smBlock_t f;
+    smBlockBuild(&f, SM_SYM8, 4, 24, 8);
+    forwardFn_t saved = layerFunctions[CONV2D].forward;
+    ASSERT_EXITS_WITH_OUTPUT(1, "scratch verify", trainTheBlockWithoutConvScratch(&f));
+    layerFunctions[CONV2D].forward = saved;
+    smBlockFree(&f);
+}
+#endif
+
+/* The HAR residual model on packed SYM8 wires, x [1, 3, 16], 3 classes under cross-entropy:
+ *   n0 Conv1d 3->4 k3 SAME  n1 ReLU  n2 MaxPool1d k2  n3 Conv1d 4->4 k3  n4 ReLU
+ *   n5 Conv1d 4->4 k3  n6 ADD(n2, n5)  n7 ReLU  n8 AvgPool1d k8  n9 Flatten
+ *   n10 Linear 4->3 (FLOAT32, its dx on the wire)  n11 Softmax (FLOAT32) */
+#define HR_NODES 12
+#define HR_EDGES 13
+typedef struct harResidual {
+    layer_t *layers[HR_NODES];
+    uint16_t inputStart[HR_NODES + 1];
+    uint16_t inputIds[HR_EDGES];
+    graphBuilder_t g;
+    model_t m;
+    quantization_t *act;
+    quantization_t *bias;
+    tensor_t *x;
+    tensor_t *y;
+} harResidual_t;
+
+static layer_t *hrConv(harResidual_t *f, const layerQuant_t *wires, size_t in, uint32_t node) {
+    layerQuant_t lq = *wires;
+    lq.weightStorage = lq.biasStorage = smFloatQ();
+    lq.weightGradStorage = lq.biasGradStorage = smFloatQ();
+    const rngKey_t key = rngFold(rngKeyFromSeed(5u), RNG_TAG_INIT, node);
+    layer_t *layer = conv1dLayerInit(&(conv1dInit_t){.inChannels = in,
+                                                     .outChannels = 4,
+                                                     .kernelSize = 3,
+                                                     .padding = SAME,
+                                                     .weightInit.key = &key},
+                                     &lq);
+    quantization_t *wq = quantizationInitSymGrouped(8, HALF_AWAY, 4, in * 3);
+    requantizeTensorInPlace(layer->config->conv1d->weights->param, wq);
+    requantizeTensorInPlace(layer->config->conv1d->bias->param, f->bias);
+    freeQuantization(wq);
+    return layer;
+}
+
+static void buildHarResidual(harResidual_t *f) {
+    f->act = quantizationInitSym(8, HALF_AWAY);
+    f->bias = quantizationInitSymInt32WithBits(HALF_AWAY, 16);
+    layerQuant_t w;
+    layerQuantInitUniform(&w, f->act);
+    w.forwardMath = w.weightGradMath = w.biasGradMath = w.propLossMath =
+        (arithmetic_t){ARITH_SYM_INT32, HALF_AWAY};
+    layerQuant_t head;
+    layerQuantInitUniform(&head, smFloatQ());
+    layerQuant_t headLq = head;
+    headLq.propLossQ = f->act;
+    const rngKey_t key = rngFold(rngKeyFromSeed(5u), RNG_TAG_INIT, 10u);
+    graphBegin(&f->g, f->layers, f->inputStart, f->inputIds, HR_NODES, HR_EDGES);
+    uint16_t h = graphNode(&f->g, hrConv(f, &w, 3, 0), GRAPH_INPUT);
+    h = graphNode(&f->g, reluLayerInit(&w), h);
+    const uint16_t pooled = graphNode(
+        &f->g,
+        maxPool1dLayerInit(
+            &(maxPool1dInit_t){.kernelSize = 2, .inputChannels = 4, .inputLength = 16}, &w),
+        h);
+    h = graphNode(&f->g, hrConv(f, &w, 4, 3), pooled);
+    h = graphNode(&f->g, reluLayerInit(&w), h);
+    h = graphNode(&f->g, hrConv(f, &w, 4, 5), h);
+    h = graphMerge(&f->g, addLayerInit(&w), pooled, h);
+    h = graphNode(&f->g, reluLayerInit(&w), h);
+    h = graphNode(&f->g, avgPool1dLayerInit(&(avgPool1dInit_t){.kernelSize = 8}, &w), h);
+    h = graphNode(&f->g, flattenLayerInit(), h);
+    h = graphNode(
+        &f->g,
+        linearLayerInit(&(linearInit_t){.inFeatures = 4, .outFeatures = 3, .weightInit.key = &key},
+                        &headLq),
+        h);
+    (void)graphNode(&f->g, softmaxLayerInit(&head), h);
+    f->m = graphFinish(&f->g);
+    f->x = smTensor((size_t[]){1, 3, 16}, 3);
+    requantizeTensorInPlace(f->x, f->act);
+    f->y = smLabel(1, 3);
+}
+
+static void freeHarResidual(harResidual_t *f) {
+    for (size_t j = 0; j < f->m.numLayers; j++) {
+        layer_t *layer = f->layers[j];
+        switch (layer->type) {
+        case MAXPOOL1D:
+            freeMaxPool1dLayer(layer);
+            break;
+        case AVGPOOL1D:
+            freeAvgPool1dLayer(layer);
+            break;
+        default:
+            smFreeLayer(layer);
+            break;
+        }
+    }
+    freeTensor(f->x);
+    freeTensor(f->y);
+    freeQuantization(f->act);
+    freeQuantization(f->bias);
+}
+
+/* Drops ACT 4 (n3's output, read by n4's backward), which a REFORWARD of n3 recomputes; ACT 3
+ * feeds both n3 and the ADD, so rule F keeps it. */
+static const bool g_hrRetain[HR_NODES + 1] = {true, true, true, true, false, true, true,
+                                              true, true, true, true, true,  true};
+static const rematPlanSpec_t g_hrRetainSpec = {.policy = REMAT_PLAN_RETAIN_LIST,
+                                               .retain = g_hrRetain};
+
+void testDagRetainListReforwardStepsAreSized(void) {
+    harResidual_t f;
+    buildHarResidual(&f);
+    rematScheduler_t s;
+    rematArenaInit(&s, &f.m, defaultLossConfig(CROSS_ENTROPY), f.x, &g_hrRetainSpec);
+    TEST_ASSERT_TRUE(reportOf(&s).refwdSteps > 0u);
+    trainOnce(&f.m, defaultLossConfig(CROSS_ENTROPY), f.x, f.y, &s);
+    rematReport_t r = reportOf(&s);
+    TEST_ASSERT_TRUE(r.scratchBytes > 0u);
+    TEST_ASSERT_EQUAL_size_t(r.scratchBytes, r.observedPeakScratchBytes);
+    rematSchedulerDeinit(&s);
+    freeHarResidual(&f);
+}
+
+/* ---- the measure option and re-sizing after init ---- */
+
+/* Init twice, by the functions and by measuring; both sizes equal, and one call reaches each. */
+static void assertMeasureMatchesFunctions(const model_t *m, tensor_t *x, tensor_t *y,
+                                          const rematPlanSpec_t *spec, const char *what) {
+    size_t bytes[2];
+    for (size_t k = 0; k < 2u; k++) {
+        rematPlanSpec_t sp = *spec;
+        sp.measureScratch = k == 1u;
+        rematScheduler_t s;
+        rematArenaInit(&s, m, defaultLossConfig(CROSS_ENTROPY), x, &sp);
+        trainOnce(m, defaultLossConfig(CROSS_ENTROPY), x, y, &s);
+        rematReport_t r = reportOf(&s);
+        TEST_ASSERT_EQUAL_size_t_MESSAGE(r.scratchBytes, r.observedPeakScratchBytes, what);
+        bytes[k] = r.scratchBytes;
+        rematSchedulerDeinit(&s);
+    }
+    TEST_ASSERT_TRUE_MESSAGE(bytes[0] > 0u, what);
+    TEST_ASSERT_EQUAL_size_t_MESSAGE(bytes[0], bytes[1], what);
+}
+
+void testMeasureModeSchedulerMatchesFunctionSizing(void) {
+    smBlock_t block;
+    smBlockBuild(&block, SM_SYM8, 4, 24, 8);
+    assertMeasureMatchesFunctions(&block.m, block.x, block.y, &g_liveness, "SYM8 block");
+    smBlockFree(&block);
+    harResidual_t hr;
+    buildHarResidual(&hr);
+    assertMeasureMatchesFunctions(&hr.m, hr.x, hr.y, &g_hrRetainSpec, "HAR residual");
+    freeHarResidual(&hr);
+    smKwt_t kwt;
+    smKwtBuild(&kwt, 15, 2);
+    assertMeasureMatchesFunctions(&kwt.m, kwt.x, kwt.y, &g_liveness, "KWT");
+    smKwtFree(&kwt);
+}
+
+/* x [2, 2, 8] -> Conv1d 2->4 k1 -> BatchNorm1d (tracked, in training mode, so a forward would
+ * read the batch and move its running statistics) -> ReLU -> Flatten -> Linear 32->2, FLOAT32
+ * under MSE. A measured init sizes the BatchNorm1d by its function: its walk is not pure. */
+void testMeasureModeInitLeavesBatchNormStatsUntouched(void) {
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, smFloatQ());
+    const rngKey_t key = rngFold(rngKeyFromSeed(6u), RNG_TAG_INIT, 0u);
+    layer_t *model[5] = {
+        conv1dLayerInit(
+            &(conv1dInit_t){
+                .inChannels = 2, .outChannels = 4, .kernelSize = 1, .weightInit.key = &key},
+            &lq),
+        batchNorm1dLayerInit(&(batchNorm1dInit_t){.numChannels = 4}, &lq),
+        reluLayerInit(&lq),
+        flattenLayerInit(),
+        linearLayerInit(&(linearInit_t){.inFeatures = 32, .outFeatures = 2, .weightInit.key = &key},
+                        &lq),
+    };
+    batchNorm1dConfig_t *bn = model[1]->config->batchNorm1d;
+    float mean[4] = {0.5f, -1.f, 2.f, 0.25f};
+    float var[4] = {1.5f, 0.5f, 3.f, 2.f};
+    memcpy(bn->runningMean->data, mean, sizeof mean);
+    memcpy(bn->runningVar->data, var, sizeof var);
+    bn->numBatchesTracked = 7u;
+    bn->training = true;
+    tensor_t *x = smTensor((size_t[]){2, 2, 8}, 3);
+    const rematPlanSpec_t spec = {.policy = REMAT_PLAN_LIVENESS, .measureScratch = true};
+    rematScheduler_t s;
+    rematArenaInit(&s, &MODEL_CHAIN(model, 5), defaultLossConfig(MSE), x, &spec);
+    TEST_ASSERT_TRUE(reportOf(&s).scratchBytes > 0u);
+    TEST_ASSERT_EQUAL_MEMORY(mean, bn->runningMean->data, sizeof mean);
+    TEST_ASSERT_EQUAL_MEMORY(var, bn->runningVar->data, sizeof var);
+    TEST_ASSERT_EQUAL_UINT64(7u, bn->numBatchesTracked);
+    bn->training = false;
+    rematSchedulerDeinit(&s);
+    freeTensor(x);
+    freeConv1dLayer(model[0]);
+    freeBatchNorm1dLayer(model[1]);
+    freeReluLayer(model[2]);
+    freeFlattenLayer(model[3]);
+    freeLinearLayer(model[4]);
+}
+
+static bool sameReport(const rematReport_t *a, const rematReport_t *b) {
+    return a->type == b->type && a->policy == b->policy && a->numSteps == b->numSteps &&
+           a->peakLiveBytes == b->peakLiveBytes &&
+           a->activationsPeakBytes == b->activationsPeakBytes &&
+           a->observedPeakLiveBytes == b->observedPeakLiveBytes && a->arenaBytes == b->arenaBytes &&
+           a->arenaPadBytes == b->arenaPadBytes && a->arenaGapBytes == b->arenaGapBytes &&
+           a->metadataBytes == b->metadataBytes && a->refwdSteps == b->refwdSteps &&
+           a->forwardCost == b->forwardCost && a->recomputeCost == b->recomputeCost &&
+           a->scratchBytes == b->scratchBytes &&
+           a->observedPeakScratchBytes == b->observedPeakScratchBytes;
+}
+
+/* Between calls it re-sizes on a scratch bind of the table and leaves the scheduler as it was:
+ * the report (the last call's observed peaks included), ACT 0 unbound, no byte reserved. */
+void testPlanScratchBytesAfterInitEqualsTheReport(void) {
+    smBlock_t f;
+    smBlockBuild(&f, SM_SYM8, 4, 24, 8);
+    const lossFuncType_t ce = CROSS_ENTROPY;
+    rematScheduler_t s;
+    rematArenaInit(&s, &f.m, defaultLossConfig(CROSS_ENTROPY), f.x, &g_liveness);
+    rematReport_t atInit = reportOf(&s);
+    TEST_ASSERT_EQUAL_size_t(atInit.scratchBytes, rematPlanScratchBytes(&s, &f.m, &ce, f.x));
+    trainOnce(&f.m, defaultLossConfig(CROSS_ENTROPY), f.x, f.y, &s);
+    rematReport_t before = reportOf(&s);
+    size_t mem = memProfileCurrentBytes();
+    TEST_ASSERT_EQUAL_size_t(before.scratchBytes, rematPlanScratchBytes(&s, &f.m, &ce, f.x));
+    rematReport_t after = reportOf(&s);
+    TEST_ASSERT_TRUE(sameReport(&before, &after));
+    TEST_ASSERT_NULL(rematActHdr(s.wires, 0));
+    TEST_ASSERT_EQUAL_size_t(mem, memProfileCurrentBytes());
+    trainOnce(&f.m, defaultLossConfig(CROSS_ENTROPY), f.x, f.y, &s);
+    rematSchedulerDeinit(&s);
+    smBlockFree(&f);
+}
+
+/* x [1, 16] -> Linear 16->32 -> Linear 32->4 on SYM_INT32 @8 wires and math under MSE, params
+ * SYM_INT32 (weights @8, biases @16). A SYM_INT32 weight is the matmul's own operand; requantized
+ * onto packed SYM8 it is staged, which no wire key sees. */
+static void buildSymMlp(layer_t **model, quantization_t *wire, quantization_t *wq,
+                        quantization_t *bq) {
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, wire);
+    lq.forwardMath = lq.weightGradMath = lq.biasGradMath = lq.propLossMath =
+        (arithmetic_t){ARITH_SYM_INT32, HALF_AWAY};
+    lq.weightStorage = lq.biasStorage = smFloatQ();
+    lq.weightGradStorage = lq.biasGradStorage = smFloatQ();
+    const size_t dims[3] = {16, 32, 4};
+    for (size_t j = 0; j < 2u; j++) {
+        const rngKey_t key = rngFold(rngKeyFromSeed(8u), RNG_TAG_INIT, (uint32_t)j);
+        model[j] = linearLayerInit(&(linearInit_t){.inFeatures = dims[j],
+                                                   .outFeatures = dims[j + 1u],
+                                                   .weightInit.key = &key},
+                                   &lq);
+        requantizeTensorInPlace(model[j]->config->linear->weights->param, wq);
+        requantizeTensorInPlace(model[j]->config->linear->bias->param, bq);
+    }
+}
+
+void testPlanScratchBytesFollowsAnUnkeyedChangeWithoutReinit(void) {
+    quantization_t *wire = quantizationInitSymInt32WithBits(HALF_AWAY, 8);
+    quantization_t *wq = quantizationInitSymInt32WithBits(HALF_AWAY, 8);
+    quantization_t *bq = quantizationInitSymInt32WithBits(HALF_AWAY, 16);
+    quantization_t *packed = quantizationInitSym(8, HALF_AWAY);
+    layer_t *model[2];
+    buildSymMlp(model, wire, wq, bq);
+    tensor_t *x = smTensor((size_t[]){1, 16}, 2);
+    requantizeTensorInPlace(x, wire);
+    const model_t m = MODEL_CHAIN(model, 2);
+    const lossFuncType_t mse = MSE;
+    rematScheduler_t s;
+    rematArenaInit(&s, &m, defaultLossConfig(MSE), x, &g_liveness);
+    rematReport_t atInit = reportOf(&s);
+    uint8_t *block = s.scratch.base;
+
+    requantizeTensorInPlace(model[0]->config->linear->weights->param, packed);
+    size_t resized = rematPlanScratchBytes(&s, &m, &mse, x);
+    TEST_ASSERT_TRUE(resized != atInit.scratchBytes);
+    rematScheduler_t fresh;
+    rematArenaInit(&fresh, &m, defaultLossConfig(MSE), x, &g_liveness);
+    TEST_ASSERT_EQUAL_size_t(reportOf(&fresh).scratchBytes, resized);
+    rematSchedulerDeinit(&fresh);
+    rematReport_t now = reportOf(&s);
+    TEST_ASSERT_TRUE(sameReport(&atInit, &now));
+    TEST_ASSERT_EQUAL_PTR(block, s.scratch.base);
+    TEST_ASSERT_EQUAL_size_t(atInit.scratchBytes, s.scratch.bytes);
+
+    rematSchedulerDeinit(&s);
+    freeTensor(x);
+    freeLinearLayer(model[0]);
+    freeLinearLayer(model[1]);
+    freeQuantization(packed);
+    freeQuantization(bq);
+    freeQuantization(wq);
+    freeQuantization(wire);
+}
+
+static void planScratchBytesInsideACall(smBlock_t *f) {
+    const lossFuncType_t ce = CROSS_ENTROPY;
+    rematScheduler_t s;
+    rematArenaInit(&s, &f->m, defaultLossConfig(CROSS_ENTROPY), f->x, &g_liveness);
+    rematBegin(&s, &f->m, defaultLossConfig(CROSS_ENTROPY), f->x);
+    (void)rematPlanScratchBytes(&s, &f->m, &ce, f->x);
+}
+
+void testPlanScratchBytesExitsInsideACall(void) {
+    smBlock_t f;
+    smBlockBuild(&f, SM_SYM8, 4, 24, 8);
+    ASSERT_EXITS_WITH_OUTPUT(1, "rematPlanScratchBytes", planScratchBytesInsideACall(&f));
+    smBlockFree(&f);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testArenaInitBuildsTheTableAndThePlan);
@@ -3231,7 +3751,7 @@ int main(void) {
 #endif
     RUN_TEST(testHeapInitBuildsTheTableAndThePlan);
 #ifdef ODT_MEM_PROFILE
-    RUN_TEST(testHeapInitReservesOnlyTheTableAndThePlan);
+    RUN_TEST(testHeapInitReservesOnlyTheTablePlanAndScratch);
 #endif
     RUN_TEST(testHeapReportIsPlacedAndReservedWithoutAnArena);
     RUN_TEST(testHeapPlanBlockHoldsTheSequenceSteps);
@@ -3262,5 +3782,23 @@ int main(void) {
     RUN_TEST(testHeapReadAfterReleaseTripsAsan);
     RUN_TEST(testHeapReadOfAnInPlaceMemberAfterItsChainEndedTripsAsan);
 #endif
+    RUN_TEST(testScratchReportEqualsObservedPeakAfterATrainingCall);
+    RUN_TEST(testObservedScratchPeakIsPerCall);
+    RUN_TEST(testEvalOnlySchedulerSizesTheForwardProgram);
+    RUN_TEST(testZeroScratchSchedulerReservesNoBlock);
+    RUN_TEST(testEvalOnlySchedulerWithALossSizesItsLossStep);
+    RUN_TEST(testEvalOnlySchedulerRefusesALossItWasNotSizedFor);
+#ifdef ODT_MEM_PROFILE
+    RUN_TEST(testEphemeralSchedulerFreesItsScratch);
+#endif
+#ifdef ODT_REMAT_VERIFY
+    RUN_TEST(testVerifyBuildExitsWhenAStepMissesItsPlannedScratch);
+#endif
+    RUN_TEST(testDagRetainListReforwardStepsAreSized);
+    RUN_TEST(testMeasureModeSchedulerMatchesFunctionSizing);
+    RUN_TEST(testMeasureModeInitLeavesBatchNormStatsUntouched);
+    RUN_TEST(testPlanScratchBytesAfterInitEqualsTheReport);
+    RUN_TEST(testPlanScratchBytesFollowsAnUnkeyedChangeWithoutReinit);
+    RUN_TEST(testPlanScratchBytesExitsInsideACall);
     return UNITY_END();
 }

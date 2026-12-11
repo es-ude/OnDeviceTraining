@@ -601,6 +601,8 @@ void rematArenaInit(rematScheduler_t *s, const model_t *m, lossConfig_t loss,
     s->row.arena.bytes = bytes;
     s->row.arena.base = reserveMemory(bytes);
     ODT_ASAN_POISON(s->row.arena.base, bytes); /* unaddressable until a range opens */
+    rematSchedulerReserveScratch(s, m, &loss.funcType, inputLike,
+                                 spec != NULL && spec->measureScratch);
 }
 
 void rematArenaBegin(rematScheduler_t *s) {

@@ -1254,9 +1254,9 @@ static void liveBytesSink(void *ctx, size_t layerIdx, layerType_t layerType, con
 }
 
 /* One traced HAR CNN call, on the NULL path or on an explicit HEAP scheduler
- * built from spec before the mark. The NULL path reserves its table and plan
- * inside the call, after the mark, so the explicit scheduler's metadata is
- * added back: both then count the same blocks. */
+ * built from spec before the mark. The NULL path reserves its table, plan and
+ * scratch block inside the call, after the mark, so the explicit scheduler's
+ * metadata and scratch are added back: both then count the same blocks. */
 static liveSampler_t sampleHarCnn(bool explicitScheduler, const rematPlanSpec_t *spec) {
     zooFixture_t f;
     buildHarCnn(&f);
@@ -1264,7 +1264,7 @@ static liveSampler_t sampleHarCnn(bool explicitScheduler, const rematPlanSpec_t 
     size_t meta = 0;
     if (explicitScheduler) {
         rematHeapInit(&s, &MODEL_CHAIN(f.model, f.n), f.loss, f.x, spec);
-        meta = reportOf(&s).metadataBytes;
+        meta = reportOf(&s).metadataBytes + reportOf(&s).scratchBytes;
     }
     const trainingCall_t call = {.remat = explicitScheduler ? &s : NULL};
     liveSampler_t smp = {0};
@@ -1932,7 +1932,7 @@ void testEvalOverTheZooMatchesTheNullPathOnHeap(void) {
 
 #ifdef ODT_MEM_PROFILE
 /* Every successful init reserves exactly what its report accounts for
- * (arenaBytes + metadataBytes), on every zoo fixture and cell. Measured here
+ * (arenaBytes + metadataBytes + scratchBytes), on every zoo fixture and cell. Measured here
  * with the memory counter, so the rule stays tested apart from the check
  * inside each init. In a child, so an exit reads as this test's verdict: 1 =
  * the check inside an init stopped it, 3 = this measurement disagrees with
@@ -1949,11 +1949,12 @@ static void initEveryZooCell(void) {
             size_t reserved = memProfileCurrentBytes() - mark;
             rematReport_t r;
             rematSchedulerReport(&s, &r);
-            if (reserved != r.arenaBytes + r.metadataBytes) {
+            size_t accounted = r.arenaBytes + r.metadataBytes + r.scratchBytes;
+            if (reserved != accounted) {
                 printf("zoo %s on %s: init reserved %zu B, the report accounts for %zu B "
-                       "(arenaBytes %zu + metadataBytes %zu)\n",
-                       g_zoo[z].name, cell->name, reserved, r.arenaBytes + r.metadataBytes,
-                       r.arenaBytes, r.metadataBytes);
+                       "(arenaBytes %zu + metadataBytes %zu + scratchBytes %zu)\n",
+                       g_zoo[z].name, cell->name, reserved, accounted, r.arenaBytes,
+                       r.metadataBytes, r.scratchBytes);
                 exit(3);
             }
             rematSchedulerDeinit(&s);

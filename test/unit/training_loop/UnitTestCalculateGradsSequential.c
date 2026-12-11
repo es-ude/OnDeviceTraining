@@ -1136,8 +1136,10 @@ void testCalculateGradsFactoryMaxPoolGrowsToBatch2(void) {
 #define DRIVER_CALL_KEY_SEED 0xd21fu
 #define DRIVER_EXEC_RECORDS 12
 
+/* hasKey: the step's context derives op keys (a keyless context, which only carries the
+ * scheduler's scratch region, derives none). */
 typedef struct {
-    bool hasExec;
+    bool hasKey;
     rngKey_t key;
 } execRecord_t;
 
@@ -1149,8 +1151,9 @@ static lossFunctions_t g_savedCrossEntropy;
 
 static void recordExec(const layerExec_t *exec) {
     if (g_execRecordCount < DRIVER_EXEC_RECORDS) {
-        g_execRecords[g_execRecordCount].hasExec = exec != NULL;
-        if (exec != NULL) {
+        rngKey_t opKey;
+        g_execRecords[g_execRecordCount].hasKey = layerExecOpKey(exec, 0u, 0u, &opKey) != NULL;
+        if (g_execRecords[g_execRecordCount].hasKey) {
             g_execRecords[g_execRecordCount].key = exec->key;
         }
     }
@@ -1201,7 +1204,7 @@ static void restoreExecSpies(void) {
 static void assertLayerExec(size_t record, rngKey_t callKey, uint32_t layer, uint32_t w0,
                             uint32_t w1) {
     rngKey_t expected = rngFold(callKey, RNG_TAG_LAYER, layer);
-    TEST_ASSERT_TRUE(g_execRecords[record].hasExec);
+    TEST_ASSERT_TRUE(g_execRecords[record].hasKey);
     TEST_ASSERT_EQUAL_HEX32(expected.w[0], g_execRecords[record].key.w[0]);
     TEST_ASSERT_EQUAL_HEX32(expected.w[1], g_execRecords[record].key.w[1]);
     TEST_ASSERT_EQUAL_HEX32(w0, g_execRecords[record].key.w[0]);
@@ -1254,17 +1257,18 @@ void testCalculateGradsHandsEachStepTheLayerKeyOfItsIndex(void) {
     assertLayerExec(4, callKey, 0u, 0x6842c650u, 0xaf1109a3u);
 }
 
-/* Without a key (a NULL call, or a call without .key) no step gets a context. */
-void testCalculateGradsWithoutAKeyHandsNoLayerContext(void) {
+/* Without a key (a NULL call, or a call without .key) no step gets a key; a context that
+ * carries only the scheduler's scratch region derives none. */
+void testCalculateGradsWithoutAKeyHandsNoLayerKey(void) {
     runSpiedGradsCall(NULL);
     TEST_ASSERT_EQUAL_size_t(5, g_execRecordCount);
     for (size_t r = 0; r < 5; r++) {
-        TEST_ASSERT_FALSE(g_execRecords[r].hasExec);
+        TEST_ASSERT_FALSE(g_execRecords[r].hasKey);
     }
     runSpiedGradsCall(&(trainingCall_t){.remat = NULL});
     TEST_ASSERT_EQUAL_size_t(5, g_execRecordCount);
     for (size_t r = 0; r < 5; r++) {
-        TEST_ASSERT_FALSE(g_execRecords[r].hasExec);
+        TEST_ASSERT_FALSE(g_execRecords[r].hasKey);
     }
 }
 
@@ -1617,7 +1621,7 @@ int main(void) {
     RUN_TEST(testAllFrozenModelSkipsBackwardEntirely);
     RUN_TEST(testCalculateGradsFactoryMaxPoolGrowsToBatch2);
     RUN_TEST(testCalculateGradsHandsEachStepTheLayerKeyOfItsIndex);
-    RUN_TEST(testCalculateGradsWithoutAKeyHandsNoLayerContext);
+    RUN_TEST(testCalculateGradsWithoutAKeyHandsNoLayerKey);
     RUN_TEST(testCalculateGradsIsIndependentOfDrawsAroundItsSteps);
     return UNITY_END();
 }

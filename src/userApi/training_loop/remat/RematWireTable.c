@@ -991,6 +991,14 @@ static void deriveInheritedHeader(rematWireTable_t *t, uint16_t id) {
     copyGradShape(w->hdr->shape, shape);
 }
 
+void rematWireTableDeriveInherited(rematWireTable_t *t) {
+    for (size_t id = t->modelSize + 1u; id < t->numWires; id++) {
+        if (t->wires[id].inheritFrom != REMAT_NONE) {
+            deriveInheritedHeader(t, (uint16_t)id);
+        }
+    }
+}
+
 #ifdef ODT_REMAT_VERIFY
 /* Test builds (ODT_REMAT_VERIFY). Poison at Bind stops calloc zeros from
  * masking a read of never-written bytes on the first call (the arena reuses

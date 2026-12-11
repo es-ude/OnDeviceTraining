@@ -3,7 +3,10 @@
 
 #include <stdbool.h>
 
+#include "LossFunction.h"
+#include "Model.h"
 #include "RematScheduler.h"
+#include "Tensor.h"
 
 /* The rows' entry points. External linkage because the const
  * vtable in RematScheduler.c names them. Included only by RematScheduler.c
@@ -36,6 +39,11 @@ void rematHeapEnd(rematScheduler_t *s);
 /* HEAP keeps no private state: a block never outlives the call that opened
  * its range. */
 void rematHeapDeinit(rematScheduler_t *s);
+
+/* The last act of every init, after the row's own blocks: records the sizing mode, sizes the
+ * plan's worst step (rematPlanScratchBytes) and reserves that block, none for 0 B. */
+void rematSchedulerReserveScratch(rematScheduler_t *s, const model_t *m, const lossFuncType_t *lt,
+                                  const tensor_t *inputLike, bool measure);
 
 /* For rows that walk the static plan: every step done and every range
  * closed, else exits naming the row. */

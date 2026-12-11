@@ -2,7 +2,7 @@
 # Rounding and ArithmeticType are linked because Tensor.h -> Quantization.h
 # and LayerConfigAccess.h include their headers.
 
-add_library(RematPlan RematWireTable.c RematDerive.c RematPlan.c RematPlanPolicy.c)
+add_library(RematPlan RematWireTable.c RematDerive.c RematPlan.c RematPlanPolicy.c RematScratch.c)
 target_include_directories(RematPlan PUBLIC include)
 # PUBLIC, like ODT_MEM_PROFILE on StorageApi: tests that link RematPlan
 # directly can #ifdef their poison assertions.
@@ -21,6 +21,8 @@ target_link_libraries(RematPlan PRIVATE
         Rounding
         ArithmeticType
         SymGroupFold
+        AddLayer
+        Scratch
 )
 
 # Remat (#4): the swappable scheduler interface and its rows (ARENA and
@@ -30,6 +32,7 @@ add_library(RematScheduler RematScheduler.c RematArena.c RematHeap.c)
 target_include_directories(RematScheduler PUBLIC include)
 target_link_libraries(RematScheduler PRIVATE
         RematPlan
+        Scratch
         StorageApi
         Layer
         LayerConfigAccess
@@ -53,6 +56,7 @@ target_compile_definitions(RematCheck PUBLIC $<$<BOOL:${ODT_REMAT_CHECK}>:ODT_RE
 target_link_libraries(RematCheck PRIVATE
         RematPlan
         RematScheduler
+        Scratch
         Model
         OpTable
         Layer

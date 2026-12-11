@@ -27,6 +27,7 @@
 #include "Relu.h"
 #include "RematCheck.h"
 #include "RematScheduler.h"
+#include "RematScratch.h"
 #include "Softmax.h"
 #include "StorageApi.h"
 #include "Tensor.h"
@@ -238,7 +239,11 @@ static tensor_t *forwardOnScheduler(const model_t *m, rematScheduler_t *s, tenso
         rematCheckStep(&chk, &st, &op);
         /* From the checked step's layer index only, as in the training driver. */
         layerExec_t exStorage;
-        const layerExec_t *ex = layerExecForLayer(callKey, st.layer, NULL, &exStorage);
+        const layerExec_t *ex = layerExecForLayer(callKey, st.layer, &s->scratch, &exStorage);
+#ifdef ODT_REMAT_VERIFY
+        size_t need = rematStepScratchBytes(m, label != NULL ? &funcType : NULL, &st, &op, label,
+                                            /*measure=*/false);
+#endif
         switch (st.kind) {
         case REMAT_STEP_FORWARD: {
             layer_t *layer = m->layers[st.layer];
@@ -248,6 +253,7 @@ static tensor_t *forwardOnScheduler(const model_t *m, rematScheduler_t *s, tenso
         case REMAT_STEP_LOSS_FORWARD:
             /* All of it before rematDone releases ACT n. */
             if (label != NULL) {
+                rematRequireEvalLoss(s, &funcType, "inferenceWithLoss");
                 *loss = lossFunctions[funcType].forward(op.in[0], label, forwardReduction, ex);
             }
             output = getTensorLike(op.in[0]);
@@ -259,6 +265,9 @@ static tensor_t *forwardOnScheduler(const model_t *m, rematScheduler_t *s, tenso
                         (unsigned)st.kind, (unsigned)st.layer);
             exit(1);
         }
+#ifdef ODT_REMAT_VERIFY
+        rematScratchVerifyStep(s, &st, need);
+#endif
         rematDone(s, &st);
     }
     rematCheckFinish(&chk);
@@ -278,7 +287,7 @@ tensor_t *inference(const model_t *m, tensor_t *input) {
         return inferChain(m, input);
     }
     rematScheduler_t s;
-    rematHeapInitEval(&s, m, input);
+    rematHeapInitEval(&s, m, input, NULL);
     tensor_t *output = inferenceDagOnScheduler(m, &s, input);
     rematSchedulerDeinit(&s);
     return output;
@@ -309,7 +318,7 @@ tensor_t **inferenceBatched(const model_t *m, batch_t *batch) {
      * shape and dtype or exits at bind. */
     batchView_t keyView;
     rematScheduler_t s;
-    rematHeapInitEval(&s, m, batchViewOf(&keyView, batch->samples[0]->item));
+    rematHeapInitEval(&s, m, batchViewOf(&keyView, batch->samples[0]->item), NULL);
     for (size_t i = 0; i < batch->size; i++) {
         batchView_t itemView;
         tensorArr[i] =
@@ -360,7 +369,7 @@ inferenceStats_t *inferenceWithLoss(const model_t *m, tensor_t *input, tensor_t 
     modelRequireValid(m, "inferenceWithLoss");
     if (!modelIsChain(m)) {
         rematScheduler_t s;
-        rematHeapInitEval(&s, m, input);
+        rematHeapInitEval(&s, m, input, &funcType);
         inferenceStats_t *inferenceStats =
             inferenceOnScheduler(m, input, label, funcType, forwardReduction, &s, callKey);
         rematSchedulerDeinit(&s);

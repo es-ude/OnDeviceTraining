@@ -17,6 +17,7 @@
 #include "OpTable.h"
 #include "RematCheck.h"
 #include "RematScheduler.h"
+#include "RematScratch.h"
 #include "StorageApi.h"
 #include "Tensor.h"
 #include "TensorApi.h"
@@ -96,7 +97,11 @@ static trainingStats_t *calculateGradsImpl(const model_t *m, lossConfig_t lossCo
         /* From the checked step's layer index only, so the scheduler cannot
          * change which draws a layer sees. */
         layerExec_t exStorage;
-        const layerExec_t *ex = layerExecForLayer(callKey, st.layer, NULL, &exStorage);
+        const layerExec_t *ex = layerExecForLayer(callKey, st.layer, &s->scratch, &exStorage);
+#ifdef ODT_REMAT_VERIFY
+        size_t need =
+            rematStepScratchBytes(m, &lossConfig.funcType, &st, &op, label, /*measure=*/false);
+#endif
         switch (st.kind) {
         case REMAT_STEP_FORWARD:
             opFunctions[layer->type].forward(layer, op.in, op.k, op.out, ex);
@@ -145,7 +150,7 @@ static trainingStats_t *calculateGradsImpl(const model_t *m, lossConfig_t lossCo
             break;
         }
         case REMAT_STEP_SUM:
-            addAccumulate(op.in[0], op.out, NULL);
+            addAccumulate(op.in[0], op.out, &s->scratch);
             break;
         default:
             /* The validator names it first when compiled in. */
@@ -153,6 +158,9 @@ static trainingStats_t *calculateGradsImpl(const model_t *m, lossConfig_t lossCo
                         (unsigned)st.kind, (unsigned)st.layer);
             exit(1);
         }
+#ifdef ODT_REMAT_VERIFY
+        rematScratchVerifyStep(s, &st, need);
+#endif
         rematDone(s, &st);
     }
     rematCheckFinish(&chk);

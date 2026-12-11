@@ -19,12 +19,18 @@ void rematHeapInit(rematScheduler_t *s, const model_t *m, lossConfig_t loss,
     *s = (rematScheduler_t){.type = REMAT_HEAP, .fns = &rematSchedulerFunctions[REMAT_HEAP]};
     rematWireTableInit(&s->wires, m, loss, inputLike);
     rematPlanBuild(&s->plan, s->wires, m, spec);
+    rematSchedulerReserveScratch(s, m, &loss.funcType, inputLike,
+                                 spec != NULL && spec->measureScratch);
 }
 
-void rematHeapInitEval(rematScheduler_t *s, const model_t *m, const tensor_t *inputLike) {
+void rematHeapInitEval(rematScheduler_t *s, const model_t *m, const tensor_t *inputLike,
+                       const lossFuncType_t *lossType) {
     *s = (rematScheduler_t){.type = REMAT_HEAP, .fns = &rematSchedulerFunctions[REMAT_HEAP]};
     rematWireTableInitEval(&s->wires, m, inputLike);
+    s->hasEvalLoss = lossType != NULL;
+    s->evalLossType = lossType != NULL ? *lossType : MSE;
     rematPlanBuildEval(&s->plan, s->wires, m);
+    rematSchedulerReserveScratch(s, m, lossType, inputLike, false);
 }
 
 void rematHeapBegin(rematScheduler_t *s) {

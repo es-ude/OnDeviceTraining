@@ -1,0 +1,183 @@
+#define SOURCE_FILE "UNIT_TEST_SCRATCH_STACK"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "CalculateGradsSequential.h"
+#include "FlattenApi.h"
+#include "InferenceApi.h"
+#include "LayerNormApi.h"
+#include "LayerQuant.h"
+#include "LinearApi.h"
+#include "LossFunction.h"
+#include "MemProfile.h"
+#include "Model.h"
+#include "RematScheduler.h"
+#include "ScratchModels.h"
+#include "SoftmaxApi.h"
+#include "StorageApi.h"
+#include "Tensor.h"
+#include "unity.h"
+
+void setUp(void) {}
+void tearDown(void) {}
+
+/* A scheduler call's stack holds frames and terms in channels, kernel size and rank, never one
+ * in the spatial size or the sequence length: those buffers live in the scheduler's scratch
+ * block. Each test measures one call at two sizes on an ARENA LIVENESS scheduler. */
+#define STACK_TOLERANCE 256
+#define STACK_REGION (4u << 20)
+
+static const rematPlanSpec_t g_liveness = {.policy = REMAT_PLAN_LIVENESS};
+
+typedef struct stackCall {
+    const model_t *m;
+    lossConfig_t loss;
+    tensor_t *x;
+    tensor_t *y;
+    rematScheduler_t *s;
+} stackCall_t;
+
+/* Both run on measurePeakStackBytes's thread: no Unity assert may fire there. */
+static void trainingCall(void *arg) {
+    stackCall_t *c = arg;
+    freeTrainingStats(calculateGradsSequential(c->m, c->loss, REDUCTION_MEAN, c->x, c->y,
+                                               &(trainingCall_t){.remat = c->s}));
+}
+
+static void evalCall(void *arg) {
+    stackCall_t *c = arg;
+    freeInferenceStats(inferenceWithLoss(c->m, c->x, c->y, c->loss.funcType, REDUCTION_MEAN,
+                                         &(trainingCall_t){.remat = c->s}));
+}
+
+/* One warm training call first, so a lazily sized buffer does not count. */
+static size_t peakStackOf(const model_t *m, lossConfig_t loss, tensor_t *x, tensor_t *y,
+                          bool eval) {
+    rematScheduler_t s;
+    rematArenaInit(&s, m, loss, x, &g_liveness);
+    stackCall_t c = {.m = m, .loss = loss, .x = x, .y = y, .s = &s};
+    trainingCall(&c);
+    size_t peak = measurePeakStackBytes(eval ? evalCall : trainingCall, &c, STACK_REGION);
+    rematSchedulerDeinit(&s);
+    return peak;
+}
+
+static const char *const g_armName[] = {"FLOAT32", "SYM8 packed", "BFP m8 g16"};
+
+static void assertBlockStackFlat(bool eval) {
+    for (int arm = SM_FLOAT32; arm <= SM_BFP; arm++) {
+        size_t peak[2];
+        const size_t sizes[2] = {8, 16};
+        for (size_t k = 0; k < 2; k++) {
+            smBlock_t f;
+            smBlockBuild(&f, (smArm_t)arm, 4, 24, sizes[k]);
+            peak[k] = peakStackOf(&f.m, defaultLossConfig(CROSS_ENTROPY), f.x, f.y, eval);
+            smBlockFree(&f);
+        }
+        TEST_ASSERT_INT_WITHIN_MESSAGE(STACK_TOLERANCE, 0, (int)peak[1] - (int)peak[0],
+                                       g_armName[arm]);
+    }
+}
+
+void testTrainingStackDoesNotGrowWithTheSpatialSize(void) {
+    assertBlockStackFlat(false);
+}
+
+void testEvalStackDoesNotGrowWithTheSpatialSize(void) {
+    assertBlockStackFlat(true);
+}
+
+/* x [1, L, 4] -> Linear 4->8 (rank 3) -> LayerNorm over the 8 channels, so its statistics have
+ * one row per position -> Flatten -> Linear 8L->3 -> Softmax, FLOAT32 under cross-entropy. */
+#define LN_LAYERS 5
+static size_t layerNormChainStack(size_t L) {
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, smFloatQ());
+    const rngKey_t key = rngFold(rngKeyFromSeed(3u), RNG_TAG_INIT, 0u);
+    layerNormInit_t ln = {.normalizedShape = (size_t[]){8}, .numNormDims = 1, .eps = 1e-5f};
+    layer_t *model[LN_LAYERS] = {
+        linearLayerInit(&(linearInit_t){.inFeatures = 4, .outFeatures = 8, .weightInit.key = &key},
+                        &lq),
+        layerNormLayerInit(&ln, &lq),
+        flattenLayerInit(),
+        linearLayerInit(
+            &(linearInit_t){.inFeatures = 8 * L, .outFeatures = 3, .weightInit.key = &key}, &lq),
+        softmaxLayerInit(&lq),
+    };
+    tensor_t *x = smTensor((size_t[]){1, L, 4}, 3);
+    tensor_t *y = smLabel(1, 3);
+    size_t peak =
+        peakStackOf(&MODEL_CHAIN(model, LN_LAYERS), defaultLossConfig(CROSS_ENTROPY), x, y, false);
+    for (size_t j = 0; j < LN_LAYERS; j++) {
+        smFreeLayer(model[j]);
+    }
+    freeTensor(x);
+    freeTensor(y);
+    return peak;
+}
+
+void testLayerNormTrainingStackDoesNotGrowWithTheSequenceLength(void) {
+    size_t shortSeq = layerNormChainStack(64);
+    size_t longSeq = layerNormChainStack(256);
+    TEST_ASSERT_INT_WITHIN(STACK_TOLERANCE, 0, (int)longSeq - (int)shortSeq);
+}
+
+/* x [1, 3, H, H] -> Conv2d 3->4 k3 p1 -> Softmax over all of a sample, FLOAT32 under MSE. */
+static size_t softmaxMseStack(size_t H) {
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, smFloatQ());
+    const rngKey_t key = rngFold(rngKeyFromSeed(4u), RNG_TAG_INIT, 0u);
+    layer_t *model[2] = {
+        conv2dLayerInit(&(conv2dInit_t){.inChannels = 3,
+                                        .outChannels = 4,
+                                        .kernelSize = 3,
+                                        .stride = 1,
+                                        .padding = EXPLICIT,
+                                        .paddingAmount = 1,
+                                        .groups = 1,
+                                        .weightInit.key = &key},
+                        &lq),
+        softmaxLayerInit(&lq),
+    };
+    tensor_t *x = smTensor((size_t[]){1, 3, H, H}, 4);
+    tensor_t *y = smTensor((size_t[]){1, 4, H, H}, 4);
+    size_t peak = peakStackOf(&MODEL_CHAIN(model, 2), defaultLossConfig(MSE), x, y, false);
+    smFreeLayer(model[0]);
+    smFreeLayer(model[1]);
+    freeTensor(x);
+    freeTensor(y);
+    return peak;
+}
+
+void testSoftmaxMseTrainingStackDoesNotGrowWithTheSpatialSize(void) {
+    size_t small = softmaxMseStack(8);
+    size_t large = softmaxMseStack(16);
+    TEST_ASSERT_INT_WITHIN(STACK_TOLERANCE, 0, (int)large - (int)small);
+}
+
+/* The KWT's LayerNorm statistics have one row per token and sample (G = B * T). */
+static size_t kwtStack(size_t frames) {
+    smKwt_t f;
+    smKwtBuild(&f, frames, 2);
+    size_t peak = peakStackOf(&f.m, defaultLossConfig(CROSS_ENTROPY), f.x, f.y, false);
+    smKwtFree(&f);
+    return peak;
+}
+
+void testKwtTrainingStackDoesNotGrowWithTheSequenceLength(void) {
+    size_t shortSeq = kwtStack(15);
+    size_t longSeq = kwtStack(127);
+    TEST_ASSERT_INT_WITHIN(STACK_TOLERANCE, 0, (int)longSeq - (int)shortSeq);
+}
+
+int main(void) {
+    UNITY_BEGIN();
+    RUN_TEST(testTrainingStackDoesNotGrowWithTheSpatialSize);
+    RUN_TEST(testEvalStackDoesNotGrowWithTheSpatialSize);
+    RUN_TEST(testLayerNormTrainingStackDoesNotGrowWithTheSequenceLength);
+    RUN_TEST(testSoftmaxMseTrainingStackDoesNotGrowWithTheSpatialSize);
+    RUN_TEST(testKwtTrainingStackDoesNotGrowWithTheSequenceLength);
+    return UNITY_END();
+}

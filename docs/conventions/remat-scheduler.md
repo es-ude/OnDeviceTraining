@@ -465,9 +465,9 @@ decisions and those with nothing in force yet are left out.
   `ODT_REMAT_VERIFY` poisons them, like BFP, with a byte pattern. For the merge
   mix rule SYM and ASYM are of the SYM_INT32 class. In-place dx stays FLOAT32
   and SYM_INT32 only (remat D41): a packed dx next to a SYM_INT32 dy gets its
-  own bytes. Every funnel op converts a packed operand into int32 stack
-  scratch for the duration of the op, so the wire bytes are not the whole
-  transient footprint.
+  own bytes. Every funnel op converts a packed operand into int32 scratch
+  for the duration of the op, so the wire bytes are not the whole transient
+  footprint; under a scheduler that scratch is its block (remat D66).
 - **remat D63** Inherited gradient configs. Two gradient wires take their
   config from another wire's live header instead of a layer's `propLossQ`:
   the loss seed from ACT n (the model output it is the gradient of, unless a
@@ -518,6 +518,36 @@ decisions and those with nothing in force yet are left out.
   adds into a gradient another reader already opened (an ACC write), so
   that rule of the planner's copy of C is checked by a hand-derived test
   only.
+- **remat D66** The scratch block. Every scheduler reserves one block beside
+  the arena, sized at init for the worst step of its plan (TRAIN and EVAL),
+  and the driver hands it to every step (`layerExecForLayer`, the SUM's
+  `addAccumulate`); `rematReport_t.scratchBytes` reports it and an init
+  reserves exactly `arenaBytes + metadataBytes + scratchBytes`. The arena,
+  its placement and every arena number are unchanged. No block for 0 B. One
+  block per scheduler, never a static one: a scheduler is one training
+  stream, and an MCU may run several.
+  - Sizing. Each FORWARD, REFORWARD and BACKWARD step by its layer's sizing
+    function, the SUM by `addAccumulateScratchBytes`, the loss steps by the
+    loss's functions with the label unknown (the bound over the labels it
+    accepts); an eval-only scheduler sizes the loss it was given and its
+    eval driver refuses another. `rematPlanSpec_t.measureScratch` sizes
+    the measurable steps by running their walks on a measuring region
+    instead (non-measurable steps, SUM and loss steps keep their functions);
+    eval-only schedulers always use the functions. `ODT_REMAT_VERIFY` builds
+    check a measured init step by step against the functions, and every
+    call's step against its function with the live label: a step whose
+    region peak differs exits naming the step.
+  - Sized on the bound headers, before any range opens: in place means the
+    same `tensor_t` or equal non-NULL data, and no funnel step sees two
+    distinct headers that share bytes (in-place dx chains are
+    scratch-free transparent layers).
+  - Inputs the bind does not key: the parameter and grad storage dtypes and
+    the BFP group geometry. Requantizing a parameter, or changing a BFP
+    template's group size, after init needs a scheduler re-init; otherwise
+    a take may not fit and exits. `rematPlanScratchBytes` may be called
+    between calls and re-sizes from the model as it is now; applying a new
+    size still needs a re-init until a re-plan hook (re-plan table,
+    placement and block after a structural change) exists.
 
 **Row contract** (in full above).
 - **remat R1** A row writes a header's `data` pointer only through

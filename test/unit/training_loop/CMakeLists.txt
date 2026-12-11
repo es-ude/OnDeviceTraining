@@ -139,6 +139,24 @@ add_elastic_ai_unit_test(
         Distributions
         RNG
         odt_test_death
+        odt_test_scratch_models
+        Conv1d
+        Conv2dApi
+        Conv2d
+        GlobalPool2dApi
+        GlobalAvgPool2d
+        ClsPosEmbedApi
+        ClsPosEmbed
+        MultiHeadAttentionApi
+        MultiHeadAttention
+        LayerNorm
+        GeluApi
+        Gelu
+        SelectTokenApi
+        SelectToken
+        BatchNorm1dApi
+        BatchNorm1d
+        LayerExec
         odt_test_dag_fixtures
 )
 target_include_directories(UnitTestRematScheduler PRIVATE

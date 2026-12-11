@@ -162,6 +162,10 @@ void rematWireTableFree(rematWireTable_t *t);
 void rematWireTableBind(rematWireTable_t *t, const model_t *m, lossFuncType_t lt, rematMode_t mode,
                         tensor_t *input);
 void rematWireTableUnbind(rematWireTable_t *t); /* ACT 0 hdr = NULL, inPlace = NULL */
+/* After a TRAIN rematWireTableBind and outside a call: derives every inherited GRAD header's
+ * content (config and shape) in id order, as rematWireBind would, and binds no data. Sizing
+ * reads those headers before any range opens; every source has a lower id than its heir. */
+void rematWireTableDeriveInherited(rematWireTable_t *t);
 
 /* The row SDK: the ONLY writers of a header's ->data. Call after this
  * call's rematWireTableBind; bind and release chain roots only; bytes must be

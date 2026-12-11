@@ -1,7 +1,6 @@
 #define SOURCE_FILE "SCRATCH_CASE"
 
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
 #include "OpTable.h"
@@ -251,11 +250,17 @@ typedef struct blob {
     size_t len, cap;
 } blob_t;
 
+/* Grows by reserve, copy, release (StorageApi cannot resize). Every blob is freed before checkCase
+ * reads the live byte count, so the snapshots do not count as a leak. */
 static void blobPut(blob_t *b, const void *p, size_t n) {
     if (b->len + n > b->cap) {
         b->cap = (b->len + n) * 2u + 64u;
-        b->bytes = realloc(b->bytes, b->cap);
-        TEST_ASSERT_NOT_NULL(b->bytes);
+        uint8_t *grown = reserveMemory(b->cap);
+        if (b->len > 0) {
+            memcpy(grown, b->bytes, b->len);
+        }
+        freeReservedMemory(b->bytes);
+        b->bytes = grown;
     }
     if (n > 0) {
         memcpy(b->bytes + b->len, p, n);
@@ -376,8 +381,8 @@ static const char *canaryChange(const scFixture_t *f, blob_t *before) {
     blob_t after = snapshot(f);
     const char *state = changedState(f, before);
     bool untouched = blobEqual(before, &after);
-    free(before->bytes);
-    free(after.bytes);
+    freeReservedMemory(before->bytes);
+    freeReservedMemory(after.bytes);
     if (state != NULL) {
         return state;
     }
@@ -488,8 +493,8 @@ static bool checkCase(const scFamily_t *fam, const scratchCase_t *c, char *msg, 
             ok = fail(fam->name, c->train ? LEG_BACKWARD : LEG_FORWARD, c, msg, n,
                       "the run without a region wrote other bytes (twin)");
         }
-        free(a.bytes);
-        free(b.bytes);
+        freeReservedMemory(a.bytes);
+        freeReservedMemory(b.bytes);
         fam->release(&twin);
     }
     fam->release(&f);

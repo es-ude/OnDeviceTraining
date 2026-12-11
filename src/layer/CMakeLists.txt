@@ -337,6 +337,11 @@ target_link_libraries(OpTable PRIVATE
         ClsPosEmbed
         MultiHeadAttention
         AddLayer
+        MaxPool1d
+        AvgPool1d
+        AdaptiveAvgPool1d
+        Softmax
+        QuantizationLayer
         ArithmeticType
         Layer
         Tensor

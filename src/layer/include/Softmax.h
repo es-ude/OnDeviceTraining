@@ -2,6 +2,8 @@
 #define ENV5_RUNTIME_SOFTMAX_H
 
 #include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 
 #include "ArithmeticType.h"
 #include "BfpSoftmaxExp.h"
@@ -49,5 +51,11 @@ void softmaxBackward(layer_t *softmaxLayer, tensor_t *input, tensor_t *loss, ten
                      const layerExec_t *exec);
 
 void softmaxCalcOutputShape(layer_t *softmaxLayer, shape_t *inputShape, shape_t *outputShape);
+
+/* The op row's sizing functions (the contract is on opForwardScratchFn_t in OpTable.h); k is
+ * ignored. */
+size_t softmaxForwardScratchBytes(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *out);
+size_t softmaxBackwardScratchBytes(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *dy,
+                                   tensor_t *const *dx, const uint8_t *dxMode);
 
 #endif // ENV5_RUNTIME_SOFTMAX_H

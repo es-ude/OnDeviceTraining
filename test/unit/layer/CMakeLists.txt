@@ -936,3 +936,25 @@ target_link_libraries(UnitTestLayerScratchKwt PRIVATE
         RNG
 )
 __register_target_as_unit_test(UnitTestLayerScratchKwt)
+
+add_executable(UnitTestLayerScratchPoolNorm UnitTestLayerScratchPoolNorm.c)
+target_link_libraries(UnitTestLayerScratchPoolNorm PRIVATE
+        unity
+        odt_test_scratch_case
+        OpTable
+        CommonLayerLibs
+        Pool1dApi
+        AdaptivePool1dApi
+        SoftmaxApi
+        QuantLayerApi
+        LayerQuant
+        LayerExec
+        Kernel
+        ArithmeticType
+        Quantization
+        QuantizationApi
+        Tensor
+        TensorApi
+        RNG
+)
+__register_target_as_unit_test(UnitTestLayerScratchPoolNorm)

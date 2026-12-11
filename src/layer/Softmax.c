@@ -724,3 +724,56 @@ void softmaxCalcOutputShape(layer_t *softmaxLayer, shape_t *inputShape, shape_t 
            inputShape->numberOfDimensions * sizeof(size_t));
     outputShape->numberOfDimensions = inputShape->numberOfDimensions;
 }
+
+/* ctx is left out of the binds below: the funnel reads it only through an arm's kernelScratch,
+ * and no Softmax arm has one. */
+size_t softmaxForwardScratchBytes(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *out) {
+    (void)k;
+    const softmaxConfig_t *cfg = layer->config->softmax;
+    arithmetic_t math = cfg->forwardMath;
+    const bfpQConfig_t *anchor = NULL;
+    if (math.type == ARITH_BFP) {
+        anchor = cfg->outputQ->qConfig;
+    } else {
+        math = (arithmetic_t){.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY};
+    }
+    return executeOpDescScratchBytes(&softmaxForwardOp,
+                                     &(opBind_t){.inputs = {in[0]},
+                                                 .nInputs = 1,
+                                                 .arithmetic = math,
+                                                 .mode = OUT_WRITE,
+                                                 .bfpAnchor = anchor},
+                                     out);
+}
+
+/* The FLOAT32 arm holds one s row; the SYM arm holds its three float rows and the s row on
+ * top of them. */
+size_t softmaxBackwardScratchBytes(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *dy,
+                                   tensor_t *const *dx, const uint8_t *dxMode) {
+    (void)k;
+    (void)dxMode;
+    const softmaxConfig_t *cfg = layer->config->softmax;
+    size_t rows;
+    size_t rowLen;
+    tensorShapeRows(in[0]->shape, &rows, &rowLen);
+    size_t sRow = odtScratchRound(rowLen * sizeof(float));
+    switch (cfg->propLossMath.type) {
+    case ARITH_FLOAT32:
+        return sRow;
+    case ARITH_SYM_INT32: {
+        size_t n = calcNumberOfElementsByTensor(in[0]);
+        return n == 0 ? 0 : 3 * odtScratchRound(n * sizeof(float)) + sRow;
+    }
+    default:
+        if (dx[0] == NULL) {
+            return 0;
+        }
+        return executeOpDescScratchBytes(&softmaxPropLossOp,
+                                         &(opBind_t){.inputs = {in[0], dy},
+                                                     .nInputs = 2,
+                                                     .arithmetic = cfg->propLossMath,
+                                                     .mode = OUT_WRITE,
+                                                     .bfpAnchor = cfg->propLossQ->qConfig},
+                                         dx[0]);
+    }
+}

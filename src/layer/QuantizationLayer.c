@@ -186,3 +186,35 @@ void quantizationCalcOutputShape(layer_t *layer, shape_t *inputShape, shape_t *o
            inputShape->numberOfDimensions * sizeof(size_t));
     outputShape->numberOfDimensions = inputShape->numberOfDimensions;
 }
+
+/* Both directions convert through executeConvert, which takes nothing from a region, except
+ * the backward BFP -> BFP re-block, a funnel op. */
+size_t quantizationForwardScratchBytes(layer_t *layer, tensor_t *const *in, uint8_t k,
+                                       tensor_t *out) {
+    (void)layer;
+    (void)in;
+    (void)k;
+    (void)out;
+    return 0;
+}
+
+size_t quantizationBackwardScratchBytes(layer_t *layer, tensor_t *const *in, uint8_t k,
+                                        tensor_t *dy, tensor_t *const *dx, const uint8_t *dxMode) {
+    (void)layer;
+    (void)in;
+    (void)k;
+    (void)dxMode;
+    if (dy->quantization->type != BFP || dx[0]->quantization->type != BFP) {
+        return 0;
+    }
+    const bfpQConfig_t *target = dx[0]->quantization->qConfig;
+    return executeOpDescScratchBytes(
+        &quantizationPropLossOp,
+        &(opBind_t){
+            .inputs = {dy},
+            .nInputs = 1,
+            .arithmetic = {.type = ARITH_BFP, .roundingMode = target->roundingMode},
+            .mode = OUT_WRITE,
+        },
+        dx[0]);
+}

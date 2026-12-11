@@ -2,6 +2,7 @@
 #define ODT_MAX_POOL_1D_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 
@@ -50,5 +51,11 @@ void maxPool1dBackwardKernelBfpRaw(tensor_t **ops, size_t n, tensor_t *rawOut, t
                                    const void *ctx, struct rngStream *rs);
 
 void maxPool1dCalcOutputShape(layer_t *layer, shape_t *inputShape, shape_t *outputShape);
+
+/* The op row's sizing functions (the contract is on opForwardScratchFn_t in OpTable.h); k is
+ * ignored. */
+size_t maxPool1dForwardScratchBytes(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *out);
+size_t maxPool1dBackwardScratchBytes(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *dy,
+                                     tensor_t *const *dx, const uint8_t *dxMode);
 
 #endif // ODT_MAX_POOL_1D_H

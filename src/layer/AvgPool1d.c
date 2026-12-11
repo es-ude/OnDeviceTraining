@@ -549,3 +549,44 @@ void avgPool1dCalcOutputShape(layer_t *layer, shape_t *inputShape, shape_t *outp
     outputShape->dimensions[2] = geom.outputLength;
     setOrderOfDimsForNewTensor(inputShape->numberOfDimensions, outputShape->orderOfDimensions);
 }
+
+/* The binds below are the walks' binds without key and scratch. ctx is the walk's too, though no
+ * arm reads it through a kernelScratch. */
+size_t avgPool1dForwardScratchBytes(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *out) {
+    (void)k;
+    const avgPool1dConfig_t *cfg = layer->config->avgPool1d;
+    return executeOpDescScratchBytes(
+        &avgPool1dForwardOp,
+        &(opBind_t){
+            .inputs = {in[0]},
+            .nInputs = 1,
+            .arithmetic = cfg->forwardMath,
+            .mode = OUT_WRITE,
+            .bfpAnchor = cfg->forwardMath.type == ARITH_BFP
+                             ? bfpWireAnchor(cfg->outputQ, "AvgPool1d forward")
+                             : NULL,
+            .ctx = cfg,
+        },
+        out);
+}
+
+size_t avgPool1dBackwardScratchBytes(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *dy,
+                                     tensor_t *const *dx, const uint8_t *dxMode) {
+    (void)in;
+    (void)k;
+    (void)dxMode;
+    const avgPool1dConfig_t *cfg = layer->config->avgPool1d;
+    return executeOpDescScratchBytes(
+        &avgPool1dPropLossOp,
+        &(opBind_t){
+            .inputs = {dy},
+            .nInputs = 1,
+            .arithmetic = cfg->propLossMath,
+            .mode = OUT_WRITE,
+            .bfpAnchor = cfg->propLossMath.type == ARITH_BFP
+                             ? bfpWireAnchor(cfg->propLossQ, "AvgPool1d backward")
+                             : NULL,
+            .ctx = cfg,
+        },
+        dx[0]);
+}

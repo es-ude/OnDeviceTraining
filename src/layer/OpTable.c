@@ -1,14 +1,19 @@
 #define SOURCE_FILE "OP_TABLE"
 
 #include "OpTable.h"
+#include "AdaptiveAvgPool1d.h"
 #include "AddLayer.h"
+#include "AvgPool1d.h"
 #include "ClsPosEmbed.h"
 #include "Conv1d.h"
 #include "Conv1dTransposed.h"
 #include "Conv2d.h"
 #include "Gelu.h"
 #include "Linear.h"
+#include "MaxPool1d.h"
 #include "MultiHeadAttention.h"
+#include "QuantizationLayer.h"
+#include "Softmax.h"
 
 /* The one forward rank rule: every layer keeps its input rank except Flatten and
  * SelectToken, which yield rank 2. Dispatches through layerFunctions[] at call time, never
@@ -90,16 +95,20 @@ const opFunctions_t opFunctions[] = {
     [BATCHNORM1D] = UNARY_NO_SCRATCH(OP_READS_ALWAYS),
     [RELU] = TRANSPARENT(OP_READS_ALWAYS),
     [RELU6] = TRANSPARENT(OP_READS_ALWAYS),
-    [SOFTMAX] = UNARY_NO_SCRATCH(OP_READS_ALWAYS),
+    [SOFTMAX] = UNARY(OP_READS_ALWAYS, softmaxForwardScratchBytes, softmaxBackwardScratchBytes),
     [GELU] = UNARY(OP_READS_ALWAYS, geluForwardScratchBytes, geluBackwardScratchBytes),
     /* Pools route dy by argmax indices or window geometry; Flatten reshapes; Quantization is
      * straight-through; Dropout uses its stored mask and p. */
-    [MAXPOOL1D] = UNARY_NO_SCRATCH(OP_READS_NEVER),
-    [AVGPOOL1D] = UNARY_NO_SCRATCH(OP_READS_NEVER),
-    [ADAPTIVE_AVGPOOL1D] = UNARY_NO_SCRATCH(OP_READS_NEVER),
+    [MAXPOOL1D] =
+        UNARY(OP_READS_NEVER, maxPool1dForwardScratchBytes, maxPool1dBackwardScratchBytes),
+    [AVGPOOL1D] =
+        UNARY(OP_READS_NEVER, avgPool1dForwardScratchBytes, avgPool1dBackwardScratchBytes),
+    [ADAPTIVE_AVGPOOL1D] = UNARY(OP_READS_NEVER, adaptiveAvgPool1dForwardScratchBytes,
+                                 adaptiveAvgPool1dBackwardScratchBytes),
     [GLOBAL_AVGPOOL2D] = UNARY_NO_SCRATCH(OP_READS_NEVER),
     [FLATTEN] = TRANSPARENT(OP_READS_NEVER),
-    [QUANTIZATION] = UNARY_NO_SCRATCH(OP_READS_NEVER),
+    [QUANTIZATION] =
+        UNARY(OP_READS_NEVER, quantizationForwardScratchBytes, quantizationBackwardScratchBytes),
     [DROPOUT] = TRANSPARENT(OP_READS_NEVER),
     /* ClsPosEmbed's dx is dy transposed back and its grads are sums of dy. */
     [CLS_POS_EMBED] =

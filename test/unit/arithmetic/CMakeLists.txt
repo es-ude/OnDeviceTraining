@@ -174,6 +174,8 @@ add_elastic_ai_unit_test(
         odt_test_scale
         DyadicScale
         Tensor
+        MemProfile
+        StorageApi
 )
 
 add_elastic_ai_unit_test(
@@ -259,6 +261,8 @@ add_elastic_ai_unit_test(
         Arithmetic
         Tensor
         Quantization
+        MemProfile
+        StorageApi
 )
 
 add_elastic_ai_unit_test(

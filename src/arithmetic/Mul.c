@@ -55,26 +55,22 @@ static uint8_t symProductWidth(uint8_t aBits, uint8_t bBits) {
 void mulSymInt32Tensors(tensor_t *aTensor, tensor_t *bTensor, tensor_t *outputTensor) {
     size_t numberOfValues = calcNumberOfElementsByTensor(aTensor);
 
-    int32_t aValues[numberOfValues];
-    int32_t bValues[numberOfValues];
-    readBytesAsInt32Array(numberOfValues, aTensor->data, aValues);
-    readBytesAsInt32Array(numberOfValues, bTensor->data, bValues);
-
-    int32_t output[numberOfValues];
-    for (size_t i = 0; i < numberOfValues; i++) {
-        output[i] = mulInt32s(aValues[i], bValues[i]);
-    }
-
     symInt32QConfig_t *aConfig = aTensor->quantization->qConfig;
     symInt32QConfig_t *bConfig = bTensor->quantization->qConfig;
-    /* read both widths before any config write: the output may alias an operand */
+    /* read widths and scales before any write: the output may alias an operand */
     uint8_t width = symProductWidth(aConfig->qMaxBits, bConfig->qMaxBits);
+    float scale = canonProductScale(loadCanonScale(&aConfig->scale),
+                                    loadCanonScale(&bConfig->scale), ODT_SCALE_NEAREST);
 
-    memcpy(outputTensor->data, output, numberOfValues * sizeof(int32_t));
+    for (size_t i = 0; i < numberOfValues; i++) {
+        size_t byteIndex = i * sizeof(int32_t);
+        int32_t product = mulInt32s(readBytesAsInt32(&aTensor->data[byteIndex]),
+                                    readBytesAsInt32(&bTensor->data[byteIndex]));
+        memcpy(&outputTensor->data[byteIndex], &product, sizeof(int32_t));
+    }
+
     symInt32QConfig_t *outputConfig = outputTensor->quantization->qConfig;
-    storeCanonScale(&outputConfig->scale,
-                    canonProductScale(loadCanonScale(&aConfig->scale),
-                                      loadCanonScale(&bConfig->scale), ODT_SCALE_NEAREST));
+    storeCanonScale(&outputConfig->scale, scale);
     outputConfig->qMaxBits = width;
 }
 

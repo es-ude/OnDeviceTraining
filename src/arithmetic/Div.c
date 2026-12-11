@@ -53,23 +53,21 @@ float divFloat32s(float a, float b) {
 void divSymInt32Tensors(tensor_t *aTensor, tensor_t *bTensor, tensor_t *outputTensor) {
     size_t numberOfValues = calcNumberOfElementsByTensor(aTensor);
 
-    int32_t aValues[numberOfValues];
-    int32_t bValues[numberOfValues];
-    readBytesAsInt32Array(numberOfValues, aTensor->data, aValues);
-    readBytesAsInt32Array(numberOfValues, bTensor->data, bValues);
-
-    int32_t output[numberOfValues];
-    for (size_t i = 0; i < numberOfValues; i++) {
-        output[i] = DIV_FUNC_INT(aValues[i], bValues[i]);
-    }
-
     symInt32QConfig_t *aConfig = aTensor->quantization->qConfig;
     symInt32QConfig_t *bConfig = bTensor->quantization->qConfig;
+    /* read the scales before any write: the output may alias an operand */
+    float scale =
+        canonQuotientScale(loadCanonScale(&aConfig->scale), loadCanonScale(&bConfig->scale));
 
-    memcpy(outputTensor->data, output, numberOfValues * sizeof(int32_t));
+    for (size_t i = 0; i < numberOfValues; i++) {
+        size_t byteIndex = i * sizeof(int32_t);
+        int32_t quotient = DIV_FUNC_INT(readBytesAsInt32(&aTensor->data[byteIndex]),
+                                        readBytesAsInt32(&bTensor->data[byteIndex]));
+        memcpy(&outputTensor->data[byteIndex], &quotient, sizeof(int32_t));
+    }
+
     symInt32QConfig_t *outputConfig = outputTensor->quantization->qConfig;
-    storeCanonScale(&outputConfig->scale, canonQuotientScale(loadCanonScale(&aConfig->scale),
-                                                             loadCanonScale(&bConfig->scale)));
+    storeCanonScale(&outputConfig->scale, scale);
 }
 
 size_t getDivInstructionCounter() {

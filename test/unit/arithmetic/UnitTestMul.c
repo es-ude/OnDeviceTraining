@@ -1,3 +1,4 @@
+#include "MemProfile.h"
 #include "Mul.h"
 #include "Quantization.h"
 #include "Tensor.h"
@@ -99,6 +100,51 @@ void testMulSymInt32TensorsStampIsStaticInTheWidths(void) {
     TEST_ASSERT_EQUAL_UINT8(32, mulStampForWidths(31, 31)); /* 2^60 caps at 32 */
 }
 
+/* Element-wise results, in place over an operand (data and config), against
+ * the plain per-element product and the canonical stamp. */
+void testMulSymInt32TensorsInPlaceOverAnOperand(void) {
+    int32_t aCodes[5] = {-7, 0, 3, 100, -128}, bCodes[5] = {5, 9, -2, 100, -128};
+    symWire_t a, b;
+    symWireInit(&a, aCodes, 5, 8, 0.5f);
+    symWireInit(&b, bCodes, 5, 8, 0.25f);
+    mulSymInt32Tensors(&a.t, &b.t, &a.t);
+    const int32_t expected[5] = {-35, 0, -6, 10000, 16384};
+    TEST_ASSERT_EQUAL_INT32_ARRAY(expected, aCodes, 5);
+    TEST_ASSERT_EQUAL_FLOAT(0.125f, odtScaleToFloat(a.qc.scale));
+    TEST_ASSERT_EQUAL_UINT8(16, a.qc.qMaxBits);
+}
+
+#define MUL_STACK_LONG 16384u
+
+typedef struct mulStackCase {
+    symWire_t a, b, out;
+    int32_t *codes;
+} mulStackCase_t;
+
+static void mulStackRun(void *arg) {
+    mulStackCase_t *c = arg;
+    mulSymInt32Tensors(&c->a.t, &c->b.t, &c->out.t);
+}
+
+static int32_t g_mulCodes[3 * MUL_STACK_LONG];
+
+static size_t mulStackPeak(size_t n) {
+    static mulStackCase_t c;
+    for (size_t i = 0; i < 3 * n; i++) {
+        g_mulCodes[i] = (int32_t)(i % 7) - 3;
+    }
+    symWireInit(&c.a, g_mulCodes, n, 8, 1.f);
+    symWireInit(&c.b, g_mulCodes + n, n, 8, 1.f);
+    symWireInit(&c.out, g_mulCodes + 2 * n, n, 8, 1.f);
+    return measurePeakStackBytes(mulStackRun, &c, 1u << 20);
+}
+
+void testMulSymInt32StackDoesNotGrowWithLength(void) {
+    size_t small = mulStackPeak(64);
+    size_t large = mulStackPeak(MUL_STACK_LONG);
+    TEST_ASSERT_INT_WITHIN(64, 0, (int)large - (int)small);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testMulFloat32ElementWithFloat32TensorInplace);
@@ -107,5 +153,7 @@ int main(void) {
 #endif
     RUN_TEST(testMulSymInt32TensorsStampsProductWidth);
     RUN_TEST(testMulSymInt32TensorsStampIsStaticInTheWidths);
+    RUN_TEST(testMulSymInt32TensorsInPlaceOverAnOperand);
+    RUN_TEST(testMulSymInt32StackDoesNotGrowWithLength);
     return UNITY_END();
 }

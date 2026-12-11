@@ -25,6 +25,23 @@ typedef void (*opForwardFn_t)(layer_t *layer, tensor_t *const *in, uint8_t k, te
 typedef void (*opBackwardFn_t)(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *dy,
                                tensor_t *const *dx, const uint8_t *dxMode, const layerExec_t *exec);
 
+/* The sizing functions of an op row: the exact peak bytes the matching forward or backward call
+ * takes from its region for these headers and this config (the region's peak after the call,
+ * when the region starts empty).
+ * - Pure: reads no ->data, writes no header, config, parameter, grad or running statistic, draws
+ *   no randomness and does not read cfg->training. Callable any number of times, at any time,
+ *   also on a layer no scheduler has placed.
+ * - In place means the same tensor_t.
+ * - Built per op from executeOpDescScratchBytes on the bind the walk builds, from the same
+ *   opDesc_t. Ops in sequence: the max. A take the layer body holds open across ops is added to
+ *   every op it encloses. A take inside a kernel is never added: its arm's kernelScratch owns
+ *   it. Every segment is rounded with odtScratchRound.
+ * The arguments are those of opForwardFn_t / opBackwardFn_t, without exec. */
+typedef size_t (*opForwardScratchFn_t)(layer_t *layer, tensor_t *const *in, uint8_t k,
+                                       tensor_t *out);
+typedef size_t (*opBackwardScratchFn_t)(layer_t *layer, tensor_t *const *in, uint8_t k,
+                                        tensor_t *dy, tensor_t *const *dx, const uint8_t *dxMode);
+
 typedef struct opFunctions {
     opForwardFn_t forward;
     opBackwardFn_t backward;
@@ -34,10 +51,29 @@ typedef struct opFunctions {
     bool accumulatesDx;  /* backward can add into an open dx wire (OP_MODE_ACC) */
     bool dxCopiesDy;     /* backward writes dy's values (masked or scaled) in dy's format, so its
                             dx wire carries dy's config, not the layer's propLossQ */
+    opForwardScratchFn_t forwardScratch;
+    opBackwardScratchFn_t backwardScratch;
 } opFunctions_t;
 
 /* Indexed by layerType_t. const so it stays flash-resident; the rows dispatch
  * through the mutable layerFunctions[] at call time. */
 extern const opFunctions_t opFunctions[];
+
+/* The region bytes of a node's forward / backward call: its row's sizing function. dx[i] NULL
+ * asks for no dx on that slot. */
+size_t opForwardScratchBytes(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *out);
+size_t opBackwardScratchBytes(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *dy,
+                              tensor_t *const *dx, const uint8_t *dxMode);
+
+/* The unary forms, for a chain layer's forward(layer, input, output) and backward(layer,
+ * forwardInput, loss, propLoss) calls; propLoss NULL sizes a grads-only call. */
+size_t layerForwardScratchBytes(layer_t *layer, tensor_t *input, tensor_t *output);
+size_t layerBackwardScratchBytes(layer_t *layer, tensor_t *forwardInput, tensor_t *loss,
+                                 tensor_t *propLoss);
+
+/* The sizing functions of a row whose calls take nothing from the region. */
+size_t opNoScratchForward(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *out);
+size_t opNoScratchBackward(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *dy,
+                           tensor_t *const *dx, const uint8_t *dxMode);
 
 #endif

@@ -13,6 +13,7 @@
 #include "Layer.h"
 #include "LayerExec.h"
 #include "Quantization.h"
+#include "Scratch.h"
 #include "SymGroupFold.h"
 
 /* OP(k) of each funnel op of this layer, for layerExecOpKey. Part of the
@@ -342,6 +343,84 @@ static void addBackwardOps(layer_t *layer, tensor_t *const *in, uint8_t k, tenso
 void addBackward(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *dy, tensor_t *const *dx,
                  const uint8_t *dxMode, const layerExec_t *exec) {
     addBackwardOps(layer, in, k, dy, dx, dxMode, exec);
+}
+
+size_t addForwardScratchBytes(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *out) {
+    (void)k;
+    return executeOpDescScratchBytes(&addForwardOp,
+                                     &(opBind_t){
+                                         .inputs = {in[0], in[1]},
+                                         .nInputs = 2,
+                                         .arithmetic = layer->config->add->forwardMath,
+                                         .mode = OUT_WRITE,
+                                     },
+                                     out);
+}
+
+size_t addAccumulateScratchBytes(const tensor_t *src, const tensor_t *target) {
+    /* The binds hold mutable pointers; sizing never writes through them. */
+    tensor_t *s = (tensor_t *)src;
+    tensor_t *t = (tensor_t *)target;
+    switch (target->quantization->type) {
+    case FLOAT32:
+        return executeOpDescScratchBytes(&executeOpAccumulateOp,
+                                         &(opBind_t){
+                                             .inputs = {s},
+                                             .nInputs = 1,
+                                             .arithmetic = {ARITH_FLOAT32, HALF_AWAY},
+                                             .mode = OUT_ACC_DYNAMIC_RESCALE,
+                                         },
+                                         target);
+    case BFP:
+        return executeOpDescScratchBytes(&addAccumulateBfpOp,
+                                         &(opBind_t){
+                                             .inputs = {t, s},
+                                             .nInputs = 2,
+                                             .arithmetic = {ARITH_BFP, HALF_AWAY},
+                                             .mode = OUT_WRITE,
+                                         },
+                                         target);
+    default:
+        return executeOpDescScratchBytes(&addAccumulateSymOp,
+                                         &(opBind_t){
+                                             .inputs = {t, s},
+                                             .nInputs = 2,
+                                             .arithmetic = {ARITH_SYM_INT32, HALF_AWAY},
+                                             .mode = OUT_WRITE,
+                                         },
+                                         target);
+    }
+}
+
+size_t addBackwardScratchBytes(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *dy,
+                               tensor_t *const *dx, const uint8_t *dxMode) {
+    (void)in;
+    const addConfig_t *cfg = layer->config->add;
+    size_t bytes = 0;
+    for (uint8_t i = 0; i < k; i++) {
+        if (dx[i] == NULL) {
+            continue;
+        }
+        if (dxMode[i] == OP_MODE_ACC) {
+            bytes = odtScratchMax(bytes, addAccumulateScratchBytes(dy, dx[i]));
+            continue;
+        }
+        const bfpQConfig_t *bfpAnchor = NULL;
+        if (cfg->propLossMath.type == ARITH_BFP && dy->quantization->type == FLOAT32 &&
+            dx[i]->quantization->type != BFP) {
+            bfpAnchor = bfpWireAnchor(cfg->propLossQ, "ADD backward");
+        }
+        bytes = odtScratchMax(bytes, executeOpDescScratchBytes(&addDxOp,
+                                                               &(opBind_t){
+                                                                   .inputs = {dy},
+                                                                   .nInputs = 1,
+                                                                   .arithmetic = cfg->propLossMath,
+                                                                   .mode = OUT_WRITE,
+                                                                   .bfpAnchor = bfpAnchor,
+                                                               },
+                                                               dx[i]));
+    }
+    return bytes;
 }
 
 /* Truncates silently: the text only feeds an error message. */

@@ -27,6 +27,12 @@ size_t odtScratchRound(size_t n);
 /* n == 0: returns NULL, top unchanged. Exits naming who, need, top, bytes when it does not fit. */
 uint8_t *odtScratchTake(odtScratch_t *s, size_t n, const char *who);
 
+/* Sizing ops that run one after another: each releases before the next takes, so they share the
+ * region and the call needs the larger. */
+static inline size_t odtScratchMax(size_t a, size_t b) {
+    return a > b ? a : b;
+}
+
 size_t odtScratchMark(const odtScratch_t *s);
 
 /* Back to a mark taken earlier by the same taker; re-poisons [mark, top) under ASan. */

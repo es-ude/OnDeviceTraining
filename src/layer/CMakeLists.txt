@@ -1,6 +1,7 @@
 add_library(Conv1d Conv1d.c)
 target_include_directories(Conv1d PUBLIC include)
 target_link_libraries(Conv1d PRIVATE
+        Scratch
         Reduce
         DyadicScale
         SymAccumGuard
@@ -24,6 +25,7 @@ target_link_libraries(Conv1d PRIVATE
 add_library(Conv2d Conv2d.c)
 target_include_directories(Conv2d PUBLIC include)
 target_link_libraries(Conv2d PRIVATE
+        Scratch
         LayerExec
         RNG
         DTypes
@@ -43,6 +45,7 @@ target_link_libraries(Conv2d PRIVATE
 add_library(Conv1dTransposed Conv1dTransposed.c)
 target_include_directories(Conv1dTransposed PUBLIC include)
 target_link_libraries(Conv1dTransposed PRIVATE
+        Scratch
         Reduce
         DyadicScale
         SymAccumGuard
@@ -147,6 +150,7 @@ target_link_libraries(Gelu PRIVATE
 add_library(ClsPosEmbed ClsPosEmbed.c)
 target_include_directories(ClsPosEmbed PUBLIC include)
 target_link_libraries(ClsPosEmbed PRIVATE
+        Scratch
         Arithmetic
         ArithmeticType
         Common
@@ -168,6 +172,7 @@ target_link_libraries(SelectToken PRIVATE
 add_library(MultiHeadAttention MultiHeadAttention.c)
 target_include_directories(MultiHeadAttention PUBLIC include)
 target_link_libraries(MultiHeadAttention PRIVATE
+        Scratch
         Arithmetic
         ArithmeticType
         AttentionKernel
@@ -324,6 +329,13 @@ target_link_libraries(Model PRIVATE
 add_library(OpTable OpTable.c)
 target_include_directories(OpTable PUBLIC include)
 target_link_libraries(OpTable PRIVATE
+        Linear
+        Conv1d
+        Conv1dTransposed
+        Conv2d
+        Gelu
+        ClsPosEmbed
+        MultiHeadAttention
         AddLayer
         ArithmeticType
         Layer
@@ -336,6 +348,7 @@ target_link_libraries(OpTable PRIVATE
 add_library(Linear Linear.c)
 target_include_directories(Linear PUBLIC include)
 target_link_libraries(Linear PRIVATE
+        Scratch
         Reduce
         DyadicScale
         Matmul
@@ -369,6 +382,7 @@ target_link_libraries(QuantizationLayer PRIVATE
 add_library(AddLayer AddLayer.c)
 target_include_directories(AddLayer PUBLIC include)
 target_link_libraries(AddLayer PRIVATE
+        Scratch
         Layer
         LayerExec
         RNG

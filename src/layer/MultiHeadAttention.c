@@ -14,6 +14,7 @@
 #include "LayerWireGuards.h"
 #include "MultiHeadAttention.h"
 #include "Reduce.h"
+#include "Scratch.h"
 #include "Tensor.h"
 
 static bool mhaIsArithmetic(arithmeticType_t type) {
@@ -481,4 +482,126 @@ static void mhaBackwardOps(layer_t *layer, tensor_t *forwardInput, tensor_t *los
 void mhaBackward(layer_t *layer, tensor_t *forwardInput, tensor_t *lossGrad, tensor_t *propLoss,
                  const layerExec_t *exec) {
     mhaBackwardOps(layer, forwardInput, lossGrad, propLoss, exec);
+}
+
+/* The token rows N T of an [N, T, D] wire. */
+static size_t mhaRowsOf(const tensor_t *x) {
+    return x->shape->dimensions[0] * x->shape->dimensions[1];
+}
+
+size_t mhaForwardScratchBytes(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *out) {
+    (void)k;
+    const mhaConfig_t *cfg = layer->config->mha;
+    size_t rows = mhaRowsOf(in[0]);
+    size_t d = cfg->embedDim;
+    mhaMatrix_t xRows, qkvRows, contextRows, yRows;
+    tensor_t *x = mhaMatrixOf(&xRows, in[0], rows, d);
+    tensor_t *qkv = mhaMatrixOf(&qkvRows, cfg->qkv, rows, 3u * d);
+    tensor_t *context = mhaMatrixOf(&contextRows, cfg->context, rows, d);
+    tensor_t *bQkv = cfg->bQkv != NULL ? cfg->bQkv->param : NULL;
+    tensor_t *bOut = cfg->bOut != NULL ? cfg->bOut->param : NULL;
+    size_t bytes = executeOpDescScratchBytes(&mhaProjectOp,
+                                             &(opBind_t){
+                                                 .inputs = {x, cfg->wQkv->param, bQkv},
+                                                 .nInputs = bQkv != NULL ? 3 : 2,
+                                                 .arithmetic = cfg->forwardMath,
+                                                 .mode = OUT_WRITE,
+                                             },
+                                             qkv);
+    bytes = odtScratchMax(bytes, executeOpDescScratchBytes(&mhaCoreForwardOp,
+                                                           &(opBind_t){
+                                                               .inputs = {qkv},
+                                                               .nInputs = 1,
+                                                               .arithmetic = cfg->forwardMath,
+                                                               .mode = OUT_WRITE,
+                                                           },
+                                                           context));
+    return odtScratchMax(bytes,
+                         executeOpDescScratchBytes(&mhaProjectOp,
+                                                   &(opBind_t){
+                                                       .inputs = {context, cfg->wOut->param, bOut},
+                                                       .nInputs = bOut != NULL ? 3 : 2,
+                                                       .arithmetic = cfg->forwardMath,
+                                                       .mode = OUT_WRITE,
+                                                   },
+                                                   mhaMatrixOf(&yRows, out, rows, d)));
+}
+
+/* The two grad ops of one projection, as mhaWeightAndBiasGrads emits them. */
+static size_t mhaGradsScratchBytes(const mhaConfig_t *cfg, tensor_t *dOut, tensor_t *in,
+                                   parameter_t *weight, parameter_t *bias) {
+    size_t bytes = executeOpDescScratchBytes(&mhaWeightGradOp,
+                                             &(opBind_t){
+                                                 .inputs = {dOut, in},
+                                                 .nInputs = 2,
+                                                 .arithmetic = cfg->weightGradMath,
+                                                 .mode = cfg->weightGradAccMode,
+                                             },
+                                             weight->grad);
+    if (bias != NULL) {
+        bytes = odtScratchMax(bytes, executeOpDescScratchBytes(&mhaBiasGradOp,
+                                                               &(opBind_t){
+                                                                   .inputs = {dOut},
+                                                                   .nInputs = 1,
+                                                                   .arithmetic = cfg->biasGradMath,
+                                                                   .mode = cfg->biasGradAccMode,
+                                                               },
+                                                               bias->grad));
+    }
+    return bytes;
+}
+
+size_t mhaBackwardScratchBytes(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *dy,
+                               tensor_t *const *dx, const uint8_t *dxMode) {
+    (void)k;
+    (void)dxMode;
+    const mhaConfig_t *cfg = layer->config->mha;
+    if (cfg->frozen && dx[0] == NULL) {
+        return 0;
+    }
+    size_t rows = mhaRowsOf(in[0]);
+    size_t d = cfg->embedDim;
+    mhaMatrix_t xRows, dyRows, qkvRows, contextRows, dQkvRows, dContextRows;
+    tensor_t *x = mhaMatrixOf(&xRows, in[0], rows, d);
+    tensor_t *dyM = mhaMatrixOf(&dyRows, dy, rows, d);
+    tensor_t *qkv = mhaMatrixOf(&qkvRows, cfg->qkv, rows, 3u * d);
+    tensor_t *context = mhaMatrixOf(&contextRows, cfg->context, rows, d);
+    tensor_t *dQkv = mhaMatrixOf(&dQkvRows, cfg->dQkv, rows, 3u * d);
+    tensor_t *dContext = mhaMatrixOf(&dContextRows, cfg->dContext, rows, d);
+    size_t bytes = 0;
+    if (!cfg->frozen) {
+        bytes = mhaGradsScratchBytes(cfg, dyM, context, cfg->wOut, cfg->bOut);
+    }
+    bytes = odtScratchMax(bytes, executeOpDescScratchBytes(&mhaProjectDxOp,
+                                                           &(opBind_t){
+                                                               .inputs = {dyM, cfg->wOut->param},
+                                                               .nInputs = 2,
+                                                               .arithmetic = cfg->propLossMath,
+                                                               .mode = OUT_WRITE,
+                                                           },
+                                                           dContext));
+    bytes = odtScratchMax(bytes, executeOpDescScratchBytes(&mhaCoreBackwardOp,
+                                                           &(opBind_t){
+                                                               .inputs = {qkv, dContext},
+                                                               .nInputs = 2,
+                                                               .arithmetic = cfg->propLossMath,
+                                                               .mode = OUT_WRITE,
+                                                           },
+                                                           dQkv));
+    if (!cfg->frozen) {
+        bytes = odtScratchMax(bytes, mhaGradsScratchBytes(cfg, dQkv, x, cfg->wQkv, cfg->bQkv));
+    }
+    if (dx[0] != NULL) {
+        mhaMatrix_t dxRows;
+        bytes =
+            odtScratchMax(bytes, executeOpDescScratchBytes(&mhaProjectDxOp,
+                                                           &(opBind_t){
+                                                               .inputs = {dQkv, cfg->wQkv->param},
+                                                               .nInputs = 2,
+                                                               .arithmetic = cfg->propLossMath,
+                                                               .mode = OUT_WRITE,
+                                                           },
+                                                           mhaMatrixOf(&dxRows, dx[0], rows, d)));
+    }
+    return bytes;
 }

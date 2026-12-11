@@ -2,6 +2,13 @@
 
 #include "OpTable.h"
 #include "AddLayer.h"
+#include "ClsPosEmbed.h"
+#include "Conv1d.h"
+#include "Conv1dTransposed.h"
+#include "Conv2d.h"
+#include "Gelu.h"
+#include "Linear.h"
+#include "MultiHeadAttention.h"
 
 /* The one forward rank rule: every layer keeps its input rank except Flatten and
  * SelectToken, which yield rank 2. Dispatches through layerFunctions[] at call time, never
@@ -32,50 +39,77 @@ static void opUnaryBackward(layer_t *layer, tensor_t *const *in, uint8_t k, tens
     layerFunctions[layer->type].backward(layer, in[0], dy, dx[0], exec);
 }
 
-#define UNARY_ROW(reads, copiesDy)                                                                 \
+size_t opNoScratchForward(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *out) {
+    (void)layer;
+    (void)in;
+    (void)k;
+    (void)out;
+    return 0;
+}
+
+size_t opNoScratchBackward(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *dy,
+                           tensor_t *const *dx, const uint8_t *dxMode) {
+    (void)layer;
+    (void)in;
+    (void)k;
+    (void)dy;
+    (void)dx;
+    (void)dxMode;
+    return 0;
+}
+
+#define UNARY_ROW(reads, copiesDy, fwdScratch, bwdScratch)                                         \
     {.forward = opUnaryForward,                                                                    \
      .backward = opUnaryBackward,                                                                  \
      .shape = opUnaryShape,                                                                        \
      .arity = 1u,                                                                                  \
      .readsInputs = (reads),                                                                       \
      .accumulatesDx = false,                                                                       \
-     .dxCopiesDy = (copiesDy)}
-#define UNARY(reads) UNARY_ROW(reads, false)
-/* The scale-transparent layers: Relu, ReLU6 and Dropout mask dy, Flatten copies it. */
-#define TRANSPARENT(reads) UNARY_ROW(reads, true)
+     .dxCopiesDy = (copiesDy),                                                                     \
+     .forwardScratch = (fwdScratch),                                                               \
+     .backwardScratch = (bwdScratch)}
+#define UNARY(reads, fwdScratch, bwdScratch) UNARY_ROW(reads, false, fwdScratch, bwdScratch)
+/* Until their sizing functions exist, these rows size 0. */
+#define UNARY_NO_SCRATCH(reads) UNARY(reads, opNoScratchForward, opNoScratchBackward)
+/* The scale-transparent layers: Relu, ReLU6 and Dropout mask dy, Flatten copies it. They take
+ * nothing from a region. */
+#define TRANSPARENT(reads) UNARY_ROW(reads, true, opNoScratchForward, opNoScratchBackward)
 
 const opFunctions_t opFunctions[] = {
     /* x feeds only the weight grad (dW from dy and x); a frozen layer skips it. */
-    [LINEAR] = UNARY(OP_READS_IF_TRAINABLE),
-    [CONV1D] = UNARY(OP_READS_IF_TRAINABLE),
-    [CONV1D_TRANSPOSED] = UNARY(OP_READS_IF_TRAINABLE),
-    [CONV2D] = UNARY(OP_READS_IF_TRAINABLE),
+    [LINEAR] = UNARY(OP_READS_IF_TRAINABLE, linearForwardScratchBytes, linearBackwardScratchBytes),
+    [CONV1D] = UNARY(OP_READS_IF_TRAINABLE, conv1dForwardScratchBytes, conv1dBackwardScratchBytes),
+    [CONV1D_TRANSPOSED] = UNARY(OP_READS_IF_TRAINABLE, conv1dTransposedForwardScratchBytes,
+                                conv1dTransposedBackwardScratchBytes),
+    [CONV2D] = UNARY(OP_READS_IF_TRAINABLE, conv2dForwardScratchBytes, conv2dBackwardScratchBytes),
     /* Norms (LayerNorm/GroupNorm/BatchNorm1d) recompute x-hat from x, frozen or not; ReLU
      * and ReLU6 mask dy by x; Softmax recomputes softmax(x) for its Jacobian; GELU's dx
      * = dy (Phi(x) + x phi(x)) reads x. */
-    [LAYERNORM] = UNARY(OP_READS_ALWAYS),
-    [GROUPNORM] = UNARY(OP_READS_ALWAYS),
-    [BATCHNORM1D] = UNARY(OP_READS_ALWAYS),
+    [LAYERNORM] = UNARY_NO_SCRATCH(OP_READS_ALWAYS),
+    [GROUPNORM] = UNARY_NO_SCRATCH(OP_READS_ALWAYS),
+    [BATCHNORM1D] = UNARY_NO_SCRATCH(OP_READS_ALWAYS),
     [RELU] = TRANSPARENT(OP_READS_ALWAYS),
     [RELU6] = TRANSPARENT(OP_READS_ALWAYS),
-    [SOFTMAX] = UNARY(OP_READS_ALWAYS),
-    [GELU] = UNARY(OP_READS_ALWAYS),
+    [SOFTMAX] = UNARY_NO_SCRATCH(OP_READS_ALWAYS),
+    [GELU] = UNARY(OP_READS_ALWAYS, geluForwardScratchBytes, geluBackwardScratchBytes),
     /* Pools route dy by argmax indices or window geometry; Flatten reshapes; Quantization is
      * straight-through; Dropout uses its stored mask and p. */
-    [MAXPOOL1D] = UNARY(OP_READS_NEVER),
-    [AVGPOOL1D] = UNARY(OP_READS_NEVER),
-    [ADAPTIVE_AVGPOOL1D] = UNARY(OP_READS_NEVER),
-    [GLOBAL_AVGPOOL2D] = UNARY(OP_READS_NEVER),
+    [MAXPOOL1D] = UNARY_NO_SCRATCH(OP_READS_NEVER),
+    [AVGPOOL1D] = UNARY_NO_SCRATCH(OP_READS_NEVER),
+    [ADAPTIVE_AVGPOOL1D] = UNARY_NO_SCRATCH(OP_READS_NEVER),
+    [GLOBAL_AVGPOOL2D] = UNARY_NO_SCRATCH(OP_READS_NEVER),
     [FLATTEN] = TRANSPARENT(OP_READS_NEVER),
-    [QUANTIZATION] = UNARY(OP_READS_NEVER),
+    [QUANTIZATION] = UNARY_NO_SCRATCH(OP_READS_NEVER),
     [DROPOUT] = TRANSPARENT(OP_READS_NEVER),
     /* ClsPosEmbed's dx is dy transposed back and its grads are sums of dy. */
-    [CLS_POS_EMBED] = UNARY(OP_READS_NEVER),
+    [CLS_POS_EMBED] =
+        UNARY(OP_READS_NEVER, clsPosEmbedForwardScratchBytes, clsPosEmbedBackwardScratchBytes),
     /* SelectToken scatters dy into a zeroed dx shaped by dx itself. Not TRANSPARENT: dx is not
      * a copy of dy (T' times its elements). */
-    [SELECT_TOKEN] = UNARY(OP_READS_NEVER),
+    [SELECT_TOKEN] = UNARY_NO_SCRATCH(OP_READS_NEVER),
     /* dWqkv = x^T dQkv reads the input, frozen or not; the rest comes from the saved state. */
-    [MULTI_HEAD_ATTENTION] = UNARY(OP_READS_ALWAYS),
+    [MULTI_HEAD_ATTENTION] =
+        UNARY(OP_READS_ALWAYS, mhaForwardScratchBytes, mhaBackwardScratchBytes),
     /* dx = dy on both slots: no input and no output is read. */
     [ADD] = {.forward = addForward,
              .backward = addBackward,
@@ -83,8 +117,32 @@ const opFunctions_t opFunctions[] = {
              .arity = 2u,
              .readsInputs = OP_READS_NEVER,
              .accumulatesDx = true,
-             .dxCopiesDy = false},
+             .dxCopiesDy = false,
+             .forwardScratch = addForwardScratchBytes,
+             .backwardScratch = addBackwardScratchBytes},
 };
 
 _Static_assert(sizeof opFunctions / sizeof opFunctions[0] == LAYER_TYPE_COUNT,
                "one op row per layerType_t member: LAYER_TYPE_COUNT must follow the last member");
+
+size_t opForwardScratchBytes(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *out) {
+    return opFunctions[layer->type].forwardScratch(layer, in, k, out);
+}
+
+size_t opBackwardScratchBytes(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *dy,
+                              tensor_t *const *dx, const uint8_t *dxMode) {
+    return opFunctions[layer->type].backwardScratch(layer, in, k, dy, dx, dxMode);
+}
+
+size_t layerForwardScratchBytes(layer_t *layer, tensor_t *input, tensor_t *output) {
+    tensor_t *const in[1] = {input};
+    return opForwardScratchBytes(layer, in, 1u, output);
+}
+
+size_t layerBackwardScratchBytes(layer_t *layer, tensor_t *forwardInput, tensor_t *loss,
+                                 tensor_t *propLoss) {
+    tensor_t *const in[1] = {forwardInput};
+    tensor_t *const dx[1] = {propLoss};
+    const uint8_t dxMode[1] = {OP_MODE_WRITE};
+    return opBackwardScratchBytes(layer, in, 1u, loss, dx, dxMode);
+}

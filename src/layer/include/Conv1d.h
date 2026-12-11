@@ -2,6 +2,8 @@
 #define ODT_CONV1D_H
 
 #include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdlib.h>
 
 #include "ArithmeticType.h"
@@ -64,5 +66,11 @@ void conv1dCalcWeightGradsBfp(conv1dConfig_t *cfg, tensor_t *forwardInput, tenso
 void conv1dCalcBiasGradsBfp(conv1dConfig_t *cfg, tensor_t *lossGrad, const rngKey_t *key);
 
 void conv1dCalcOutputShape(layer_t *layer, shape_t *inputShape, shape_t *outputShape);
+
+/* The op row's sizing functions (the contract is on opForwardScratchFn_t in OpTable.h); k is
+ * ignored. */
+size_t conv1dForwardScratchBytes(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *out);
+size_t conv1dBackwardScratchBytes(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *dy,
+                                  tensor_t *const *dx, const uint8_t *dxMode);
 
 #endif // ODT_CONV1D_H

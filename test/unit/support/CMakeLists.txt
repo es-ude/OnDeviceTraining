@@ -80,3 +80,26 @@ target_include_directories(odt_test_packed_wire INTERFACE ${CMAKE_CURRENT_SOURCE
 # consumer also links unity and m.
 add_library(odt_test_sum_bound INTERFACE)
 target_include_directories(odt_test_sum_bound INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+
+# The measured-vs-formula harness of the scratch sizing functions (ScratchCase.h). Compiled, not
+# header-only: every layer family test links one copy. Consumers also link the layer and factory
+# libraries of the families they build.
+add_library(odt_test_scratch_case STATIC ScratchCase.c)
+target_include_directories(odt_test_scratch_case PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(odt_test_scratch_case PRIVATE
+        unity
+        OpTable
+        Layer
+        LayerExec
+        LayerQuant
+        Kernel
+        ArithmeticType
+        Scratch
+        RNG
+        Quantization
+        QuantizationApi
+        Tensor
+        TensorApi
+        StorageApi
+        Common
+)

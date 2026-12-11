@@ -9,6 +9,7 @@
 #include "Layer.h"
 #include "LayerExec.h"
 #include "LayerWireGuards.h"
+#include "Scratch.h"
 #include "Tensor.h"
 
 static bool clsPosEmbedIsArithmetic(arithmeticType_t type) {
@@ -281,4 +282,50 @@ static void clsPosEmbedBackwardOps(layer_t *layer, tensor_t *forwardInput, tenso
 void clsPosEmbedBackward(layer_t *layer, tensor_t *forwardInput, tensor_t *lossGrad,
                          tensor_t *propLoss, const layerExec_t *exec) {
     clsPosEmbedBackwardOps(layer, forwardInput, lossGrad, propLoss, exec);
+}
+
+size_t clsPosEmbedForwardScratchBytes(layer_t *layer, tensor_t *const *in, uint8_t k,
+                                      tensor_t *out) {
+    (void)k;
+    const clsPosEmbedConfig_t *cfg = layer->config->clsPosEmbed;
+    return executeOpDescScratchBytes(
+        &clsPosEmbedForwardOp,
+        &(opBind_t){
+            .inputs = {in[0], cfg->classToken->param, cfg->posEmbed->param},
+            .nInputs = 3,
+            .arithmetic = cfg->forwardMath,
+            .mode = OUT_WRITE,
+        },
+        out);
+}
+
+size_t clsPosEmbedBackwardScratchBytes(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *dy,
+                                       tensor_t *const *dx, const uint8_t *dxMode) {
+    (void)in;
+    (void)k;
+    (void)dxMode;
+    const clsPosEmbedConfig_t *cfg = layer->config->clsPosEmbed;
+    size_t bytes = 0;
+    if (!cfg->frozen) {
+        const opBind_t gradBind = {
+            .inputs = {dy},
+            .nInputs = 1,
+            .arithmetic = cfg->propLossMath,
+            .mode = OUT_ACC_DYNAMIC_RESCALE,
+        };
+        bytes = odtScratchMax(
+            executeOpDescScratchBytes(&clsPosEmbedClsGradOp, &gradBind, cfg->classToken->grad),
+            executeOpDescScratchBytes(&clsPosEmbedPosGradOp, &gradBind, cfg->posEmbed->grad));
+    }
+    if (dx[0] != NULL) {
+        bytes = odtScratchMax(bytes, executeOpDescScratchBytes(&clsPosEmbedPropLossOp,
+                                                               &(opBind_t){
+                                                                   .inputs = {dy},
+                                                                   .nInputs = 1,
+                                                                   .arithmetic = cfg->propLossMath,
+                                                                   .mode = OUT_WRITE,
+                                                               },
+                                                               dx[0]));
+    }
+    return bytes;
 }

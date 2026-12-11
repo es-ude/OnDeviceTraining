@@ -61,6 +61,14 @@ void addAccumulate(tensor_t *src, tensor_t *target, odtScratch_t *scratch);
 void addBackward(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *dy, tensor_t *const *dx,
                  const uint8_t *dxMode, const layerExec_t *exec);
 
+/* The op row's sizing functions (the contract is on opForwardScratchFn_t in OpTable.h). */
+size_t addForwardScratchBytes(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *out);
+size_t addBackwardScratchBytes(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *dy,
+                               tensor_t *const *dx, const uint8_t *dxMode);
+
+/* The bytes addAccumulate(src, target, scratch) takes from scratch, under the same contract. */
+size_t addAccumulateScratchBytes(const tensor_t *src, const tensor_t *target);
+
 /* Exits unless both input shapes are identical (rank, dims, order). */
 void addShape(layer_t *layer, const shape_t *const *in, uint8_t k, shape_t *out);
 

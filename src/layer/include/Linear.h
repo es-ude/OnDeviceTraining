@@ -1,6 +1,8 @@
 #ifndef ENV5_RUNTIME_LINEAR_H
 #define ENV5_RUNTIME_LINEAR_H
 #include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 
 #include "ArithmeticType.h"
 #include "ExecuteOp.h"
@@ -103,5 +105,11 @@ void linearCalcBiasGradsBfpRaw(tensor_t *loss, tensor_t *biasGrad);
 /* Rank >= 2 in, the same rank out (identity order); enforces the rank > 2 limits of
  * linearForward. outputShape's arrays must hold the input's rank. */
 void linearCalcOutputShape(layer_t *linearLayer, shape_t *inputShape, shape_t *outputShape);
+
+/* The op row's sizing functions (the contract is on opForwardScratchFn_t in OpTable.h); k is
+ * ignored. */
+size_t linearForwardScratchBytes(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *out);
+size_t linearBackwardScratchBytes(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *dy,
+                                  tensor_t *const *dx, const uint8_t *dxMode);
 
 #endif // ENV5_RUNTIME_LINEAR_H

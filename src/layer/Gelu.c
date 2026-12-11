@@ -134,3 +134,29 @@ void geluBackward(layer_t *layer, tensor_t *forwardInput, tensor_t *lossGrad, te
                   const layerExec_t *exec) {
     geluBackwardOps(layer, forwardInput, lossGrad, propLoss, exec);
 }
+
+size_t geluForwardScratchBytes(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *out) {
+    (void)k;
+    return executeOpDescScratchBytes(&geluForwardOp,
+                                     &(opBind_t){
+                                         .inputs = {in[0]},
+                                         .nInputs = 1,
+                                         .arithmetic = layer->config->gelu->forwardMath,
+                                         .mode = OUT_WRITE,
+                                     },
+                                     out);
+}
+
+size_t geluBackwardScratchBytes(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *dy,
+                                tensor_t *const *dx, const uint8_t *dxMode) {
+    (void)k;
+    (void)dxMode;
+    return executeOpDescScratchBytes(&geluPropLossOp,
+                                     &(opBind_t){
+                                         .inputs = {in[0], dy},
+                                         .nInputs = 2,
+                                         .arithmetic = layer->config->gelu->propLossMath,
+                                         .mode = OUT_WRITE,
+                                     },
+                                     dx[0]);
+}

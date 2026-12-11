@@ -871,3 +871,68 @@ add_elastic_ai_unit_test(
         ExecuteOp
         Kernel
 )
+
+# The scratch sizing functions against the peak a real call records (ScratchCase.h), one binary
+# per family group. No library under test: each family builds layers through their factories.
+add_executable(UnitTestLayerScratchGemm UnitTestLayerScratchGemm.c)
+target_link_libraries(UnitTestLayerScratchGemm PRIVATE
+        unity
+        odt_test_scratch_case
+        OpTable
+        CommonLayerLibs
+        LinearApi
+        Conv1dApi
+        Conv1dTransposedApi
+        Conv2dApi
+        LayerQuant
+        LayerCommon
+        LayerExec
+        Kernel
+        ArithmeticType
+        Quantization
+        QuantizationApi
+        TensorApi
+        Tensor
+        RNG
+)
+__register_target_as_unit_test(UnitTestLayerScratchGemm)
+
+add_executable(UnitTestLayerScratchAdd UnitTestLayerScratchAdd.c)
+target_link_libraries(UnitTestLayerScratchAdd PRIVATE
+        unity
+        odt_test_scratch_case
+        OpTable
+        CommonLayerLibs
+        AddApi
+        AddLayer
+        LayerQuant
+        LayerExec
+        Kernel
+        ArithmeticType
+        Quantization
+        QuantizationApi
+        Tensor
+        TensorApi
+        RNG
+)
+__register_target_as_unit_test(UnitTestLayerScratchAdd)
+
+add_executable(UnitTestLayerScratchKwt UnitTestLayerScratchKwt.c)
+target_link_libraries(UnitTestLayerScratchKwt PRIVATE
+        unity
+        odt_test_scratch_case
+        OpTable
+        CommonLayerLibs
+        MultiHeadAttentionApi
+        GeluApi
+        ClsPosEmbedApi
+        LayerQuant
+        LayerCommon
+        LayerExec
+        Kernel
+        ArithmeticType
+        Quantization
+        Tensor
+        RNG
+)
+__register_target_as_unit_test(UnitTestLayerScratchKwt)

@@ -18,6 +18,7 @@
 #include "Quantization.h"
 #include "Reduce.h"
 #include "ScaleCanon.h"
+#include "Scratch.h"
 #include "SlidingWindow1d.h"
 #include "SymAccumGuard.h"
 #include "SymGroupedWeight.h"
@@ -826,6 +827,76 @@ static void conv1dTransposedBackwardOps(layer_t *layer, tensor_t *forwardInput, 
 void conv1dTransposedBackward(layer_t *layer, tensor_t *forwardInput, tensor_t *lossGrad,
                               tensor_t *propLoss, const layerExec_t *exec) {
     conv1dTransposedBackwardOps(layer, forwardInput, lossGrad, propLoss, exec);
+}
+
+/* The width anchor of the binds below. The funnel reads it only under ARITH_BFP, where the walk
+ * requires BFP-stored weights, so it equals the walk's anchor for every op that runs. ctx is left
+ * out: the funnel reads it only through an arm's kernelScratch, and these arms have none. */
+static const bfpQConfig_t *conv1dTransposedSizingAnchor(const tensor_t *weights) {
+    return weights->quantization->type == BFP ? weights->quantization->qConfig : NULL;
+}
+
+size_t conv1dTransposedForwardScratchBytes(layer_t *layer, tensor_t *const *in, uint8_t k,
+                                           tensor_t *out) {
+    (void)k;
+    const conv1dTransposedConfig_t *cfg = layer->config->conv1dTransposed;
+    tensor_t *weights = cfg->weights->param;
+    tensor_t *bias = cfg->bias != NULL ? cfg->bias->param : NULL;
+    return executeOpDescScratchBytes(&conv1dTransposedForwardOp,
+                                     &(opBind_t){
+                                         .inputs = {in[0], weights, bias},
+                                         .nInputs = bias != NULL ? 3 : 2,
+                                         .arithmetic = cfg->forwardMath,
+                                         .mode = OUT_WRITE,
+                                         .bfpAnchor = conv1dTransposedSizingAnchor(weights),
+                                     },
+                                     out);
+}
+
+size_t conv1dTransposedBackwardScratchBytes(layer_t *layer, tensor_t *const *in, uint8_t k,
+                                            tensor_t *dy, tensor_t *const *dx,
+                                            const uint8_t *dxMode) {
+    (void)k;
+    (void)dxMode;
+    const conv1dTransposedConfig_t *cfg = layer->config->conv1dTransposed;
+    tensor_t *weights = cfg->weights->param;
+    const bfpQConfig_t *bfpAnchor = conv1dTransposedSizingAnchor(weights);
+    size_t bytes = 0;
+    if (!cfg->frozen) {
+        bytes = executeOpDescScratchBytes(&conv1dTransposedWeightGradOp,
+                                          &(opBind_t){
+                                              .inputs = {in[0], dy},
+                                              .nInputs = 2,
+                                              .arithmetic = cfg->weightGradMath,
+                                              .mode = cfg->weightGradAccMode,
+                                              .bfpAnchor = bfpAnchor,
+                                          },
+                                          cfg->weights->grad);
+        if (cfg->bias != NULL) {
+            bytes =
+                odtScratchMax(bytes, executeOpDescScratchBytes(&conv1dTransposedBiasGradOp,
+                                                               &(opBind_t){
+                                                                   .inputs = {dy},
+                                                                   .nInputs = 1,
+                                                                   .arithmetic = cfg->biasGradMath,
+                                                                   .mode = cfg->biasGradAccMode,
+                                                                   .bfpAnchor = bfpAnchor,
+                                                               },
+                                                               cfg->bias->grad));
+        }
+    }
+    if (dx[0] != NULL) {
+        bytes = odtScratchMax(bytes, executeOpDescScratchBytes(&conv1dTransposedPropLossOp,
+                                                               &(opBind_t){
+                                                                   .inputs = {dy, weights},
+                                                                   .nInputs = 2,
+                                                                   .arithmetic = cfg->propLossMath,
+                                                                   .mode = OUT_WRITE,
+                                                                   .bfpAnchor = bfpAnchor,
+                                                               },
+                                                               dx[0]));
+    }
+    return bytes;
 }
 
 void conv1dTransposedCalcOutputShape(layer_t *layer, shape_t *inputShape, shape_t *outputShape) {

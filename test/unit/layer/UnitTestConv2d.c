@@ -519,6 +519,21 @@ static void dwBuild(dwRun_t *r, kernel2d_t *k, layerQuant_t *lq) {
     r->dx = makeQTensor(dims, 4, quantizationInitSym(8, HALF_AWAY), NULL);
 }
 
+/* The borrowed layer's kernel is the caller's stack object, so freeConv2dLayer (which frees it)
+ * does not apply: free the parameters, the shells and the wires. */
+static void dwFree(dwRun_t *r) {
+    conv2dConfig_t *cfg = r->layer->config->conv2d;
+    freeParameter(cfg->weights);
+    freeParameter(cfg->bias);
+    freeReservedMemory(cfg);
+    freeReservedMemory(r->layer->config);
+    freeReservedMemory(r->layer);
+    freeTensor(r->x);
+    freeTensor(r->y);
+    freeTensor(r->dy);
+    freeTensor(r->dx);
+}
+
 /* Same packed bytes and per-tensor scale. */
 static void assertSameSym8(const char *what, tensor_t *a, tensor_t *b) {
     TEST_ASSERT_EQUAL_MEMORY_MESSAGE(a->data, b->data, DW_X, what);
@@ -531,6 +546,7 @@ static void assertSameSym8(const char *what, tensor_t *a, tensor_t *b) {
  * outputs, the dx and both grads are the stack run's bytes, and the region is handed back. */
 void testConv2dSym8WithScratchExecMatchesStackRun(void) {
     static _Alignas(ODT_SCRATCH_ALIGN) uint8_t region[1u << 20];
+    size_t live = memProfileCurrentBytes();
     kernel_t axis = {.size = DW_K, .paddingType = SAME, .stride = 1, .dilation = 1};
     kernel2d_t k = {.h = axis, .w = axis};
     quantization_t *math = quantizationInitSymInt32(HALF_AWAY);
@@ -562,8 +578,11 @@ void testConv2dSym8WithScratchExecMatchesStackRun(void) {
                                      "db");
     TEST_ASSERT_EQUAL_size_t(0, s.top);
     TEST_ASSERT_TRUE(s.peak > 0);
+    dwFree(&onStack);
+    dwFree(&inRegion);
     freeQuantization(wire);
     freeQuantization(math);
+    TEST_ASSERT_EQUAL_size_t(live, memProfileCurrentBytes());
 }
 
 /* ---- BFP ------------------------------------------------------------------ */

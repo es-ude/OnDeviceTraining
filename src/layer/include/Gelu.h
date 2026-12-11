@@ -2,6 +2,8 @@
 #define ODT_GELU_H
 
 #include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 
 #include "ArithmeticType.h"
 #include "Layer.h"
@@ -30,5 +32,11 @@ void geluForward(layer_t *layer, tensor_t *input, tensor_t *output, const layerE
 /* dx = dy (Phi(x) + x phi(x)), x the forward input, which the backward always reads. */
 void geluBackward(layer_t *layer, tensor_t *forwardInput, tensor_t *lossGrad, tensor_t *propLoss,
                   const layerExec_t *exec);
+
+/* The op row's sizing functions (the contract is on opForwardScratchFn_t in OpTable.h); k is
+ * ignored. */
+size_t geluForwardScratchBytes(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *out);
+size_t geluBackwardScratchBytes(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *dy,
+                                tensor_t *const *dx, const uint8_t *dxMode);
 
 #endif // ODT_GELU_H

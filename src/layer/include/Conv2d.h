@@ -2,6 +2,8 @@
 #define ODT_CONV2D_H
 
 #include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdlib.h>
 
 #include "ArithmeticType.h"
@@ -60,5 +62,11 @@ void conv2dBackward(layer_t *layer, tensor_t *forwardInput, tensor_t *lossGrad, 
                     const layerExec_t *exec);
 
 void conv2dCalcOutputShape(layer_t *layer, shape_t *inputShape, shape_t *outputShape);
+
+/* The op row's sizing functions (the contract is on opForwardScratchFn_t in OpTable.h); k is
+ * ignored. */
+size_t conv2dForwardScratchBytes(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *out);
+size_t conv2dBackwardScratchBytes(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *dy,
+                                  tensor_t *const *dx, const uint8_t *dxMode);
 
 #endif // ODT_CONV2D_H

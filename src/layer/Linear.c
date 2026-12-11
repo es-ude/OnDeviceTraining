@@ -18,6 +18,7 @@
 #include "Reduce.h"
 #include "Rounding.h"
 #include "ScaleCanon.h"
+#include "Scratch.h"
 #include "SymAccumGuard.h"
 #include "SymGroupedWeight.h"
 
@@ -653,6 +654,74 @@ static void linearBackwardOps(layer_t *linearLayer, tensor_t *forwardInput, tens
 void linearBackward(layer_t *linearLayer, tensor_t *forwardInput, tensor_t *loss,
                     tensor_t *propLoss, const layerExec_t *exec) {
     linearBackwardOps(linearLayer, forwardInput, loss, propLoss, exec);
+}
+
+/* The width anchor of the binds below. The funnel reads it only under ARITH_BFP, where the walk
+ * requires BFP-stored weights, so it equals the walk's anchor for every op that runs. ctx is left
+ * out: the funnel reads it only through an arm's kernelScratch, and these arms have none. */
+static const bfpQConfig_t *linearSizingAnchor(const tensor_t *weights) {
+    return weights->quantization->type == BFP ? weights->quantization->qConfig : NULL;
+}
+
+size_t linearForwardScratchBytes(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *out) {
+    (void)k;
+    const linearConfig_t *cfg = layer->config->linear;
+    tensor_t *weights = cfg->weights->param;
+    tensor_t *bias = cfg->bias != NULL ? cfg->bias->param : NULL;
+    return executeOpDescScratchBytes(&linearForwardOp,
+                                     &(opBind_t){
+                                         .inputs = {in[0], weights, bias},
+                                         .nInputs = bias != NULL ? 3 : 2,
+                                         .arithmetic = cfg->forwardMath,
+                                         .mode = OUT_WRITE,
+                                         .bfpAnchor = linearSizingAnchor(weights),
+                                     },
+                                     out);
+}
+
+size_t linearBackwardScratchBytes(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *dy,
+                                  tensor_t *const *dx, const uint8_t *dxMode) {
+    (void)k;
+    (void)dxMode;
+    const linearConfig_t *cfg = layer->config->linear;
+    tensor_t *weights = cfg->weights->param;
+    const bfpQConfig_t *bfpAnchor = linearSizingAnchor(weights);
+    size_t bytes = 0;
+    if (!cfg->frozen) {
+        bytes = executeOpDescScratchBytes(&linearWeightGradOp,
+                                          &(opBind_t){
+                                              .inputs = {dy, in[0]},
+                                              .nInputs = 2,
+                                              .arithmetic = cfg->weightGradMath,
+                                              .mode = cfg->weightGradAccMode,
+                                              .bfpAnchor = bfpAnchor,
+                                          },
+                                          cfg->weights->grad);
+        if (cfg->bias != NULL) {
+            bytes =
+                odtScratchMax(bytes, executeOpDescScratchBytes(&linearBiasGradOp,
+                                                               &(opBind_t){
+                                                                   .inputs = {dy},
+                                                                   .nInputs = 1,
+                                                                   .arithmetic = cfg->biasGradMath,
+                                                                   .mode = cfg->biasGradAccMode,
+                                                                   .bfpAnchor = bfpAnchor,
+                                                               },
+                                                               cfg->bias->grad));
+        }
+    }
+    if (dx[0] != NULL) {
+        bytes = odtScratchMax(bytes, executeOpDescScratchBytes(&linearPropLossOp,
+                                                               &(opBind_t){
+                                                                   .inputs = {dy, weights},
+                                                                   .nInputs = 2,
+                                                                   .arithmetic = cfg->propLossMath,
+                                                                   .mode = OUT_WRITE,
+                                                                   .bfpAnchor = bfpAnchor,
+                                                               },
+                                                               dx[0]));
+    }
+    return bytes;
 }
 
 static bool linearAllMathFloat32(const linearConfig_t *cfg) {

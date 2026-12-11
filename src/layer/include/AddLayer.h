@@ -9,6 +9,7 @@
 
 typedef struct layer layer_t;
 typedef struct layerExec layerExec_t;
+typedef struct odtScratch odtScratch_t;
 typedef struct rngStream rngStream_t;
 
 /* Elementwise sum of two equally shaped wires, no broadcasting. forwardMath picks the kernel:
@@ -50,8 +51,9 @@ void addForward(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *out,
  * SUM step share its numerics. A FLOAT32 target adds exactly. A SYM_INT32 (SYM, ASYM) or BFP
  * target runs the forward kernel on {target, src} and rewrites target on a re-fitted grid. It
  * always rounds HALF_AWAY and has no RNG key, so every remat plan produces the same bits. The
- * caller guarantees equal sizes and no SYM/BFP mix (the remat wire table refuses one at init). */
-void addAccumulate(tensor_t *src, tensor_t *target);
+ * caller guarantees equal sizes and no SYM/BFP mix (the remat wire table refuses one at init).
+ * scratch holds the staged operands and the raw; NULL keeps them on the stack. */
+void addAccumulate(tensor_t *src, tensor_t *target, odtScratch_t *scratch);
 
 /* dx[i] = dy (OP_MODE_WRITE) or dx[i] += dy (OP_MODE_ACC), slots in input order, so ADD(y, y)
  * routed to one buffer as WRITE then ACC yields 2 dy. dx[i] == NULL skips the slot. Reads

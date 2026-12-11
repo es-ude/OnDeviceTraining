@@ -183,6 +183,7 @@ static void conv2dForwardOps(layer_t *layer, tensor_t *input, tensor_t *output,
                                        : NULL,
                       .ctx = &fctx,
                       .key = layerExecOpKey(exec, RNG_TAG_FORWARD, CONV2D_OP_FORWARD, &opKey),
+                      .scratch = layerExecScratch(exec),
                   },
                   output);
 }
@@ -364,6 +365,7 @@ static void conv2dBackwardOps(layer_t *layer, tensor_t *forwardInput, tensor_t *
                         : NULL,
                 .ctx = cfg,
                 .key = layerExecOpKey(exec, RNG_TAG_BACKWARD, CONV2D_OP_WEIGHT_GRAD, &opKey),
+                .scratch = layerExecScratch(exec),
             },
             cfg->weights->grad);
 
@@ -381,6 +383,7 @@ static void conv2dBackwardOps(layer_t *layer, tensor_t *forwardInput, tensor_t *
                             : NULL,
                     .ctx = cfg,
                     .key = layerExecOpKey(exec, RNG_TAG_BACKWARD, CONV2D_OP_BIAS_GRAD, &opKey),
+                    .scratch = layerExecScratch(exec),
                 },
                 cfg->bias->grad);
         }
@@ -407,6 +410,7 @@ static void conv2dBackwardOps(layer_t *layer, tensor_t *forwardInput, tensor_t *
                         : NULL,
                 .ctx = &fctx,
                 .key = layerExecOpKey(exec, RNG_TAG_BACKWARD, CONV2D_OP_PROP_LOSS, &opKey),
+                .scratch = layerExecScratch(exec),
             },
             propLoss);
     }

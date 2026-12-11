@@ -102,6 +102,7 @@ static void geluForwardOps(layer_t *layer, tensor_t *input, tensor_t *output,
                       .arithmetic = cfg->forwardMath,
                       .mode = OUT_WRITE,
                       .key = layerExecOpKey(exec, RNG_TAG_FORWARD, GELU_OP_FORWARD, &opKey),
+                      .scratch = layerExecScratch(exec),
                   },
                   output);
 }
@@ -124,6 +125,7 @@ static void geluBackwardOps(layer_t *layer, tensor_t *forwardInput, tensor_t *lo
                       .arithmetic = cfg->propLossMath,
                       .mode = OUT_WRITE,
                       .key = layerExecOpKey(exec, RNG_TAG_BACKWARD, GELU_OP_PROP_LOSS, &opKey),
+                      .scratch = layerExecScratch(exec),
                   },
                   propLoss);
 }

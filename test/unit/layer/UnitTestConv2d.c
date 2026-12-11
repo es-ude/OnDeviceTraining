@@ -20,6 +20,7 @@
 #include "QuantizationApi.h"
 #include "RNG.h"
 #include "ScaleCanon.h"
+#include "Scratch.h"
 #include "StorageApi.h"
 #include "Tensor.h"
 #include "TensorApi.h"
@@ -488,6 +489,81 @@ void testConv2dGroupedSymStoredWeightRunsForwardAndDx(void) {
         float expected = (float)g->dx[i] * g->dxScale;
         TEST_ASSERT_EQUAL_MEMORY(&expected, &((float *)dx->data)[i], sizeof(float));
     }
+}
+
+/* A depthwise 3x3 conv on packed SYM 8 wires with a per-channel 8-bit weight, under SYM_INT32
+ * arithmetic, FLOAT32 grads. */
+enum { DW_C = 4, DW_H = 6, DW_K = 3, DW_X = DW_C * DW_H * DW_H, DW_W = DW_C * DW_K * DW_K };
+
+typedef struct dwRun {
+    layer_t *layer;
+    tensor_t *x, *y, *dy, *dx;
+} dwRun_t;
+
+static void dwBuild(dwRun_t *r, kernel2d_t *k, layerQuant_t *lq) {
+    float xData[DW_X], wData[DW_W], bData[DW_C];
+    fillPattern(xData, DW_X, 21u);
+    fillPattern(wData, DW_W, 22u);
+    fillPattern(bData, DW_C, 23u);
+    tensor_t *wT = makeQTensor((size_t[]){DW_C, 1, DW_K, DW_K}, 4,
+                               quantizationInitSymGrouped(8, HALF_AWAY, DW_C, DW_K * DW_K), wData);
+    tensor_t *bT =
+        makeQTensor((size_t[]){DW_C}, 1, quantizationInitSymInt32WithBits(HALF_AWAY, 16), bData);
+    r->layer = buildBorrowedConv2dLayer(parameterInit(wT, gradInitFloat(wT, NULL)),
+                                        parameterInit(bT, gradInitFloat(bT, NULL)), k, DW_C, lq);
+    const size_t dims[4] = {1, DW_C, DW_H, DW_H};
+    r->x = makeQTensor(dims, 4, quantizationInitSym(8, HALF_AWAY), xData);
+    fillPattern(xData, DW_X, 24u);
+    r->dy = makeQTensor(dims, 4, quantizationInitSym(8, HALF_AWAY), xData);
+    r->y = makeQTensor(dims, 4, quantizationInitSym(8, HALF_AWAY), NULL);
+    r->dx = makeQTensor(dims, 4, quantizationInitSym(8, HALF_AWAY), NULL);
+}
+
+/* Same packed bytes and per-tensor scale. */
+static void assertSameSym8(const char *what, tensor_t *a, tensor_t *b) {
+    TEST_ASSERT_EQUAL_MEMORY_MESSAGE(a->data, b->data, DW_X, what);
+    const symQConfig_t *qa = a->quantization->qConfig;
+    const symQConfig_t *qb = b->quantization->qConfig;
+    TEST_ASSERT_EQUAL_MEMORY_MESSAGE(qa->scales, qb->scales, sizeof(odtScale_t), what);
+}
+
+/* With a region in a keyless context the conv stages its packed operands and raws there: the
+ * outputs, the dx and both grads are the stack run's bytes, and the region is handed back. */
+void testConv2dSym8WithScratchExecMatchesStackRun(void) {
+    static _Alignas(ODT_SCRATCH_ALIGN) uint8_t region[1u << 20];
+    kernel_t axis = {.size = DW_K, .paddingType = SAME, .stride = 1, .dilation = 1};
+    kernel2d_t k = {.h = axis, .w = axis};
+    quantization_t *math = quantizationInitSymInt32(HALF_AWAY);
+    quantization_t *wire = quantizationInitSym(8, HALF_AWAY);
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, math);
+    lq.outputQ = wire;
+    lq.propLossQ = wire;
+    dwRun_t onStack;
+    dwRun_t inRegion;
+    dwBuild(&onStack, &k, &lq);
+    dwBuild(&inRegion, &k, &lq);
+    odtScratch_t s;
+    odtScratchInit(&s, region, sizeof region);
+    const layerExec_t exec = {.keyless = true, .scratch = &s};
+
+    conv2dForward(onStack.layer, onStack.x, onStack.y, NULL);
+    conv2dBackward(onStack.layer, onStack.x, onStack.dy, onStack.dx, NULL);
+    conv2dForward(inRegion.layer, inRegion.x, inRegion.y, &exec);
+    conv2dBackward(inRegion.layer, inRegion.x, inRegion.dy, inRegion.dx, &exec);
+
+    assertSameSym8("y", onStack.y, inRegion.y);
+    assertSameSym8("dx", onStack.dx, inRegion.dx);
+    const conv2dConfig_t *a = onStack.layer->config->conv2d;
+    const conv2dConfig_t *b = inRegion.layer->config->conv2d;
+    TEST_ASSERT_EQUAL_MEMORY_MESSAGE(a->weights->grad->data, b->weights->grad->data,
+                                     DW_W * sizeof(float), "dW");
+    TEST_ASSERT_EQUAL_MEMORY_MESSAGE(a->bias->grad->data, b->bias->grad->data, DW_C * sizeof(float),
+                                     "db");
+    TEST_ASSERT_EQUAL_size_t(0, s.top);
+    TEST_ASSERT_TRUE(s.peak > 0);
+    freeQuantization(wire);
+    freeQuantization(math);
 }
 
 /* ---- BFP ------------------------------------------------------------------ */
@@ -971,6 +1047,7 @@ int main(void) {
     RUN_TEST(testConv2dBackwardRejectsAPropLossOffTheInputShape);
     RUN_TEST(testConv2dMatchesConv1dWhenHeightIsOneSymInt32);
     RUN_TEST(testConv2dGroupedSymStoredWeightRunsForwardAndDx);
+    RUN_TEST(testConv2dSym8WithScratchExecMatchesStackRun);
     RUN_TEST(testConv2dForwardBfpRejectsFloat32Weights);
     RUN_TEST(testConv2dWeightGradBfpIntoBfpGradAccumulatesTwoCallsInIntegers);
     RUN_TEST(testConv2dMatchesConv1dWhenHeightIsOneBfp);

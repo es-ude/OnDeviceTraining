@@ -7,7 +7,7 @@
 #include "LayerExec.h"
 
 const rngKey_t *layerExecPhaseKey(const layerExec_t *exec, uint32_t phaseTag, rngKey_t *storage) {
-    if (exec == NULL) {
+    if (exec == NULL || exec->keyless) {
         return NULL;
     }
     *storage = rngFold(exec->key, phaseTag, 0u);
@@ -35,9 +35,13 @@ rngStream_t *layerExecPurposeStream(const layerExec_t *exec, uint32_t phaseTag, 
 }
 
 const layerExec_t *layerExecForLayer(const rngKey_t *callKey, size_t layerIndex,
-                                     layerExec_t *storage) {
+                                     odtScratch_t *scratch, layerExec_t *storage) {
     if (callKey == NULL) {
-        return NULL;
+        if (scratch == NULL) {
+            return NULL;
+        }
+        *storage = (layerExec_t){.keyless = true, .scratch = scratch};
+        return storage;
     }
     /* rngFold's index is 32 bits wide: a larger index would wrap onto the key
      * of an earlier layer. */
@@ -45,6 +49,11 @@ const layerExec_t *layerExecForLayer(const rngKey_t *callKey, size_t layerIndex,
         PRINT_ERROR("layerExecForLayer: layer index exceeds UINT32_MAX");
         exit(1);
     }
-    storage->key = rngFold(*callKey, RNG_TAG_LAYER, (uint32_t)layerIndex);
+    *storage = (layerExec_t){.key = rngFold(*callKey, RNG_TAG_LAYER, (uint32_t)layerIndex),
+                             .scratch = scratch};
     return storage;
+}
+
+odtScratch_t *layerExecScratch(const layerExec_t *exec) {
+    return exec != NULL ? exec->scratch : NULL;
 }

@@ -167,6 +167,7 @@ void quantizationBackward(layer_t *layer, tensor_t *forwardInput, tensor_t *loss
                 .arithmetic = {.type = ARITH_BFP, .roundingMode = target->roundingMode},
                 .mode = OUT_WRITE,
                 .key = layerExecOpKey(exec, RNG_TAG_BACKWARD, QUANTIZATION_OP_PROP_LOSS, &opKey),
+                .scratch = layerExecScratch(exec),
             },
             propLoss);
         return;

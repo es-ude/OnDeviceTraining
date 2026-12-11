@@ -15,6 +15,7 @@
 #include "Quantization.h"
 #include "QuantizationApi.h"
 #include "ScaleCanon.h"
+#include "Scratch.h"
 #include "StorageApi.h"
 #include "Tensor.h"
 #include "TensorApi.h"
@@ -303,7 +304,7 @@ void testAddAccumulateSymEqualsTheForwardRule(void) {
     layerConfig_t lc;
     layer_t add = addOf(&cfg, &lc, ARITH_SYM_INT32);
     addForward(&add, (tensor_t *const[]){target, src}, 2, out, NULL);
-    addAccumulate(src, target);
+    addAccumulate(src, target, NULL);
     TEST_ASSERT_EQUAL_INT32_ARRAY((int32_t *)out->data, (int32_t *)target->data, 6);
     const symInt32QConfig_t *oq = out->quantization->qConfig, *tq = target->quantization->qConfig;
     TEST_ASSERT_EQUAL_MEMORY(&oq->scale, &tq->scale, sizeof(odtScale_t));
@@ -322,13 +323,70 @@ void testAddAccumulateBfpEqualsTheForwardRuleAndAliasesSafely(void) {
     layerConfig_t lc;
     layer_t add = addOf(&cfg, &lc, ARITH_BFP);
     addForward(&add, (tensor_t *const[]){target, src}, 2, out, NULL);
-    addAccumulate(src, target);
+    addAccumulate(src, target, NULL);
     TEST_ASSERT_EQUAL_MEMORY(out->data, target->data, 6);
     const bfpQConfig_t *oq = out->quantization->qConfig, *tq = target->quantization->qConfig;
     TEST_ASSERT_EQUAL_UINT8_ARRAY(oq->exponents, tq->exponents, 2);
     freeTensor(target);
     freeTensor(src);
     freeTensor(out);
+}
+
+static quantization_t *accFloatQ(void) {
+    return quantizationInitFloat();
+}
+static quantization_t *accBfpGroupedQ(void) {
+    return quantizationInitBfpGrouped(8, 8, HALF_AWAY, 2, 3);
+}
+static quantization_t *accSym8Q(void) {
+    return quantizationInitSymInt32WithBits(HALF_AWAY, 8);
+}
+static quantization_t *accSym10Q(void) {
+    return quantizationInitSymInt32WithBits(HALF_AWAY, 10);
+}
+
+/* One accumulate per branch with a region: the stored bytes and the grid (SYM scale, BFP
+ * exponents) equal the stack run's, and every branch stages in the region and hands it back. */
+void testAddAccumulateWithScratchMatchesStackRun(void) {
+    static _Alignas(ODT_SCRATCH_ALIGN) uint8_t region[4096];
+    const struct {
+        const char *name;
+        quantization_t *(*targetQ)(void);
+        quantization_t *(*srcQ)(void);
+    } cases[] = {
+        {"FLOAT32", accFloatQ, accFloatQ},
+        {"BFP", accBfpGroupedQ, accFloatQ},
+        {"SYM", accSym8Q, accSym10Q},
+    };
+    for (size_t c = 0; c < sizeof cases / sizeof cases[0]; c++) {
+        tensor_t *onStack = tensorOf(cases[c].targetQ(), kTarget, 6);
+        tensor_t *inRegion = tensorOf(cases[c].targetQ(), kTarget, 6);
+        tensor_t *src = tensorOf(cases[c].srcQ(), kSrc, 6);
+        odtScratch_t s;
+        odtScratchInit(&s, region, sizeof region);
+
+        addAccumulate(src, onStack, NULL);
+        addAccumulate(src, inRegion, &s);
+
+        TEST_ASSERT_EQUAL_MEMORY_MESSAGE(onStack->data, inRegion->data,
+                                         calcNumberOfBytesForData(onStack->quantization, 6),
+                                         cases[c].name);
+        if (onStack->quantization->type == SYM_INT32) {
+            const symInt32QConfig_t *a = onStack->quantization->qConfig;
+            const symInt32QConfig_t *b = inRegion->quantization->qConfig;
+            TEST_ASSERT_EQUAL_MEMORY_MESSAGE(&a->scale, &b->scale, sizeof a->scale, cases[c].name);
+        }
+        if (onStack->quantization->type == BFP) {
+            const bfpQConfig_t *a = onStack->quantization->qConfig;
+            const bfpQConfig_t *b = inRegion->quantization->qConfig;
+            TEST_ASSERT_EQUAL_UINT8_ARRAY_MESSAGE(a->exponents, b->exponents, 2, cases[c].name);
+        }
+        TEST_ASSERT_EQUAL_size_t_MESSAGE(0, s.top, cases[c].name);
+        TEST_ASSERT_TRUE_MESSAGE(s.peak > 0, cases[c].name);
+        freeTensor(onStack);
+        freeTensor(inRegion);
+        freeTensor(src);
+    }
 }
 
 /* dy is grouped in two blocks; dx is one per-tensor block. The WRITE lands dy's values on dx's
@@ -380,7 +438,7 @@ void testAddSymKernelAcceptsAsymInputs(void) {
         TEST_ASSERT_FLOAT_WITHIN(bound, av[i] + bv[i], ov[i]);
     }
 
-    addAccumulate(b, a);
+    addAccumulate(b, a, NULL);
     const asymQConfig_t *tq = a->quantization->qConfig;
     TEST_ASSERT_EQUAL_MEMORY(out->data, a->data, 6);
     TEST_ASSERT_EQUAL_MEMORY(&oq->scales[0], &tq->scales[0], sizeof(odtScale_t));
@@ -604,6 +662,7 @@ int main(void) {
     RUN_TEST(testAddBfpLargeExponentGapRoundsHalfAway);
     RUN_TEST(testAddAccumulateSymEqualsTheForwardRule);
     RUN_TEST(testAddAccumulateBfpEqualsTheForwardRuleAndAliasesSafely);
+    RUN_TEST(testAddAccumulateWithScratchMatchesStackRun);
     RUN_TEST(testAddBackwardBfpWriteCopiesDyOntoTheDxGrid);
     RUN_TEST(testAddSymKernelAcceptsAsymInputs);
     RUN_TEST(testAddSrForwardDrawsFromItsOpKey);

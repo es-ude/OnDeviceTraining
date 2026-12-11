@@ -10,10 +10,13 @@
 #include "ArithmeticType.h"
 #include "DyadicScale.h"
 #include "Layer.h"
+#include "LayerExec.h"
 #include "LayerNorm.h"
 #include "LayerNormApi.h"
+#include "MemProfile.h"
 #include "Quantization.h"
 #include "QuantizationApi.h"
+#include "Scratch.h"
 #include "StorageApi.h"
 #include "SumErrorBound.h"
 #include "Tensor.h"
@@ -4056,8 +4059,182 @@ void testBackwardFloatGuardsSymOperands(void) {
     }
 }
 
+/* ---- scratch region ------------------------------------------------------------------------ */
+
+/* KWT's LayerNorm form: [B, T, C] normalized over C, so G = B * T groups of N = C. */
+enum { LN_SC_B = 2, LN_SC_C = 8 };
+typedef enum { LN_SC_FLOAT32, LN_SC_SYM, LN_SC_BFP, LN_SC_ARMS } lnScArm_t;
+static const char *const lnScArmName[LN_SC_ARMS] = {"FLOAT32", "SYM_INT32", "BFP"};
+
+static quantization_t *lnScQ(lnScArm_t arm) {
+    switch (arm) {
+    case LN_SC_SYM:
+        return quantizationInitSymInt32(HALF_AWAY);
+    case LN_SC_BFP:
+        return quantizationInitBfp(8, 8, HALF_AWAY);
+    default:
+        return quantizationInitFloat();
+    }
+}
+
+typedef struct lnScCase {
+    layer_t *layer;
+    quantization_t *q;
+    tensor_t *x, *y, *dy, *dx;
+    size_t count;
+    odtScratch_t *region;
+} lnScCase_t;
+
+static tensor_t *lnScWire(lnScArm_t arm, size_t t, const float *vals) {
+    size_t *dims = reserveMemory(3 * sizeof(size_t));
+    dims[0] = LN_SC_B;
+    dims[1] = t;
+    dims[2] = LN_SC_C;
+    size_t *order = reserveMemory(3 * sizeof(size_t));
+    setOrderOfDimsForNewTensor(3, order);
+    shape_t *shape = reserveMemory(sizeof(shape_t));
+    setShape(shape, dims, 3, order);
+    tensor_t *w = initTensor(shape, lnScQ(arm), NULL);
+    if (vals != NULL) {
+        tensorFillFromFloatBuffer(w, vals, calcNumberOfElementsByTensor(w));
+    }
+    return w;
+}
+
+static void lnScBuild(lnScCase_t *c, lnScArm_t arm, size_t t, odtScratch_t *region) {
+    static size_t normShape[1] = {LN_SC_C};
+    layerNormInit_t init = {.normalizedShape = normShape, .numNormDims = 1, .eps = 1e-5f};
+    c->q = lnScQ(arm);
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, c->q);
+    c->layer = layerNormLayerInit(&init, &lq);
+    c->count = LN_SC_B * t * LN_SC_C;
+    c->region = region;
+    float *x = reserveMemory(c->count * sizeof(float));
+    float *g = reserveMemory(c->count * sizeof(float));
+    for (size_t i = 0; i < c->count; i++) {
+        x[i] = 0.017f * (float)((i * 29) % 173) - 1.4f;
+        g[i] = 0.011f * (float)((i * 41) % 157) - 0.8f;
+    }
+    c->x = lnScWire(arm, t, x);
+    c->dy = lnScWire(arm, t, g);
+    c->y = lnScWire(arm, t, NULL);
+    c->dx = lnScWire(arm, t, NULL);
+    freeReservedMemory(x);
+    freeReservedMemory(g);
+}
+
+static void lnScFree(lnScCase_t *c) {
+    freeLayerNormLayer(c->layer);
+    freeQuantization(c->q);
+    freeTensor(c->x);
+    freeTensor(c->y);
+    freeTensor(c->dy);
+    freeTensor(c->dx);
+}
+
+/* Runs on measurePeakStackBytes's thread too: no Unity assert here. */
+static void lnScRun(void *arg) {
+    lnScCase_t *c = arg;
+    const layerExec_t exec = {.keyless = true, .scratch = c->region};
+    const layerExec_t *ex = c->region != NULL ? &exec : NULL;
+    layerNormForward(c->layer, c->x, c->y, ex);
+    layerNormBackward(c->layer, c->x, c->dy, c->dx, ex);
+}
+
+/* Same stored bytes and the same grid: SYM scale or BFP exponents. */
+static void lnScAssertSameWire(const char *what, tensor_t *a, tensor_t *b, size_t count) {
+    TEST_ASSERT_EQUAL_MEMORY_MESSAGE(a->data, b->data,
+                                     calcNumberOfBytesForData(a->quantization, count), what);
+    if (a->quantization->type == SYM_INT32) {
+        const symInt32QConfig_t *qa = a->quantization->qConfig;
+        const symInt32QConfig_t *qb = b->quantization->qConfig;
+        TEST_ASSERT_EQUAL_MEMORY_MESSAGE(&qa->scale, &qb->scale, sizeof qa->scale, what);
+    } else if (a->quantization->type == BFP) {
+        const bfpQConfig_t *qa = a->quantization->qConfig;
+        const bfpQConfig_t *qb = b->quantization->qConfig;
+        TEST_ASSERT_EQUAL_UINT8_ARRAY_MESSAGE(qa->exponents, qb->exponents, qa->numGroups, what);
+    }
+}
+
+static _Alignas(ODT_SCRATCH_ALIGN) uint8_t g_lnRegion[1u << 21];
+
+/* Forward plus backward with the region in a keyless context gives the stack run's output, dx
+ * and grads, and hands the region back. FLOAT32 runs the flat-offset fast path, and there the
+ * stats (mean, 1/sigma and the variance under them, G floats each) are the only take. */
+void testLayerNormWithScratchMatchesStackRun(void) {
+    enum { T = 5 };
+    for (int arm = 0; arm < LN_SC_ARMS; arm++) {
+        odtScratch_t s;
+        odtScratchInit(&s, g_lnRegion, sizeof g_lnRegion);
+        lnScCase_t onStack;
+        lnScCase_t inRegion;
+        lnScBuild(&onStack, (lnScArm_t)arm, T, NULL);
+        lnScBuild(&inRegion, (lnScArm_t)arm, T, &s);
+
+        lnScRun(&onStack);
+        lnScRun(&inRegion);
+
+        const char *name = lnScArmName[arm];
+        lnScAssertSameWire(name, onStack.y, inRegion.y, onStack.count);
+        lnScAssertSameWire(name, onStack.dx, inRegion.dx, onStack.count);
+        const layerNormConfig_t *a = onStack.layer->config->layerNorm;
+        const layerNormConfig_t *b = inRegion.layer->config->layerNorm;
+        lnScAssertSameWire(name, a->gamma->grad, b->gamma->grad, LN_SC_C);
+        lnScAssertSameWire(name, a->beta->grad, b->beta->grad, LN_SC_C);
+        TEST_ASSERT_EQUAL_size_t_MESSAGE(0, s.top, name);
+        if (arm == LN_SC_FLOAT32) {
+            TEST_ASSERT_EQUAL_size_t_MESSAGE(3 * odtScratchRound(LN_SC_B * T * sizeof(float)),
+                                             s.peak, name);
+        } else {
+            TEST_ASSERT_TRUE_MESSAGE(s.peak > 0, name);
+        }
+        lnScFree(&onStack);
+        lnScFree(&inRegion);
+    }
+}
+
+/* A zero loss grad takes the SYM backward's early exit (all-zero dx, neutral scale): it hands the
+ * region back there too. */
+void testLayerNormSymZeroGradBackwardHandsTheRegionBack(void) {
+    odtScratch_t s;
+    odtScratchInit(&s, g_lnRegion, sizeof g_lnRegion);
+    lnScCase_t c;
+    lnScBuild(&c, LN_SC_SYM, 5, &s);
+    memset(c.dy->data, 0, c.count * sizeof(int32_t));
+
+    lnScRun(&c);
+
+    TEST_ASSERT_EQUAL_size_t(0, s.top);
+    TEST_ASSERT_TRUE(s.peak > 0);
+    TEST_ASSERT_EACH_EQUAL_INT32(0, c.dx->data, c.count);
+    lnScFree(&c);
+}
+
+/* With a region the forward and backward frames do not grow with the sequence: T = 64 vs 4096
+ * (G = 128 vs 8192), under every arm: the BFP kernels hold their stats in the region too. */
+void testLayerNormStackDoesNotGrowWithTheSequenceLength(void) {
+    const size_t lengths[2] = {64, 4096};
+    for (int arm = 0; arm < LN_SC_ARMS; arm++) {
+        size_t peak[2];
+        for (size_t k = 0; k < 2; k++) {
+            odtScratch_t s;
+            odtScratchInit(&s, g_lnRegion, sizeof g_lnRegion);
+            lnScCase_t c;
+            lnScBuild(&c, (lnScArm_t)arm, lengths[k], &s);
+            peak[k] = measurePeakStackBytes(lnScRun, &c, 1u << 20);
+            TEST_ASSERT_EQUAL_size_t(0, s.top);
+            lnScFree(&c);
+        }
+        TEST_ASSERT_INT_WITHIN_MESSAGE(64, 0, (int)peak[1] - (int)peak[0], lnScArmName[arm]);
+    }
+}
+
 int main(void) {
     UNITY_BEGIN();
+    RUN_TEST(testLayerNormWithScratchMatchesStackRun);
+    RUN_TEST(testLayerNormSymZeroGradBackwardHandsTheRegionBack);
+    RUN_TEST(testLayerNormStackDoesNotGrowWithTheSequenceLength);
     RUN_TEST(testLayerNormSymForwardSrKeepsSaturatedCodeOnTheGrid);
     RUN_TEST(testLayerNormSymDxSrKeepsSaturatedCodeOnTheGrid);
     RUN_TEST(testCalcOutputShapeIsIdentity);

@@ -345,6 +345,7 @@ static void maxPool1dForwardOps(layer_t *layer, tensor_t *input, tensor_t *outpu
                       .ctx = cfg,
                       .auxOut = cfg->argmaxIndices,
                       .key = layerExecOpKey(exec, RNG_TAG_FORWARD, MAXPOOL1D_OP_FORWARD, &opKey),
+                      .scratch = layerExecScratch(exec),
                   },
                   output);
 }
@@ -586,6 +587,7 @@ static void maxPool1dBackwardOps(layer_t *layer, tensor_t *forwardInput, tensor_
                       .bfpAnchor = bfpAnchor,
                       .ctx = cfg,
                       .key = layerExecOpKey(exec, RNG_TAG_BACKWARD, MAXPOOL1D_OP_PROP_LOSS, &opKey),
+                      .scratch = layerExecScratch(exec),
                   },
                   propLoss);
 }

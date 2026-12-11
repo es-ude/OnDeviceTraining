@@ -288,6 +288,7 @@ static void batchNorm1dForwardOps(layer_t *layer, tensor_t *input, tensor_t *out
                       .mode = OUT_WRITE,
                       .ctx = &ctx,
                       .key = layerExecOpKey(exec, RNG_TAG_FORWARD, BATCHNORM1D_OP_FORWARD, &opKey),
+                      .scratch = layerExecScratch(exec),
                   },
                   output);
 }

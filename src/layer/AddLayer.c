@@ -258,6 +258,7 @@ static void addForwardOps(layer_t *layer, tensor_t *const *in, uint8_t k, tensor
                       .arithmetic = cfg->forwardMath,
                       .mode = OUT_WRITE,
                       .key = layerExecOpKey(exec, RNG_TAG_FORWARD, ADD_OP_FORWARD, &opKey),
+                      .scratch = layerExecScratch(exec),
                   },
                   out);
 }
@@ -267,7 +268,7 @@ void addForward(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *out,
     addForwardOps(layer, in, k, out, exec);
 }
 
-void addAccumulate(tensor_t *src, tensor_t *target) {
+void addAccumulate(tensor_t *src, tensor_t *target, odtScratch_t *scratch) {
     switch (target->quantization->type) {
     case FLOAT32:
         executeOpDesc(&executeOpAccumulateOp,
@@ -276,6 +277,7 @@ void addAccumulate(tensor_t *src, tensor_t *target) {
                           .nInputs = 1,
                           .arithmetic = {ARITH_FLOAT32, HALF_AWAY},
                           .mode = OUT_ACC_DYNAMIC_RESCALE,
+                          .scratch = scratch,
                       },
                       target);
         return;
@@ -286,6 +288,7 @@ void addAccumulate(tensor_t *src, tensor_t *target) {
                           .nInputs = 2,
                           .arithmetic = {ARITH_BFP, HALF_AWAY},
                           .mode = OUT_WRITE,
+                          .scratch = scratch,
                       },
                       target);
         return;
@@ -296,6 +299,7 @@ void addAccumulate(tensor_t *src, tensor_t *target) {
                           .nInputs = 2,
                           .arithmetic = {ARITH_SYM_INT32, HALF_AWAY},
                           .mode = OUT_WRITE,
+                          .scratch = scratch,
                       },
                       target);
         return;
@@ -312,7 +316,7 @@ static void addBackwardOps(layer_t *layer, tensor_t *const *in, uint8_t k, tenso
             continue;
         }
         if (dxMode[i] == OP_MODE_ACC) {
-            addAccumulate(dy, dx[i]);
+            addAccumulate(dy, dx[i], layerExecScratch(exec));
             continue;
         }
         /* A FLOAT32 dy stages on dx's own grid, or at propLossQ's widths into a FLOAT32 dx. */
@@ -329,6 +333,7 @@ static void addBackwardOps(layer_t *layer, tensor_t *const *in, uint8_t k, tenso
                           .mode = OUT_WRITE,
                           .bfpAnchor = bfpAnchor,
                           .key = layerExecOpKey(exec, RNG_TAG_BACKWARD, ADD_OP_DX, &opKey),
+                          .scratch = layerExecScratch(exec),
                       },
                       dx[i]);
     }

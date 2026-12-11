@@ -8,11 +8,13 @@
 
 #include "DeathTest.h"
 #include "Layer.h"
+#include "LayerExec.h"
 #include "LayerQuant.h"
 #include "MultiHeadAttention.h"
 #include "MultiHeadAttentionApi.h"
 #include "QuantizationApi.h"
 #include "RNG.h"
+#include "Scratch.h"
 #include "Tensor.h"
 #include "TensorApi.h"
 #include "expected_mha.h"
@@ -147,7 +149,7 @@ typedef struct runResult {
     float dbOut[MHA_D];
 } runResult_t;
 
-static void runMode(bool recomputeProbs, runResult_t *r) {
+static void runMode(bool recomputeProbs, const layerExec_t *exec, runResult_t *r) {
     quantization_t *q = quantizationInitFloat();
     layer_t *layer = makeMha(q, MHA_2H_HEADS, true, MHA_N, recomputeProbs);
     mhaConfig_t *cfg = layer->config->mha;
@@ -161,8 +163,8 @@ static void runMode(bool recomputeProbs, runResult_t *r) {
     tensor_t *dy = makeFloatTensor(dims, 3, mha2hDy);
     tensor_t *dx = makeFloatTensor(dims, 3, NULL);
 
-    mhaForward(layer, x, y, NULL);
-    mhaBackward(layer, x, dy, dx, NULL);
+    mhaForward(layer, x, y, exec);
+    mhaBackward(layer, x, dy, dx, exec);
 
     memcpy(r->y, y->data, sizeof r->y);
     memcpy(r->dx, dx->data, sizeof r->dx);
@@ -183,14 +185,33 @@ static void runMode(bool recomputeProbs, runResult_t *r) {
 void testMhaRecomputeGivesBitIdenticalGradsToStore(void) {
     static runResult_t store;
     static runResult_t recompute;
-    runMode(false, &store);
-    runMode(true, &recompute);
+    runMode(false, NULL, &store);
+    runMode(true, NULL, &recompute);
     TEST_ASSERT_EQUAL_MEMORY(store.y, recompute.y, sizeof store.y);
     TEST_ASSERT_EQUAL_MEMORY(store.dx, recompute.dx, sizeof store.dx);
     TEST_ASSERT_EQUAL_MEMORY(store.dWqkv, recompute.dWqkv, sizeof store.dWqkv);
     TEST_ASSERT_EQUAL_MEMORY(store.dbQkv, recompute.dbQkv, sizeof store.dbQkv);
     TEST_ASSERT_EQUAL_MEMORY(store.dWout, recompute.dWout, sizeof store.dWout);
     TEST_ASSERT_EQUAL_MEMORY(store.dbOut, recompute.dbOut, sizeof store.dbOut);
+}
+
+/* With a region in a keyless context every FLOAT32 op stays bit-identical, and the only take is
+ * the ACC raw of the largest grad, wQkv's [D, 3D]: the forward and dx ops write their targets
+ * directly. */
+void testMhaWithScratchExecMatchesStackRun(void) {
+    static _Alignas(ODT_SCRATCH_ALIGN) uint8_t region[64u * 1024u];
+    static runResult_t onStack;
+    static runResult_t inRegion;
+    odtScratch_t s;
+    odtScratchInit(&s, region, sizeof region);
+    const layerExec_t exec = {.keyless = true, .scratch = &s};
+
+    runMode(false, NULL, &onStack);
+    runMode(false, &exec, &inRegion);
+
+    TEST_ASSERT_EQUAL_MEMORY(&onStack, &inRegion, sizeof onStack);
+    TEST_ASSERT_EQUAL_size_t(0, s.top);
+    TEST_ASSERT_EQUAL_size_t(odtScratchRound(MHA_D * 3 * MHA_D * sizeof(float)), s.peak);
 }
 
 /* The saved state is sized for maxRows samples: a bigger batch must stop before it writes past
@@ -221,6 +242,7 @@ int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testMhaForwardBackwardFloat32MatchesTorch);
     RUN_TEST(testMhaRecomputeGivesBitIdenticalGradsToStore);
+    RUN_TEST(testMhaWithScratchExecMatchesStackRun);
     RUN_TEST(testMhaRejectsMoreRowsThanMaxRows);
     RUN_TEST(testMhaRejectsHeadsNotDividingEmbedDim);
     return UNITY_END();

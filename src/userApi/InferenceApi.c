@@ -238,7 +238,7 @@ static tensor_t *forwardOnScheduler(const model_t *m, rematScheduler_t *s, tenso
         rematCheckStep(&chk, &st, &op);
         /* From the checked step's layer index only, as in the training driver. */
         layerExec_t exStorage;
-        const layerExec_t *ex = layerExecForLayer(callKey, st.layer, &exStorage);
+        const layerExec_t *ex = layerExecForLayer(callKey, st.layer, NULL, &exStorage);
         switch (st.kind) {
         case REMAT_STEP_FORWARD: {
             layer_t *layer = m->layers[st.layer];
@@ -378,7 +378,8 @@ inferenceStats_t *inferenceWithLoss(const model_t *m, tensor_t *input, tensor_t 
         initBufferOutput(&outputCurr, currentLayer, i, outputNext.shape, outputNext.sparsity,
                          outputNext.quantization);
         layerExec_t exStorage;
-        forward(currentLayer, &outputNext, &outputCurr, layerExecForLayer(callKey, i, &exStorage));
+        forward(currentLayer, &outputNext, &outputCurr,
+                layerExecForLayer(callKey, i, NULL, &exStorage));
         deInitBuffer(&outputNext);
         outputNext = outputCurr;
     }
@@ -386,7 +387,7 @@ inferenceStats_t *inferenceWithLoss(const model_t *m, tensor_t *input, tensor_t 
     lossFunctions_t lossFns = lossFunctions[funcType];
     layerExec_t lossExec;
     float loss = lossFns.forward(&outputNext, label, forwardReduction,
-                                 layerExecForLayer(callKey, m->numLayers, &lossExec));
+                                 layerExecForLayer(callKey, m->numLayers, NULL, &lossExec));
 
     inferenceStats_t *inferenceStats = reserveInferenceStats(&outputNext);
     convertTensor(&outputNext, inferenceStats->output, NULL);

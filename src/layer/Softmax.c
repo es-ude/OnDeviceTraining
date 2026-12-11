@@ -11,6 +11,7 @@
 #include "Common.h"
 #include "ExecuteOp.h"
 #include "LayerExec.h"
+#include "Scratch.h"
 #include "Softmax.h"
 #include "SoftmaxRowFloat32.h"
 #include "TensorConversion.h"
@@ -412,7 +413,8 @@ static void softmaxForwardOps(layer_t *softmaxLayer, tensor_t *input, tensor_t *
                     .mode = OUT_WRITE,
                     .bfpAnchor = anchor,
                     .ctx = ctx,
-                    .key = layerExecOpKey(exec, RNG_TAG_FORWARD, SOFTMAX_OP_FORWARD, &opKey)},
+                    .key = layerExecOpKey(exec, RNG_TAG_FORWARD, SOFTMAX_OP_FORWARD, &opKey),
+                    .scratch = layerExecScratch(exec)},
         output);
 }
 
@@ -422,13 +424,20 @@ void softmaxForward(layer_t *softmaxLayer, tensor_t *input, tensor_t *output,
 }
 
 /* The Jacobian-vector product s * (dLds - <s, dLds>) per row: the Jacobian is block-diagonal
- * over rows, so each row recomputes its own s from its own logits. */
+ * over rows, so each row recomputes its own s from its own logits. The s row lives in scratch,
+ * or on the stack when scratch is NULL. */
 static void softmaxVjpRows(const float *x, const float *dLds, float *dLdx, size_t rows,
-                           size_t rowLen) {
+                           size_t rowLen, odtScratch_t *scratch) {
     if (rowLen == 0) {
         return; /* empty rows: no max to read, no zero-length VLA */
     }
-    float s[rowLen];
+    float sStack[scratch != NULL ? 1 : rowLen];
+    float *s = sStack;
+    size_t mark = 0;
+    if (scratch != NULL) {
+        mark = odtScratchMark(scratch);
+        s = (float *)odtScratchTake(scratch, rowLen * sizeof(float), "Softmax backward");
+    }
     for (size_t r = 0; r < rows; r++) {
         const size_t off = r * rowLen;
         softmaxRowFloat32(x + off, s, rowLen);
@@ -440,6 +449,9 @@ static void softmaxVjpRows(const float *x, const float *dLds, float *dLdx, size_
         for (size_t i = 0; i < rowLen; i++) {
             dLdx[off + i] = s[i] * (dLds[off + i] - dot);
         }
+    }
+    if (scratch != NULL) {
+        odtScratchRelease(scratch, mark);
     }
 }
 
@@ -471,16 +483,18 @@ static void softmaxRequireFloat32GradWires(tensor_t *input, tensor_t *loss, tens
 }
 
 /* The training loop hands the backward the logits, not s; softmaxVjpRows recomputes s. */
-static void softmaxBackwardFloat(tensor_t *input, tensor_t *loss, tensor_t *propLoss) {
+static void softmaxBackwardFloat(tensor_t *input, tensor_t *loss, tensor_t *propLoss,
+                                 odtScratch_t *scratch) {
     size_t rows;
     size_t rowLen;
     tensorShapeRows(input->shape, &rows, &rowLen);
     softmaxVjpRows((const float *)input->data, (const float *)loss->data, (float *)propLoss->data,
-                   rows, rowLen);
+                   rows, rowLen, scratch);
 }
 
+/* The input, loss and dx rows live in scratch, or on the stack when scratch is NULL. */
 static void softmaxBackwardSymInt32(tensor_t *input, tensor_t *loss, tensor_t *propLoss,
-                                    rngStream_t *convert) {
+                                    rngStream_t *convert, odtScratch_t *scratch) {
     size_t rows;
     size_t rowLen;
     tensorShapeRows(input->shape, &rows, &rowLen);
@@ -489,30 +503,46 @@ static void softmaxBackwardSymInt32(tensor_t *input, tensor_t *loss, tensor_t *p
         return; /* no zero-length scratch VLAs */
     }
 
+    size_t stackBytes = scratch != NULL ? 1 : inputSize * sizeof(float);
+    uint8_t inputStack[stackBytes];
+    uint8_t lossStack[stackBytes];
+    uint8_t propLossStack[stackBytes];
+    uint8_t *inputFloatData = inputStack;
+    uint8_t *lossFloatData = lossStack;
+    uint8_t *propLossFloatData = propLossStack;
+    size_t mark = 0;
+    if (scratch != NULL) {
+        size_t row = odtScratchRound(inputSize * sizeof(float));
+        mark = odtScratchMark(scratch);
+        inputFloatData = odtScratchTake(scratch, 3 * row, "Softmax backward");
+        lossFloatData = inputFloatData + row;
+        propLossFloatData = inputFloatData + 2 * row;
+    }
+
     tensor_t inputFloat;
     quantization_t inputFloatQ;
     initFloat32Quantization(&inputFloatQ);
-    uint8_t inputFloatData[inputSize * sizeof(float)];
     setTensorValuesForConversion(inputFloatData, &inputFloatQ, input, &inputFloat);
     convertTensor(input, &inputFloat, NULL);
 
     tensor_t lossFloat;
     quantization_t lossFloatQ;
     initFloat32Quantization(&lossFloatQ);
-    uint8_t lossFloatData[inputSize * sizeof(float)];
     setTensorValuesForConversion(lossFloatData, &lossFloatQ, loss, &lossFloat);
     convertTensor(loss, &lossFloat, NULL);
 
     tensor_t propLossFloat;
     quantization_t propLossFloatQ;
     initFloat32Quantization(&propLossFloatQ);
-    uint8_t propLossFloatData[inputSize * sizeof(float)];
     setTensorValuesForConversion(propLossFloatData, &propLossFloatQ, propLoss, &propLossFloat);
 
     softmaxVjpRows((const float *)inputFloat.data, (const float *)lossFloat.data,
-                   (float *)propLossFloat.data, rows, rowLen);
+                   (float *)propLossFloat.data, rows, rowLen, scratch);
 
     convertTensor(&propLossFloat, propLoss, convert);
+    if (scratch != NULL) {
+        odtScratchRelease(scratch, mark);
+    }
 }
 
 /* The integer VJP of the native ARITH_BFP softmax backward (arithmetic-bfp.md
@@ -637,14 +667,15 @@ void softmaxBackward(layer_t *softmaxLayer, tensor_t *input, tensor_t *loss, ten
     switch (cfg->propLossMath.type) {
     case ARITH_FLOAT32:
         softmaxRequireFloat32GradWires(input, loss, propLoss);
-        softmaxBackwardFloat(input, loss, propLoss);
+        softmaxBackwardFloat(input, loss, propLoss, layerExecScratch(exec));
         break;
     case ARITH_SYM_INT32:
         softmaxRequireNonBfpGradWires(input, loss, propLoss);
         rngStream_t convertStorage;
         softmaxBackwardSymInt32(
             input, loss, propLoss,
-            layerExecPurposeStream(exec, RNG_TAG_BACKWARD, RNG_TAG_CONVERT, &convertStorage));
+            layerExecPurposeStream(exec, RNG_TAG_BACKWARD, RNG_TAG_CONVERT, &convertStorage),
+            layerExecScratch(exec));
         break;
     case ARITH_BFP: {
         if (propLoss == NULL) {
@@ -668,16 +699,17 @@ void softmaxBackward(layer_t *softmaxLayer, tensor_t *input, tensor_t *loss, ten
                                                                    RNG_TAG_SOFTMAX_SHIFT,
                                                                    &shiftStorage)};
         softmaxRequireShiftStream(cfg, kctx.shift);
-        executeOpDesc(&softmaxPropLossOp,
-                      &(opBind_t){.inputs = {input, loss},
-                                  .nInputs = 2,
-                                  .arithmetic = cfg->propLossMath,
-                                  .mode = OUT_WRITE,
-                                  .bfpAnchor = anchor,
-                                  .ctx = &kctx,
-                                  .key = layerExecOpKey(exec, RNG_TAG_BACKWARD,
-                                                        SOFTMAX_OP_PROP_LOSS, &opKey)},
-                      propLoss);
+        executeOpDesc(
+            &softmaxPropLossOp,
+            &(opBind_t){.inputs = {input, loss},
+                        .nInputs = 2,
+                        .arithmetic = cfg->propLossMath,
+                        .mode = OUT_WRITE,
+                        .bfpAnchor = anchor,
+                        .ctx = &kctx,
+                        .key = layerExecOpKey(exec, RNG_TAG_BACKWARD, SOFTMAX_OP_PROP_LOSS, &opKey),
+                        .scratch = layerExecScratch(exec)},
+            propLoss);
         break;
     }
     }

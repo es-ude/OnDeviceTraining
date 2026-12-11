@@ -212,6 +212,7 @@ static void clsPosEmbedForwardOps(layer_t *layer, tensor_t *input, tensor_t *out
             .arithmetic = cfg->forwardMath,
             .mode = OUT_WRITE,
             .key = layerExecOpKey(exec, RNG_TAG_FORWARD, CLS_POS_EMBED_OP_FORWARD, &opKey),
+            .scratch = layerExecScratch(exec),
         },
         output);
 }
@@ -247,6 +248,7 @@ static void clsPosEmbedBackwardOps(layer_t *layer, tensor_t *forwardInput, tenso
                 .arithmetic = cfg->propLossMath,
                 .mode = OUT_ACC_DYNAMIC_RESCALE,
                 .key = layerExecOpKey(exec, RNG_TAG_BACKWARD, CLS_POS_EMBED_OP_CLS_GRAD, &opKey),
+                .scratch = layerExecScratch(exec),
             },
             cfg->classToken->grad);
         executeOpDesc(
@@ -257,6 +259,7 @@ static void clsPosEmbedBackwardOps(layer_t *layer, tensor_t *forwardInput, tenso
                 .arithmetic = cfg->propLossMath,
                 .mode = OUT_ACC_DYNAMIC_RESCALE,
                 .key = layerExecOpKey(exec, RNG_TAG_BACKWARD, CLS_POS_EMBED_OP_POS_GRAD, &opKey),
+                .scratch = layerExecScratch(exec),
             },
             cfg->posEmbed->grad);
     }
@@ -269,6 +272,7 @@ static void clsPosEmbedBackwardOps(layer_t *layer, tensor_t *forwardInput, tenso
                 .arithmetic = cfg->propLossMath,
                 .mode = OUT_WRITE,
                 .key = layerExecOpKey(exec, RNG_TAG_BACKWARD, CLS_POS_EMBED_OP_PROP_LOSS, &opKey),
+                .scratch = layerExecScratch(exec),
             },
             propLoss);
     }

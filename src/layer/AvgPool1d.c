@@ -286,6 +286,7 @@ static void avgPool1dForwardOps(layer_t *layer, tensor_t *input, tensor_t *outpu
                       .bfpAnchor = bfpAnchor,
                       .ctx = cfg,
                       .key = layerExecOpKey(exec, RNG_TAG_FORWARD, AVGPOOL1D_OP_FORWARD, &opKey),
+                      .scratch = layerExecScratch(exec),
                   },
                   output);
 }
@@ -520,6 +521,7 @@ static void avgPool1dBackwardOps(layer_t *layer, tensor_t *forwardInput, tensor_
                       .bfpAnchor = bfpAnchor,
                       .ctx = cfg,
                       .key = layerExecOpKey(exec, RNG_TAG_BACKWARD, AVGPOOL1D_OP_PROP_LOSS, &opKey),
+                      .scratch = layerExecScratch(exec),
                   },
                   propLoss);
 }

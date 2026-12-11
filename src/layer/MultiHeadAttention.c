@@ -353,6 +353,7 @@ static void mhaForwardOps(layer_t *layer, tensor_t *input, tensor_t *output,
                       .arithmetic = cfg->forwardMath,
                       .mode = OUT_WRITE,
                       .key = layerExecOpKey(exec, RNG_TAG_FORWARD, MHA_OP_QKV_FORWARD, &opKey),
+                      .scratch = layerExecScratch(exec),
                   },
                   qkv);
     executeOpDesc(&mhaCoreForwardOp,
@@ -363,6 +364,7 @@ static void mhaForwardOps(layer_t *layer, tensor_t *input, tensor_t *output,
                       .mode = OUT_WRITE,
                       .ctx = &core,
                       .key = layerExecOpKey(exec, RNG_TAG_FORWARD, MHA_OP_CORE_FORWARD, &opKey),
+                      .scratch = layerExecScratch(exec),
                   },
                   context);
     executeOpDesc(&mhaProjectOp,
@@ -372,6 +374,7 @@ static void mhaForwardOps(layer_t *layer, tensor_t *input, tensor_t *output,
                       .arithmetic = cfg->forwardMath,
                       .mode = OUT_WRITE,
                       .key = layerExecOpKey(exec, RNG_TAG_FORWARD, MHA_OP_OUT_FORWARD, &opKey),
+                      .scratch = layerExecScratch(exec),
                   },
                   y);
 }
@@ -391,6 +394,7 @@ static void mhaWeightAndBiasGrads(const mhaConfig_t *cfg, tensor_t *dOut, tensor
                       .arithmetic = cfg->weightGradMath,
                       .mode = cfg->weightGradAccMode,
                       .key = layerExecOpKey(exec, RNG_TAG_BACKWARD, weightOp, &opKey),
+                      .scratch = layerExecScratch(exec),
                   },
                   weight->grad);
     if (bias != NULL) {
@@ -401,6 +405,7 @@ static void mhaWeightAndBiasGrads(const mhaConfig_t *cfg, tensor_t *dOut, tensor
                           .arithmetic = cfg->biasGradMath,
                           .mode = cfg->biasGradAccMode,
                           .key = layerExecOpKey(exec, RNG_TAG_BACKWARD, biasOp, &opKey),
+                          .scratch = layerExecScratch(exec),
                       },
                       bias->grad);
     }
@@ -440,6 +445,7 @@ static void mhaBackwardOps(layer_t *layer, tensor_t *forwardInput, tensor_t *los
                       .arithmetic = cfg->propLossMath,
                       .mode = OUT_WRITE,
                       .key = layerExecOpKey(exec, RNG_TAG_BACKWARD, MHA_OP_CONTEXT_GRAD, &opKey),
+                      .scratch = layerExecScratch(exec),
                   },
                   dContext);
     executeOpDesc(&mhaCoreBackwardOp,
@@ -450,6 +456,7 @@ static void mhaBackwardOps(layer_t *layer, tensor_t *forwardInput, tensor_t *los
                       .mode = OUT_WRITE,
                       .ctx = &core,
                       .key = layerExecOpKey(exec, RNG_TAG_BACKWARD, MHA_OP_CORE_BACKWARD, &opKey),
+                      .scratch = layerExecScratch(exec),
                   },
                   dQkv);
     if (!cfg->frozen) {
@@ -465,6 +472,7 @@ static void mhaBackwardOps(layer_t *layer, tensor_t *forwardInput, tensor_t *los
                           .arithmetic = cfg->propLossMath,
                           .mode = OUT_WRITE,
                           .key = layerExecOpKey(exec, RNG_TAG_BACKWARD, MHA_OP_PROP_LOSS, &opKey),
+                          .scratch = layerExecScratch(exec),
                       },
                       mhaMatrixOf(&dxRows, propLoss, rows, d));
     }

@@ -24,6 +24,7 @@
 #include "Reduce.h"
 #include "Rounding.h"
 #include "ScaleCanon.h"
+#include "Scratch.h"
 #include "Sub.h"
 #include "SymGridBounds.h"
 #include "Tensor.h"
@@ -150,8 +151,44 @@ static inline size_t layerNormOffset(tensor_t *t, bool identity, size_t numNormD
     return identity ? g * N + j : layerNormPhysOffset(t, numNormDims, g, j);
 }
 
-/* All-groups stats via the Reduce arithmetic module: fills mean[G] and
- * invSigma[G] (caller stack scratch) for the WHOLE tensor with one pass each of
+/* mean, 1/sigma and the biased variance under them, G floats each: the stats a LayerNorm pass
+ * holds while it walks its groups. */
+typedef struct layerNormStats {
+    float *mean;
+    float *invSigma;
+    float *var;
+    size_t mark;
+} layerNormStats_t;
+
+/* The region bytes the stats of G groups take: one take, rounded per row. */
+static size_t layerNormStatsBytes(size_t G) {
+    return 3 * odtScratchRound(G * sizeof(float));
+}
+
+/* Points st at one take of layerNormStatsBytes(G) from scratch, or at stack (3 G floats the
+ * caller declared) when scratch is NULL. Every open is closed before its caller returns. */
+static void layerNormStatsOpen(layerNormStats_t *st, odtScratch_t *scratch, size_t G,
+                               float *stack) {
+    if (scratch == NULL) {
+        *st = (layerNormStats_t){.mean = stack, .invSigma = stack + G, .var = stack + 2 * G};
+        return;
+    }
+    size_t row = odtScratchRound(G * sizeof(float));
+    st->mark = odtScratchMark(scratch);
+    uint8_t *block = odtScratchTake(scratch, 3 * row, "LayerNorm stats");
+    st->mean = (float *)block;
+    st->invSigma = (float *)(block + row);
+    st->var = (float *)(block + 2 * row);
+}
+
+static void layerNormStatsClose(const layerNormStats_t *st, odtScratch_t *scratch) {
+    if (scratch != NULL) {
+        odtScratchRelease(scratch, st->mark);
+    }
+}
+
+/* All-groups stats via the Reduce arithmetic module: fills st->mean[G] and
+ * st->invSigma[G] (st->var[G] holds the variance) for the WHOLE tensor with one pass each of
  * meanOverTrailingAxes* + varianceBiasedOverTrailingAxes* (k = numNormDims
  * collapses the trailing D norm dims into the G leading blocks; Reduce's block
  * order == layerNormPhysOffset's group order, so mean[g]/invSigma[g] index the
@@ -162,13 +199,15 @@ static inline size_t layerNormOffset(tensor_t *t, bool identity, size_t numNormD
  * desync on the stats definition. The path is chosen by input dtype: SYM_INT32
  * dequants and centers in float inside Reduce (guarded qMaxBits <= 16).
  *
- * Memory: 3*G floats of stack at peak (the caller's mean[G] + invSigma[G], plus
- * var[G] local to this helper), computed once and shared across both passes;
- * the price of keeping the statistics math in the arithmetic module.
- * Callers MUST guarantee G > 0 (the stats VLAs and Reduce's block loop are
- * undefined at G == 0). */
+ * Memory: the 3*G floats of st (layerNormStatsOpen), computed once and shared
+ * across both passes; the price of keeping the statistics math in the arithmetic
+ * module. Callers MUST guarantee G > 0 (the stack form and Reduce's block loop
+ * are undefined at G == 0). */
 static void layerNormAllGroupStats(tensor_t *t, size_t numNormDims, size_t G, float eps,
-                                   float *mean, float *invSigma) {
+                                   const layerNormStats_t *st) {
+    float *mean = st->mean;
+    float *invSigma = st->invSigma;
+    float *var = st->var;
     size_t statsDims[1] = {G};
     size_t statsOrder[1] = {0};
     shape_t statsShape;
@@ -176,7 +215,6 @@ static void layerNormAllGroupStats(tensor_t *t, size_t numNormDims, size_t G, fl
     quantization_t statsQ;
     initFloat32Quantization(&statsQ);
 
-    float var[G];
     tensor_t meanT;
     setTensorValues(&meanT, (uint8_t *)mean, &statsShape, &statsQ, NULL);
     tensor_t varT;
@@ -280,15 +318,16 @@ static void layerNormAffineSymInt32(size_t numNormDims, tensor_t *gamma, tensor_
  *         per-tensor scale cannot encode G different sigmas; only the global
  *         stretch lives in the scale.
  * pass 2: normalize the stored per-group stats, stretch by K = qMax/absmax,
- *         round-clamp. Stats come ONCE from the Reduce module into G-float stack
- *         scratch (layerNormAllGroupStats) and both passes read them. Stats
+ *         round-clamp. Stats come ONCE from the Reduce module into the region (or the
+ *         stack; layerNormAllGroupStats) and both passes read them. Stats
  *         are computed only when !allConstant (the constant/zero-absmax branch
  *         never reads them).
  * Output scale s_norm = 1/K, then the affine stage folds in gamma/beta and
  * writes the (raw, unrestored) producer scale. gamma/beta are funnel operands,
  * not read via cfg — cfg carries only eps/numNormDims geometry. */
-static void layerNormForwardSymInt32(layerNormConfig_t *cfg, tensor_t *gamma, tensor_t *beta,
-                                     tensor_t *input, tensor_t *output, rngStream_t *rs) {
+static void layerNormForwardSymInt32(const layerNormConfig_t *cfg, tensor_t *gamma, tensor_t *beta,
+                                     tensor_t *input, tensor_t *output, odtScratch_t *scratch,
+                                     rngStream_t *rs) {
     layerNormRequireSymWidth(input, "input");
     layerNormRequireSymWidth(output, "output");
     layerNormRequireSymWidth(gamma, "gamma");
@@ -336,13 +375,17 @@ static void layerNormForwardSymInt32(layerNormConfig_t *cfg, tensor_t *gamma, te
 
     /* Pass 1: global absmax of n = (x_q*s_x - mu)/sigma over all groups.
      * Skipped when allConstant — absMax stays 0.0f, caught by the unified guard
-     * below; stats are only materialized on this branch (mean/invSigma are dead
-     * in the constant/zero-absmax branch). */
-    float mean[G];
-    float invSigma[G];
+     * below; stats are only computed on this branch (mean/invSigma are dead
+     * in the constant/zero-absmax branch). They are held either way, so the
+     * take does not depend on the data. */
+    float statsStack[scratch != NULL ? 1 : 3 * G];
+    layerNormStats_t st;
+    layerNormStatsOpen(&st, scratch, G, statsStack);
+    const float *mean = st.mean;
+    const float *invSigma = st.invSigma;
     float absMax = 0.0f;
     if (!allConstant) {
-        layerNormAllGroupStats(input, cfg->numNormDims, G, cfg->eps, mean, invSigma);
+        layerNormAllGroupStats(input, cfg->numNormDims, G, cfg->eps, &st);
         for (size_t g = 0; g < G; g++) {
             for (size_t j = 0; j < N; j++) {
                 size_t off = layerNormPhysOffset(input, cfg->numNormDims, g, j);
@@ -388,6 +431,8 @@ static void layerNormForwardSymInt32(layerNormConfig_t *cfg, tensor_t *gamma, te
         }
     }
 
+    layerNormStatsClose(&st, scratch);
+
     layerNormAffineSymInt32(cfg->numNormDims, gamma, beta, output, sNorm, rs);
 }
 
@@ -397,7 +442,7 @@ static void layerNormForwardSymInt32(layerNormConfig_t *cfg, tensor_t *gamma, te
  * OUT_WRITE epilogue packs the BFP wire with fresh exponents. Operands arrive in
  * the funnel's unpacked-BFP scratch form (borrowed or staged). */
 static void layerNormForwardBfp(const layerNormConfig_t *cfg, tensor_t *gamma, tensor_t *beta,
-                                tensor_t *input, tensor_t *rawOut) {
+                                tensor_t *input, tensor_t *rawOut, odtScratch_t *scratch) {
     size_t G;
     size_t N;
     layerNormGroupSizes(input, cfg->numNormDims, &G, &N);
@@ -408,9 +453,12 @@ static void layerNormForwardBfp(const layerNormConfig_t *cfg, tensor_t *gamma, t
     const bfpQConfig_t *gQC = gamma->quantization->qConfig;
     const bfpQConfig_t *bQC = beta->quantization->qConfig;
 
-    float mean[G];
-    float invSigma[G];
-    layerNormAllGroupStats(input, cfg->numNormDims, G, cfg->eps, mean, invSigma);
+    float statsStack[scratch != NULL ? 1 : 3 * G];
+    layerNormStats_t st;
+    layerNormStatsOpen(&st, scratch, G, statsStack);
+    layerNormAllGroupStats(input, cfg->numNormDims, G, cfg->eps, &st);
+    const float *mean = st.mean;
+    const float *invSigma = st.invSigma;
 
     const int32_t xBias = bfpExponentBias(xQC);
     const int32_t gBias = bfpExponentBias(gQC);
@@ -430,10 +478,11 @@ static void layerNormForwardBfp(const layerNormConfig_t *cfg, tensor_t *gamma, t
             yArr[outOff] = addFloat32s(mulFloat32s(gv, nval), bv);
         }
     }
+    layerNormStatsClose(&st, scratch);
 }
 
-static void layerNormForwardFloat(layerNormConfig_t *cfg, tensor_t *gamma, tensor_t *beta,
-                                  tensor_t *input, tensor_t *output) {
+static void layerNormForwardFloat(const layerNormConfig_t *cfg, tensor_t *gamma, tensor_t *beta,
+                                  tensor_t *input, tensor_t *output, odtScratch_t *scratch) {
     float *in = (float *)input->data;
     float *out = (float *)output->data;
     float *g = (float *)gamma->data;
@@ -447,9 +496,12 @@ static void layerNormForwardFloat(layerNormConfig_t *cfg, tensor_t *gamma, tenso
 
     const bool inId = layerNormIsIdentityOrder(input);
     const bool outId = layerNormIsIdentityOrder(output);
-    float mean[G];
-    float invSigma[G];
-    layerNormAllGroupStats(input, cfg->numNormDims, G, cfg->eps, mean, invSigma);
+    float statsStack[scratch != NULL ? 1 : 3 * G];
+    layerNormStats_t st;
+    layerNormStatsOpen(&st, scratch, G, statsStack);
+    layerNormAllGroupStats(input, cfg->numNormDims, G, cfg->eps, &st);
+    const float *mean = st.mean;
+    const float *invSigma = st.invSigma;
 
     for (size_t grp = 0; grp < G; grp++) {
         for (size_t j = 0; j < N; j++) {
@@ -459,39 +511,62 @@ static void layerNormForwardFloat(layerNormConfig_t *cfg, tensor_t *gamma, tenso
             out[outOff] = addFloat32s(mulFloat32s(g[j], nval), b[j]);
         }
     }
+    layerNormStatsClose(&st, scratch);
 }
 
-/* Funnel forward kernel adapters — operands {input, gamma, beta}; ctx =
- * cfg (eps/normalizedShape/numNormDims geometry, not a tensor so it cannot
- * travel through the funnel's operand array). The SYM kernel emits a RAW,
- * unrestored producer scale: the OUT_WRITE epilogue
+/* The ctx of the forward and the BFP backward ops, built per call: the config carries the
+ * eps/normalizedShape/numNormDims geometry (not a tensor, so it cannot travel through the
+ * funnel's operand array), and scratch is where the kernel holds its stats (NULL = the stack).
+ * Per call, so the shared config never carries call state. */
+typedef struct layerNormOpCtx {
+    const layerNormConfig_t *cfg;
+    odtScratch_t *scratch;
+} layerNormOpCtx_t;
+
+/* The kernelScratch of every op whose kernel holds the stats of operand 0's groups. */
+static size_t layerNormStatsKernelScratch(tensor_t *const *operands, size_t n, const void *ctx) {
+    (void)n;
+    const layerNormOpCtx_t *c = ctx;
+    size_t G;
+    size_t N;
+    layerNormGroupSizes(operands[0], c->cfg->numNormDims, &G, &N);
+    return (G == 0 || N == 0) ? 0 : layerNormStatsBytes(G);
+}
+
+/* Funnel forward kernel adapters — operands {input, gamma, beta}. The SYM
+ * kernel emits a RAW, unrestored producer scale: the OUT_WRITE epilogue
  * (layerNormForward) restores width via the SYM->SYM diagonal requant, same
  * as Linear/Conv1d's matmul-family forwards. */
 static void layerNormForwardKernelFloat(tensor_t **ops, size_t n, tensor_t *rawOut,
                                         tensor_t *auxOut, const void *ctx, rngStream_t *rs) {
     (void)n;
     (void)auxOut;
-    layerNormForwardFloat((layerNormConfig_t *)ctx, ops[1], ops[2], ops[0], rawOut);
+    const layerNormOpCtx_t *c = ctx;
+    layerNormForwardFloat(c->cfg, ops[1], ops[2], ops[0], rawOut, c->scratch);
 }
 static void layerNormForwardKernelSym(tensor_t **ops, size_t n, tensor_t *rawOut, tensor_t *auxOut,
                                       const void *ctx, rngStream_t *rs) {
     (void)n;
     (void)auxOut;
-    layerNormForwardSymInt32((layerNormConfig_t *)ctx, ops[1], ops[2], ops[0], rawOut, rs);
+    const layerNormOpCtx_t *c = ctx;
+    layerNormForwardSymInt32(c->cfg, ops[1], ops[2], ops[0], rawOut, c->scratch, rs);
 }
 static void layerNormForwardKernelBfp(tensor_t **operands, size_t nOperands, tensor_t *rawOut,
                                       tensor_t *auxOut, const void *ctx, rngStream_t *rs) {
     (void)nOperands;
     (void)auxOut;
-    const layerNormConfig_t *cfg = ctx;
-    layerNormForwardBfp(cfg, operands[1], operands[2], operands[0], rawOut);
+    const layerNormOpCtx_t *c = ctx;
+    layerNormForwardBfp(c->cfg, operands[1], operands[2], operands[0], rawOut, c->scratch);
 }
 
 static const opDesc_t layerNormForwardOp = {
     .name = "LayerNorm forward",
-    .arm = {[ARITH_FLOAT32] = {.fn = layerNormForwardKernelFloat},
-            [ARITH_SYM_INT32] = {.fn = layerNormForwardKernelSym},
-            [ARITH_BFP] = {.fn = layerNormForwardKernelBfp}},
+    .arm = {[ARITH_FLOAT32] = {.fn = layerNormForwardKernelFloat,
+                               .kernelScratch = layerNormStatsKernelScratch},
+            [ARITH_SYM_INT32] = {.fn = layerNormForwardKernelSym,
+                                 .kernelScratch = layerNormStatsKernelScratch},
+            [ARITH_BFP] = {.fn = layerNormForwardKernelBfp,
+                           .kernelScratch = layerNormStatsKernelScratch}},
     .stage = OP_STAGE_AT_ANCHOR,
 };
 
@@ -517,6 +592,7 @@ static void layerNormForwardOps(layer_t *layer, tensor_t *input, tensor_t *outpu
                           "LayerNorm forward");
 
     const bfpQConfig_t *anchor = cfg->forwardMath.type == ARITH_BFP ? cfg->outputQ->qConfig : NULL;
+    const layerNormOpCtx_t ctx = {.cfg = cfg, .scratch = layerExecScratch(exec)};
     executeOpDesc(
         &layerNormForwardOp,
         &(opBind_t){
@@ -525,8 +601,9 @@ static void layerNormForwardOps(layer_t *layer, tensor_t *input, tensor_t *outpu
             .arithmetic = cfg->forwardMath,
             .mode = OUT_WRITE,
             .bfpAnchor = anchor,
-            .ctx = cfg,
+            .ctx = &ctx,
             .key = layerExecOpKey(exec, RNG_TAG_FORWARD, LAYERNORM_OP_FORWARD, &opKey),
+            .scratch = layerExecScratch(exec),
         },
         output);
 }
@@ -536,7 +613,7 @@ void layerNormForward(layer_t *layer, tensor_t *input, tensor_t *output, const l
 }
 
 static void layerNormBackwardFloat(layerNormConfig_t *cfg, tensor_t *forwardInput, tensor_t *loss,
-                                   tensor_t *propLoss) {
+                                   tensor_t *propLoss, odtScratch_t *scratch) {
     float *x = (float *)forwardInput->data;
     float *dy = (float *)loss->data;
     /* propLoss == NULL is a grads-only call: the dx scatter below is skipped. */
@@ -559,9 +636,12 @@ static void layerNormBackwardFloat(layerNormConfig_t *cfg, tensor_t *forwardInpu
 
     /* Stats from the forward's helper feed both the grad pass and the dx scatter,
      * so neither can desync from the forward. */
-    float mean[G];
-    float invSigma[G];
-    layerNormAllGroupStats(forwardInput, cfg->numNormDims, G, cfg->eps, mean, invSigma);
+    float statsStack[scratch != NULL ? 1 : 3 * G];
+    layerNormStats_t st;
+    layerNormStatsOpen(&st, scratch, G, statsStack);
+    layerNormAllGroupStats(forwardInput, cfg->numNormDims, G, cfg->eps, &st);
+    const float *mean = st.mean;
+    const float *invSigma = st.invSigma;
 
     /* dgamma/dbeta sum over the groups (batch x tokens): one pairwise sum per
      * feature j, so the column pass runs before the per-group passes. */
@@ -612,12 +692,13 @@ static void layerNormBackwardFloat(layerNormConfig_t *cfg, tensor_t *forwardInpu
             }
         }
     }
+    layerNormStatsClose(&st, scratch);
 }
 
 /* SYM_INT32 backward. mu/sigma are computed ONCE from forwardInput through
  * layerNormAllGroupStats — the SAME shared Reduce helper the forward uses, so
- * backward can never desync from the forward definition — into G-float stack
- * scratch that both passes read. dy and gamma are
+ * backward can never desync from the forward definition — into the region (or
+ * the stack) that both passes read, held across the grad accumulates. dy and gamma are
  * dequantized per element via their own scales (float math; dy/gamma mantissas
  * are never integer-summed — only forwardInput is subject to the int32
  * mantissa-sum bound).
@@ -658,9 +739,13 @@ static void layerNormBackwardSymInt32(layerNormConfig_t *cfg, tensor_t *forwardI
         dbetaInc[j] = 0.0f;
     }
 
-    float mean[G];
-    float invSigma[G];
-    layerNormAllGroupStats(forwardInput, cfg->numNormDims, G, cfg->eps, mean, invSigma);
+    odtScratch_t *scratch = layerExecScratch(exec);
+    float statsStack[scratch != NULL ? 1 : 3 * G];
+    layerNormStats_t st;
+    layerNormStatsOpen(&st, scratch, G, statsStack);
+    layerNormAllGroupStats(forwardInput, cfg->numNormDims, G, cfg->eps, &st);
+    const float *mean = st.mean;
+    const float *invSigma = st.invSigma;
 
     float absMax = 0.0f;
     /* Pass A: grad increments (SUM over groups) + global |dx| absmax. */
@@ -709,6 +794,7 @@ static void layerNormBackwardSymInt32(layerNormConfig_t *cfg, tensor_t *forwardI
                 .arithmetic = {ARITH_FLOAT32, HALF_AWAY},
                 .mode = cfg->weightGradAccMode,
                 .key = layerExecOpKey(exec, RNG_TAG_BACKWARD, LAYERNORM_OP_GAMMA_GRAD, &opKey),
+                .scratch = layerExecScratch(exec),
             },
             cfg->gamma->grad);
         executeOpDesc(
@@ -719,6 +805,7 @@ static void layerNormBackwardSymInt32(layerNormConfig_t *cfg, tensor_t *forwardI
                 .arithmetic = {ARITH_FLOAT32, HALF_AWAY},
                 .mode = cfg->biasGradAccMode,
                 .key = layerExecOpKey(exec, RNG_TAG_BACKWARD, LAYERNORM_OP_BETA_GRAD, &opKey),
+                .scratch = layerExecScratch(exec),
             },
             cfg->beta->grad);
     }
@@ -744,6 +831,7 @@ static void layerNormBackwardSymInt32(layerNormConfig_t *cfg, tensor_t *forwardI
                 }
             }
             storeCanonScale(&plQC->scale, 1.0f);
+            layerNormStatsClose(&st, scratch);
             return;
         }
 
@@ -785,6 +873,7 @@ static void layerNormBackwardSymInt32(layerNormConfig_t *cfg, tensor_t *forwardI
         }
         storeCanonScale(&plQC->scale, dxScale);
     }
+    layerNormStatsClose(&st, scratch);
 }
 
 /* dbeta_j = sum over blocks g of dy[g,j]: a pure mantissa VALUE-sum walked
@@ -833,7 +922,7 @@ static void layerNormCalcBetaGradsBfp(const layerNormConfig_t *cfg, tensor_t *lo
  * has no same-exponent int32 partial. The dgamma and dx ops each recompute the
  * stats. */
 static void layerNormCalcGammaGradsBfp(const layerNormConfig_t *cfg, tensor_t *forwardInput,
-                                       tensor_t *loss, tensor_t *rawOut) {
+                                       tensor_t *loss, tensor_t *rawOut, odtScratch_t *scratch) {
     size_t G;
     size_t N;
     layerNormGroupSizes(forwardInput, cfg->numNormDims, &G, &N);
@@ -845,9 +934,12 @@ static void layerNormCalcGammaGradsBfp(const layerNormConfig_t *cfg, tensor_t *f
     const bfpQConfig_t *xQC = forwardInput->quantization->qConfig;
     const bfpQConfig_t *dyQC = loss->quantization->qConfig;
 
-    float mean[G];
-    float invSigma[G];
-    layerNormAllGroupStats(forwardInput, cfg->numNormDims, G, cfg->eps, mean, invSigma);
+    float statsStack[scratch != NULL ? 1 : 3 * G];
+    layerNormStats_t st;
+    layerNormStatsOpen(&st, scratch, G, statsStack);
+    layerNormAllGroupStats(forwardInput, cfg->numNormDims, G, cfg->eps, &st);
+    const float *mean = st.mean;
+    const float *invSigma = st.invSigma;
 
     const int32_t xBias = bfpExponentBias(xQC);
     const int32_t dyBias = bfpExponentBias(dyQC);
@@ -864,13 +956,15 @@ static void layerNormCalcGammaGradsBfp(const layerNormConfig_t *cfg, tensor_t *f
             out[j] = addFloat32s(out[j], mulFloat32s(dy, nval));
         }
     }
+    layerNormStatsClose(&st, scratch);
 }
 
 /* dx = invSigma * (dn - meanDn - n*meanDnN), all in the FLOAT32 raw from
  * exact dequants; the OUT_WRITE epilogue packs the propLoss wire. Every
  * element is written, so no memset. */
 static void layerNormCalcPropLossBfp(const layerNormConfig_t *cfg, tensor_t *forwardInput,
-                                     tensor_t *loss, tensor_t *gamma, tensor_t *rawOut) {
+                                     tensor_t *loss, tensor_t *gamma, tensor_t *rawOut,
+                                     odtScratch_t *scratch) {
     size_t G;
     size_t N;
     layerNormGroupSizes(forwardInput, cfg->numNormDims, &G, &N);
@@ -881,9 +975,12 @@ static void layerNormCalcPropLossBfp(const layerNormConfig_t *cfg, tensor_t *for
     const bfpQConfig_t *dyQC = loss->quantization->qConfig;
     const bfpQConfig_t *gQC = gamma->quantization->qConfig;
 
-    float mean[G];
-    float invSigma[G];
-    layerNormAllGroupStats(forwardInput, cfg->numNormDims, G, cfg->eps, mean, invSigma);
+    float statsStack[scratch != NULL ? 1 : 3 * G];
+    layerNormStats_t st;
+    layerNormStatsOpen(&st, scratch, G, statsStack);
+    layerNormAllGroupStats(forwardInput, cfg->numNormDims, G, cfg->eps, &st);
+    const float *mean = st.mean;
+    const float *invSigma = st.invSigma;
 
     const int32_t xBias = bfpExponentBias(xQC);
     const int32_t dyBias = bfpExponentBias(dyQC);
@@ -923,6 +1020,7 @@ static void layerNormCalcPropLossBfp(const layerNormConfig_t *cfg, tensor_t *for
                 invSigma[g], subFloat32s(subFloat32s(dn, meanDn), mulFloat32s(nval, meanDnN)));
         }
     }
+    layerNormStatsClose(&st, scratch);
 }
 
 /* Funnel backward kernel adapters for the ARITH_BFP arm -- dgamma
@@ -931,27 +1029,28 @@ static void layerNormDgammaKernelBfp(tensor_t **operands, size_t nOperands, tens
                                      tensor_t *auxOut, const void *ctx, rngStream_t *rs) {
     (void)nOperands;
     (void)auxOut;
-    const layerNormConfig_t *cfg = ctx;
-    layerNormCalcGammaGradsBfp(cfg, operands[0], operands[1], rawOut);
+    const layerNormOpCtx_t *c = ctx;
+    layerNormCalcGammaGradsBfp(c->cfg, operands[0], operands[1], rawOut, c->scratch);
 }
 static void layerNormDbetaKernelBfp(tensor_t **operands, size_t nOperands, tensor_t *rawOut,
                                     tensor_t *auxOut, const void *ctx, rngStream_t *rs) {
     (void)nOperands;
     (void)auxOut;
-    const layerNormConfig_t *cfg = ctx;
-    layerNormCalcBetaGradsBfp(cfg, operands[0], rawOut);
+    const layerNormOpCtx_t *c = ctx;
+    layerNormCalcBetaGradsBfp(c->cfg, operands[0], rawOut);
 }
 static void layerNormDxKernelBfp(tensor_t **operands, size_t nOperands, tensor_t *rawOut,
                                  tensor_t *auxOut, const void *ctx, rngStream_t *rs) {
     (void)nOperands;
     (void)auxOut;
-    const layerNormConfig_t *cfg = ctx;
-    layerNormCalcPropLossBfp(cfg, operands[0], operands[1], operands[2], rawOut);
+    const layerNormOpCtx_t *c = ctx;
+    layerNormCalcPropLossBfp(c->cfg, operands[0], operands[1], operands[2], rawOut, c->scratch);
 }
 
 static const opDesc_t layerNormGammaGradOp = {
     .name = "LayerNorm backward (gammaGrad)",
-    .arm = {[ARITH_BFP] = {.fn = layerNormDgammaKernelBfp}},
+    .arm = {[ARITH_BFP] = {.fn = layerNormDgammaKernelBfp,
+                           .kernelScratch = layerNormStatsKernelScratch}},
     .stage = OP_STAGE_AT_ANCHOR,
 };
 static const opDesc_t layerNormBetaGradOp = {
@@ -961,7 +1060,8 @@ static const opDesc_t layerNormBetaGradOp = {
 };
 static const opDesc_t layerNormPropLossOp = {
     .name = "LayerNorm backward (propLoss)",
-    .arm = {[ARITH_BFP] = {.fn = layerNormDxKernelBfp}},
+    .arm = {[ARITH_BFP] = {.fn = layerNormDxKernelBfp,
+                           .kernelScratch = layerNormStatsKernelScratch}},
     .stage = OP_STAGE_AT_ANCHOR,
 };
 
@@ -993,7 +1093,7 @@ void layerNormBackward(layer_t *layer, tensor_t *forwardInput, tensor_t *loss, t
                         (int)propLoss->quantization->type);
             exit(1);
         }
-        layerNormBackwardFloat(cfg, forwardInput, loss, propLoss);
+        layerNormBackwardFloat(cfg, forwardInput, loss, propLoss, layerExecScratch(exec));
         break;
     case ARITH_SYM_INT32:
         /* The SYM_INT32 backward raw-casts its runtime wires to int32 mantissas. */
@@ -1010,6 +1110,7 @@ void layerNormBackward(layer_t *layer, tensor_t *forwardInput, tensor_t *loss, t
          * the propLoss TENSOR is NULL (the grad ops still stage at it). */
         const bfpQConfig_t *anchor = cfg->propLossQ->qConfig;
         tensor_t *gammaT = getParamFromParameter(cfg->gamma);
+        const layerNormOpCtx_t ctx = {.cfg = cfg, .scratch = layerExecScratch(exec)};
         if (!cfg->frozen) {
             executeOpDesc(&layerNormGammaGradOp,
                           &(opBind_t){.inputs = {forwardInput, loss},
@@ -1017,9 +1118,10 @@ void layerNormBackward(layer_t *layer, tensor_t *forwardInput, tensor_t *loss, t
                                       .arithmetic = cfg->propLossMath,
                                       .mode = cfg->weightGradAccMode,
                                       .bfpAnchor = anchor,
-                                      .ctx = cfg,
+                                      .ctx = &ctx,
                                       .key = layerExecOpKey(exec, RNG_TAG_BACKWARD,
-                                                            LAYERNORM_OP_GAMMA_GRAD, &opKey)},
+                                                            LAYERNORM_OP_GAMMA_GRAD, &opKey),
+                                      .scratch = layerExecScratch(exec)},
                           cfg->gamma->grad);
             executeOpDesc(&layerNormBetaGradOp,
                           &(opBind_t){.inputs = {loss},
@@ -1027,9 +1129,10 @@ void layerNormBackward(layer_t *layer, tensor_t *forwardInput, tensor_t *loss, t
                                       .arithmetic = cfg->propLossMath,
                                       .mode = cfg->biasGradAccMode,
                                       .bfpAnchor = anchor,
-                                      .ctx = cfg,
+                                      .ctx = &ctx,
                                       .key = layerExecOpKey(exec, RNG_TAG_BACKWARD,
-                                                            LAYERNORM_OP_BETA_GRAD, &opKey)},
+                                                            LAYERNORM_OP_BETA_GRAD, &opKey),
+                                      .scratch = layerExecScratch(exec)},
                           cfg->beta->grad);
         }
         if (propLoss != NULL) {
@@ -1039,9 +1142,10 @@ void layerNormBackward(layer_t *layer, tensor_t *forwardInput, tensor_t *loss, t
                                       .arithmetic = cfg->propLossMath,
                                       .mode = OUT_WRITE,
                                       .bfpAnchor = anchor,
-                                      .ctx = cfg,
+                                      .ctx = &ctx,
                                       .key = layerExecOpKey(exec, RNG_TAG_BACKWARD,
-                                                            LAYERNORM_OP_PROP_LOSS, &opKey)},
+                                                            LAYERNORM_OP_PROP_LOSS, &opKey),
+                                      .scratch = layerExecScratch(exec)},
                           propLoss);
         }
         break;

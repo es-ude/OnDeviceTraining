@@ -12,6 +12,7 @@
 #include "ExecuteOp.h"
 #include "LayerExec.h"
 #include "LossFunctionInternal.h"
+#include "Scratch.h"
 #include "TensorConversion.h"
 #include "TensorRows.h"
 
@@ -56,19 +57,30 @@ float crossEntropyForwardFloat(tensor_t *softmaxOutput, tensor_t *distribution,
     return loss;
 }
 
-/* Fake-quant forward: dequantize both operands into FLOAT32 stack scratch
- * (convertTensor handles any source dtype; a FLOAT32 label passes through as a
- * copy) and run the float core on the scratch views. The scratch tensors share
- * softmaxOutput's shape/sparsity pointers, so the core's microbatch MEAN branch
- * sees the real dimensions[0]. */
+/* Fake-quant forward: dequantize both operands into FLOAT32 rows in scratch, or on the stack
+ * when scratch is NULL (convertTensor handles any source dtype; a FLOAT32 label passes through as
+ * a copy), and run the float core on those views. They share softmaxOutput's shape/sparsity
+ * pointers, so the core's microbatch MEAN branch sees the real dimensions[0]. */
 static float crossEntropyForwardFakeQuant(tensor_t *softmaxOutput, tensor_t *distribution,
-                                          reduction_t reduction) {
+                                          reduction_t reduction, odtScratch_t *scratch) {
     size_t inputSize = calcNumberOfElementsByTensor(softmaxOutput);
+
+    size_t stackBytes = scratch != NULL ? 1 : inputSize * sizeof(float);
+    uint8_t softmaxOutputStack[stackBytes];
+    uint8_t distributionStack[stackBytes];
+    uint8_t *softmaxOutputFloatData = softmaxOutputStack;
+    uint8_t *distributionFloatData = distributionStack;
+    size_t mark = 0;
+    if (scratch != NULL) {
+        size_t row = odtScratchRound(inputSize * sizeof(float));
+        mark = odtScratchMark(scratch);
+        softmaxOutputFloatData = odtScratchTake(scratch, 2 * row, "crossEntropyForward");
+        distributionFloatData = softmaxOutputFloatData + row;
+    }
 
     tensor_t softmaxOutputFloat;
     quantization_t softmaxOutputFloatQ;
     initFloat32Quantization(&softmaxOutputFloatQ);
-    uint8_t softmaxOutputFloatData[inputSize * sizeof(float)];
     setTensorValuesForConversion(softmaxOutputFloatData, &softmaxOutputFloatQ, softmaxOutput,
                                  &softmaxOutputFloat);
     convertTensor(softmaxOutput, &softmaxOutputFloat, NULL);
@@ -76,12 +88,15 @@ static float crossEntropyForwardFakeQuant(tensor_t *softmaxOutput, tensor_t *dis
     tensor_t distributionFloat;
     quantization_t distributionFloatQ;
     initFloat32Quantization(&distributionFloatQ);
-    uint8_t distributionFloatData[inputSize * sizeof(float)];
     setTensorValuesForConversion(distributionFloatData, &distributionFloatQ, distribution,
                                  &distributionFloat);
     convertTensor(distribution, &distributionFloat, NULL);
 
-    return crossEntropyForwardFloat(&softmaxOutputFloat, &distributionFloat, reduction);
+    float loss = crossEntropyForwardFloat(&softmaxOutputFloat, &distributionFloat, reduction);
+    if (scratch != NULL) {
+        odtScratchRelease(scratch, mark);
+    }
+    return loss;
 }
 
 /* The loss VALUE is monitoring only (logged, the divergence check): no
@@ -98,10 +113,12 @@ float crossEntropyForward(tensor_t *softmaxOutput, tensor_t *distribution, reduc
         if (distribution->quantization->type == FLOAT32) {
             return crossEntropyForwardFloat(softmaxOutput, distribution, reduction);
         }
-        return crossEntropyForwardFakeQuant(softmaxOutput, distribution, reduction);
+        return crossEntropyForwardFakeQuant(softmaxOutput, distribution, reduction,
+                                            layerExecScratch(exec));
     case SYM_INT32:
     case BFP:
-        return crossEntropyForwardFakeQuant(softmaxOutput, distribution, reduction);
+        return crossEntropyForwardFakeQuant(softmaxOutput, distribution, reduction,
+                                            layerExecScratch(exec));
     default:
         PRINT_ERROR("crossEntropyForward: model-output dtype %d not supported "
                     "(FLOAT32/SYM_INT32/BFP)",
@@ -126,15 +143,32 @@ BFP_WALK_NOINLINE void crossEntropySoftmaxBackwardFloat(tensor_t *softmaxOutput,
     }
 }
 
-/* Convert operands to float and requantize the fused gradient into the result grid using rs. */
+/* Convert operands to float and requantize the fused gradient into the result grid using rs.
+ * The three float rows live in scratch, or on the stack when scratch is NULL. */
 static void crossEntropySoftmaxBackwardFakeQuant(tensor_t *softmaxOutput, tensor_t *distribution,
-                                                 tensor_t *loss, rngStream_t *rs) {
+                                                 tensor_t *loss, rngStream_t *rs,
+                                                 odtScratch_t *scratch) {
     size_t inputSize = calcNumberOfElementsByTensor(softmaxOutput);
+
+    size_t stackBytes = scratch != NULL ? 1 : inputSize * sizeof(float);
+    uint8_t softmaxOutputStack[stackBytes];
+    uint8_t distributionStack[stackBytes];
+    uint8_t lossStack[stackBytes];
+    uint8_t *softmaxOutputFloatData = softmaxOutputStack;
+    uint8_t *distributionFloatData = distributionStack;
+    uint8_t *lossFloatData = lossStack;
+    size_t mark = 0;
+    if (scratch != NULL) {
+        size_t row = odtScratchRound(inputSize * sizeof(float));
+        mark = odtScratchMark(scratch);
+        softmaxOutputFloatData = odtScratchTake(scratch, 3 * row, "crossEntropySoftmaxBackward");
+        distributionFloatData = softmaxOutputFloatData + row;
+        lossFloatData = softmaxOutputFloatData + 2 * row;
+    }
 
     tensor_t softmaxOutputFloat;
     quantization_t softmaxOutputFloatQ;
     initFloat32Quantization(&softmaxOutputFloatQ);
-    uint8_t softmaxOutputFloatData[inputSize * sizeof(float)];
     setTensorValuesForConversion(softmaxOutputFloatData, &softmaxOutputFloatQ, softmaxOutput,
                                  &softmaxOutputFloat);
     convertTensor(softmaxOutput, &softmaxOutputFloat, NULL);
@@ -142,22 +176,23 @@ static void crossEntropySoftmaxBackwardFakeQuant(tensor_t *softmaxOutput, tensor
     tensor_t distributionFloat;
     quantization_t distributionFloatQ;
     initFloat32Quantization(&distributionFloatQ);
-    uint8_t distributionFloatData[inputSize * sizeof(float)];
     setTensorValuesForConversion(distributionFloatData, &distributionFloatQ, distribution,
                                  &distributionFloat);
     convertTensor(distribution, &distributionFloat, NULL);
 
-    /* Write-only scratch: the float core overwrites every element, so the
+    /* Write-only: the float core overwrites every element, so the
      * pre-call contents of `loss` are never dequantized. */
     tensor_t lossFloat;
     quantization_t lossFloatQ;
     initFloat32Quantization(&lossFloatQ);
-    uint8_t lossFloatData[inputSize * sizeof(float)];
     setTensorValuesForConversion(lossFloatData, &lossFloatQ, loss, &lossFloat);
 
     crossEntropySoftmaxBackwardFloat(&softmaxOutputFloat, &distributionFloat, &lossFloat);
 
     convertTensor(&lossFloat, loss, rs);
+    if (scratch != NULL) {
+        odtScratchRelease(scratch, mark);
+    }
 }
 
 /* OP(k) of the funnel op of the loss boundary, for layerExecOpKey (the
@@ -426,6 +461,7 @@ static void crossEntropySoftmaxBackwardBfp(tensor_t *softmaxOutput, tensor_t *di
                       .mode = OUT_WRITE,
                       .ctx = bfpLabel ? NULL : distribution,
                       .key = layerExecOpKey(exec, RNG_TAG_BACKWARD, CROSS_ENTROPY_OP_GRAD, &opKey),
+                      .scratch = layerExecScratch(exec),
                   },
                   loss);
 }
@@ -464,7 +500,8 @@ void crossEntropySoftmaxBackward(tensor_t *softmaxOutput, tensor_t *distribution
         }
         crossEntropySoftmaxBackwardFakeQuant(
             softmaxOutput, distribution, loss,
-            layerExecPurposeStream(exec, RNG_TAG_BACKWARD, RNG_TAG_LOSS, &lossStorage));
+            layerExecPurposeStream(exec, RNG_TAG_BACKWARD, RNG_TAG_LOSS, &lossStorage),
+            layerExecScratch(exec));
         break;
     case BFP:
         crossEntropySoftmaxBackwardBfp(softmaxOutput, distribution, loss, exec);
@@ -473,7 +510,8 @@ void crossEntropySoftmaxBackward(tensor_t *softmaxOutput, tensor_t *distribution
     case ASYM:
         crossEntropySoftmaxBackwardFakeQuant(
             softmaxOutput, distribution, loss,
-            layerExecPurposeStream(exec, RNG_TAG_BACKWARD, RNG_TAG_LOSS, &lossStorage));
+            layerExecPurposeStream(exec, RNG_TAG_BACKWARD, RNG_TAG_LOSS, &lossStorage),
+            layerExecScratch(exec));
         break;
     default:
         PRINT_ERROR("crossEntropySoftmaxBackward: model-output dtype %d not supported "

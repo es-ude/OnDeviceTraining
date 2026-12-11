@@ -3,8 +3,10 @@
 #include "DeathTest.h"
 #include "LayerExec.h"
 #include "MSE.h"
+#include "MemProfile.h"
 #include "QuantizationApi.h"
 #include "Rounding.h"
+#include "Scratch.h"
 #include "StorageApi.h"
 #include "Tensor.h"
 #include "TensorApi.h"
@@ -582,8 +584,109 @@ void testMseFloat32ArmRejectsNonFloat32Operands(void) {
     freeTensor(output);
 }
 
+/* ---- scratch region ------------------------------------------------------------------------ */
+
+/* A [2, n / 2] SYM_INT32 output, label and grad wire: the fake-quant arm. */
+typedef struct mseScCase {
+    tensor_t *output, *label, *grad;
+    size_t count;
+    float loss;
+    odtScratch_t *region;
+} mseScCase_t;
+
+static tensor_t *mseScWire(size_t n, const float *vals) {
+    size_t *dims = reserveMemory(2 * sizeof(size_t));
+    dims[0] = 2;
+    dims[1] = n / 2;
+    size_t *order = reserveMemory(2 * sizeof(size_t));
+    setOrderOfDimsForNewTensor(2, order);
+    shape_t *shape = reserveMemory(sizeof(shape_t));
+    setShape(shape, dims, 2, order);
+    tensor_t *t = initTensor(shape, quantizationInitSymInt32(HALF_AWAY), NULL);
+    if (vals != NULL) {
+        tensorFillFromFloatBuffer(t, vals, n);
+    }
+    return t;
+}
+
+static void mseScBuild(mseScCase_t *c, size_t n, odtScratch_t *region) {
+    c->count = n;
+    c->region = region;
+    float *p = reserveMemory(n * sizeof(float));
+    float *y = reserveMemory(n * sizeof(float));
+    for (size_t i = 0; i < n; i++) {
+        p[i] = 0.003f * (float)((i * 31) % 293) + 0.01f;
+        y[i] = (i % 7) == 0 ? 1.0f : 0.0f;
+    }
+    c->output = mseScWire(n, p);
+    c->label = mseScWire(n, y);
+    c->grad = mseScWire(n, NULL);
+    freeReservedMemory(p);
+    freeReservedMemory(y);
+}
+
+static void mseScFree(mseScCase_t *c) {
+    freeTensor(c->output);
+    freeTensor(c->label);
+    freeTensor(c->grad);
+}
+
+/* Runs on measurePeakStackBytes's thread too: no Unity assert here. */
+static void mseScRun(void *arg) {
+    mseScCase_t *c = arg;
+    const layerExec_t exec = {.keyless = true, .scratch = c->region};
+    const layerExec_t *ex = c->region != NULL ? &exec : NULL;
+    c->loss = mseLossForward(c->output, c->label, REDUCTION_SUM, ex);
+    mseLossBackward(c->output, c->label, c->grad, ex);
+}
+
+static _Alignas(ODT_SCRATCH_ALIGN) uint8_t g_mseRegion[1u << 18];
+
+/* With a region the dequantized rows live there: the loss value and the requantized grad (codes
+ * and scale) are the stack run's, and the region peaks at the backward's three rows. */
+void testMseFakeQuantWithScratchMatchesStackRun(void) {
+    enum { N = 42 };
+    odtScratch_t s;
+    odtScratchInit(&s, g_mseRegion, sizeof g_mseRegion);
+    mseScCase_t onStack;
+    mseScCase_t inRegion;
+    mseScBuild(&onStack, N, NULL);
+    mseScBuild(&inRegion, N, &s);
+
+    mseScRun(&onStack);
+    mseScRun(&inRegion);
+
+    TEST_ASSERT_EQUAL_MEMORY(&onStack.loss, &inRegion.loss, sizeof(float));
+    TEST_ASSERT_EQUAL_MEMORY(onStack.grad->data, inRegion.grad->data, N * sizeof(int32_t));
+    const symInt32QConfig_t *a = onStack.grad->quantization->qConfig;
+    const symInt32QConfig_t *b = inRegion.grad->quantization->qConfig;
+    TEST_ASSERT_EQUAL_MEMORY(&a->scale, &b->scale, sizeof a->scale);
+    TEST_ASSERT_EQUAL_size_t(0, s.top);
+    TEST_ASSERT_EQUAL_size_t(3 * odtScratchRound(N * sizeof(float)), s.peak);
+    mseScFree(&onStack);
+    mseScFree(&inRegion);
+}
+
+/* With a region the loss frames do not grow with the output: 64 vs 16 384 elements. */
+void testMseFakeQuantStackDoesNotGrowWithLength(void) {
+    const size_t lengths[2] = {64, 16384};
+    size_t peak[2];
+    for (size_t k = 0; k < 2; k++) {
+        odtScratch_t s;
+        odtScratchInit(&s, g_mseRegion, sizeof g_mseRegion);
+        mseScCase_t c;
+        mseScBuild(&c, lengths[k], &s);
+        peak[k] = measurePeakStackBytes(mseScRun, &c, 1u << 20);
+        TEST_ASSERT_EQUAL_size_t(0, s.top);
+        mseScFree(&c);
+    }
+    TEST_ASSERT_INT_WITHIN(64, 0, (int)peak[1] - (int)peak[0]);
+}
+
 int main(void) {
     UNITY_BEGIN();
+    RUN_TEST(testMseFakeQuantWithScratchMatchesStackRun);
+    RUN_TEST(testMseFakeQuantStackDoesNotGrowWithLength);
 
     RUN_TEST(testMSEForward_MeanReturnsPerSampleMean);
     RUN_TEST(testMSEForward_SumReturnsRawSum);

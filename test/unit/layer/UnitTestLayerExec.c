@@ -5,6 +5,7 @@
 
 #include "DeathTest.h"
 #include "LayerExec.h"
+#include "Scratch.h"
 #include "unity.h"
 
 /* The expected keys come from the Python mirror, not from the C fold, with
@@ -129,27 +130,72 @@ void testLayerExecPurposeStreamIsNullWithoutAContext(void) {
  *   key_from_seed as kfs); print([hex(w) for w in fold(kfs(0x1a7e), 3, 2)])" */
 void testLayerExecForLayerFoldsTheLayerIndex(void) {
     const rngKey_t callKey = rngKeyFromSeed(LAYER_EXEC_TEST_SEED);
-    layerExec_t storage;
+    /* Stale storage from an earlier scratch-only call: every field is rewritten. */
+    odtScratch_t stale;
+    layerExec_t storage = {.keyless = true, .scratch = &stale};
 
-    const layerExec_t *exec = layerExecForLayer(&callKey, 2u, &storage);
+    const layerExec_t *exec = layerExecForLayer(&callKey, 2u, NULL, &storage);
 
     TEST_ASSERT_EQUAL_PTR(&storage, exec);
     assertKey(0x322854b6u, 0x8b4d9779u, storage.key);
+    rngKey_t phase;
+    TEST_ASSERT_NOT_NULL(layerExecPhaseKey(exec, RNG_TAG_FORWARD, &phase));
+    TEST_ASSERT_NULL(layerExecScratch(exec));
 }
 
-/* Without a call key no layer gets a context, and the storage is left alone. */
-void testLayerExecForLayerIsNullWithoutACallKey(void) {
+/* Without a call key and a region no layer gets a context, and the storage is left alone. */
+void testExecForLayerIsNullWithoutKeyAndScratch(void) {
     layerExec_t storage = {.key = {{0xdeadbeefu, 0xdeadbeefu}}};
 
-    TEST_ASSERT_NULL(layerExecForLayer(NULL, 2u, &storage));
+    TEST_ASSERT_NULL(layerExecForLayer(NULL, 2u, NULL, &storage));
     assertKey(0xdeadbeefu, 0xdeadbeefu, storage.key);
+    TEST_ASSERT_NULL(layerExecScratch(NULL));
+}
+
+/* A region without a call key (an eval) still gives the layer a context, but one that draws
+ * nothing: every key and stream accessor answers NULL, as for no context at all. */
+void testScratchOnlyExecHasNoKeys(void) {
+    odtScratch_t region;
+    layerExec_t storage;
+
+    const layerExec_t *exec = layerExecForLayer(NULL, 3u, &region, &storage);
+
+    TEST_ASSERT_EQUAL_PTR(&storage, exec);
+    TEST_ASSERT_EQUAL_PTR(&region, layerExecScratch(exec));
+    rngKey_t key;
+    rngStream_t stream;
+    TEST_ASSERT_NULL(layerExecPhaseKey(exec, RNG_TAG_FORWARD, &key));
+    TEST_ASSERT_NULL(layerExecOpKey(exec, RNG_TAG_BACKWARD, 0u, &key));
+    TEST_ASSERT_NULL(layerExecPurposeStream(exec, RNG_TAG_BACKWARD, RNG_TAG_LOSS, &stream));
+}
+
+/* A {.key = k} literal stays keyed when it also carries a region: the region adds no fold, so
+ * the op key is the one of the same literal without it. */
+void testZeroInitKeyedExecKeepsItsKey(void) {
+    odtScratch_t region;
+    const layerExec_t plain = {.key = rngKeyFromSeed(LAYER_EXEC_TEST_SEED)};
+    const layerExec_t withRegion = {.key = rngKeyFromSeed(LAYER_EXEC_TEST_SEED),
+                                    .scratch = &region};
+    rngKey_t expected;
+    rngKey_t got;
+
+    TEST_ASSERT_NOT_NULL(layerExecOpKey(&plain, RNG_TAG_BACKWARD, 3u, &expected));
+    TEST_ASSERT_NOT_NULL(layerExecOpKey(&withRegion, RNG_TAG_BACKWARD, 3u, &got));
+    assertKey(expected.w[0], expected.w[1], got);
+    TEST_ASSERT_EQUAL_PTR(&region, layerExecScratch(&withRegion));
+
+    const rngKey_t callKey = rngKeyFromSeed(LAYER_EXEC_TEST_SEED);
+    layerExec_t storage;
+    const layerExec_t *exec = layerExecForLayer(&callKey, 2u, &region, &storage);
+    TEST_ASSERT_EQUAL_PTR(&region, layerExecScratch(exec));
+    TEST_ASSERT_NOT_NULL(layerExecOpKey(exec, RNG_TAG_BACKWARD, 3u, &got));
 }
 
 #if SIZE_MAX > UINT32_MAX
 static void forLayerPastUint32Max(void) {
     const rngKey_t callKey = rngKeyFromSeed(LAYER_EXEC_TEST_SEED);
     layerExec_t storage;
-    (void)layerExecForLayer(&callKey, (size_t)UINT32_MAX + 1u, &storage);
+    (void)layerExecForLayer(&callKey, (size_t)UINT32_MAX + 1u, NULL, &storage);
 }
 
 /* rngFold's index is 32 bits wide: the last index still folds, the next one
@@ -157,7 +203,7 @@ static void forLayerPastUint32Max(void) {
 void testLayerExecForLayerExitsAboveUint32Max(void) {
     const rngKey_t callKey = rngKeyFromSeed(LAYER_EXEC_TEST_SEED);
     layerExec_t storage;
-    TEST_ASSERT_NOT_NULL(layerExecForLayer(&callKey, (size_t)UINT32_MAX, &storage));
+    TEST_ASSERT_NOT_NULL(layerExecForLayer(&callKey, (size_t)UINT32_MAX, NULL, &storage));
     ASSERT_EXITS_WITH_OUTPUT(1, "layerExecForLayer: layer index exceeds UINT32_MAX",
                              forLayerPastUint32Max());
 }
@@ -173,7 +219,9 @@ int main(void) {
     RUN_TEST(testLayerExecPurposeStreamOpensThePhaseKeyFoldedWithThePurpose);
     RUN_TEST(testLayerExecPurposeStreamIsNullWithoutAContext);
     RUN_TEST(testLayerExecForLayerFoldsTheLayerIndex);
-    RUN_TEST(testLayerExecForLayerIsNullWithoutACallKey);
+    RUN_TEST(testExecForLayerIsNullWithoutKeyAndScratch);
+    RUN_TEST(testScratchOnlyExecHasNoKeys);
+    RUN_TEST(testZeroInitKeyedExecKeepsItsKey);
 #if SIZE_MAX > UINT32_MAX
     RUN_TEST(testLayerExecForLayerExitsAboveUint32Max);
 #endif

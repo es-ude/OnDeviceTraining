@@ -8,6 +8,7 @@
 #include "LayerExec.h"
 #include "LossFunctionInternal.h"
 #include "MSE.h"
+#include "Scratch.h"
 #include "Sub.h"
 #include "Tensor.h"
 #include "TensorConversion.h"
@@ -31,22 +32,34 @@ float mseLossForwardFloat(tensor_t *output, tensor_t *label, reduction_t reducti
 }
 
 /* Fake-quant arm, dtype-generic: convertTensor dequantizes every operand into
- * FLOAT32 stack scratch (sharing the operand's shape). The loop deliberately
- * repeats mseLossForwardFloat's instead of calling it: under -ffp-contract=fast
- * the compiler can contract the two loops differently (host clang does), so a call would change
- * the fake-quant loss in the last bit. */
-static float mseLossForwardFakeQuant(tensor_t *output, tensor_t *label, reduction_t reduction) {
+ * FLOAT32 rows in scratch, or on the stack when scratch is NULL (sharing the operand's shape).
+ * The loop deliberately repeats mseLossForwardFloat's instead of calling it: under
+ * -ffp-contract=fast the compiler can contract the two loops differently (host clang does), so a
+ * call would change the fake-quant loss in the last bit. */
+static float mseLossForwardFakeQuant(tensor_t *output, tensor_t *label, reduction_t reduction,
+                                     odtScratch_t *scratch) {
     size_t size = calcNumberOfElementsByTensor(output);
 
+    size_t stackFloats = scratch != NULL ? 1 : size;
+    float outputStack[stackFloats];
+    float labelStack[stackFloats];
+    float *outputFloatData = outputStack;
+    float *labelFloatData = labelStack;
+    size_t mark = 0;
+    if (scratch != NULL) {
+        size_t row = odtScratchRound(size * sizeof(float));
+        mark = odtScratchMark(scratch);
+        outputFloatData = (float *)odtScratchTake(scratch, 2 * row, "mseLossForward");
+        labelFloatData = (float *)((uint8_t *)outputFloatData + row);
+    }
+
     tensor_t outputFloat;
-    float outputFloatData[size];
     quantization_t outputFloatQ;
     initFloat32Quantization(&outputFloatQ);
     setTensorValuesForConversion((uint8_t *)outputFloatData, &outputFloatQ, output, &outputFloat);
     convertTensor(output, &outputFloat, NULL);
 
     tensor_t labelFloat;
-    float labelFloatData[size];
     quantization_t labelFloatQ;
     initFloat32Quantization(&labelFloatQ);
     setTensorValuesForConversion((uint8_t *)labelFloatData, &labelFloatQ, label, &labelFloat);
@@ -60,6 +73,9 @@ static float mseLossForwardFakeQuant(tensor_t *output, tensor_t *label, reductio
     for (size_t i = 0; i < size; ++i) {
         float delta = outputFloatArr[i] - labelFloatArr[i];
         sum += delta * delta;
+    }
+    if (scratch != NULL) {
+        odtScratchRelease(scratch, mark);
     }
 
     if (reduction == REDUCTION_MEAN) {
@@ -78,7 +94,7 @@ float mseLossForward(tensor_t *output, tensor_t *label, reduction_t reduction,
         return mseLossForwardFloat(output, label, reduction);
     case SYM_INT32:
     case BFP:
-        return mseLossForwardFakeQuant(output, label, reduction);
+        return mseLossForwardFakeQuant(output, label, reduction, layerExecScratch(exec));
     default:
         PRINT_ERROR("mseLossForward: model-output dtype %d not supported "
                     "(FLOAT32/SYM_INT32/BFP)",
@@ -98,17 +114,32 @@ void mseLossBackwardFloat(tensor_t *modelOutput, tensor_t *label, tensor_t *resu
     }
 }
 
-/* Backward twin of mseLossForwardFakeQuant: the float core writes write-only
- * scratch, and the final convertTensor requantizes the raw grad into the
- * result's own grid, drawing from rs. */
+/* Backward twin of mseLossForwardFakeQuant: the float core writes a write-only row, and the
+ * final convertTensor requantizes the raw grad into the result's own grid, drawing from rs. The
+ * three rows live in scratch, or on the stack when scratch is NULL. */
 static void mseLossBackwardFakeQuant(tensor_t *modelOutput, tensor_t *label, tensor_t *result,
-                                     rngStream_t *rs) {
+                                     rngStream_t *rs, odtScratch_t *scratch) {
     size_t numberOfElements = calcNumberOfElementsByTensor(modelOutput);
+
+    size_t stackBytes = scratch != NULL ? 1 : numberOfElements * sizeof(float);
+    uint8_t modelOutputStack[stackBytes];
+    uint8_t labelStack[stackBytes];
+    uint8_t resultStack[stackBytes];
+    uint8_t *modelOutputFloatData = modelOutputStack;
+    uint8_t *labelFloatData = labelStack;
+    uint8_t *resultFloatData = resultStack;
+    size_t mark = 0;
+    if (scratch != NULL) {
+        size_t row = odtScratchRound(numberOfElements * sizeof(float));
+        mark = odtScratchMark(scratch);
+        modelOutputFloatData = odtScratchTake(scratch, 3 * row, "mseLossBackward");
+        labelFloatData = modelOutputFloatData + row;
+        resultFloatData = modelOutputFloatData + 2 * row;
+    }
 
     tensor_t modelOutputFloat;
     quantization_t modelOutputFloatQ;
     initFloat32Quantization(&modelOutputFloatQ);
-    uint8_t modelOutputFloatData[numberOfElements * sizeof(float)];
     setTensorValuesForConversion(modelOutputFloatData, &modelOutputFloatQ, modelOutput,
                                  &modelOutputFloat);
     convertTensor(modelOutput, &modelOutputFloat, NULL);
@@ -116,19 +147,20 @@ static void mseLossBackwardFakeQuant(tensor_t *modelOutput, tensor_t *label, ten
     tensor_t labelFloat;
     quantization_t labelFloatQ;
     initFloat32Quantization(&labelFloatQ);
-    uint8_t labelFloatData[numberOfElements * sizeof(float)];
     setTensorValuesForConversion(labelFloatData, &labelFloatQ, label, &labelFloat);
     convertTensor(label, &labelFloat, NULL);
 
     tensor_t resultFloat;
     quantization_t resultFloatQ;
     initFloat32Quantization(&resultFloatQ);
-    uint8_t resultFloatData[numberOfElements * sizeof(float)];
     setTensorValuesForConversion(resultFloatData, &resultFloatQ, result, &resultFloat);
 
     mseLossBackwardFloat(&modelOutputFloat, &labelFloat, &resultFloat);
 
     convertTensor(&resultFloat, result, rs);
+    if (scratch != NULL) {
+        odtScratchRelease(scratch, mark);
+    }
 }
 
 void mseLossBackward(tensor_t *modelOutput, tensor_t *label, tensor_t *result,
@@ -149,7 +181,8 @@ void mseLossBackward(tensor_t *modelOutput, tensor_t *label, tensor_t *result,
     case BFP:
         mseLossBackwardFakeQuant(
             modelOutput, label, result,
-            layerExecPurposeStream(exec, RNG_TAG_BACKWARD, RNG_TAG_LOSS, &lossStorage));
+            layerExecPurposeStream(exec, RNG_TAG_BACKWARD, RNG_TAG_LOSS, &lossStorage),
+            layerExecScratch(exec));
         break;
     default:
         PRINT_ERROR("mseLossBackward: model-output dtype %d not supported "

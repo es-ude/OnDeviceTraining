@@ -193,6 +193,7 @@ static void linearForwardOps(layer_t *linearLayer, tensor_t *input, tensor_t *ou
                       .bfpAnchor = bfpAnchor,
                       .ctx = groupedWeight,
                       .key = layerExecOpKey(exec, RNG_TAG_FORWARD, LINEAR_OP_FORWARD, &opKey),
+                      .scratch = layerExecScratch(exec),
                   },
                   output);
 }
@@ -605,6 +606,7 @@ static void linearBackwardOps(layer_t *linearLayer, tensor_t *forwardInput, tens
                 .mode = cfg->weightGradAccMode,
                 .bfpAnchor = bfpAnchor,
                 .key = layerExecOpKey(exec, RNG_TAG_BACKWARD, LINEAR_OP_WEIGHT_GRAD, &opKey),
+                .scratch = layerExecScratch(exec),
             },
             weightGrad);
 
@@ -619,6 +621,7 @@ static void linearBackwardOps(layer_t *linearLayer, tensor_t *forwardInput, tens
                     .mode = cfg->biasGradAccMode,
                     .bfpAnchor = bfpAnchor,
                     .key = layerExecOpKey(exec, RNG_TAG_BACKWARD, LINEAR_OP_BIAS_GRAD, &opKey),
+                    .scratch = layerExecScratch(exec),
                 },
                 biasGrad);
         }
@@ -641,6 +644,7 @@ static void linearBackwardOps(layer_t *linearLayer, tensor_t *forwardInput, tens
                 .bfpAnchor = bfpAnchor,
                 .ctx = groupedWeight,
                 .key = layerExecOpKey(exec, RNG_TAG_BACKWARD, LINEAR_OP_PROP_LOSS, &opKey),
+                .scratch = layerExecScratch(exec),
             },
             propLoss);
     }

@@ -184,8 +184,11 @@ typedef struct opArm {
      * so a GEMM arm declares its weight position whether or not the weight is grouped. */
     uint8_t groupedOperand;
     /* Bytes the arm's kernel takes from ctx's region on top of the funnel's own take; NULL = 0.
-     * It sees the bind's stored operands, not the staged rows, so it may read shapes and configs
-     * only. The single owner of a take inside a kernel: sizing functions never add it again. */
+     * It returns the kernel's peak, every take rounded by odtScratchRound, and the kernel must
+     * release its takes before it returns: executeOpDescScratchBytes adds max(this, the ACC
+     * epilogue's nested rows), which holds only because the two never overlap. It sees the
+     * bind's stored operands, not the staged rows, so it may read shapes and configs only. The
+     * single owner of a take inside a kernel: sizing functions never add it again. */
     size_t (*kernelScratch)(tensor_t *const *operands, size_t n, const void *ctx);
 } opArm_t;
 

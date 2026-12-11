@@ -1409,10 +1409,10 @@ void testCalculateGradsIsIndependentOfDrawsAroundItsSteps(void) {
     layerExec_t exStorage;
     tensor_t *forward0 = makeSymRow(ORDER_HIDDEN);
     layerFunctions[LINEAR].forward(m.model[0], m.x, forward0,
-                                   layerExecForLayer(&callKey, 0, &exStorage));
+                                   layerExecForLayer(&callKey, 0, NULL, &exStorage));
     tensor_t *dx1 = makeSymRow(ORDER_HIDDEN);
     layerFunctions[LINEAR].backward(m.model[1], cap.forward0, cap.gradIn1, dx1,
-                                    layerExecForLayer(&callKey, 1, &exStorage));
+                                    layerExecForLayer(&callKey, 1, NULL, &exStorage));
 
     TEST_ASSERT_EQUAL_size_t(plainBytes, interposedBytes);
     TEST_ASSERT_EQUAL_MEMORY_MESSAGE(plain, interposed, plainBytes,

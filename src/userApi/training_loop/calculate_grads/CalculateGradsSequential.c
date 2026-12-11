@@ -96,7 +96,7 @@ static trainingStats_t *calculateGradsImpl(const model_t *m, lossConfig_t lossCo
         /* From the checked step's layer index only, so the scheduler cannot
          * change which draws a layer sees. */
         layerExec_t exStorage;
-        const layerExec_t *ex = layerExecForLayer(callKey, st.layer, &exStorage);
+        const layerExec_t *ex = layerExecForLayer(callKey, st.layer, NULL, &exStorage);
         switch (st.kind) {
         case REMAT_STEP_FORWARD:
             opFunctions[layer->type].forward(layer, op.in, op.k, op.out, ex);
@@ -145,7 +145,7 @@ static trainingStats_t *calculateGradsImpl(const model_t *m, lossConfig_t lossCo
             break;
         }
         case REMAT_STEP_SUM:
-            addAccumulate(op.in[0], op.out);
+            addAccumulate(op.in[0], op.out, NULL);
             break;
         default:
             /* The validator names it first when compiled in. */

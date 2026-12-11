@@ -202,6 +202,7 @@ target_link_libraries(Dropout PRIVATE
 add_library(LayerNorm LayerNorm.c)
 target_include_directories(LayerNorm PUBLIC include)
 target_link_libraries(LayerNorm PRIVATE
+        Scratch
         PairwiseSum
         DyadicScale
         LayerExec
@@ -401,6 +402,7 @@ target_link_libraries(Relu PRIVATE
 add_library(Softmax Softmax.c)
 target_include_directories(Softmax PUBLIC include)
 target_link_libraries(Softmax PRIVATE
+        Scratch
         LayerExec
         RNG
         DTypes

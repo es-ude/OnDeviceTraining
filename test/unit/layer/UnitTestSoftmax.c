@@ -10,9 +10,11 @@
 #include "KeyedDrawCheck.h"
 #include "LayerExec.h"
 #include "LayerQuant.h"
+#include "MemProfile.h"
 #include "Quantization.h"
 #include "QuantizationApi.h"
 #include "RNG.h"
+#include "Scratch.h"
 #include "Softmax.h"
 #include "SoftmaxApi.h"
 #include "StorageApi.h"
@@ -2347,6 +2349,118 @@ void testSoftmaxFloat32BackwardRefusesAPackedWire(void) {
     freeQuantization(floatQ);
 }
 
+/* ---- scratch region ------------------------------------------------------------------------ */
+
+/* Rank 4 [2, 2, 2, n]: two rows of rowLen 4 n, each row a ramp of logits and loss grads. */
+typedef struct smScratchCase {
+    layer_t *layer;
+    quantization_t *q;
+    tensor_t *input, *loss, *propLoss;
+    size_t count;
+    size_t rowLen;
+    odtScratch_t *region;
+} smScratchCase_t;
+
+static void smScratchBuild(smScratchCase_t *c, bool sym, size_t n, odtScratch_t *region) {
+    const size_t dims[4] = {2, 2, 2, n};
+    c->count = 8 * n;
+    c->rowLen = 4 * n;
+    c->region = region;
+    float *x = reserveMemory(c->count * sizeof(float));
+    float *g = reserveMemory(c->count * sizeof(float));
+    for (size_t i = 0; i < c->count; i++) {
+        x[i] = 0.013f * (float)((i * 37) % 211) - 1.3f;
+        g[i] = 0.021f * (float)((i * 53) % 101) - 1.05f;
+    }
+    c->q = sym ? quantizationInitSymInt32(HALF_AWAY) : quantizationInitFloat();
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, c->q);
+    c->layer = softmaxLayerInit(&lq);
+    c->input = buildSoftmaxWireNdQ(
+        dims, 4, x, sym ? quantizationInitSymInt32(HALF_AWAY) : quantizationInitFloat());
+    c->loss = buildSoftmaxWireNdQ(
+        dims, 4, g, sym ? quantizationInitSymInt32(HALF_AWAY) : quantizationInitFloat());
+    c->propLoss = buildSoftmaxWireNdQ(
+        dims, 4, NULL, sym ? quantizationInitSymInt32(HALF_AWAY) : quantizationInitFloat());
+    freeReservedMemory(x);
+    freeReservedMemory(g);
+}
+
+static void smScratchFree(smScratchCase_t *c) {
+    freeSoftmaxLayer(c->layer);
+    freeQuantization(c->q);
+    freeTensor(c->propLoss);
+    freeTensor(c->loss);
+    freeTensor(c->input);
+}
+
+/* Runs on measurePeakStackBytes's thread too: no Unity assert here. */
+static void smScratchBackward(void *arg) {
+    smScratchCase_t *c = arg;
+    const layerExec_t exec = {.keyless = true, .scratch = c->region};
+    layerFunctions[SOFTMAX].backward(c->layer, c->input, c->loss, c->propLoss,
+                                     c->region != NULL ? &exec : NULL);
+}
+
+static _Alignas(ODT_SCRATCH_ALIGN) uint8_t g_smRegion[1u << 19];
+
+/* The stack and the region run give the same dx bytes and scale; the region ends where it began
+ * and peaked at the rows the arm holds at once. */
+static void smAssertScratchMatchesStack(bool sym, size_t peakBytes) {
+    odtScratch_t s;
+    odtScratchInit(&s, g_smRegion, sizeof g_smRegion);
+    smScratchCase_t onStack;
+    smScratchCase_t inRegion;
+    smScratchBuild(&onStack, sym, 3, NULL);
+    smScratchBuild(&inRegion, sym, 3, &s);
+
+    smScratchBackward(&onStack);
+    smScratchBackward(&inRegion);
+
+    TEST_ASSERT_EQUAL_MEMORY(onStack.propLoss->data, inRegion.propLoss->data, onStack.count * 4);
+    if (sym) {
+        const symInt32QConfig_t *a = onStack.propLoss->quantization->qConfig;
+        const symInt32QConfig_t *b = inRegion.propLoss->quantization->qConfig;
+        TEST_ASSERT_EQUAL_MEMORY(&a->scale, &b->scale, sizeof a->scale);
+    }
+    TEST_ASSERT_EQUAL_size_t(0, s.top);
+    TEST_ASSERT_EQUAL_size_t(peakBytes, s.peak);
+    smScratchFree(&onStack);
+    smScratchFree(&inRegion);
+}
+
+/* SYM_INT32 wires: the input, loss and dx rows dequantize into the region, and the s row of the
+ * VJP nests on top of them. */
+void testSoftmaxFakeQuantBackwardWithScratchMatchesStackRun(void) {
+    const size_t row = odtScratchRound(24 * sizeof(float));
+    smAssertScratchMatchesStack(true, 3 * row + odtScratchRound(12 * sizeof(float)));
+}
+
+/* FLOAT32 wires: only the VJP's s row (one row of the rank-4 input) takes the region. */
+void testSoftmaxFloatBackwardWithScratchMatchesStackRun(void) {
+    smAssertScratchMatchesStack(false, odtScratchRound(12 * sizeof(float)));
+}
+
+/* With a region the backward's frame does not grow with the row: rowLen 64 vs 16 384, under
+ * FLOAT32 and SYM_INT32 wires. */
+void testSoftmaxBackwardStackDoesNotGrowWithTheRowLength(void) {
+    const size_t quarterRow[2] = {16, 4096};
+    for (int sym = 0; sym < 2; sym++) {
+        size_t peak[2];
+        for (size_t k = 0; k < 2; k++) {
+            odtScratch_t s;
+            odtScratchInit(&s, g_smRegion, sizeof g_smRegion);
+            smScratchCase_t c;
+            smScratchBuild(&c, sym, quarterRow[k], &s);
+            peak[k] = measurePeakStackBytes(smScratchBackward, &c, 1u << 20);
+            TEST_ASSERT_EQUAL_size_t(0, s.top);
+            smScratchFree(&c);
+        }
+        TEST_ASSERT_INT_WITHIN_MESSAGE(64, 0, (int)peak[1] - (int)peak[0],
+                                       sym ? "SYM_INT32" : "FLOAT32");
+    }
+}
+
 int main() {
     UNITY_BEGIN();
     RUN_TEST(unitTestSoftmaxForwardFloat);
@@ -2371,6 +2485,9 @@ int main() {
     RUN_TEST(testSoftmaxBackwardRejectsTransposedMultiRow);
     RUN_TEST(testSoftmaxBackwardEmptyRowsAreNoOp);
     RUN_TEST(testSoftmaxBackwardSymEmptyRowsAreNoOp);
+    RUN_TEST(testSoftmaxFakeQuantBackwardWithScratchMatchesStackRun);
+    RUN_TEST(testSoftmaxFloatBackwardWithScratchMatchesStackRun);
+    RUN_TEST(testSoftmaxBackwardStackDoesNotGrowWithTheRowLength);
     RUN_TEST(testSoftmaxBackwardRejectsShortOrLongLoss);
     RUN_TEST(testSoftmaxBackwardRejectsShortOrLongPropLoss);
     RUN_TEST(testSoftmaxBackwardFloatRejectsReshapedLoss);

@@ -184,6 +184,7 @@ add_elastic_ai_unit_test(
         LIB_UNDER_TEST
         Conv2d
         MORE_LIBS
+        Scratch
         odt_test_scale
         DyadicScale
         CommonLayerLibs
@@ -317,6 +318,8 @@ add_elastic_ai_unit_test(
         LIB_UNDER_TEST
         Softmax
         MORE_LIBS
+        Scratch
+        MemProfile
         ArithmeticType
         CommonLayerLibs
         TensorApi
@@ -548,6 +551,8 @@ add_elastic_ai_unit_test(
         LIB_UNDER_TEST
         MultiHeadAttention
         MORE_LIBS
+        Scratch
+        LayerExec
         CommonLayerLibs
         MultiHeadAttentionApi
         LayerQuant
@@ -662,6 +667,9 @@ add_elastic_ai_unit_test(
         LIB_UNDER_TEST
         LayerNorm
         MORE_LIBS
+        Scratch
+        MemProfile
+        LayerExec
         odt_test_scale
         odt_test_sum_bound
         ArithmeticType
@@ -785,6 +793,7 @@ add_elastic_ai_unit_test(
         LIB_UNDER_TEST
         AddLayer
         MORE_LIBS
+        Scratch
         Layer
         OpTable
         Tensor
@@ -811,6 +820,7 @@ add_elastic_ai_unit_test(
         LayerExec
         MORE_LIBS
         RNG
+        Scratch
         odt_test_death
 )
 

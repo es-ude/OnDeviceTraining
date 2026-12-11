@@ -518,6 +518,7 @@ static void groupNormForwardOps(layer_t *layer, tensor_t *input, tensor_t *outpu
             .bfpAnchor = anchor,
             .ctx = cfg,
             .key = layerExecOpKey(exec, RNG_TAG_FORWARD, GROUPNORM_OP_FORWARD, &opKey),
+            .scratch = layerExecScratch(exec),
         },
         output);
 }
@@ -728,6 +729,7 @@ static void groupNormBackwardSymInt32(groupNormConfig_t *cfg, tensor_t *forwardI
                 .arithmetic = {ARITH_FLOAT32, HALF_AWAY},
                 .mode = cfg->weightGradAccMode,
                 .key = layerExecOpKey(exec, RNG_TAG_BACKWARD, GROUPNORM_OP_GAMMA_GRAD, &opKey),
+                .scratch = layerExecScratch(exec),
             },
             cfg->gamma->grad);
         executeOpDesc(
@@ -738,6 +740,7 @@ static void groupNormBackwardSymInt32(groupNormConfig_t *cfg, tensor_t *forwardI
                 .arithmetic = {ARITH_FLOAT32, HALF_AWAY},
                 .mode = cfg->biasGradAccMode,
                 .key = layerExecOpKey(exec, RNG_TAG_BACKWARD, GROUPNORM_OP_BETA_GRAD, &opKey),
+                .scratch = layerExecScratch(exec),
             },
             cfg->beta->grad);
     }
@@ -1071,7 +1074,8 @@ void groupNormBackward(layer_t *layer, tensor_t *forwardInput, tensor_t *loss, t
                                       .bfpAnchor = anchor,
                                       .ctx = cfg,
                                       .key = layerExecOpKey(exec, RNG_TAG_BACKWARD,
-                                                            GROUPNORM_OP_GAMMA_GRAD, &opKey)},
+                                                            GROUPNORM_OP_GAMMA_GRAD, &opKey),
+                                      .scratch = layerExecScratch(exec)},
                           cfg->gamma->grad);
             executeOpDesc(&groupNormBetaGradOp,
                           &(opBind_t){.inputs = {loss},
@@ -1081,7 +1085,8 @@ void groupNormBackward(layer_t *layer, tensor_t *forwardInput, tensor_t *loss, t
                                       .bfpAnchor = anchor,
                                       .ctx = cfg,
                                       .key = layerExecOpKey(exec, RNG_TAG_BACKWARD,
-                                                            GROUPNORM_OP_BETA_GRAD, &opKey)},
+                                                            GROUPNORM_OP_BETA_GRAD, &opKey),
+                                      .scratch = layerExecScratch(exec)},
                           cfg->beta->grad);
         }
         if (propLoss != NULL) {
@@ -1093,7 +1098,8 @@ void groupNormBackward(layer_t *layer, tensor_t *forwardInput, tensor_t *loss, t
                                       .bfpAnchor = anchor,
                                       .ctx = cfg,
                                       .key = layerExecOpKey(exec, RNG_TAG_BACKWARD,
-                                                            GROUPNORM_OP_PROP_LOSS, &opKey)},
+                                                            GROUPNORM_OP_PROP_LOSS, &opKey),
+                                      .scratch = layerExecScratch(exec)},
                           propLoss);
         }
         break;

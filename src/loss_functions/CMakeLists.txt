@@ -2,6 +2,7 @@ add_library(CrossEntropy
         CrossEntropy.c)
 target_include_directories(CrossEntropy PUBLIC include)
 target_link_libraries(CrossEntropy PRIVATE
+        Scratch
         Tensor
         Quantization
         ArithmeticType
@@ -34,6 +35,7 @@ add_library(MSE
 )
 target_include_directories(MSE PUBLIC include)
 target_link_libraries(MSE PRIVATE
+        Scratch
         Tensor
         TensorConversion
         Square

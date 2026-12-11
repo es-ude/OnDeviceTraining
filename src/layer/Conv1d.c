@@ -183,6 +183,7 @@ static void conv1dForwardOps(layer_t *layer, tensor_t *input, tensor_t *output,
                       .bfpAnchor = bfpAnchor,
                       .ctx = &fctx,
                       .key = layerExecOpKey(exec, RNG_TAG_FORWARD, CONV1D_OP_FORWARD, &opKey),
+                      .scratch = layerExecScratch(exec),
                   },
                   output);
 }
@@ -610,7 +611,7 @@ static const opDesc_t conv1dWeightGradOp = {
  * unchecked: an ARITH_BFP slot needs BFP-stored weights, which conv1dBackward
  * checks and a direct caller must guarantee. */
 static void conv1dWeightGradEmit(const conv1dConfig_t *cfg, tensor_t *forwardInput,
-                                 tensor_t *lossGrad, const rngKey_t *key) {
+                                 tensor_t *lossGrad, const rngKey_t *key, odtScratch_t *scratch) {
     executeOpDesc(&conv1dWeightGradOp,
                   &(opBind_t){
                       .inputs = {forwardInput, lossGrad},
@@ -622,18 +623,19 @@ static void conv1dWeightGradEmit(const conv1dConfig_t *cfg, tensor_t *forwardInp
                                        : NULL,
                       .ctx = cfg,
                       .key = key,
+                      .scratch = scratch,
                   },
                   cfg->weights->grad);
 }
 
 void conv1dCalcWeightGradsSymInt32(conv1dConfig_t *cfg, tensor_t *forwardInput, tensor_t *lossGrad,
                                    const rngKey_t *key) {
-    conv1dWeightGradEmit(cfg, forwardInput, lossGrad, key);
+    conv1dWeightGradEmit(cfg, forwardInput, lossGrad, key, NULL);
 }
 
 void conv1dCalcWeightGradsBfp(conv1dConfig_t *cfg, tensor_t *forwardInput, tensor_t *lossGrad,
                               const rngKey_t *key) {
-    conv1dWeightGradEmit(cfg, forwardInput, lossGrad, key);
+    conv1dWeightGradEmit(cfg, forwardInput, lossGrad, key, NULL);
 }
 
 /* Per-channel sum of loss codes over batch * outputLength terms. The loop body
@@ -854,7 +856,8 @@ static const opDesc_t conv1dBiasGradOp = {
 
 /* The bias-grad twin of conv1dWeightGradEmit (biasGradMath; the same anchor
  * rule); the config must have a bias. */
-static void conv1dBiasGradEmit(const conv1dConfig_t *cfg, tensor_t *lossGrad, const rngKey_t *key) {
+static void conv1dBiasGradEmit(const conv1dConfig_t *cfg, tensor_t *lossGrad, const rngKey_t *key,
+                               odtScratch_t *scratch) {
     executeOpDesc(&conv1dBiasGradOp,
                   &(opBind_t){
                       .inputs = {lossGrad},
@@ -866,16 +869,17 @@ static void conv1dBiasGradEmit(const conv1dConfig_t *cfg, tensor_t *lossGrad, co
                                        : NULL,
                       .ctx = cfg,
                       .key = key,
+                      .scratch = scratch,
                   },
                   cfg->bias->grad);
 }
 
 void conv1dCalcBiasGradsSymInt32(conv1dConfig_t *cfg, tensor_t *lossGrad, const rngKey_t *key) {
-    conv1dBiasGradEmit(cfg, lossGrad, key);
+    conv1dBiasGradEmit(cfg, lossGrad, key, NULL);
 }
 
 void conv1dCalcBiasGradsBfp(conv1dConfig_t *cfg, tensor_t *lossGrad, const rngKey_t *key) {
-    conv1dBiasGradEmit(cfg, lossGrad, key);
+    conv1dBiasGradEmit(cfg, lossGrad, key, NULL);
 }
 
 /* dx adapters (ctx = conv1dForwardCtx_t*): dL/dx is the convTranspose1d of
@@ -971,10 +975,12 @@ static void conv1dBackwardOps(layer_t *layer, tensor_t *forwardInput, tensor_t *
 
     if (!cfg->frozen) {
         conv1dWeightGradEmit(cfg, forwardInput, lossGrad,
-                             layerExecOpKey(exec, RNG_TAG_BACKWARD, CONV1D_OP_WEIGHT_GRAD, &opKey));
+                             layerExecOpKey(exec, RNG_TAG_BACKWARD, CONV1D_OP_WEIGHT_GRAD, &opKey),
+                             layerExecScratch(exec));
         if (cfg->bias) {
             conv1dBiasGradEmit(cfg, lossGrad,
-                               layerExecOpKey(exec, RNG_TAG_BACKWARD, CONV1D_OP_BIAS_GRAD, &opKey));
+                               layerExecOpKey(exec, RNG_TAG_BACKWARD, CONV1D_OP_BIAS_GRAD, &opKey),
+                               layerExecScratch(exec));
         }
     }
 
@@ -1006,6 +1012,7 @@ static void conv1dBackwardOps(layer_t *layer, tensor_t *forwardInput, tensor_t *
                 .bfpAnchor = bfpAnchor,
                 .ctx = &fctx,
                 .key = layerExecOpKey(exec, RNG_TAG_BACKWARD, CONV1D_OP_PROP_LOSS, &opKey),
+                .scratch = layerExecScratch(exec),
             },
             propLoss);
     }

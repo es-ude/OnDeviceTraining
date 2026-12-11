@@ -44,9 +44,10 @@ typedef size_t (*opBackwardScratchFn_t)(layer_t *layer, tensor_t *const *in, uin
 
 /* opFunctions_t.measurable: the direction's walk is pure. It reads no ->data and runs no kernel
  * outside executeOpDesc, writes no header, config or state outside it, and needs no key or stream
- * the measuring exec lacks. Run on a measuring region it then takes nothing outside the funnel,
- * so the region's peak is the call's size. A clear bit means: size the direction by its function.
- */
+ * the measuring exec lacks. It is valid on a freshly built layer: it checks no state a forward
+ * builds (a measured init runs no forward first). Run on a measuring region it then takes nothing
+ * outside the funnel, so the region's peak is the call's size. A clear bit means: size the
+ * direction by its function. */
 #define OP_MEASURE_FORWARD 0x1u
 #define OP_MEASURE_BACKWARD 0x2u
 

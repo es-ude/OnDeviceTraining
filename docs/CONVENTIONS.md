@@ -72,8 +72,9 @@ cannot be planned. Details: [`conventions/arithmetic-sym.md`](conventions/arithm
   fewer cases.
 - **Its `measurable` bits:** set a direction's bit only when its walk is pure
   (header checks, views and keys around `executeOpDesc`, no data read, no state
-  written, no take outside the funnel). Otherwise leave it clear; the function
-  sizes it.
+  written, no take outside the funnel) and valid on a freshly built layer: it
+  checks no state a forward builds (a measured init runs no forward first).
+  Otherwise leave it clear; the function sizes it.
 
 ## Subsystem conventions
 

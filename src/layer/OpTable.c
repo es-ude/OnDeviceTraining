@@ -95,9 +95,10 @@ size_t opNoScratchBackward(layer_t *layer, tensor_t *const *in, uint8_t k, tenso
 /* measurable (the walk classes): a set bit marks a pure walk, header checks, views and keys
  * around executeOpDesc calls. Clear: BatchNorm1d (both directions read x and the running
  * statistics, the forward updates them), the LayerNorm, GroupNorm and Softmax backwards (their
- * FLOAT32 and SYM arms do data work in the body), MaxPool1d's forward (it grows the argmax
- * buffer and rewrites its batch dim before the op), QuantizationLayer (every pair but BFP -> BFP
- * converts outside the funnel), and the rows that run no funnel op. */
+ * FLOAT32 and SYM arms do data work in the body), MaxPool1d (the forward grows the argmax buffer
+ * and rewrites its batch dim before the op; the backward checks that batch dim, so on a freshly
+ * built layer it exits), QuantizationLayer (every pair but BFP -> BFP converts outside the
+ * funnel), and the rows that run no funnel op. */
 const opFunctions_t opFunctions[] = {
     /* x feeds only the weight grad (dW from dy and x); a frozen layer skips it. */
     [LINEAR] = UNARY(OP_READS_IF_TRAINABLE, linearForwardScratchBytes, linearBackwardScratchBytes,
@@ -125,8 +126,8 @@ const opFunctions_t opFunctions[] = {
         UNARY(OP_READS_ALWAYS, geluForwardScratchBytes, geluBackwardScratchBytes, OP_MEASURE_BOTH),
     /* Pools route dy by argmax indices or window geometry; Flatten reshapes; Quantization is
      * straight-through; Dropout uses its stored mask and p. */
-    [MAXPOOL1D] = UNARY(OP_READS_NEVER, maxPool1dForwardScratchBytes, maxPool1dBackwardScratchBytes,
-                        OP_MEASURE_BACKWARD),
+    [MAXPOOL1D] =
+        UNARY(OP_READS_NEVER, maxPool1dForwardScratchBytes, maxPool1dBackwardScratchBytes, 0u),
     [AVGPOOL1D] = UNARY(OP_READS_NEVER, avgPool1dForwardScratchBytes, avgPool1dBackwardScratchBytes,
                         OP_MEASURE_BOTH),
     [ADAPTIVE_AVGPOOL1D] = UNARY(OP_READS_NEVER, adaptiveAvgPool1dForwardScratchBytes,

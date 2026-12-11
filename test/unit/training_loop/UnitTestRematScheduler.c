@@ -26,6 +26,7 @@
 #include "Linear.h"
 #include "LinearApi.h"
 #include "LossFunction.h"
+#include "MaxPool1d.h"
 #include "OpTable.h"
 #include "Pool1dApi.h"
 #include "QuantLayerApi.h"
@@ -3519,6 +3520,47 @@ void testMeasureModeInitLeavesBatchNormStatsUntouched(void) {
     freeLinearLayer(model[4]);
 }
 
+/* x [2, 2, 8] -> Conv1d 2->4 k1 -> MaxPool1d k2 -> Flatten -> Linear 16->2, FLOAT32 under MSE,
+ * freshly built: the factory's argmax holds batch 1, and only a forward grows it. A measured init
+ * sizes both MaxPool1d directions by their functions, so it neither exits on the batch-1 argmax
+ * nor grows it, and it sizes as the functions do. */
+void testMeasureModeInitOnFreshMaxPoolSizesByFunctions(void) {
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, smFloatQ());
+    const rngKey_t key = rngFold(rngKeyFromSeed(7u), RNG_TAG_INIT, 0u);
+    layer_t *model[4] = {
+        conv1dLayerInit(
+            &(conv1dInit_t){
+                .inChannels = 2, .outChannels = 4, .kernelSize = 1, .weightInit.key = &key},
+            &lq),
+        maxPool1dLayerInit(
+            &(maxPool1dInit_t){.kernelSize = 2, .inputChannels = 4, .inputLength = 8}, &lq),
+        flattenLayerInit(),
+        linearLayerInit(&(linearInit_t){.inFeatures = 16, .outFeatures = 2, .weightInit.key = &key},
+                        &lq),
+    };
+    const maxPool1dConfig_t *pool = model[1]->config->maxPool1d;
+    size_t capacity = pool->argmaxCapacity;
+    tensor_t *x = smTensor((size_t[]){2, 2, 8}, 3);
+    size_t bytes[2];
+    for (size_t k = 0; k < 2u; k++) {
+        const rematPlanSpec_t spec = {.policy = REMAT_PLAN_LIVENESS, .measureScratch = k == 0u};
+        rematScheduler_t s;
+        rematArenaInit(&s, &MODEL_CHAIN(model, 4), defaultLossConfig(MSE), x, &spec);
+        bytes[k] = reportOf(&s).scratchBytes;
+        rematSchedulerDeinit(&s);
+        TEST_ASSERT_EQUAL_size_t(capacity, pool->argmaxCapacity);
+        TEST_ASSERT_EQUAL_size_t(1u, pool->argmaxIndices->shape->dimensions[0]);
+    }
+    TEST_ASSERT_TRUE(bytes[1] > 0u);
+    TEST_ASSERT_EQUAL_size_t(bytes[1], bytes[0]);
+    freeTensor(x);
+    freeConv1dLayer(model[0]);
+    freeMaxPool1dLayer(model[1]);
+    freeFlattenLayer(model[2]);
+    freeLinearLayer(model[3]);
+}
+
 static bool sameReport(const rematReport_t *a, const rematReport_t *b) {
     return a->type == b->type && a->policy == b->policy && a->numSteps == b->numSteps &&
            a->peakLiveBytes == b->peakLiveBytes &&
@@ -3797,6 +3839,7 @@ int main(void) {
     RUN_TEST(testDagRetainListReforwardStepsAreSized);
     RUN_TEST(testMeasureModeSchedulerMatchesFunctionSizing);
     RUN_TEST(testMeasureModeInitLeavesBatchNormStatsUntouched);
+    RUN_TEST(testMeasureModeInitOnFreshMaxPoolSizesByFunctions);
     RUN_TEST(testPlanScratchBytesAfterInitEqualsTheReport);
     RUN_TEST(testPlanScratchBytesFollowsAnUnkeyedChangeWithoutReinit);
     RUN_TEST(testPlanScratchBytesExitsInsideACall);

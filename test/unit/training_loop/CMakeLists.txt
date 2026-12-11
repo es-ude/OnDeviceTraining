@@ -124,6 +124,7 @@ add_elastic_ai_unit_test(
         SoftmaxApi
         FlattenApi
         Pool1dApi
+        MaxPool1d
         QuantLayerApi
         LayerNormApi
         Kernel

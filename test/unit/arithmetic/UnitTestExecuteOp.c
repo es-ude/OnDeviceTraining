@@ -4522,7 +4522,155 @@ static void scTooSmallBody(void) {
 /* A region one granule short dies naming the op, before the kernel runs (the
  * kernel would exit 2). */
 void testScratchTooSmallExitsBeforeTheKernel(void) {
-    ASSERT_EXITS_WITH_FAILURE(scTooSmallBody());
+    ASSERT_EXITS_WITH_OUTPUT(1, "executeOp: scratch take", scTooSmallBody());
+}
+
+/* The class as a descriptor op: the one arm of the case's arithmetic, staged on the target grid
+ * (for the BFP dx class the target's geometry is the hand-built stage template). */
+static void scDescOf(const scCase_t *c, opDesc_t *desc, opBind_t *bind) {
+    memset(desc, 0, sizeof *desc);
+    desc->name = "scratch class op";
+    desc->arm[c->spec.arithmetic.type] = (opArm_t){.fn = scKernel, .rawOut = c->spec.bfpRawOut};
+    desc->stage = OP_STAGE_ON_TARGET_GRID;
+    memset(bind, 0, sizeof *bind);
+    for (size_t i = 0; i < c->spec.nInputs; i++) {
+        bind->inputs[i] = c->in[i];
+    }
+    bind->nInputs = (uint8_t)c->spec.nInputs;
+    bind->arithmetic = c->spec.arithmetic;
+    bind->mode = c->spec.mode;
+    bind->key = c->spec.key;
+}
+
+/* The bind carries the region into the op: every staging class run through executeOpDesc on a
+ * region of exactly its size gives the stack run's bytes and gives all of it back. */
+void testExecuteOpDescScratchRunIsBitIdenticalToStackRun(void) {
+    for (int cls = 0; cls < SC_CLASSES; cls++) {
+        scCase_t onStack;
+        scCase_t inRegion;
+        scBuild(&onStack, (scClass_t)cls, SC_N, SC_GROUP);
+        scBuild(&inRegion, (scClass_t)cls, SC_N, SC_GROUP);
+        opDesc_t desc;
+        opBind_t stackBind;
+        opBind_t regionBind;
+        scDescOf(&onStack, &desc, &stackBind);
+        scDescOf(&inRegion, &desc, &regionBind);
+        size_t planned = executeOpDescScratchBytes(&desc, &regionBind, inRegion.target);
+        TEST_ASSERT_EQUAL_size_t_MESSAGE(scExpectedBytes[cls], planned, scClassName[cls]);
+
+        odtScratch_t s;
+        odtScratchInit(&s, g_scRegion, planned);
+        regionBind.scratch = &s;
+        executeOpDesc(&desc, &stackBind, onStack.target);
+        executeOpDesc(&desc, &regionBind, inRegion.target);
+
+        scAssertSameTarget(onStack.target, inRegion.target, scClassName[cls]);
+        TEST_ASSERT_EQUAL_size_t_MESSAGE(planned, s.peak, scClassName[cls]);
+        TEST_ASSERT_EQUAL_size_t_MESSAGE(0, s.top, scClassName[cls]);
+        scFree(&onStack);
+        scFree(&inRegion);
+    }
+}
+
+/* An arm with fnRawAcc runs under BFP_RAW_BACKWARD_ACC into a BFP grad under dynamic rescale, so
+ * its size carries the raw's exponent row: 8 staged floats (32) + 1 stage exponent (8) + 2 raw
+ * exponents (8) + 8 raw mantissas (32) = 80, where the fn arm's FLOAT32 raw needs 72. */
+void testExecuteOpDescScratchBytesFollowsTheRawAccArm(void) {
+    size_t dims[] = {ACC_RAW_N};
+    size_t order[] = {0};
+    shape_t shape = {.dimensions = dims, .numberOfDimensions = 1, .orderOfDimensions = order};
+    uint8_t e[2];
+    uint8_t data[ACC_RAW_N];
+    bfpQConfig_t qc;
+    quantization_t q;
+    tensor_t grad;
+    accRawGradTarget(&grad, &shape, &q, &qc, e, data, HALF_AWAY);
+    tensor_t *in = buildFloat(8, kOpDescFloatA);
+    const bfpQConfig_t anchor = {.exponents = NULL,
+                                 .numGroups = 1,
+                                 .groupSize = 0,
+                                 .roundingMode = HALF_AWAY,
+                                 .mantissaBits = 4,
+                                 .exponentBits = 8};
+    const arithmetic_t arith = {.type = ARITH_BFP, .roundingMode = HALF_AWAY};
+    const opBind_t bind = {.inputs = {in},
+                           .nInputs = 1,
+                           .arithmetic = arith,
+                           .mode = OUT_ACC_DYNAMIC_RESCALE,
+                           .bfpAnchor = &anchor};
+    const opDesc_t withRawAcc = {
+        .name = "test op",
+        .arm = {[ARITH_BFP] = {.fn = opDescRecordFnKernel, .fnRawAcc = opDescRecordRawAccKernel}},
+        .stage = OP_STAGE_AT_ANCHOR};
+    const opDesc_t fnOnly = {.name = "test op",
+                             .arm = {[ARITH_BFP] = {.fn = opDescRecordFnKernel}},
+                             .stage = OP_STAGE_AT_ANCHOR};
+    size_t viaRawAcc = executeOpDescScratchBytes(&withRawAcc, &bind, &grad);
+    size_t viaFn = executeOpDescScratchBytes(&fnOnly, &bind, &grad);
+    size_t handBuilt = executeOpScratchBytes(&(opSpec_t){.kernel = opDescRecordRawAccKernel,
+                                                         .inputs = (tensor_t *[]){in},
+                                                         .nInputs = 1,
+                                                         .arithmetic = arith,
+                                                         .mode = OUT_ACC_DYNAMIC_RESCALE,
+                                                         .bfpStage = {&anchor},
+                                                         .bfpRawOut = BFP_RAW_BACKWARD_ACC},
+                                             &grad);
+    freeTensor(in);
+    TEST_ASSERT_EQUAL_size_t(80, handBuilt);
+    TEST_ASSERT_EQUAL_size_t(handBuilt, viaRawAcc);
+    TEST_ASSERT_EQUAL_size_t(72, viaFn);
+}
+
+#define SC_KERNEL_TAKE 24u
+
+typedef struct scKernelCtx {
+    odtScratch_t *scratch;
+} scKernelCtx_t;
+
+static size_t scKernelScratch(tensor_t *const *operands, size_t n, const void *ctx) {
+    (void)operands;
+    (void)n;
+    (void)ctx;
+    return SC_KERNEL_TAKE;
+}
+
+/* scKernel with a take of its own from the ctx's region, held while it computes. */
+static void scKernelTakingFromCtx(tensor_t **ops, size_t nOps, tensor_t *rawOut, tensor_t *auxOut,
+                                  const void *ctx, rngStream_t *rs) {
+    odtScratch_t *s = ((const scKernelCtx_t *)ctx)->scratch;
+    size_t mark = odtScratchMark(s);
+    memset(odtScratchTake(s, SC_KERNEL_TAKE, "scKernelTakingFromCtx"), 0xA5, SC_KERNEL_TAKE);
+    scKernel(ops, nOps, rawOut, auxOut, ctx, rs);
+    odtScratchRelease(s, mark);
+}
+
+/* A kernel's own take sits on top of the funnel's staging, and is gone before the ACC epilogue
+ * nests its rows: FLOAT32 ACC (raw 160) needs 160 + 24, while the into-SYM ACC (640, of which
+ * 480 nest after the kernel) stays at 640. Each runs on a region of exactly that size. */
+void testExecuteOpDescScratchBytesAddsTheKernelScratch(void) {
+    const scClass_t classes[2] = {SC_FLOAT_ACC, SC_FLOAT_INTO_SYM_ACC};
+    const size_t expected[2] = {160u + SC_KERNEL_TAKE, 640u};
+    for (size_t k = 0; k < 2; k++) {
+        scCase_t c;
+        scBuild(&c, classes[k], SC_N, SC_GROUP);
+        opDesc_t desc;
+        opBind_t bind;
+        scDescOf(&c, &desc, &bind);
+        desc.arm[ARITH_FLOAT32].fn = scKernelTakingFromCtx;
+        desc.arm[ARITH_FLOAT32].kernelScratch = scKernelScratch;
+        odtScratch_t s;
+        scKernelCtx_t ctx = {.scratch = &s};
+        bind.ctx = &ctx;
+        size_t planned = executeOpDescScratchBytes(&desc, &bind, c.target);
+        TEST_ASSERT_EQUAL_size_t_MESSAGE(expected[k], planned, scClassName[classes[k]]);
+
+        odtScratchInit(&s, g_scRegion, planned);
+        bind.scratch = &s;
+        executeOpDesc(&desc, &bind, c.target);
+        TEST_ASSERT_EQUAL_size_t_MESSAGE(planned, s.peak, scClassName[classes[k]]);
+        TEST_ASSERT_EQUAL_size_t_MESSAGE(0, s.top, scClassName[classes[k]]);
+        scFree(&c);
+    }
 }
 
 int main(void) {
@@ -4618,5 +4766,8 @@ int main(void) {
     RUN_TEST(testExecuteOpScratchBytesIsZeroForAnAliasedFloatWrite);
     RUN_TEST(testExecuteOpScratchBytesCountsASelfTargetRaw);
     RUN_TEST(testScratchTooSmallExitsBeforeTheKernel);
+    RUN_TEST(testExecuteOpDescScratchRunIsBitIdenticalToStackRun);
+    RUN_TEST(testExecuteOpDescScratchBytesFollowsTheRawAccArm);
+    RUN_TEST(testExecuteOpDescScratchBytesAddsTheKernelScratch);
     return UNITY_END();
 }

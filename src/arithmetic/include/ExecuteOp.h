@@ -118,9 +118,9 @@ typedef struct opSpec {
      * directly is safe. Zero-init (false) = conservative staging. Aliasing
      * additionally requires FLOAT32 arithmetic AND a FLOAT32 target — for any
      * other combination the epilogue's conversion/width-restore is load-
-     * bearing and the funnel always stages. Alias detection is exact-base-
-     * pointer equality; overlapping sub-views (raw-pointer tensor wiring) are
-     * outside the contract. */
+     * bearing and the funnel always stages. An input aliases the target iff it
+     * is the same tensor_t, or equal non-NULL data; overlapping sub-views
+     * (raw-pointer tensor wiring) are outside the contract. */
     bool writesInPlaceSafe;
     /* 0 = no grouped SYM/ASYM operand allowed; i+1 = inputs[i] (and only it) may
      * be grouped. Any other grouped operand fail-fasts. Declared by the GEMM-family
@@ -183,6 +183,10 @@ typedef struct opArm {
     /* Becomes opSpec_t.groupedSymOperandPos. The funnel reads it only for a grouped operand,
      * so a GEMM arm declares its weight position whether or not the weight is grouped. */
     uint8_t groupedOperand;
+    /* Bytes the arm's kernel takes from ctx's region on top of the funnel's own take; NULL = 0.
+     * It sees the bind's stored operands, not the staged rows, so it may read shapes and configs
+     * only. The single owner of a take inside a kernel: sizing functions never add it again. */
+    size_t (*kernelScratch)(tensor_t *const *operands, size_t n, const void *ctx);
 } opArm_t;
 
 /* Where an ARITH_BFP op stages its FLOAT32-stored operands. Only FLOAT32 operands get a
@@ -217,13 +221,21 @@ typedef struct opBind {
     const bfpQConfig_t *bfpAnchor;
     const void *ctx;
     tensor_t *auxOut;
-    const rngKey_t *key; /* the op key, a local of the caller; NULL = keyless */
+    const rngKey_t *key;   /* the op key, a local of the caller; NULL = keyless */
+    odtScratch_t *scratch; /* becomes opSpec_t.scratch; NULL = the stack */
 } opBind_t;
 
 /* The layer and loss form of the funnel: builds the op's opSpec_t from the descriptor arm of
  * the bind's arithmetic and runs it through executeOp. Its only own exit is the
  * missing-scheme check. */
 void executeOpDesc(const opDesc_t *desc, const opBind_t *bind, tensor_t *target);
+
+/* The exact bytes executeOpDesc takes from bind->scratch for this bind and target: the arm
+ * resolveOp picks (fnRawAcc included), sized as executeOpScratchBytes, with the arm's
+ * kernelScratch on top of the staging. The kernel's take is released before the ACC epilogue
+ * nests its rows, so the two share bytes. Reads headers only; bind->scratch is ignored. */
+size_t executeOpDescScratchBytes(const opDesc_t *desc, const opBind_t *bind,
+                                 const tensor_t *target);
 
 /* An already-computed increment added into its target through executeOpIdentityKernel.
  * FLOAT32 arm only. */

@@ -34,7 +34,7 @@ static void takeBeyondCapacity(void) {
 }
 
 void testScratchTakeBeyondCapacityExitsNamingCaller(void) {
-    ASSERT_EXITS_WITH_FAILURE(takeBeyondCapacity());
+    ASSERT_EXITS_WITH_OUTPUT(1, "probe-op: scratch take", takeBeyondCapacity());
 }
 
 static void initMisaligned(void) {

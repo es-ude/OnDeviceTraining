@@ -108,13 +108,20 @@ void executeConvert(tensor_t *input, tensor_t *target, rngStream_t *rs) {
     writeOutConversion(input, target, rs);
 }
 
+/* The ACC epilogue's route, decided once by planOp: sizing adds the nested takes of exactly the
+ * route accumulateOut then runs. */
+typedef enum accRoute {
+    ACC_ROUTE_STREAMED,             /* no take of its own */
+    ACC_ROUTE_FLOAT_INTO_SYM_INT32, /* quantize into an increment row, then the SYM add */
+} accRoute_t;
+
 /* Phase 4, ACC modes. Accumulation rounds on the target grid with the target's
  * mode. Dynamic rescale derives a fresh grid; fixed scale keeps the established
  * one (no clamp, scale never re-derived). A FLOAT32 increment into SYM_INT32 is
  * quantized to operand width before the add. Packed SYM/ASYM/BFP targets stream
  * the increment chunk-wise. */
 static void accumulateOut(tensor_t *intermediate, tensor_t *target, outputMode_t mode,
-                          const rngKey_t *key, odtScratch_t *scratch) {
+                          accRoute_t route, const rngKey_t *key, odtScratch_t *scratch) {
     size_t n = calcNumberOfElementsByTensor(target);
     rngStream_t acc0Storage;
     rngStream_t *acc0 = openPhaseStream(key, RNG_TAG_ACC, 0u, &acc0Storage);
@@ -149,7 +156,7 @@ static void accumulateOut(tensor_t *intermediate, tensor_t *target, outputMode_t
             return;
         }
         /* OUT_ACC_DYNAMIC_RESCALE */
-        if (intermediate->quantization->type == SYM_INT32) {
+        if (route != ACC_ROUTE_FLOAT_INTO_SYM_INT32) {
             accumulateSymInt32IntoSymInt32Rescale(target, intermediate, acc0);
             return;
         }
@@ -264,7 +271,8 @@ typedef struct opPlan {
     size_t rawGroups;      /* bfpRawOut: int16 per target group */
     size_t outElems;
     bool aliasOut;
-    size_t takeBytes;   /* rows + stage exponents + raw exponents + raw, one take */
+    size_t takeBytes; /* rows + stage exponents + raw exponents + raw, one take */
+    accRoute_t accRoute;
     size_t nestedBytes; /* the ACC epilogue's takes on top of it */
 } opPlan_t;
 
@@ -342,6 +350,7 @@ static void planOp(const opSpec_t *spec, const tensor_t *target, opPlan_t *plan)
                     (arithmetic.type == ARITH_BFP && spec->bfpRawOut == BFP_RAW_NONE);
     if (spec->mode == OUT_ACC_DYNAMIC_RESCALE && floatRaw &&
         target->quantization->type == SYM_INT32) {
+        plan->accRoute = ACC_ROUTE_FLOAT_INTO_SYM_INT32;
         plan->nestedBytes = odtScratchRound(plan->outElems * sizeof(int32_t)) +
                             addSymInt32TensorsInplaceScratchBytes(target);
     }
@@ -688,7 +697,7 @@ void executeOp(const opSpec_t *spec, tensor_t *target) {
         break;
     case OUT_ACC_DYNAMIC_RESCALE:
     case OUT_ACC_FIXED_SCALE:
-        accumulateOut(&raw, target, spec->mode, spec->key, region);
+        accumulateOut(&raw, target, spec->mode, plan.accRoute, spec->key, region);
         break;
     }
     if (region != NULL) {
@@ -738,6 +747,7 @@ static void resolveOp(const opDesc_t *desc, const opBind_t *bind, const tensor_t
     out->spec.writesInPlaceSafe = desc->writesInPlaceSafe;
     out->spec.groupedSymOperandPos = arm->groupedOperand;
     out->spec.bfpRawOut = rawAcc ? BFP_RAW_BACKWARD_ACC : arm->rawOut;
+    out->spec.scratch = bind->scratch;
     if (type != ARITH_BFP) {
         return;
     }
@@ -769,6 +779,18 @@ void executeOpDesc(const opDesc_t *desc, const opBind_t *bind, tensor_t *target)
     resolvedOp_t resolved;
     resolveOp(desc, bind, target, &resolved);
     executeOp(&resolved.spec, target);
+}
+
+size_t executeOpDescScratchBytes(const opDesc_t *desc, const opBind_t *bind,
+                                 const tensor_t *target) {
+    resolvedOp_t resolved;
+    resolveOp(desc, bind, target, &resolved);
+    opPlan_t plan;
+    planOp(&resolved.spec, target, &plan);
+    const opArm_t *arm = &desc->arm[bind->arithmetic.type];
+    size_t kernelBytes =
+        arm->kernelScratch != NULL ? arm->kernelScratch(bind->inputs, bind->nInputs, bind->ctx) : 0;
+    return plan.takeBytes + (kernelBytes > plan.nestedBytes ? kernelBytes : plan.nestedBytes);
 }
 
 const opDesc_t executeOpAccumulateOp = {

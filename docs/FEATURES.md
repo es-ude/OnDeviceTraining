@@ -955,8 +955,13 @@ checkpointing, limitations, literature).
   duration. Under a scheduler those rows live in its scratch block (remat D66): one block
   beside the arena, sized at init for the worst step of the plan by the layers' and losses'
   sizing functions and reported as `rematReport_t.scratchBytes`, so a training call needs
-  arena + metadata + scratch bytes; its forward and backward steps, and chain inference, run
-  on a stack that does not grow with the tensor sizes. `rematPlanScratchBytes` re-sizes the
+  arena + metadata + scratch bytes. The large staging buffers of its forward and backward
+  steps, and of chain inference, live in a region, so their stack does not grow with the
+  sequence length, signal length or image size. Smaller arrays stay on the stack and grow with
+  other dimensions: per-channel and per-group statistics (BatchNorm1d; GroupNorm, batch ×
+  groups), per-feature and per-row BFP exponent tables (Linear, the rank-2 matmul rows, the
+  conv and pool kernels), LayerNorm's dgamma/dbeta rows (the size of gamma, so they do grow
+  with the length when the layer normalizes over the length axis) and rank-sized index arrays. `rematPlanScratchBytes` re-sizes the
   plan between calls and reserves nothing; applying a new size, or a structural change (a
   layer added, pruned or frozen), needs a new scheduler. Chain
   `inference`/`inferenceWithLoss` reserve a block per layer for that layer's call and report

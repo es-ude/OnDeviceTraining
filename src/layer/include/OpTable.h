@@ -42,6 +42,14 @@ typedef size_t (*opForwardScratchFn_t)(layer_t *layer, tensor_t *const *in, uint
 typedef size_t (*opBackwardScratchFn_t)(layer_t *layer, tensor_t *const *in, uint8_t k,
                                         tensor_t *dy, tensor_t *const *dx, const uint8_t *dxMode);
 
+/* opFunctions_t.measurable: the direction's walk is pure. It reads no ->data and runs no kernel
+ * outside executeOpDesc, writes no header, config or state outside it, and needs no key or stream
+ * the measuring exec lacks. Run on a measuring region it then takes nothing outside the funnel,
+ * so the region's peak is the call's size. A clear bit means: size the direction by its function.
+ */
+#define OP_MEASURE_FORWARD 0x1u
+#define OP_MEASURE_BACKWARD 0x2u
+
 typedef struct opFunctions {
     opForwardFn_t forward;
     opBackwardFn_t backward;
@@ -53,6 +61,7 @@ typedef struct opFunctions {
                             dx wire carries dy's config, not the layer's propLossQ */
     opForwardScratchFn_t forwardScratch;
     opBackwardScratchFn_t backwardScratch;
+    uint8_t measurable; /* OP_MEASURE_* bits */
 } opFunctions_t;
 
 /* Indexed by layerType_t. const so it stays flash-resident; the rows dispatch
@@ -64,6 +73,14 @@ extern const opFunctions_t opFunctions[];
 size_t opForwardScratchBytes(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *out);
 size_t opBackwardScratchBytes(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *dy,
                               tensor_t *const *dx, const uint8_t *dxMode);
+
+/* The same size, got by running the row's own forward / backward on these headers under a
+ * measuring region and the measuring exec (layerExecForMeasure): its peak. For a scheduler's
+ * optional measure mode and for cross-checking the functions. Nothing is written and nothing is
+ * drawn. Exits naming the layer type and direction when the row's bit is clear. */
+size_t opForwardScratchBytesMeasured(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *out);
+size_t opBackwardScratchBytesMeasured(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *dy,
+                                      tensor_t *const *dx, const uint8_t *dxMode);
 
 /* The unary forms, for a chain layer's forward(layer, input, output) and backward(layer,
  * forwardInput, loss, propLoss) calls; propLoss NULL sizes a grads-only call. */

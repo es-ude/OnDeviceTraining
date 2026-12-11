@@ -941,6 +941,7 @@ add_executable(UnitTestLayerScratchPoolNorm UnitTestLayerScratchPoolNorm.c)
 target_link_libraries(UnitTestLayerScratchPoolNorm PRIVATE
         unity
         odt_test_scratch_case
+        odt_test_death
         OpTable
         CommonLayerLibs
         Pool1dApi

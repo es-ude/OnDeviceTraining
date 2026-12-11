@@ -330,6 +330,8 @@ target_link_libraries(Model PRIVATE
 add_library(OpTable OpTable.c)
 target_include_directories(OpTable PUBLIC include)
 target_link_libraries(OpTable PRIVATE
+        LayerExec
+        Scratch
         Linear
         Conv1d
         Conv1dTransposed

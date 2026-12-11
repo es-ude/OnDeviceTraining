@@ -370,30 +370,85 @@ static bool fail(const char *family, leg_t leg, const scratchCase_t *c, char *ms
     return false;
 }
 
-/* Sizes one leg twice, checks that sizing is repeatable and touched nothing, then runs it over
- * a backed region of 2 * planned + 4096 B and checks the recorded peak. */
+/* What a step between the snapshot before and now changed: a state entry's name, "a tensor", or
+ * NULL. Frees before. */
+static const char *canaryChange(const scFixture_t *f, blob_t *before) {
+    blob_t after = snapshot(f);
+    const char *state = changedState(f, before);
+    bool untouched = blobEqual(before, &after);
+    free(before->bytes);
+    free(after.bytes);
+    if (state != NULL) {
+        return state;
+    }
+    return untouched ? NULL : "a tensor";
+}
+
+/* The row's bit for this leg; 0 for a layer-less fixture. */
+static uint8_t rowMeasureBit(const scFixture_t *f, leg_t leg) {
+    if (f->layer == NULL) {
+        return 0;
+    }
+    return opFunctions[f->layer->type].measurable &
+           (leg == LEG_FORWARD ? OP_MEASURE_FORWARD : OP_MEASURE_BACKWARD);
+}
+
+/* The leg runs the op row, not a hook, so its measured size is the planned one. */
+static bool legUsesRow(const scFixture_t *f, leg_t leg) {
+    return leg == LEG_FORWARD ? f->forwardBytes == NULL && f->forward == NULL
+                              : f->backwardBytes == NULL && f->backward == NULL;
+}
+
+static size_t legMeasured(scFixture_t *f, leg_t leg) {
+    if (leg == LEG_FORWARD) {
+        return opForwardScratchBytesMeasured(f->layer, f->in, f->k, f->out);
+    }
+    return opBackwardScratchBytesMeasured(f->layer, f->in, f->k, f->dy, f->dx, f->dxMode);
+}
+
+/* The legs of a case whose row bit is set, and those the measure leg sized. */
+typedef struct scLegs {
+    size_t measurable, measured;
+} scLegs_t;
+
+/* Sizes one leg twice and checks that sizing is repeatable and touched nothing. A measurable leg
+ * on the op row is then sized by running its walk on a measuring region, which must give the
+ * planned size and touch nothing; it runs before the real call, so a write the call would repeat
+ * still shows. Last, the leg runs over a backed region of 2 * planned + 4096 B and the recorded
+ * peak is checked. */
 static bool checkLeg(const scFamily_t *fam, const scratchCase_t *c, scFixture_t *f, leg_t leg,
-                     char *msg, size_t n) {
+                     char *msg, size_t n, scLegs_t *legs) {
     char what[160];
     blob_t before = snapshot(f);
     size_t planned = legBytes(f, leg);
     size_t again = legBytes(f, leg);
-    blob_t after = snapshot(f);
-    bool untouched = blobEqual(&before, &after);
-    const char *state = changedState(f, &before);
-    free(before.bytes);
-    free(after.bytes);
+    const char *changed = canaryChange(f, &before);
     if (planned != again) {
         snprintf(what, sizeof what, "planned=%zu then %zu: sizing is not repeatable", planned,
                  again);
         return fail(fam->name, leg, c, msg, n, what);
     }
-    if (state != NULL) {
-        snprintf(what, sizeof what, "sizing changed %s (canary)", state);
+    if (changed != NULL) {
+        snprintf(what, sizeof what, "sizing changed %s (canary)", changed);
         return fail(fam->name, leg, c, msg, n, what);
     }
-    if (!untouched) {
-        return fail(fam->name, leg, c, msg, n, "sizing changed a tensor (canary)");
+
+    if (rowMeasureBit(f, leg) != 0) {
+        legs->measurable++;
+    }
+    if (rowMeasureBit(f, leg) != 0 && legUsesRow(f, leg)) {
+        before = snapshot(f);
+        size_t measured = legMeasured(f, leg);
+        changed = canaryChange(f, &before);
+        if (changed != NULL) {
+            snprintf(what, sizeof what, "measuring changed %s (canary)", changed);
+            return fail(fam->name, leg, c, msg, n, what);
+        }
+        if (measured != planned) {
+            snprintf(what, sizeof what, "planned=%zu measured=%zu", planned, measured);
+            return fail(fam->name, leg, c, msg, n, what);
+        }
+        legs->measured++;
     }
 
     size_t cap = 2u * planned + 4096u;
@@ -410,13 +465,14 @@ static bool checkLeg(const scFamily_t *fam, const scratchCase_t *c, scFixture_t 
     return true;
 }
 
-bool scratchCheckCase(const scFamily_t *fam, const scratchCase_t *c, char *msg, size_t n) {
+static bool checkCase(const scFamily_t *fam, const scratchCase_t *c, char *msg, size_t n,
+                      scLegs_t *legs) {
     size_t liveBefore = memProfileCurrentBytes();
     scFixture_t f = {0};
     fam->build(c, &f);
-    bool ok = checkLeg(fam, c, &f, LEG_FORWARD, msg, n);
+    bool ok = checkLeg(fam, c, &f, LEG_FORWARD, msg, n, legs);
     if (ok && c->train) {
-        ok = checkLeg(fam, c, &f, LEG_BACKWARD, msg, n);
+        ok = checkLeg(fam, c, &f, LEG_BACKWARD, msg, n, legs);
     }
     if (ok) {
         scFixture_t twin = {0};
@@ -444,6 +500,11 @@ bool scratchCheckCase(const scFamily_t *fam, const scratchCase_t *c, char *msg, 
     return ok;
 }
 
+bool scratchCheckCase(const scFamily_t *fam, const scratchCase_t *c, char *msg, size_t n) {
+    scLegs_t legs = {0};
+    return checkCase(fam, c, msg, n, &legs);
+}
+
 void scratchCaseDescribe(const scratchCase_t *c, char *buf, size_t n) {
     snprintf(buf, n,
              "arm=%s B=%zu Cin=%zu Cout=%zu L=%zu H=%zu k=%zu s=%zu g=%zu pad=%d bias=%d "
@@ -459,7 +520,7 @@ void scratchPrintCount(const char *family, const scCount_t *n) {
     for (size_t a = 0; a < SC_ARM_COUNT; a++) {
         printf("%s%s %zu", a > 0 ? ", " : "", SC_ARMS[a].name, n->perArm[a]);
     }
-    printf(")\n");
+    printf("), %zu legs measured\n", n->measured);
 }
 
 /* ---- the cross product ---- */
@@ -533,6 +594,7 @@ scCount_t scratchRunFamily(const scFamily_t *fam, const scratchAxes_t *ax) {
     enum { NAXES = sizeof axes / sizeof axes[0] };
     size_t idx[NAXES] = {0};
     scCount_t count = {0};
+    scLegs_t legs = {0};
     char msg[512];
     for (;;) {
         scratchCase_t c = {0};
@@ -542,7 +604,7 @@ scCount_t scratchRunFamily(const scFamily_t *fam, const scratchAxes_t *ax) {
             }
         }
         if (fam->supports(&c)) {
-            if (!scratchCheckCase(fam, &c, msg, sizeof msg)) {
+            if (!checkCase(fam, &c, msg, sizeof msg, &legs)) {
                 TEST_FAIL_MESSAGE(msg);
             }
             count.total++;
@@ -557,6 +619,12 @@ scCount_t scratchRunFamily(const scFamily_t *fam, const scratchAxes_t *ax) {
             a++;
         }
         if (a == NAXES) {
+            if (legs.measurable > 0 && legs.measured == 0) {
+                snprintf(msg, sizeof msg, "%s: %zu measurable legs ran and none was measured",
+                         fam->name, legs.measurable);
+                TEST_FAIL_MESSAGE(msg);
+            }
+            count.measured = legs.measured;
             return count;
         }
     }

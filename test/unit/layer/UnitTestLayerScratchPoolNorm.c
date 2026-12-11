@@ -5,6 +5,7 @@
 #include "AdaptivePool1dApi.h"
 #include "BatchNorm1d.h"
 #include "BatchNorm1dApi.h"
+#include "DeathTest.h"
 #include "Dropout.h"
 #include "DropoutApi.h"
 #include "FlattenApi.h"
@@ -621,6 +622,24 @@ void testBatchNorm1dScratchFunctionsMatchRecordedPeak(void) {
     TEST_ASSERT_TRUE(n.total >= 72);
 }
 
+static void measureBatchNormBackward(void) {
+    const scratchCase_t c = {.arm = scArmNamed("F32"),
+                             .batch = 2,
+                             .channelsIn = 3,
+                             .length = 4,
+                             .withDx = true,
+                             .train = true};
+    scFixture_t f = {0};
+    batchNormBuild(&c, &f);
+    (void)opBackwardScratchBytesMeasured(f.layer, f.in, f.k, f.dy, f.dx, f.dxMode);
+}
+
+/* BatchNorm1d's backward does its data work outside the funnel: measuring it would read placed
+ * data, so the measured entry refuses it by name and the scheduler takes the function. */
+void testMeasuredSizingRefusesAnUnmeasurableDirection(void) {
+    ASSERT_EXITS_WITH_OUTPUT(1, "BatchNorm1d backward: not measurable", measureBatchNormBackward());
+}
+
 /* The BFP norms with FLOAT32 wires: every wire stages at propLossQ / outputQ's widths. */
 static void layerNormF32Build(const scratchCase_t *c, scFixture_t *f) {
     layerNormBuild(c, f);
@@ -850,6 +869,7 @@ int main(void) {
     RUN_TEST(testLayerNormScratchFunctionsMatchRecordedPeak);
     RUN_TEST(testGroupNormScratchFunctionsMatchRecordedPeak);
     RUN_TEST(testBatchNorm1dScratchFunctionsMatchRecordedPeak);
+    RUN_TEST(testMeasuredSizingRefusesAnUnmeasurableDirection);
     RUN_TEST(testBfpNormsSizeTheAnchorStageOfFloat32Wires);
     RUN_TEST(testGlobalAvgPool2dScratchFunctionsMatchRecordedPeak);
     RUN_TEST(testTransparentLayersScratchFunctionsMatchRecordedPeak);

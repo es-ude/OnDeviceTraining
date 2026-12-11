@@ -230,7 +230,9 @@ typedef struct opBind {
 
 /* The layer and loss form of the funnel: builds the op's opSpec_t from the descriptor arm of
  * the bind's arithmetic and runs it through executeOp. Its only own exit is the
- * missing-scheme check. */
+ * missing-scheme check. On a region in the measure state (odtScratchInitMeasure) it only
+ * raises the region's peak to executeOpDescScratchBytes and returns: nothing is staged, no
+ * kernel runs, the target is not written. */
 void executeOpDesc(const opDesc_t *desc, const opBind_t *bind, tensor_t *target);
 
 /* The exact bytes executeOpDesc takes from bind->scratch for this bind and target: the arm

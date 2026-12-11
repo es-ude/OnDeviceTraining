@@ -775,9 +775,24 @@ static void resolveOp(const opDesc_t *desc, const opBind_t *bind, const tensor_t
     }
 }
 
+static size_t resolvedScratchBytes(const opDesc_t *desc, const opBind_t *bind,
+                                   const resolvedOp_t *resolved, const tensor_t *target) {
+    opPlan_t plan;
+    planOp(&resolved->spec, target, &plan);
+    const opArm_t *arm = &desc->arm[bind->arithmetic.type];
+    size_t kernelBytes =
+        arm->kernelScratch != NULL ? arm->kernelScratch(bind->inputs, bind->nInputs, bind->ctx) : 0;
+    return plan.takeBytes + (kernelBytes > plan.nestedBytes ? kernelBytes : plan.nestedBytes);
+}
+
 void executeOpDesc(const opDesc_t *desc, const opBind_t *bind, tensor_t *target) {
     resolvedOp_t resolved;
     resolveOp(desc, bind, target, &resolved);
+    if (odtScratchMeasuring(bind->scratch)) {
+        odtScratch_t *s = bind->scratch;
+        s->peak = odtScratchMax(s->peak, resolvedScratchBytes(desc, bind, &resolved, target));
+        return;
+    }
     executeOp(&resolved.spec, target);
 }
 
@@ -785,12 +800,7 @@ size_t executeOpDescScratchBytes(const opDesc_t *desc, const opBind_t *bind,
                                  const tensor_t *target) {
     resolvedOp_t resolved;
     resolveOp(desc, bind, target, &resolved);
-    opPlan_t plan;
-    planOp(&resolved.spec, target, &plan);
-    const opArm_t *arm = &desc->arm[bind->arithmetic.type];
-    size_t kernelBytes =
-        arm->kernelScratch != NULL ? arm->kernelScratch(bind->inputs, bind->nInputs, bind->ctx) : 0;
-    return plan.takeBytes + (kernelBytes > plan.nestedBytes ? kernelBytes : plan.nestedBytes);
+    return resolvedScratchBytes(desc, bind, &resolved, target);
 }
 
 const opDesc_t executeOpAccumulateOp = {

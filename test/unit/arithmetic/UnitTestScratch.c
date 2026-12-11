@@ -47,6 +47,29 @@ void testScratchInitRejectsAMisalignedBase(void) {
     ASSERT_EXITS_WITH_FAILURE(initMisaligned());
 }
 
+void testMeasureStateHasNoMemoryAndStartsAtZero(void) {
+    odtScratch_t s = {.base = (uint8_t *)&s, .bytes = 64, .top = 8, .peak = 16};
+    odtScratchInitMeasure(&s);
+
+    TEST_ASSERT_NULL(s.base);
+    TEST_ASSERT_EQUAL_size_t(0, s.top);
+    TEST_ASSERT_EQUAL_size_t(0, s.peak);
+    TEST_ASSERT_TRUE(odtScratchMeasuring(&s));
+    TEST_ASSERT_FALSE(odtScratchMeasuring(NULL));
+}
+
+static void takeWhileMeasuring(void) {
+    odtScratch_t s;
+    odtScratchInitMeasure(&s);
+    (void)odtScratchTake(&s, 8, "probe-op");
+}
+
+/* Only a walk that is not pure takes outside the funnel: it dies naming itself instead of
+ * reading placed data that a measuring region does not have. */
+void testMeasureStateTakeExitsNamingTheCaller(void) {
+    ASSERT_EXITS_WITH_OUTPUT(1, "probe-op: scratch take while measuring", takeWhileMeasuring());
+}
+
 #ifdef ODT_TEST_ASAN
 static void writePastATake(void) {
     odtInstallAsanDeathExit();
@@ -69,6 +92,8 @@ int main(void) {
     RUN_TEST(testScratchTakeRoundsToAlignAndTracksPeak);
     RUN_TEST(testScratchTakeBeyondCapacityExitsNamingCaller);
     RUN_TEST(testScratchInitRejectsAMisalignedBase);
+    RUN_TEST(testMeasureStateHasNoMemoryAndStartsAtZero);
+    RUN_TEST(testMeasureStateTakeExitsNamingTheCaller);
 #ifdef ODT_TEST_ASAN
     RUN_TEST(testScratchWritePastATakeIsCaughtByAsan);
 #endif

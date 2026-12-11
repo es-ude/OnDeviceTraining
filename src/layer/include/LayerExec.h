@@ -51,6 +51,11 @@ rngStream_t *layerExecPurposeStream(const layerExec_t *exec, uint32_t phaseTag, 
 const layerExec_t *layerExecForLayer(const rngKey_t *callKey, size_t layerIndex,
                                      odtScratch_t *scratch, layerExec_t *storage);
 
+/* The context a walk runs under when it is measured: keyed with rngKeyFromSeed(0), region s
+ * (a region in the measure state). Writes all of *storage and returns storage. Key derivation is
+ * pure, so a walk that derives op keys or opens a stream under it draws nothing. */
+const layerExec_t *layerExecForMeasure(odtScratch_t *s, layerExec_t *storage);
+
 /* The region of a layer or loss call, NULL for a NULL context. */
 odtScratch_t *layerExecScratch(const layerExec_t *exec);
 

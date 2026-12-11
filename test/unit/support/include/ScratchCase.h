@@ -132,22 +132,26 @@ typedef struct scFamily {
     void (*release)(scFixture_t *f);
 } scFamily_t;
 
+/* measured: the legs also sized by running their walk on a measuring region. */
 typedef struct scCount {
-    size_t total, perArm[SC_ARM_COUNT];
+    size_t total, perArm[SC_ARM_COUNT], measured;
 } scCount_t;
 
 /* One case: false on any mismatch, with the failure text written to msg. Forward cases
  * (train == false) run the forward; training cases run forward then backward, each sized and
- * recorded on its own. */
+ * recorded on its own. A leg that runs the layer's op row (no hook) and whose row bit says it is
+ * measurable is also sized by op*ScratchBytesMeasured, which must equal the planned size and
+ * touch nothing. */
 bool scratchCheckCase(const scFamily_t *fam, const scratchCase_t *c, char *msg, size_t n);
 
 /* Runs every supported case of the cross product (odometer order) through scratchCheckCase;
- * the first false fails the Unity test with its msg. */
+ * the first false fails the Unity test with its msg. It also fails when the family ran a
+ * measurable leg and measured none. */
 scCount_t scratchRunFamily(const scFamily_t *fam, const scratchAxes_t *ax);
 
 void scratchCaseDescribe(const scratchCase_t *c, char *buf, size_t n);
 
-/* One line: the family's case count, total and per arm. */
+/* One line: the family's case count, total and per arm, and its measured legs. */
 void scratchPrintCount(const char *family, const scCount_t *n);
 
 /* ---- building blocks for families ---- */

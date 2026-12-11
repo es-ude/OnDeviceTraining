@@ -4673,6 +4673,89 @@ void testExecuteOpDescScratchBytesAddsTheKernelScratch(void) {
     }
 }
 
+static bool g_measureSpyRan;
+
+static void measureSpyKernel(tensor_t **ops, size_t nOps, tensor_t *rawOut, tensor_t *auxOut,
+                             const void *ctx, rngStream_t *rs) {
+    g_measureSpyRan = true;
+    scKernel(ops, nOps, rawOut, auxOut, ctx, rs);
+}
+
+/* Runs class cls through executeOpDesc on the measuring region s. */
+static void measureClassOp(scClass_t cls, odtScratch_t *s) {
+    scCase_t c;
+    scBuild(&c, cls, SC_N, SC_GROUP);
+    opDesc_t desc;
+    opBind_t bind;
+    scDescOf(&c, &desc, &bind);
+    bind.scratch = s;
+    executeOpDesc(&desc, &bind, c.target);
+    scFree(&c);
+}
+
+/* In measure state the op raises peak to its size and returns before staging and the kernel. The
+ * packed SYM class stages both operands and its raw, and the target keeps its bytes and scale. */
+void testExecuteOpDescInMeasureStateSkipsStagingAndKernel(void) {
+    scCase_t c;
+    scCase_t untouched;
+    scBuild(&c, SC_PACKED_SYM, SC_N, SC_GROUP);
+    scBuild(&untouched, SC_PACKED_SYM, SC_N, SC_GROUP);
+    opDesc_t desc;
+    opBind_t bind;
+    scDescOf(&c, &desc, &bind);
+    desc.arm[ARITH_SYM_INT32].fn = measureSpyKernel;
+    odtScratch_t s;
+    odtScratchInitMeasure(&s);
+    bind.scratch = &s;
+    g_measureSpyRan = false;
+
+    executeOpDesc(&desc, &bind, c.target);
+
+    size_t planned = executeOpDescScratchBytes(&desc, &bind, c.target);
+    TEST_ASSERT_FALSE(g_measureSpyRan);
+    scAssertSameTarget(untouched.target, c.target, "the target after a measured op");
+    TEST_ASSERT_EQUAL_size_t(scExpectedBytes[SC_PACKED_SYM], planned);
+    TEST_ASSERT_EQUAL_size_t(planned, s.peak);
+    TEST_ASSERT_EQUAL_size_t(0, s.top);
+    scFree(&c);
+    scFree(&untouched);
+}
+
+/* Ops in sequence share the region: the measured peak is the larger op, in either order. */
+void testExecuteOpDescInMeasureStateKeepsTheMaxOfOpsInSequence(void) {
+    const scClass_t orders[2][2] = {{SC_FLOAT_ACC, SC_PACKED_SYM}, {SC_PACKED_SYM, SC_FLOAT_ACC}};
+    for (size_t k = 0; k < 2; k++) {
+        odtScratch_t s;
+        odtScratchInitMeasure(&s);
+        measureClassOp(orders[k][0], &s);
+        measureClassOp(orders[k][1], &s);
+        TEST_ASSERT_EQUAL_size_t(scExpectedBytes[SC_PACKED_SYM], s.peak);
+        TEST_ASSERT_EQUAL_size_t(0, s.top);
+    }
+}
+
+/* A take inside the kernel never happens in measure state, so the arm's kernelScratch is what
+ * puts it in the peak: FLOAT32 ACC (raw 160) + the kernel's 24. */
+void testExecuteOpDescInMeasureStateCountsKernelScratch(void) {
+    scCase_t c;
+    scBuild(&c, SC_FLOAT_ACC, SC_N, SC_GROUP);
+    opDesc_t desc;
+    opBind_t bind;
+    scDescOf(&c, &desc, &bind);
+    desc.arm[ARITH_FLOAT32].fn = scKernelTakingFromCtx;
+    desc.arm[ARITH_FLOAT32].kernelScratch = scKernelScratch;
+    odtScratch_t s;
+    odtScratchInitMeasure(&s);
+    scKernelCtx_t ctx = {.scratch = &s};
+    bind.ctx = &ctx;
+    bind.scratch = &s;
+
+    executeOpDesc(&desc, &bind, c.target);
+
+    scFree(&c);
+    TEST_ASSERT_EQUAL_size_t(160u + SC_KERNEL_TAKE, s.peak);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testProloguePassesMatchingOperandThroughUntouched);
@@ -4769,5 +4852,8 @@ int main(void) {
     RUN_TEST(testExecuteOpDescScratchRunIsBitIdenticalToStackRun);
     RUN_TEST(testExecuteOpDescScratchBytesFollowsTheRawAccArm);
     RUN_TEST(testExecuteOpDescScratchBytesAddsTheKernelScratch);
+    RUN_TEST(testExecuteOpDescInMeasureStateSkipsStagingAndKernel);
+    RUN_TEST(testExecuteOpDescInMeasureStateKeepsTheMaxOfOpsInSequence);
+    RUN_TEST(testExecuteOpDescInMeasureStateCountsKernelScratch);
     return UNITY_END();
 }

@@ -54,6 +54,11 @@ const layerExec_t *layerExecForLayer(const rngKey_t *callKey, size_t layerIndex,
     return storage;
 }
 
+const layerExec_t *layerExecForMeasure(odtScratch_t *s, layerExec_t *storage) {
+    *storage = (layerExec_t){.key = rngKeyFromSeed(0u), .scratch = s};
+    return storage;
+}
+
 odtScratch_t *layerExecScratch(const layerExec_t *exec) {
     return exec != NULL ? exec->scratch : NULL;
 }

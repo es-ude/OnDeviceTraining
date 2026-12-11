@@ -42,6 +42,14 @@ void odtScratchInit(odtScratch_t *s, uint8_t *base, size_t bytes) {
     }
 }
 
+void odtScratchInitMeasure(odtScratch_t *s) {
+    *s = (odtScratch_t){.base = NULL, .bytes = 0, .top = 0, .peak = 0, .measure = true};
+}
+
+bool odtScratchMeasuring(const odtScratch_t *s) {
+    return s != NULL && s->measure;
+}
+
 size_t odtScratchRound(size_t n) {
     if (n > SIZE_MAX - (ODT_SCRATCH_ALIGN - 1u)) {
         PRINT_ERROR("odtScratchRound: %zu B overflows when rounded to %u", n, ODT_SCRATCH_ALIGN);
@@ -53,6 +61,10 @@ size_t odtScratchRound(size_t n) {
 uint8_t *odtScratchTake(odtScratch_t *s, size_t n, const char *who) {
     if (n == 0) {
         return NULL;
+    }
+    if (s->measure) {
+        PRINT_ERROR("%s: scratch take while measuring (%zu B)", who, n);
+        exit(1);
     }
     size_t need = odtScratchRound(n);
     if (need > s->bytes - s->top) {

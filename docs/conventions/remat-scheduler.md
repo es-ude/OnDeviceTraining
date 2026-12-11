@@ -421,7 +421,7 @@ decisions and those with nothing in force yet are left out.
 - **remat D50** Rows never receive or derive a key and call no `rng`
   function (the `remat-row-contract` gate). A future EVICT row selects
   victims by a deterministic scan; sampling there is an open question.
-- **remat D54** Two-phase bind: derive every key fact into stack scratch,
+- **remat D54** Two-phase bind: derive every key fact into local variables,
   compare the full key, including dtype, rank, byte count and `numGroups`
   against `expCapacity`, and only then write a header. `rematWireBind`'s
   inherited GRAD derivation takes the live source's config without

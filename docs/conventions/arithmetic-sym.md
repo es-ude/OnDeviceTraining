@@ -255,8 +255,8 @@ Conv1d backward declares **per-op arithmetic** (`weightGradMath`, `biasGradMath`
 forward (above) — routes all three through the `executeOp` funnel:
 
 - **weightGrad (SYM)** = strategy A: integer gather into the funnel's Phase-2
-  intermediate (a stack-allocated, data-sized VLA scratch inside `executeOp` —
-  no `reserveMemory`) at scale `s_loss·s_in`, then the `OUT_ACC_DYNAMIC_RESCALE`
+  intermediate (the raw row `executeOp` takes from the call's scratch region,
+  below) at scale `s_loss·s_in`, then the `OUT_ACC_DYNAMIC_RESCALE`
   epilogue's `addSymInt32TensorsInplace` into the SYM grad accumulator (fresh
   absmax scale).
 - **biasGrad (SYM)** = an int32 `(batch × outputLength)` accumulator per output
@@ -469,7 +469,7 @@ cores — no new kernels:
   (superseded by the funnel, PR1b.2).
 - **weightGrad** = strategy A: a scatter-style integer gather (ConvT weight layout
   `[Cin, Cout/groups, K]`, index `(ic·outChPerGroup + ocOffset)·K + k`) into the
-  funnel's Phase-2 stack-VLA intermediate (no `reserveMemory`) at scale
+  funnel's Phase-2 intermediate (the raw row in the call's scratch region) at scale
   `s_in·s_loss`, then the `OUT_ACC_DYNAMIC_RESCALE` epilogue's
   `addSymInt32TensorsInplace` into the SYM grad accumulator.
 - **biasGrad** = the same fixed-scale refold as Conv1d (`rescaleIntoAccumulatorScale`
@@ -498,6 +498,33 @@ conversion for any populated `conversionMatrix` cell — including previously-ab
 paths (ASYM, BOOL, SYM width-restore), unifying the Quantization layer into a pure
 conversion node (#266). This separation keeps arithmetic orthogonal to storage,
 enabling per-op compute-dtype divergence (#218 knobs) without ownership complexity.
+
+**Where the funnel's transient rows live, and how a layer's size is derived.**
+- `opBind_t.scratch` (from the call's `layerExec_t.scratch`) names the region; it becomes
+  `opSpec_t.scratch`. The op takes `executeOpScratchBytes` in one take before it stages
+  anything (a short region exits there, naming the op), nests the ACC epilogue's rows on top
+  and releases all of it before it returns. `NULL` keeps the rows on the stack, where they grow
+  with the tensor (the optimizer, PPCA and direct layer calls). Who reserves a region:
+  [allocation.md](allocation.md) "Scratch regions".
+- `opArm_t.kernelScratch` states the bytes the arm's kernel takes from its ctx's region (the
+  LayerNorm stats inside its kernels); `NULL` means none. The kernel releases its take before it
+  returns, so `executeOpDescScratchBytes` = the funnel's take + max(`kernelScratch`, the ACC
+  epilogue's rows). It reads shapes and configs only.
+- Every layer type and loss has two hand-written sizing functions (`opForwardScratchFn_t` /
+  `opBackwardScratchFn_t` in `OpTable.h`, the loss slots in `LossFunction.h`; the contract is
+  their header comment): pure, headers only, exact, callable at any time, also on a layer no
+  scheduler has placed. A function is built from `executeOpDescScratchBytes` on the binds its
+  walk builds, from the same `opDesc_t`: the max over ops in sequence, plus any take the layer
+  body holds open across them.
+- The measured-vs-formula harness (`test/unit/support/ScratchCase.h`) checks each function: it
+  runs real layers over a recording region across a cross product of arms and shapes, and
+  asserts that the recorded peak equals the function and that sizing touched nothing.
+- `opFunctions_t.measurable` marks a direction whose walk is pure (headers, views and keys
+  around `executeOpDesc`, nothing else). Such a walk can be sized by running it on a measuring
+  region (`odtScratchInitMeasure`: `executeOpDesc` only raises the peak and returns); a
+  scheduler does that under `rematPlanSpec_t.measureScratch`, and the harness does it on every
+  measurable leg. A walk that reads data or writes state outside the funnel keeps its bit clear
+  and is always sized by its function; the bits are in `OpTable.c`.
 
 **`OUT_WRITE` epilogue rounding is operation-owned (#282).** The funnel's
 `OUT_WRITE` requant into a quantized target rounds by the op's

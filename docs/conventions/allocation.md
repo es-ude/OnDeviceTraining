@@ -15,6 +15,16 @@ Enforcement:
 
 Layer state buffers: a layer whose backward needs per-call state beyond its wires keeps it in caller-owned config tensors sized for the largest batch, as Dropout keeps its mask. MULTI_HEAD_ATTENTION follows that precedent: its factory (`mhaLayerInit`, in `src/userApi/`) allocates the saved `qkv`, `probs`, `context` and the backward scratch `dQkv`, `dContext`, `dScores` for `maxRows` samples, so they count in `ODT_MEM_PROFILE`; the layer code only writes into them, and a batch above `maxRows` fails fast.
 
+## Scratch regions
+
+An op's transient buffers (staged operands, the raw output, a layer's per-call stats rows) live in a scratch region, `odtScratch_t` (`src/arithmetic/include/Scratch.h`), handed down in `layerExec_t.scratch` and `opBind_t.scratch`. Code below `src/userApi/` only borrows a region: it takes, and releases to its mark before it returns (takes are LIFO, so nested takes stack); it never reserves or frees one.
+
+Who reserves:
+- A remat scheduler: one block beside the arena, sized at init for its worst step, freed at deinit (remat D66). No block for 0 B.
+- Chain `inference`/`inferenceWithLoss`: one block per layer, for that layer's call only.
+
+A region serves one training stream; never make one static or global (an MCU may run several streams). Its base must be `ODT_SCRATCH_ALIGN`-aligned. A call with no region (`NULL`: `optimizerStep`, PPCA, a layer called directly) stages on the stack, and that stack grows with the tensor, so use it only where the tensors are known to be small or the stack is sized for them.
+
 ## Checked size math
 
 Size products and sums over counts that come from files, configs or callers go through `checkedMulSize`/`checkedAddSize` in `src/common/include/CheckedSize.h`; on `false` the caller fails fast by name and never reads the result. Carve-out: the memory-layer internals `reserveMemory` (`src/userApi/StorageApi.c`) and the stack-page rounding in `src/userApi/MemProfile.c` keep their hand-rolled `SIZE_MAX` guards on purpose (each guards one add of a header or page pad inside that layer itself); do not convert them.

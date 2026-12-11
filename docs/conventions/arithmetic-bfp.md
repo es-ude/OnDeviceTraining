@@ -267,14 +267,20 @@ section.
 
 **How an op enters the funnel.** Layers and losses describe each funnel op once,
 as a `static const opDesc_t` next to its kernels: one arm per arithmetic
-(kernel, raw-output contract, grouped operand position) and the stage kind.
-Each call site passes an `opBind_t` (inputs, the arithmetic that executes, mode,
-ctx, key, and the BFP anchor config) to `executeOpDesc`, which picks the arm,
-builds the `opSpec_t` and its stage template, and runs `executeOp`
-(`ExecuteOp.h`). An arithmetic without an arm exits with "<op>: arithmetic
-<type> not implemented by this op". `opSpec_t` + `executeOp` stay the low-level
-form for the optimizer, PPCA and the funnel's own tests; CI rejects a raw
-`executeOp()` call in `src/layer/` and `src/loss_functions/`.
+(kernel, raw-output contract, grouped operand position, and `kernelScratch`, the
+bytes the kernel itself takes from its ctx's region) and the stage kind. Each
+call site passes an `opBind_t` (inputs, the arithmetic that executes, mode, ctx,
+key, the BFP anchor config, and `scratch`, the call's region) to
+`executeOpDesc`, which picks the arm, builds the `opSpec_t` and its stage
+template, and runs `executeOp` (`ExecuteOp.h`). The unpacked mantissa rows, the
+staged exponent tables, the raw and its exponents all come from that one region
+(the stack when `scratch` is `NULL`); how a layer's size is derived (sizing
+functions, the measured-vs-formula harness, the measure mode) is in
+[arithmetic-sym.md](arithmetic-sym.md) "Where the funnel's transient rows live".
+An arithmetic without an arm exits with "<op>: arithmetic <type> not implemented
+by this op". `opSpec_t` + `executeOp` stay the low-level form for the optimizer,
+PPCA and the funnel's own tests; CI rejects a raw `executeOp()` call in
+`src/layer/` and `src/loss_functions/`.
 
 Every `ARITH_BFP` kernel (`matmulBfpTensors`, `conv1dKernelBfp`,
 `convTranspose1dKernelBfpGather`) shares one contract, enforced by the funnel

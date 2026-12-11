@@ -950,9 +950,23 @@ checkpointing, limitations, literature).
   `src/userApi/training_loop/remat/`: a static wire plan (`RematPlan`; a training wire is
   FLOAT32, SYM_INT32, BFP, packed SYM (2..16 bits) or ASYM (1..16 bits), the last two
   per-tensor and stored at their packed width, so an 8-bit activation or gradient wire holds
-  1 B per element. That is wire storage only: each funnel op (`ExecuteOp`) stages every packed
-  operand into a 4 B/element int32 or float stack buffer for the op's duration, so peak RAM also
-  holds the largest op's staged operands until that staging is chunked; a merge never mixes the
+  1 B per element. That is wire storage only: each funnel op (`ExecuteOp`) stages every
+  packed operand, and its raw output, into 4 B/element int32 or float rows for the op's
+  duration. Under a scheduler those rows live in its scratch block (remat D66): one block
+  beside the arena, sized at init for the worst step of the plan by the layers' and losses'
+  sizing functions and reported as `rematReport_t.scratchBytes`, so a training call needs
+  arena + metadata + scratch bytes; its forward and backward steps, and chain inference, run
+  on a stack that does not grow with the tensor sizes. `rematPlanScratchBytes` re-sizes the
+  plan between calls and reserves nothing; applying a new size, or a structural change (a
+  layer added, pruned or frozen), needs a new scheduler. Chain
+  `inference`/`inferenceWithLoss` reserve a block per layer for that layer's call and report
+  none. The exception is `optimizerStep`: it takes no region and stages its operands in its
+  own frame, which does grow with the parameter, 4 B × (staged operands + raw output) × the
+  elements of its largest parameter update, at most 16 B per element (Sgd with momentum,
+  AdamW), while the scheduler's block stays resident and idle; the integer BFP update paths
+  use fixed-size chunks instead. Not in `scratchBytes`: the host FLOAT32 GEMM's packing
+  buffer (64-bit hosts only, one `reserveMemory` per call) and MULTI_HEAD_ATTENTION's
+  factory-owned buffers; a merge never mixes the
   SYM class with BFP; the out-of-funnel layers read the packed codes under `ARITH_SYM_INT32`,
   which the Dropout, Relu and ReLU6 factories derive from a packed template; the dx of a Relu,
   ReLU6, Dropout or Flatten carries its dy's config (the mask reads the forward activation), so
@@ -982,11 +996,15 @@ checkpointing, limitations, literature).
   (`calculateGradsDefaultPlanSpec()`); evaluation and `inference()` without one
   keep their own buffers. `rematSchedulerReport` gives the plan's numbers (TRAIN
   wires peak, activation-only peak, arena size, padding, placement gap, metadata,
+  the scratch block and the last call's observed scratch peak,
   and the plan's recompute count with the multiply-accumulate cost of its forwards
   and of its recomputes, from `layerForwardCost`, an analytic count per layer);
   every init reserves exactly what its report claims (a memory-counter test
-  pins it). The HAR main trainer, finetune stage 2, the HAR residual trainer, `mnist_cnn`
-  and `kws_tcresnet8` choose the scheme at start-up (`REMAT_STORAGE=arena|heap`,
+  pins it). `rematPlanSpec_t.measureScratch` (off by default; training inits only) sizes
+  each step whose walk is pure by running it on a measuring region instead of calling its
+  sizing function, a cross-check of the functions. The HAR main trainer, finetune stage 2,
+  the HAR residual trainer, `mnist_cnn` and `kws_tcresnet8` choose the scheme at start-up
+  (`REMAT_STORAGE=arena|heap`,
   `REMAT_PLAN=store_all|liveness|retain:<j>[,<j>...]|retain:sqrt|retain:speed`,
   each optionally followed by `+inplace`,
   `DRY_PLAN=1`) and log the choice (a retain list as it runs, the last output
@@ -998,6 +1016,8 @@ checkpointing, limitations, literature).
   without its dataset when `TCR_INPUT_LEN` and `TCR_NUM_CLASSES` are set);
   `REMAT_BUDGET_B=<bytes>` (ARENA only) stops a run whose arena is larger,
   naming both numbers, and logs the budget (`wire_budget_b`, `wire_cost_model`).
+  The budget and the planner below bound the arena only; the scratch block comes on top
+  (`rematReport_t.scratchBytes`).
   The budget planner (`python/odt/planner/`, host-only Python; remat D12, remat D18)
   reads a problem file from either source: `odt.providers.build_problem` on the
   PyTorch model, written with `problem_bytes` (the primary source; rank-3 input,

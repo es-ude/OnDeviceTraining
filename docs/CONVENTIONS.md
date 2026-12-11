@@ -54,6 +54,27 @@ history. The one exception is a single line at a workaround for a specific bug.
   that could plausibly break. Misuse tests exist only for documented contracts at
   the entry, showing that misuse raises an error.
 
+## Adding a layer type: scratch sizing
+
+A scheduler sizes its scratch block from these, so a layer type without them
+cannot be planned. Details: [`conventions/arithmetic-sym.md`](conventions/arithmetic-sym.md)
+"Where the funnel's transient rows live".
+
+- **Two sizing functions**, forward and backward, in the layer's `opFunctions[]`
+  row (`OpTable.c`), under the contract on `opForwardScratchFn_t` (`OpTable.h`):
+  pure, headers only, exact. A layer that takes nothing uses `opNoScratchForward` /
+  `opNoScratchBackward`. Every `executeOpDesc` bind sets `.scratch`
+  (`python/tests/test_scratch_bind_pin.py` checks it).
+- **A harness family** (`test/unit/support/ScratchCase.h`, one family per layer
+  type in `test/unit/layer/UnitTestLayerScratch*.c`) over every arm the layer
+  supports and its shape and flag axes, with a case-count floor
+  (`n.total >= ...`) so a narrowed cross product fails instead of passing on
+  fewer cases.
+- **Its `measurable` bits:** set a direction's bit only when its walk is pure
+  (header checks, views and keys around `executeOpDesc`, no data read, no state
+  written, no take outside the funnel). Otherwise leave it clear; the function
+  sizes it.
+
 ## Subsystem conventions
 
 - [`conventions/tensor.md`](conventions/tensor.md) — `SYM_INT32` is a compute
@@ -79,7 +100,8 @@ history. The one exception is a single line at a workaround for a specific bug.
   microbatch contracts; where the macro-batch divisor lives.
 - [`conventions/allocation.md`](conventions/allocation.md) — allocation locality
   (alloc primitives only in `src/userApi/`; everything else via StorageApi); size math
-  on untrusted counts via `CheckedSize.h`.
+  on untrusted counts via `CheckedSize.h`; scratch regions (borrowed below `src/userApi/`,
+  reserved by a scheduler or chain inference).
 - [`conventions/optimizer-step.md`](conventions/optimizer-step.md) — optimizer step
   entry (`optimizerStep()` fires the `OPTIMIZER` phase events; the raw vtable
   step is for unit tests under `test/` only; CI gate on `examples/`).

@@ -14,6 +14,7 @@
 #include "GroupNormApi.h"
 #include "LayerNorm.h"
 #include "LayerNormApi.h"
+#include "LayerQuant.h"
 #include "OpTable.h"
 #include "Pool1dApi.h"
 #include "QuantLayerApi.h"
@@ -23,6 +24,7 @@
 #include "ScratchCase.h"
 #include "SelectTokenApi.h"
 #include "SoftmaxApi.h"
+#include "StorageApi.h"
 #include "TensorApi.h"
 #include "unity.h"
 
@@ -728,6 +730,48 @@ void testGlobalAvgPool2dScratchFunctionsMatchRecordedPeak(void) {
     assertEveryArmRuns(&n);
 }
 
+/* In place is the same header (OpTable.h), so a 1x1 plane pooled into its own wire sizes the same
+ * before its data is bound, as a scheduler sizes at init, and the run takes exactly that. */
+void testGlobalAvgPool2dInPlaceSizesTheSameBeforeItsDataIsBound(void) {
+    quantization_t *q = quantizationInitFloat();
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, q);
+    layer_t *layer = globalAvgPool2dLayerInit(&lq);
+    tensor_t *t = scTensor((const size_t[]){1, 1, 1, 1}, 4, q, 0u);
+    ((float *)t->data)[0] = 3.0f;
+    tensor_t *const in[1] = {t};
+    tensor_t *const dx[1] = {t};
+    const uint8_t dxMode[1] = {OP_MODE_WRITE};
+
+    uint8_t *payload = t->data;
+    t->data = NULL;
+    size_t forward = opForwardScratchBytes(layer, in, 1u, t);
+    size_t backward = opBackwardScratchBytes(layer, in, 1u, t, dx, dxMode);
+    TEST_ASSERT_EQUAL_size_t(forward, opForwardScratchBytesMeasured(layer, in, 1u, t));
+    TEST_ASSERT_EQUAL_size_t(backward,
+                             opBackwardScratchBytesMeasured(layer, in, 1u, t, dx, dxMode));
+    t->data = payload;
+    TEST_ASSERT_EQUAL_size_t(forward, opForwardScratchBytes(layer, in, 1u, t));
+    TEST_ASSERT_EQUAL_size_t(backward, opBackwardScratchBytes(layer, in, 1u, t, dx, dxMode));
+
+    uint8_t *base = reserveMemory(256u);
+    odtScratch_t s;
+    odtScratchInit(&s, base, 256u);
+    const layerExec_t exec = {.key = rngKeyFromSeed(0x5c4a7c4u), .scratch = &s};
+    opFunctions[layer->type].forward(layer, in, 1u, t, &exec);
+    TEST_ASSERT_EQUAL_size_t(forward, s.peak);
+    TEST_ASSERT_EQUAL_FLOAT(3.0f, ((float *)t->data)[0]);
+    s.peak = 0;
+    opFunctions[layer->type].backward(layer, in, 1u, t, dx, dxMode, &exec);
+    TEST_ASSERT_EQUAL_size_t(backward, s.peak);
+    TEST_ASSERT_EQUAL_FLOAT(3.0f, ((float *)t->data)[0]);
+    freeReservedMemory(base);
+
+    freeTensor(t);
+    freeGlobalAvgPool2dLayer(layer);
+    freeQuantization(q);
+}
+
 /* ---- the layers that take nothing from a region: ReLU, ReLU6, Flatten, Dropout, SelectToken ----
  */
 
@@ -872,6 +916,7 @@ int main(void) {
     RUN_TEST(testMeasuredSizingRefusesAnUnmeasurableDirection);
     RUN_TEST(testBfpNormsSizeTheAnchorStageOfFloat32Wires);
     RUN_TEST(testGlobalAvgPool2dScratchFunctionsMatchRecordedPeak);
+    RUN_TEST(testGlobalAvgPool2dInPlaceSizesTheSameBeforeItsDataIsBound);
     RUN_TEST(testTransparentLayersScratchFunctionsMatchRecordedPeak);
     return UNITY_END();
 }

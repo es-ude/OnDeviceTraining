@@ -957,6 +957,7 @@ target_link_libraries(UnitTestLayerScratchPoolNorm PRIVATE
         DropoutApi
         SelectTokenApi
         Scratch
+        StorageApi
         LayerQuant
         LayerExec
         Kernel

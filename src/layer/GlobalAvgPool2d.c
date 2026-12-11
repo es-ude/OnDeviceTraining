@@ -77,6 +77,29 @@ static void rank3ViewInit(rank3View_t *v, const tensor_t *t, size_t n, size_t c,
     v->tensor.shape = &v->shape;
 }
 
+/* The views of one call's wires: the planes [n, c, H * W] and the pooled [n, c, 1]. One header
+ * passed as both (in place, possible only for a 1x1 plane) gets one view, so the funnel sees in
+ * place exactly when the caller asked for it (OpTable.h: the same tensor_t), also while the data
+ * is not bound yet, as when a scheduler sizes at init. */
+typedef struct planeViews {
+    rank3View_t planeView;
+    rank3View_t pooledView;
+    tensor_t *planes;
+    tensor_t *pooled;
+} planeViews_t;
+
+static void planeViewsInit(planeViews_t *v, const tensor_t *planes, const tensor_t *pooled,
+                           const size_t *dims) {
+    rank3ViewInit(&v->planeView, planes, dims[0], dims[1], dims[2] * dims[3]);
+    v->planes = &v->planeView.tensor;
+    if (pooled == planes) {
+        v->pooled = v->planes;
+        return;
+    }
+    rank3ViewInit(&v->pooledView, pooled, dims[0], dims[1], 1);
+    v->pooled = &v->pooledView.tensor;
+}
+
 void globalAvgPool2dForward(layer_t *layer, tensor_t *input, tensor_t *output,
                             const layerExec_t *exec) {
     const globalAvgPool2dConfig_t *cfg = layer->config->globalAvgPool2d;
@@ -95,11 +118,9 @@ void globalAvgPool2dForward(layer_t *layer, tensor_t *input, tensor_t *output,
     }
     planePool_t pool;
     planePoolInit(&pool, cfg, area);
-    rank3View_t in;
-    rank3View_t out;
-    rank3ViewInit(&in, input, d[0], d[1], area);
-    rank3ViewInit(&out, output, d[0], d[1], 1);
-    avgPool1dForward(&pool.layer, &in.tensor, &out.tensor, exec);
+    planeViews_t views;
+    planeViewsInit(&views, input, output, d);
+    avgPool1dForward(&pool.layer, views.planes, views.pooled, exec);
 }
 
 void globalAvgPool2dBackward(layer_t *layer, tensor_t *forwardInput, tensor_t *lossGrad,
@@ -120,11 +141,9 @@ void globalAvgPool2dBackward(layer_t *layer, tensor_t *forwardInput, tensor_t *l
     }
     planePool_t pool;
     planePoolInit(&pool, cfg, area);
-    rank3View_t dy;
-    rank3View_t dx;
-    rank3ViewInit(&dy, lossGrad, d[0], d[1], 1);
-    rank3ViewInit(&dx, propLoss, d[0], d[1], area);
-    avgPool1dBackward(&pool.layer, NULL, &dy.tensor, &dx.tensor, exec);
+    planeViews_t views;
+    planeViewsInit(&views, propLoss, lossGrad, d);
+    avgPool1dBackward(&pool.layer, NULL, views.pooled, views.planes, exec);
 }
 
 void globalAvgPool2dCalcOutputShape(layer_t *layer, shape_t *inputShape, shape_t *outputShape) {
@@ -155,12 +174,10 @@ size_t globalAvgPool2dForwardScratchBytes(layer_t *layer, tensor_t *const *in, u
     size_t area = d[2] * d[3];
     planePool_t pool;
     planePoolInit(&pool, layer->config->globalAvgPool2d, area);
-    rank3View_t x;
-    rank3View_t y;
-    rank3ViewInit(&x, in[0], d[0], d[1], area);
-    rank3ViewInit(&y, out, d[0], d[1], 1);
-    tensor_t *const views[1] = {&x.tensor};
-    return avgPool1dForwardScratchBytes(&pool.layer, views, 1, &y.tensor);
+    planeViews_t views;
+    planeViewsInit(&views, in[0], out, d);
+    tensor_t *const planes[1] = {views.planes};
+    return avgPool1dForwardScratchBytes(&pool.layer, planes, 1, views.pooled);
 }
 
 size_t globalAvgPool2dBackwardScratchBytes(layer_t *layer, tensor_t *const *in, uint8_t k,
@@ -170,10 +187,8 @@ size_t globalAvgPool2dBackwardScratchBytes(layer_t *layer, tensor_t *const *in, 
     size_t area = d[2] * d[3];
     planePool_t pool;
     planePoolInit(&pool, layer->config->globalAvgPool2d, area);
-    rank3View_t dyView;
-    rank3View_t dxView;
-    rank3ViewInit(&dyView, dy, d[0], d[1], 1);
-    rank3ViewInit(&dxView, dx[0], d[0], d[1], area);
-    tensor_t *const views[1] = {&dxView.tensor};
-    return avgPool1dBackwardScratchBytes(&pool.layer, in, k, &dyView.tensor, views, dxMode);
+    planeViews_t views;
+    planeViewsInit(&views, dx[0], dy, d);
+    tensor_t *const planes[1] = {views.planes};
+    return avgPool1dBackwardScratchBytes(&pool.layer, in, k, views.pooled, planes, dxMode);
 }

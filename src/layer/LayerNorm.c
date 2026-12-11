@@ -1178,3 +1178,93 @@ void layerNormCalcOutputShape(layer_t *layer, shape_t *inputShape, shape_t *outp
            inputShape->numberOfDimensions * sizeof(size_t));
     outputShape->numberOfDimensions = inputShape->numberOfDimensions;
 }
+
+/* The bytes of the SYM arm's accumulate of one FLOAT32 grad increment into grad. The increment
+ * header carries no data: sizing reads shapes and dtypes only. */
+static size_t layerNormAccumulateBytes(tensor_t *grad, outputMode_t mode) {
+    quantization_t incQ;
+    initFloat32Quantization(&incQ);
+    tensor_t inc;
+    setTensorValues(&inc, NULL, grad->shape, &incQ, grad->sparsity);
+    return executeOpDescScratchBytes(
+        &executeOpAccumulateOp,
+        &(opBind_t){
+            .inputs = {&inc}, .nInputs = 1, .arithmetic = {ARITH_FLOAT32, HALF_AWAY}, .mode = mode},
+        grad);
+}
+
+/* The binds carry the walk's per-call ctx with no region: kernelScratch reads cfg from it and
+ * owns the stats the forward and BFP kernels hold, so they are never added here. */
+size_t layerNormForwardScratchBytes(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *out) {
+    (void)k;
+    const layerNormConfig_t *cfg = layer->config->layerNorm;
+    const layerNormOpCtx_t ctx = {.cfg = cfg, .scratch = NULL};
+    return executeOpDescScratchBytes(
+        &layerNormForwardOp,
+        &(opBind_t){
+            .inputs = {in[0], getParamFromParameter(cfg->gamma), getParamFromParameter(cfg->beta)},
+            .nInputs = 3,
+            .arithmetic = cfg->forwardMath,
+            .mode = OUT_WRITE,
+            .bfpAnchor = cfg->forwardMath.type == ARITH_BFP ? cfg->outputQ->qConfig : NULL,
+            .ctx = &ctx,
+        },
+        out);
+}
+
+/* FLOAT32 and SYM hold the stats in the body across the whole call, frozen or grads-only too;
+ * only SYM runs funnel ops under them (the two grad accumulates). */
+size_t layerNormBackwardScratchBytes(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *dy,
+                                     tensor_t *const *dx, const uint8_t *dxMode) {
+    (void)k;
+    (void)dxMode;
+    const layerNormConfig_t *cfg = layer->config->layerNorm;
+    if (cfg->propLossMath.type != ARITH_BFP) {
+        size_t G;
+        size_t N;
+        layerNormGroupSizes(in[0], cfg->numNormDims, &G, &N);
+        if (G == 0 || N == 0) {
+            return 0;
+        }
+        size_t ops = 0;
+        if (cfg->propLossMath.type == ARITH_SYM_INT32 && !cfg->frozen) {
+            ops = odtScratchMax(layerNormAccumulateBytes(cfg->gamma->grad, cfg->weightGradAccMode),
+                                layerNormAccumulateBytes(cfg->beta->grad, cfg->biasGradAccMode));
+        }
+        return layerNormStatsBytes(G) + ops;
+    }
+    const bfpQConfig_t *anchor = cfg->propLossQ->qConfig;
+    const layerNormOpCtx_t ctx = {.cfg = cfg, .scratch = NULL};
+    size_t bytes = 0;
+    if (!cfg->frozen) {
+        bytes = odtScratchMax(executeOpDescScratchBytes(&layerNormGammaGradOp,
+                                                        &(opBind_t){.inputs = {in[0], dy},
+                                                                    .nInputs = 2,
+                                                                    .arithmetic = cfg->propLossMath,
+                                                                    .mode = cfg->weightGradAccMode,
+                                                                    .bfpAnchor = anchor,
+                                                                    .ctx = &ctx},
+                                                        cfg->gamma->grad),
+                              executeOpDescScratchBytes(&layerNormBetaGradOp,
+                                                        &(opBind_t){.inputs = {dy},
+                                                                    .nInputs = 1,
+                                                                    .arithmetic = cfg->propLossMath,
+                                                                    .mode = cfg->biasGradAccMode,
+                                                                    .bfpAnchor = anchor,
+                                                                    .ctx = &ctx},
+                                                        cfg->beta->grad));
+    }
+    if (dx[0] != NULL) {
+        bytes = odtScratchMax(
+            bytes, executeOpDescScratchBytes(
+                       &layerNormPropLossOp,
+                       &(opBind_t){.inputs = {in[0], dy, getParamFromParameter(cfg->gamma)},
+                                   .nInputs = 3,
+                                   .arithmetic = cfg->propLossMath,
+                                   .mode = OUT_WRITE,
+                                   .bfpAnchor = anchor,
+                                   .ctx = &ctx},
+                       dx[0]));
+    }
+    return bytes;
+}

@@ -86,6 +86,15 @@ typedef struct scratchAxes {
 extern const bool SC_BOOLS[2];
 
 #define SC_MAX_TENSORS 16u
+#define SC_MAX_STATE 4u
+
+/* Layer state outside the watched tensors' values (BatchNorm's running statistics and
+ * numBatchesTracked): bytes the canary and the twin compare, named in the canary's message. */
+typedef struct scState {
+    const void *bytes;
+    size_t n;
+    const char *name;
+} scState_t;
 
 typedef struct scFixture scFixture_t;
 
@@ -103,6 +112,8 @@ struct scFixture {
      * grads. */
     tensor_t *watch[SC_MAX_TENSORS];
     size_t nWatch;
+    scState_t state[SC_MAX_STATE];
+    size_t nState;
     /* Templates a borrowing factory keeps; scFreeWires frees them. */
     quantization_t *keep[2];
     /* NULL: the layer's op row, through opForwardScratchBytes / opBackwardScratchBytes and the
@@ -184,6 +195,9 @@ void scFloatWire(scFixture_t *f, tensor_t *t, uint32_t seed);
 
 /* Appends t to f's watch list once (NULL is skipped). */
 void scWatch(scFixture_t *f, tensor_t *t);
+
+/* Appends n bytes of layer state at bytes, named name, to f's state list. */
+void scWatchState(scFixture_t *f, const void *bytes, size_t n, const char *name);
 
 /* The init key of a family's factory call. */
 const rngKey_t *scInitKey(void);

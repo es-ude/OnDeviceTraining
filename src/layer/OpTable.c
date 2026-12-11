@@ -4,11 +4,14 @@
 #include "AdaptiveAvgPool1d.h"
 #include "AddLayer.h"
 #include "AvgPool1d.h"
+#include "BatchNorm1d.h"
 #include "ClsPosEmbed.h"
 #include "Conv1d.h"
 #include "Conv1dTransposed.h"
 #include "Conv2d.h"
 #include "Gelu.h"
+#include "GroupNorm.h"
+#include "LayerNorm.h"
 #include "Linear.h"
 #include "MaxPool1d.h"
 #include "MultiHeadAttention.h"
@@ -90,9 +93,12 @@ const opFunctions_t opFunctions[] = {
     /* Norms (LayerNorm/GroupNorm/BatchNorm1d) recompute x-hat from x, frozen or not; ReLU
      * and ReLU6 mask dy by x; Softmax recomputes softmax(x) for its Jacobian; GELU's dx
      * = dy (Phi(x) + x phi(x)) reads x. */
-    [LAYERNORM] = UNARY_NO_SCRATCH(OP_READS_ALWAYS),
-    [GROUPNORM] = UNARY_NO_SCRATCH(OP_READS_ALWAYS),
-    [BATCHNORM1D] = UNARY_NO_SCRATCH(OP_READS_ALWAYS),
+    [LAYERNORM] =
+        UNARY(OP_READS_ALWAYS, layerNormForwardScratchBytes, layerNormBackwardScratchBytes),
+    [GROUPNORM] =
+        UNARY(OP_READS_ALWAYS, groupNormForwardScratchBytes, groupNormBackwardScratchBytes),
+    /* BatchNorm1d's backward runs outside the funnel. */
+    [BATCHNORM1D] = UNARY(OP_READS_ALWAYS, batchNorm1dForwardScratchBytes, opNoScratchBackward),
     [RELU] = TRANSPARENT(OP_READS_ALWAYS),
     [RELU6] = TRANSPARENT(OP_READS_ALWAYS),
     [SOFTMAX] = UNARY(OP_READS_ALWAYS, softmaxForwardScratchBytes, softmaxBackwardScratchBytes),

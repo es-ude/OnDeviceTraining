@@ -233,6 +233,11 @@ void scWatch(scFixture_t *f, tensor_t *t) {
     f->watch[f->nWatch++] = t;
 }
 
+void scWatchState(scFixture_t *f, const void *bytes, size_t n, const char *name) {
+    TEST_ASSERT_TRUE_MESSAGE(f->nState < SC_MAX_STATE, "scWatchState: state list full");
+    f->state[f->nState++] = (scState_t){.bytes = bytes, .n = n, .name = name};
+}
+
 const rngKey_t *scInitKey(void) {
     static rngKey_t key;
     key = rngFold(rngKeyFromSeed(0x5ca7u), RNG_TAG_INIT, 0u);
@@ -298,7 +303,25 @@ static blob_t snapshot(const scFixture_t *f) {
     for (size_t i = 0; i < f->nWatch; i++) {
         blobTensor(&b, f->watch[i]);
     }
+    for (size_t i = 0; i < f->nState; i++) {
+        blobPut(&b, f->state[i].bytes, f->state[i].n);
+    }
     return b;
+}
+
+/* The first state entry whose bytes differ from the snapshot before, or NULL. */
+static const char *changedState(const scFixture_t *f, const blob_t *before) {
+    size_t off = before->len;
+    for (size_t i = f->nState; i-- > 0;) {
+        off -= f->state[i].n;
+    }
+    for (size_t i = 0; i < f->nState; i++) {
+        if (memcmp(before->bytes + off, f->state[i].bytes, f->state[i].n) != 0) {
+            return f->state[i].name;
+        }
+        off += f->state[i].n;
+    }
+    return NULL;
 }
 
 static bool blobEqual(const blob_t *a, const blob_t *b) {
@@ -357,11 +380,16 @@ static bool checkLeg(const scFamily_t *fam, const scratchCase_t *c, scFixture_t 
     size_t again = legBytes(f, leg);
     blob_t after = snapshot(f);
     bool untouched = blobEqual(&before, &after);
+    const char *state = changedState(f, &before);
     free(before.bytes);
     free(after.bytes);
     if (planned != again) {
         snprintf(what, sizeof what, "planned=%zu then %zu: sizing is not repeatable", planned,
                  again);
+        return fail(fam->name, leg, c, msg, n, what);
+    }
+    if (state != NULL) {
+        snprintf(what, sizeof what, "sizing changed %s (canary)", state);
         return fail(fam->name, leg, c, msg, n, what);
     }
     if (!untouched) {

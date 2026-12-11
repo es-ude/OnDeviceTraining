@@ -89,4 +89,9 @@ void batchNorm1dCalcOutputShape(layer_t *layer, shape_t *inputShape, shape_t *ou
 void batchNorm1dRequireEvaluable(const layer_t *layer, const shape_t *evalInputShape,
                                  const char *what);
 
+/* The op row's forward sizing function (the contract is on opForwardScratchFn_t in OpTable.h); k
+ * is ignored. The backward takes nothing from a region. */
+size_t batchNorm1dForwardScratchBytes(layer_t *layer, tensor_t *const *in, uint8_t k,
+                                      tensor_t *out);
+
 #endif // ODT_BATCHNORM1D_H

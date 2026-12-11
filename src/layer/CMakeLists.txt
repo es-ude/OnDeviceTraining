@@ -232,6 +232,7 @@ target_link_libraries(LayerNorm PRIVATE
 add_library(GroupNorm GroupNorm.c)
 target_include_directories(GroupNorm PUBLIC include)
 target_link_libraries(GroupNorm PRIVATE
+        Scratch
         PairwiseSum
         DyadicScale
         LayerExec
@@ -342,6 +343,9 @@ target_link_libraries(OpTable PRIVATE
         AdaptiveAvgPool1d
         Softmax
         QuantizationLayer
+        LayerNorm
+        GroupNorm
+        BatchNorm1d
         ArithmeticType
         Layer
         Tensor

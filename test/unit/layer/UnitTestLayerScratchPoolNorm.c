@@ -3,6 +3,12 @@
 #include <string.h>
 
 #include "AdaptivePool1dApi.h"
+#include "BatchNorm1d.h"
+#include "BatchNorm1dApi.h"
+#include "GroupNorm.h"
+#include "GroupNormApi.h"
+#include "LayerNorm.h"
+#include "LayerNormApi.h"
 #include "Pool1dApi.h"
 #include "QuantLayerApi.h"
 #include "QuantizationApi.h"
@@ -314,7 +320,9 @@ static void floatWires(scFixture_t *f) {
     scFloatWire(f, f->in[0], 1u);
     scFloatWire(f, f->out, 0u);
     scFloatWire(f, f->dy, 2u);
-    scFloatWire(f, f->dx[0], 0u);
+    if (f->dx[0] != NULL) {
+        scFloatWire(f, f->dx[0], 0u);
+    }
 }
 
 static void maxPoolF32Build(const scratchCase_t *c, scFixture_t *f) {
@@ -384,6 +392,273 @@ void testBfpPoolsAndSoftmaxSizeTheAnchorStageOfFloat32Wires(void) {
     }
 }
 
+/* ---- the norms ---- */
+
+static bool trainFlagsSupported(const scratchCase_t *c) {
+    return c->train || (!c->frozen && !c->withDx);
+}
+
+static void watchParam(scFixture_t *f, parameter_t *p) {
+    if (p != NULL) {
+        scWatch(f, p->param);
+        scWatch(f, p->grad);
+    }
+}
+
+/* The storage of gamma and beta as the norms take them: FLOAT32 under FLOAT32 math, SYM_INT32
+ * 8-bit (GroupNorm caps its SYM operands at 12 bits), BFP m16 per tensor. */
+static quantization_t *normParamQ(const scArm_t *arm) {
+    switch (arm->arith) {
+    case ARITH_FLOAT32:
+        return quantizationInitFloat();
+    case ARITH_SYM_INT32:
+        return quantizationInitSymInt32WithBits(HALF_AWAY, 8);
+    default:
+        return scBiasQ(arm);
+    }
+}
+
+static void normLayerQuant(const scArm_t *arm, layerQuant_t *lq) {
+    scLayerQuant(arm, lq);
+    freeQuantization(lq->weightStorage);
+    freeQuantization(lq->biasStorage);
+    lq->weightStorage = normParamQ(arm);
+    lq->biasStorage = normParamQ(arm);
+}
+
+/* The wires of a norm over dims, dx only when asked for. */
+static void normWires(const scratchCase_t *c, scFixture_t *f, const size_t *dims) {
+    f->k = 1;
+    f->in[0] = scWire(c->arm, dims, 3, 1u);
+    f->out = scWire(c->arm, dims, 3, 0u);
+    f->dy = scWire(c->arm, dims, 3, 2u);
+    f->dx[0] = c->withDx ? scWire(c->arm, dims, 3, 0u) : NULL;
+    f->dxMode[0] = OP_MODE_WRITE;
+    scWatch(f, f->in[0]);
+    scWatch(f, f->out);
+    scWatch(f, f->dy);
+    scWatch(f, f->dx[0]);
+}
+
+/* The backward reads SYM_INT32 wires under SYM math and FLOAT32 wires under FLOAT32 math, so the
+ * packed arms (SYM8P, ASYM8, FQ-SYM8P) are forward-only; the forward stages them. */
+static bool normSupports(const scratchCase_t *c) {
+    bool packed = c->arm->wire == SYM || c->arm->wire == ASYM;
+    return trainFlagsSupported(c) && !(packed && c->train);
+}
+
+/* LayerNorm over C of [B, T, C]. */
+static void layerNormBuild(const scratchCase_t *c, scFixture_t *f) {
+    layerQuant_t lq;
+    normLayerQuant(c->arm, &lq);
+    size_t normalized[1] = {c->channelsIn};
+    f->layer = layerNormLayerInitOwning(
+        &(layerNormInit_t){.normalizedShape = normalized,
+                           .numNormDims = 1,
+                           .trainable = c->frozen ? TRAINABLE_FALSE : TRAINABLE_TRUE},
+        &lq);
+    scLayerQuantFree(&lq);
+    const layerNormConfig_t *cfg = f->layer->config->layerNorm;
+    watchParam(f, cfg->gamma);
+    watchParam(f, cfg->beta);
+    normWires(c, f, (const size_t[]){c->batch, c->length, c->channelsIn});
+}
+
+static void layerNormRelease(scFixture_t *f) {
+    scFreeWires(f);
+    freeLayerNormLayer(f->layer);
+}
+
+static const scFamily_t layerNormFamily = {.name = "LayerNorm",
+                                           .supports = normSupports,
+                                           .build = layerNormBuild,
+                                           .release = layerNormRelease};
+
+void testLayerNormScratchFunctionsMatchRecordedPeak(void) {
+    scratchAxes_t ax = {
+        .batches = BATCHES,
+        .nBatches = 2,
+        .lengths = (const size_t[]){8, 32},
+        .nLengths = 2,
+        .channelsIns = (const size_t[]){4, 8},
+        .nChannelsIns = 2,
+        .frozens = SC_BOOLS,
+        .nFrozens = 2,
+        .withDxs = SC_BOOLS,
+        .nWithDxs = 2,
+        .trains = SC_BOOLS,
+        .nTrains = 2,
+    };
+    scCount_t n = scratchRunFamily(&layerNormFamily, &ax);
+    scratchPrintCount(layerNormFamily.name, &n);
+    TEST_ASSERT_TRUE(n.total >= 48);
+    assertEveryArmRuns(&n);
+}
+
+/* GroupNorm over [B, C, L] in c->groups groups. */
+static void groupNormBuild(const scratchCase_t *c, scFixture_t *f) {
+    layerQuant_t lq;
+    normLayerQuant(c->arm, &lq);
+    f->layer = groupNormLayerInitOwning(
+        &(groupNormInit_t){.numGroups = scGroupsOf(c),
+                           .numChannels = c->channelsIn,
+                           .trainable = c->frozen ? TRAINABLE_FALSE : TRAINABLE_TRUE},
+        &lq);
+    scLayerQuantFree(&lq);
+    const groupNormConfig_t *cfg = f->layer->config->groupNorm;
+    watchParam(f, cfg->gamma);
+    watchParam(f, cfg->beta);
+    normWires(c, f, (const size_t[]){c->batch, c->channelsIn, c->length});
+}
+
+static void groupNormRelease(scFixture_t *f) {
+    scFreeWires(f);
+    freeGroupNormLayer(f->layer);
+}
+
+static const scFamily_t groupNormFamily = {.name = "GroupNorm",
+                                           .supports = normSupports,
+                                           .build = groupNormBuild,
+                                           .release = groupNormRelease};
+
+void testGroupNormScratchFunctionsMatchRecordedPeak(void) {
+    scratchAxes_t ax = {
+        .batches = BATCHES,
+        .nBatches = 2,
+        .channelsIns = (const size_t[]){4, 8},
+        .nChannelsIns = 2,
+        .groups = (const size_t[]){1, 2, SC_DEPTHWISE},
+        .nGroups = 3,
+        .lengths = (const size_t[]){5, 9},
+        .nLengths = 2,
+        .frozens = SC_BOOLS,
+        .nFrozens = 2,
+        .withDxs = SC_BOOLS,
+        .nWithDxs = 2,
+        .trains = SC_BOOLS,
+        .nTrains = 2,
+    };
+    scCount_t n = scratchRunFamily(&groupNormFamily, &ax);
+    scratchPrintCount(groupNormFamily.name, &n);
+    TEST_ASSERT_TRUE(n.total >= 48);
+    assertEveryArmRuns(&n);
+}
+
+/* BatchNorm1d over [B, C, L] in training mode, so the forward updates the running statistics
+ * the canary watches. FLOAT32 only. In place: out = x. */
+static bool batchNormSupports(const scratchCase_t *c) {
+    return trainFlagsSupported(c) && armIs(c, "F32");
+}
+
+static void batchNormBuild(const scratchCase_t *c, scFixture_t *f) {
+    layerQuant_t lq;
+    scLayerQuant(c->arm, &lq);
+    f->layer = batchNorm1dLayerInitOwning(
+        &(batchNorm1dInit_t){.numChannels = c->channelsIn,
+                             .trainable = c->frozen ? TRAINABLE_FALSE : TRAINABLE_TRUE},
+        &lq);
+    scLayerQuantFree(&lq);
+    batchNorm1dConfig_t *cfg = f->layer->config->batchNorm1d;
+    cfg->training = true;
+    watchParam(f, cfg->gamma);
+    watchParam(f, cfg->beta);
+    size_t statBytes = c->channelsIn * sizeof(float);
+    scWatchState(f, cfg->runningMean->data, statBytes, "the running mean");
+    scWatchState(f, cfg->runningVar->data, statBytes, "the running variance");
+    scWatchState(f, &cfg->numBatchesTracked, sizeof cfg->numBatchesTracked, "numBatchesTracked");
+    const size_t dims[3] = {c->batch, c->channelsIn, c->length};
+    normWires(c, f, dims);
+    if (c->inPlace) {
+        freeTensor(f->out);
+        f->out = f->in[0];
+        f->nWatch = 0;
+        watchParam(f, cfg->gamma);
+        watchParam(f, cfg->beta);
+        scWatch(f, f->in[0]);
+        scWatch(f, f->dy);
+        scWatch(f, f->dx[0]);
+    }
+}
+
+static void batchNormRelease(scFixture_t *f) {
+    scFreeWires(f);
+    freeBatchNorm1dLayer(f->layer);
+}
+
+static const scFamily_t batchNormFamily = {.name = "BatchNorm1d",
+                                           .supports = batchNormSupports,
+                                           .build = batchNormBuild,
+                                           .release = batchNormRelease};
+
+void testBatchNorm1dScratchFunctionsMatchRecordedPeak(void) {
+    scratchAxes_t ax = {
+        .batches = (const size_t[]){2, 3},
+        .nBatches = 2,
+        .channelsIns = (const size_t[]){3, 8},
+        .nChannelsIns = 2,
+        .lengths = (const size_t[]){1, 6},
+        .nLengths = 2,
+        .frozens = SC_BOOLS,
+        .nFrozens = 2,
+        .withDxs = SC_BOOLS,
+        .nWithDxs = 2,
+        .trains = SC_BOOLS,
+        .nTrains = 2,
+        .inPlaces = SC_BOOLS,
+        .nInPlaces = 2,
+    };
+    scCount_t n = scratchRunFamily(&batchNormFamily, &ax);
+    scratchPrintCount(batchNormFamily.name, &n);
+    TEST_ASSERT_TRUE(n.total >= 24);
+}
+
+/* The BFP norms with FLOAT32 wires: every wire stages at propLossQ / outputQ's widths. */
+static void layerNormF32Build(const scratchCase_t *c, scFixture_t *f) {
+    layerNormBuild(c, f);
+    floatWires(f);
+}
+
+static void groupNormF32Build(const scratchCase_t *c, scFixture_t *f) {
+    groupNormBuild(c, f);
+    floatWires(f);
+}
+
+void testBfpNormsSizeTheAnchorStageOfFloat32Wires(void) {
+    const scFamily_t families[] = {
+        {.name = "LayerNorm+f32",
+         .supports = normSupports,
+         .build = layerNormF32Build,
+         .release = layerNormRelease},
+        {.name = "GroupNorm+f32",
+         .supports = normSupports,
+         .build = groupNormF32Build,
+         .release = groupNormRelease},
+    };
+    const scArm_t *arms[1] = {scArmNamed("BFP-m8g16")};
+    scratchAxes_t ax = {
+        .arms = arms,
+        .nArms = 1,
+        .batches = (const size_t[]){3},
+        .nBatches = 1,
+        .channelsIns = (const size_t[]){4},
+        .nChannelsIns = 1,
+        .groups = (const size_t[]){2},
+        .nGroups = 1,
+        .lengths = (const size_t[]){8},
+        .nLengths = 1,
+        .frozens = SC_BOOLS,
+        .nFrozens = 2,
+        .withDxs = SC_BOOLS,
+        .nWithDxs = 2,
+        .trains = (const bool[]){true},
+        .nTrains = 1,
+    };
+    for (size_t i = 0; i < 2; i++) {
+        scCount_t n = scratchRunFamily(&families[i], &ax);
+        TEST_ASSERT_EQUAL_size_t_MESSAGE(4, n.total, families[i].name);
+    }
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testMaxPool1dScratchFunctionsMatchRecordedPeak);
@@ -392,5 +667,9 @@ int main(void) {
     RUN_TEST(testSoftmaxScratchFunctionsMatchRecordedPeak);
     RUN_TEST(testQuantizationLayerScratchFunctionsMatchRecordedPeak);
     RUN_TEST(testBfpPoolsAndSoftmaxSizeTheAnchorStageOfFloat32Wires);
+    RUN_TEST(testLayerNormScratchFunctionsMatchRecordedPeak);
+    RUN_TEST(testGroupNormScratchFunctionsMatchRecordedPeak);
+    RUN_TEST(testBatchNorm1dScratchFunctionsMatchRecordedPeak);
+    RUN_TEST(testBfpNormsSizeTheAnchorStageOfFloat32Wires);
     return UNITY_END();
 }

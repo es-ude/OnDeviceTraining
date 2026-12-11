@@ -947,6 +947,9 @@ target_link_libraries(UnitTestLayerScratchPoolNorm PRIVATE
         AdaptivePool1dApi
         SoftmaxApi
         QuantLayerApi
+        LayerNormApi
+        GroupNormApi
+        BatchNorm1dApi
         LayerQuant
         LayerExec
         Kernel

@@ -404,3 +404,23 @@ void batchNorm1dCalcOutputShape(layer_t *layer, shape_t *inputShape, shape_t *ou
     setOrderOfDimsForNewTensor(rank, outputShape->orderOfDimensions);
     outputShape->numberOfDimensions = rank;
 }
+
+/* The forward's one op, the same bind in training and eval: the statistics live on the stack and
+ * are handed to the kernel through ctx, which no arm reads through a kernelScratch. The backward
+ * runs outside the funnel and takes nothing. */
+size_t batchNorm1dForwardScratchBytes(layer_t *layer, tensor_t *const *in, uint8_t k,
+                                      tensor_t *out) {
+    (void)k;
+    const batchNorm1dConfig_t *cfg = layer->config->batchNorm1d;
+    bool affine = cfg->affine;
+    return executeOpDescScratchBytes(
+        &batchNorm1dForwardOp,
+        &(opBind_t){
+            .inputs = {in[0], affine ? getParamFromParameter(cfg->gamma) : NULL,
+                       affine ? getParamFromParameter(cfg->beta) : NULL},
+            .nInputs = affine ? 3 : 1,
+            .arithmetic = cfg->forwardMath,
+            .mode = OUT_WRITE,
+        },
+        out);
+}

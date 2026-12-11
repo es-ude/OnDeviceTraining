@@ -765,6 +765,7 @@ void testGlobalAvgPool2dInPlaceSizesTheSameBeforeItsDataIsBound(void) {
     opFunctions[layer->type].backward(layer, in, 1u, t, dx, dxMode, &exec);
     TEST_ASSERT_EQUAL_size_t(backward, s.peak);
     TEST_ASSERT_EQUAL_FLOAT(3.0f, ((float *)t->data)[0]);
+    odtScratchDeinit(&s);
     freeReservedMemory(base);
 
     freeTensor(t);

@@ -2427,6 +2427,7 @@ static void smAssertScratchMatchesStack(bool sym, size_t peakBytes) {
     TEST_ASSERT_EQUAL_size_t(peakBytes, s.peak);
     smScratchFree(&onStack);
     smScratchFree(&inRegion);
+    odtScratchDeinit(&s);
 }
 
 /* SYM_INT32 wires: the input, loss and dx rows dequantize into the region, and the s row of the
@@ -2455,6 +2456,7 @@ void testSoftmaxBackwardStackDoesNotGrowWithTheRowLength(void) {
             peak[k] = measurePeakStackBytes(smScratchBackward, &c, 1u << 20);
             TEST_ASSERT_EQUAL_size_t(0, s.top);
             smScratchFree(&c);
+            odtScratchDeinit(&s);
         }
         TEST_ASSERT_INT_WITHIN_MESSAGE(64, 0, (int)peak[1] - (int)peak[0],
                                        sym ? "SYM_INT32" : "FLOAT32");

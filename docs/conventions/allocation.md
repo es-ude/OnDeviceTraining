@@ -23,6 +23,8 @@ Who reserves:
 - A remat scheduler: one block beside the arena, sized at init for its worst step, freed at deinit (remat D66). No block for 0 B.
 - Chain `inference`/`inferenceWithLoss`: one block per layer, for that layer's call only.
 
+The owner ends a region with `odtScratchDeinit` before it frees the block or uses the bytes for anything else, a test's static buffer included. Under ASan `odtScratchInit` and every release poison the block, and only the deinit hands it back unpoisoned; without ASan it does nothing.
+
 A region serves one training stream; never make one static or global (an MCU may run several streams). Its base must be `ODT_SCRATCH_ALIGN`-aligned. A call with no region (`NULL`: `optimizerStep`, PPCA, a layer called directly) stages on the stack, and that stack grows with the tensor, so use it only where the tensors are known to be small or the stack is sized for them.
 
 ## Checked size math

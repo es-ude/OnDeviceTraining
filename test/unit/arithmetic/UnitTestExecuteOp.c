@@ -4412,6 +4412,7 @@ void testScratchRunIsBitIdenticalToStackRunForEveryStagingClass(void) {
         TEST_ASSERT_EQUAL_size_t_MESSAGE(0, s.top, scClassName[cls]);
         scFree(&onStack);
         scFree(&inRegion);
+        odtScratchDeinit(&s);
     }
 }
 
@@ -4436,6 +4437,7 @@ void testExecuteOpStackDoesNotGrowWithLengthUnderARegion(void) {
             peak[k] = measurePeakStackBytes(scRunOnce, &c, 1u << 20);
             TEST_ASSERT_EQUAL_size_t_MESSAGE(0, s.top, scClassName[cls]);
             scFree(&c);
+            odtScratchDeinit(&s);
         }
         TEST_ASSERT_INT_WITHIN_MESSAGE(64, 0, (int)peak[1] - (int)peak[0], scClassName[cls]);
     }
@@ -4569,6 +4571,7 @@ void testExecuteOpDescScratchRunIsBitIdenticalToStackRun(void) {
         TEST_ASSERT_EQUAL_size_t_MESSAGE(0, s.top, scClassName[cls]);
         scFree(&onStack);
         scFree(&inRegion);
+        odtScratchDeinit(&s);
     }
 }
 
@@ -4670,6 +4673,7 @@ void testExecuteOpDescScratchBytesAddsTheKernelScratch(void) {
         TEST_ASSERT_EQUAL_size_t_MESSAGE(planned, s.peak, scClassName[classes[k]]);
         TEST_ASSERT_EQUAL_size_t_MESSAGE(0, s.top, scClassName[classes[k]]);
         scFree(&c);
+        odtScratchDeinit(&s);
     }
 }
 

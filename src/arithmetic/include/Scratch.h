@@ -23,6 +23,12 @@ typedef struct odtScratch {
 /* base: ODT_SCRATCH_ALIGN-aligned, or NULL with bytes == 0; exits otherwise. */
 void odtScratchInit(odtScratch_t *s, uint8_t *base, size_t bytes);
 
+/* Ends the region and hands the whole block back to its owner: under ASan the bytes the region
+ * poisoned are unpoisoned (a no-op otherwise, and for an empty or measuring region). Call it when
+ * the region's lifetime ends and before its bytes are freed, reused for anything else or handed
+ * to another region; no take may follow. */
+void odtScratchDeinit(odtScratch_t *s);
+
 /* The measure state: no memory, top and peak 0. executeOpDesc only raises peak to the bytes the
  * op would take and returns before staging and the kernel, so running a pure layer walk on it
  * sizes the walk. Any non-empty take exits with "<who>: scratch take while measuring": only a

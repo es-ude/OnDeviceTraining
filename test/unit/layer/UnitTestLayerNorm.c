@@ -4191,6 +4191,7 @@ void testLayerNormWithScratchMatchesStackRun(void) {
         }
         lnScFree(&onStack);
         lnScFree(&inRegion);
+        odtScratchDeinit(&s);
     }
 }
 
@@ -4209,6 +4210,7 @@ void testLayerNormSymZeroGradBackwardHandsTheRegionBack(void) {
     TEST_ASSERT_TRUE(s.peak > 0);
     TEST_ASSERT_EACH_EQUAL_INT32(0, c.dx->data, c.count);
     lnScFree(&c);
+    odtScratchDeinit(&s);
 }
 
 /* With a region the forward and backward frames do not grow with the sequence: T = 64 vs 4096
@@ -4225,6 +4227,7 @@ void testLayerNormStackDoesNotGrowWithTheSequenceLength(void) {
             peak[k] = measurePeakStackBytes(lnScRun, &c, 1u << 20);
             TEST_ASSERT_EQUAL_size_t(0, s.top);
             lnScFree(&c);
+            odtScratchDeinit(&s);
         }
         TEST_ASSERT_INT_WITHIN_MESSAGE(64, 0, (int)peak[1] - (int)peak[0], lnScArmName[arm]);
     }

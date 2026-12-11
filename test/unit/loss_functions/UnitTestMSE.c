@@ -667,6 +667,7 @@ void testMseFakeQuantWithScratchMatchesStackRun(void) {
     TEST_ASSERT_EQUAL_size_t(3 * odtScratchRound(N * sizeof(float)), s.peak);
     mseScFree(&onStack);
     mseScFree(&inRegion);
+    odtScratchDeinit(&s);
 }
 
 /* With a region the loss frames do not grow with the output: 64 vs 16 384 elements. */
@@ -681,6 +682,7 @@ void testMseFakeQuantStackDoesNotGrowWithLength(void) {
         peak[k] = measurePeakStackBytes(mseScRun, &c, 1u << 20);
         TEST_ASSERT_EQUAL_size_t(0, s.top);
         mseScFree(&c);
+        odtScratchDeinit(&s);
     }
     TEST_ASSERT_INT_WITHIN(64, 0, (int)peak[1] - (int)peak[0]);
 }
@@ -740,6 +742,7 @@ static size_t mseScRecord(const mseScWires_t *w, bool backward, reduction_t redu
     } else {
         (void)lossFunctions[MSE].forward(w->output, w->label, reduction, &exec);
     }
+    odtScratchDeinit(&s);
     freeReservedMemory(base);
     TEST_ASSERT_EQUAL_size_t(0, s.top);
     return s.peak;

@@ -190,6 +190,7 @@ static void chainScratchReserve(odtScratch_t *sc, size_t need) {
 }
 
 static void chainScratchFree(odtScratch_t *sc) {
+    odtScratchDeinit(sc);
     freeReservedMemory(sc->base);
 }
 

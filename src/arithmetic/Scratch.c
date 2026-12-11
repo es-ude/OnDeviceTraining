@@ -42,6 +42,12 @@ void odtScratchInit(odtScratch_t *s, uint8_t *base, size_t bytes) {
     }
 }
 
+void odtScratchDeinit(odtScratch_t *s) {
+    if (s->bytes > 0) {
+        SCRATCH_UNPOISON(s->base, s->bytes);
+    }
+}
+
 void odtScratchInitMeasure(odtScratch_t *s) {
     *s = (odtScratch_t){.base = NULL, .bytes = 0, .top = 0, .peak = 0, .measure = true};
 }

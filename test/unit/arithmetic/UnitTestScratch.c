@@ -26,6 +26,24 @@ void testScratchTakeRoundsToAlignAndTracksPeak(void) {
     TEST_ASSERT_EQUAL_size_t(16, s.peak);
 }
 
+/* The caller owns the bytes: after deinit it may use them for anything. Under ASan the write
+ * below lands on bytes the release re-poisoned, so it fails there without the deinit. */
+void testScratchDeinitHandsTheWholeBlockBackToTheCaller(void) {
+    _Alignas(ODT_SCRATCH_ALIGN) uint8_t buf[32];
+    odtScratch_t s;
+    odtScratchInit(&s, buf, sizeof buf);
+    size_t mark = odtScratchMark(&s);
+    (void)odtScratchTake(&s, 12, "probe-op");
+    odtScratchRelease(&s, mark);
+    odtScratchDeinit(&s);
+
+    volatile uint8_t *bytes = buf;
+    for (size_t i = 0; i < sizeof buf; i++) {
+        bytes[i] = (uint8_t)i;
+    }
+    TEST_ASSERT_EQUAL_UINT8(31, bytes[31]);
+}
+
 static void takeBeyondCapacity(void) {
     _Alignas(ODT_SCRATCH_ALIGN) uint8_t buf[16];
     odtScratch_t s;
@@ -90,6 +108,7 @@ void testScratchWritePastATakeIsCaughtByAsan(void) {
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testScratchTakeRoundsToAlignAndTracksPeak);
+    RUN_TEST(testScratchDeinitHandsTheWholeBlockBackToTheCaller);
     RUN_TEST(testScratchTakeBeyondCapacityExitsNamingCaller);
     RUN_TEST(testScratchInitRejectsAMisalignedBase);
     RUN_TEST(testMeasureStateHasNoMemoryAndStartsAtZero);

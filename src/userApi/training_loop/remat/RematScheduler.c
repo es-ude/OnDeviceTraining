@@ -6,7 +6,6 @@
 
 #include "Common.h"
 #include "LayerConfigAccess.h"
-#include "RematPlace.h"
 #include "RematPlan.h"
 #include "RematRows.h"
 #include "RematScheduler.h"
@@ -149,10 +148,8 @@ void rematSchedulerDeinit(rematScheduler_t *s) {
         exit(1);
     }
     s->fns->deinit(s);
-    if (s->scratch.base != NULL) {
-        ODT_ASAN_UNPOISON(s->scratch.base, s->scratch.bytes);
-        freeReservedMemory(s->scratch.base);
-    }
+    odtScratchDeinit(&s->scratch);
+    freeReservedMemory(s->scratch.base);
     rematPlanFree(s->plan);
     rematWireTableFree(s->wires);
     *s = (rematScheduler_t){0};

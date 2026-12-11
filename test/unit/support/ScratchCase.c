@@ -462,6 +462,7 @@ static bool checkLeg(const scFamily_t *fam, const scratchCase_t *c, scFixture_t 
     odtScratchInit(&s, base, cap);
     const layerExec_t exec = {.key = caseKey(), .scratch = &s};
     legRun(f, leg, &exec);
+    odtScratchDeinit(&s);
     freeReservedMemory(base);
     if (s.peak != planned || s.top != 0) {
         snprintf(what, sizeof what, "planned=%zu recorded=%zu top=%zu", planned, s.peak, s.top);

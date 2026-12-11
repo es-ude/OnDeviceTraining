@@ -172,6 +172,9 @@ continues, while the CI job fails closed.
 `RematResolve.c` (the operand resolver), `RematDerive.c` (the deriver, the one
 operand writer), `RematPlan.c`, `RematPlanPolicy.c`, `RematPlanPolicy.h`,
 `RematScheduler.c`,
+`RematScratch.c` (the scratch sizer: it reads `opFunctions` and `lossFunctions`
+for the steps' sizing functions, and measure mode runs the walks through
+`op*ScratchBytesMeasured`; it implements no row),
 `RematWireTable.c` (the row SDK, the one legitimate `->data` writer)
 and `RematRows.h`. A new file is therefore a row until
 someone says otherwise. `RematPlace.h`, ARENA's private placement, is gated

@@ -265,6 +265,9 @@ in
 					#   RematPlan.c          the static-plan generator
 					#   RematPlanPolicy.c/.h the plan policies, private to RematPlan
 					#   RematScheduler.c     the shared dispatch and the row vtable
+					#   RematScratch.c       the scratch sizer, run at init: it reads opFunctions and
+					#                        lossFunctions for the steps' sizing functions, and measure
+					#                        mode runs the walks via op*ScratchBytesMeasured; no row
 					#   RematWireTable.c     the row SDK: the one ->data writer; derives headers
 					#                        through layerFunctions at bind
 					#   RematRows.h          the rows' entry points, included by the dispatch
@@ -279,6 +282,7 @@ in
 							":!$REMAT/RematPlanPolicy.c" \
 							":!$REMAT/RematPlanPolicy.h" \
 							":!$REMAT/RematScheduler.c" \
+							":!$REMAT/RematScratch.c" \
 							":!$REMAT/RematWireTable.c" \
 							":!$REMAT/RematRows.h"
 					}

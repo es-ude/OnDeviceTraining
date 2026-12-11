@@ -204,3 +204,20 @@ size_t computeMeanDivisorMSE(size_t totalSamples, tensor_t *modelOutput) {
     size_t microbatch = modelOutput->shape->dimensions[0];
     return totalSamples * (calcNumberOfElementsByTensor(modelOutput) / microbatch);
 }
+
+/* The fake-quant arms' float rows, each rounded on its own. */
+static size_t mseFloatRows(const tensor_t *t, size_t rows) {
+    return rows * odtScratchRound(calcNumberOfElementsByTensor((tensor_t *)t) * sizeof(float));
+}
+
+size_t mseLossForwardScratchBytes(const tensor_t *output, const tensor_t *label) {
+    (void)label;
+    return output->quantization->type == FLOAT32 ? 0 : mseFloatRows(output, 2);
+}
+
+size_t mseLossBackwardScratchBytes(const tensor_t *modelOutput, const tensor_t *label,
+                                   const tensor_t *result) {
+    (void)label;
+    (void)result;
+    return modelOutput->quantization->type == FLOAT32 ? 0 : mseFloatRows(modelOutput, 3);
+}

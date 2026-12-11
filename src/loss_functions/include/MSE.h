@@ -21,6 +21,12 @@ void mseLossBackward(tensor_t *modelOutput, tensor_t *label, tensor_t *result,
  * never 0.
  *
  * Caller must check backwardReduction == REDUCTION_MEAN before invoking. */
+/* The lossFunctions_t sizing functions (the contract is on lossFwdScratchFn_t). The label never
+ * changes the size: a FLOAT32 head accepts a FLOAT32 label only. */
+size_t mseLossForwardScratchBytes(const tensor_t *output, const tensor_t *label);
+size_t mseLossBackwardScratchBytes(const tensor_t *modelOutput, const tensor_t *label,
+                                   const tensor_t *result);
+
 float computeMeanScaleMSE(size_t totalSamples, tensor_t *modelOutput);
 /* The integer mean divisor totalSamples * F; computeMeanScaleMSE = 1.0f / (float)it. */
 size_t computeMeanDivisorMSE(size_t totalSamples, tensor_t *modelOutput);

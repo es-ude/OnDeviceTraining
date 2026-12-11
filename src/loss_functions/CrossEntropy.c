@@ -530,3 +530,53 @@ size_t computeMeanDivisorCE(size_t totalSamples, tensor_t *modelOutput) {
     (void)modelOutput;
     return totalSamples;
 }
+
+/* The fake-quant arms' float rows, each rounded on its own. */
+static size_t ceFloatRows(const tensor_t *t, size_t rows) {
+    return rows * odtScratchRound(calcNumberOfElementsByTensor((tensor_t *)t) * sizeof(float));
+}
+
+/* Only a FLOAT32 head with a FLOAT32 label stays off the fake-quant arm; an unknown label may be
+ * quantized. */
+size_t crossEntropyForwardScratchBytes(const tensor_t *softmaxOutput,
+                                       const tensor_t *distribution) {
+    if (softmaxOutput->quantization->type == FLOAT32 && distribution != NULL &&
+        distribution->quantization->type == FLOAT32) {
+        return 0;
+    }
+    return ceFloatRows(softmaxOutput, 2);
+}
+
+/* The BFP head is the integer funnel op: a FLOAT32 one-hot rides in ctx, a BFP one is its second
+ * operand. An unknown label sizes as the BFP one, the larger: every operand of an ARITH_BFP op
+ * stages by its element count, which the label shares with the output, so the output header
+ * stands in for it. ctx is left out: no arm reads it through a kernelScratch. */
+size_t crossEntropySoftmaxBackwardScratchBytes(const tensor_t *softmaxOutput,
+                                               const tensor_t *distribution, const tensor_t *loss) {
+    switch (softmaxOutput->quantization->type) {
+    case FLOAT32:
+        if (distribution != NULL && distribution->quantization->type == FLOAT32 &&
+            loss->quantization->type == FLOAT32) {
+            return 0;
+        }
+        return ceFloatRows(softmaxOutput, 3);
+    case BFP: {
+        bool bfpLabel = distribution == NULL || distribution->quantization->type == BFP;
+        const bfpQConfig_t *target = loss->quantization->qConfig;
+        /* The binds hold mutable pointers; sizing never writes through them. */
+        tensor_t *p = (tensor_t *)softmaxOutput;
+        tensor_t *y = distribution != NULL ? (tensor_t *)distribution : p;
+        return executeOpDescScratchBytes(
+            &crossEntropyGradOp,
+            &(opBind_t){
+                .inputs = {p, y},
+                .nInputs = bfpLabel ? 2 : 1,
+                .arithmetic = {.type = ARITH_BFP, .roundingMode = target->roundingMode},
+                .mode = OUT_WRITE,
+            },
+            loss);
+    }
+    default:
+        return ceFloatRows(softmaxOutput, 3);
+    }
+}

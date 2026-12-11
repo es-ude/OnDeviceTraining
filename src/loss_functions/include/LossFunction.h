@@ -1,6 +1,8 @@
 #ifndef LOSSFUNCTION_H
 #define LOSSFUNCTION_H
 
+#include <stddef.h>
+
 #include "LossType.h"
 #include "Tensor.h"
 
@@ -84,11 +86,25 @@ typedef float (*computeMeanScaleFn_t)(size_t totalSamples, tensor_t *modelOutput
  * arithmetic (bfpScalarFromCount) instead of from the float. */
 typedef size_t (*computeMeanDivisorFn_t)(size_t totalSamples, tensor_t *modelOutput);
 
+/* The sizing functions of a loss: the exact peak bytes the matching forward or backward call
+ * takes from its region (exec->scratch) for these headers, under the contract on
+ * opForwardScratchFn_t (OpTable.h): pure, headers only, callable at any time.
+ * - label known: exact for that label.
+ * - label NULL (unknown: a scheduler's init sees none): the bound over the label dtypes this
+ *   loss accepts for this output dtype (a FLOAT32 MSE head accepts FLOAT32 only: 0).
+ * - No loss runs (inference() on a DAG, an eval-only scheduler without a loss): the caller does
+ *   not call them; the step takes 0. */
+typedef size_t (*lossFwdScratchFn_t)(const tensor_t *modelOutput, const tensor_t *label);
+typedef size_t (*lossBwdScratchFn_t)(const tensor_t *modelOutput, const tensor_t *label,
+                                     const tensor_t *result);
+
 typedef struct lossFunctions {
     lossFwdFn_t forward;
     lossBwdFn_t backward;
     computeMeanScaleFn_t computeMeanScale;
     computeMeanDivisorFn_t computeMeanDivisor;
+    lossFwdScratchFn_t forwardScratch;
+    lossBwdScratchFn_t backwardScratch;
 } lossFunctions_t;
 
 extern lossFunctions_t lossFunctions[];

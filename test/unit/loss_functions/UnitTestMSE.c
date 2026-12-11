@@ -2,6 +2,7 @@
 
 #include "DeathTest.h"
 #include "LayerExec.h"
+#include "LossFunction.h"
 #include "MSE.h"
 #include "MemProfile.h"
 #include "QuantizationApi.h"
@@ -12,6 +13,7 @@
 #include "TensorApi.h"
 #include "TensorConversion.h"
 #include "unity.h"
+#include <stdio.h>
 #include <string.h>
 
 void testMSEForward_MeanReturnsPerSampleMean() {
@@ -683,8 +685,120 @@ void testMseFakeQuantStackDoesNotGrowWithLength(void) {
     TEST_ASSERT_INT_WITHIN(64, 0, (int)peak[1] - (int)peak[0]);
 }
 
+/* ---- sizing functions: through lossFunctions[MSE], measured on a backed region ---- */
+
+#define MSE_SC_FEATURES 5u /* odd: two rounded rows differ from one rounded double row */
+
+/* A [batch, 5] wire of dtype type (SYM_INT32 8-bit, BFP m8 per tensor) from a pattern. */
+static tensor_t *mseScTensor(qtype_t type, size_t batch, float seed) {
+    const size_t dims[2] = {batch, MSE_SC_FEATURES};
+    tensor_t *t = initTensor(buildOwnedShape(dims, 2), quantizationInitFloat(), NULL);
+    float *v = (float *)t->data;
+    for (size_t i = 0; i < batch * MSE_SC_FEATURES; i++) {
+        v[i] = seed * (float)((i * 7) % 11) - 0.5f;
+    }
+    if (type == SYM_INT32) {
+        quantization_t *q = quantizationInitSymInt32WithBits(HALF_AWAY, 8);
+        requantizeTensorInPlace(t, q);
+        freeQuantization(q);
+    } else if (type == BFP) {
+        quantization_t *q = quantizationInitBfp(8, 8, HALF_AWAY);
+        requantizeTensorInPlace(t, q);
+        freeQuantization(q);
+    }
+    return t;
+}
+
+typedef struct mseScWires {
+    tensor_t *output, *label, *grad;
+} mseScWires_t;
+
+/* The quantized label of a head is its output's dtype; the grad wire takes the output's. */
+static mseScWires_t mseScWires(qtype_t outType, bool quantizedLabel, size_t batch) {
+    return (mseScWires_t){.output = mseScTensor(outType, batch, 0.25f),
+                          .label = mseScTensor(quantizedLabel ? outType : FLOAT32, batch, 0.125f),
+                          .grad = mseScTensor(outType, batch, 0.0f)};
+}
+
+static void mseScFreeWires(mseScWires_t *w) {
+    freeTensor(w->output);
+    freeTensor(w->label);
+    freeTensor(w->grad);
+}
+
+/* Runs the forward or backward over a backed region of 2 * planned + 4096 bytes; returns its
+ * peak. */
+static size_t mseScRecord(const mseScWires_t *w, bool backward, reduction_t reduction,
+                          size_t planned) {
+    size_t cap = 2u * planned + 4096u;
+    uint8_t *base = reserveMemory(cap);
+    odtScratch_t s;
+    odtScratchInit(&s, base, cap);
+    const layerExec_t exec = {.key = rngKeyFromSeed(0x5c4a7c4u), .scratch = &s};
+    if (backward) {
+        lossFunctions[MSE].backward(w->output, w->label, w->grad, &exec);
+    } else {
+        (void)lossFunctions[MSE].forward(w->output, w->label, reduction, &exec);
+    }
+    freeReservedMemory(base);
+    TEST_ASSERT_EQUAL_size_t(0, s.top);
+    return s.peak;
+}
+
+static const qtype_t MSE_SC_HEADS[3] = {FLOAT32, SYM_INT32, BFP};
+
+/* A FLOAT32 head takes a FLOAT32 label only. On the quantized heads the NULL label (a
+ * scheduler's init) sizes as a known one. */
+void testMseScratchFunctionsMatchRecordedPeak(void) {
+    size_t cases = 0;
+    for (size_t h = 0; h < 3; h++) {
+        for (int quantized = 0; quantized < 2; quantized++) {
+            if (quantized && MSE_SC_HEADS[h] == FLOAT32) {
+                continue;
+            }
+            for (size_t batch = 1; batch <= 3; batch += 2) {
+                for (int r = 0; r < 2; r++) {
+                    size_t live = memProfileCurrentBytes();
+                    mseScWires_t w = mseScWires(MSE_SC_HEADS[h], quantized, batch);
+                    reduction_t reduction = r == 0 ? REDUCTION_MEAN : REDUCTION_SUM;
+                    char msg[96];
+                    snprintf(msg, sizeof msg, "head dtype %d, label dtype %d, B=%zu, reduction %d",
+                             (int)MSE_SC_HEADS[h], (int)w.label->quantization->type, batch, r);
+                    size_t fwd = lossFunctions[MSE].forwardScratch(w.output, w.label);
+                    size_t bwd = lossFunctions[MSE].backwardScratch(w.output, w.label, w.grad);
+                    TEST_ASSERT_EQUAL_size_t_MESSAGE(fwd, mseScRecord(&w, false, reduction, fwd),
+                                                     msg);
+                    TEST_ASSERT_EQUAL_size_t_MESSAGE(bwd, mseScRecord(&w, true, reduction, bwd),
+                                                     msg);
+                    if (MSE_SC_HEADS[h] != FLOAT32) {
+                        TEST_ASSERT_EQUAL_size_t_MESSAGE(
+                            fwd, lossFunctions[MSE].forwardScratch(w.output, NULL), msg);
+                        TEST_ASSERT_EQUAL_size_t_MESSAGE(
+                            bwd, lossFunctions[MSE].backwardScratch(w.output, NULL, w.grad), msg);
+                    }
+                    mseScFreeWires(&w);
+                    TEST_ASSERT_EQUAL_size_t_MESSAGE(live, memProfileCurrentBytes(), msg);
+                    cases++;
+                }
+            }
+        }
+    }
+    TEST_ASSERT_EQUAL_size_t(20, cases);
+}
+
+/* A FLOAT32 head accepts a FLOAT32 label only and stages nothing, so a scheduler's init (no
+ * label) reserves nothing for it. */
+void testMseScratchWithoutALabelIsZeroForAFloatHead(void) {
+    mseScWires_t w = mseScWires(FLOAT32, false, 3);
+    TEST_ASSERT_EQUAL_size_t(0, lossFunctions[MSE].forwardScratch(w.output, NULL));
+    TEST_ASSERT_EQUAL_size_t(0, lossFunctions[MSE].backwardScratch(w.output, NULL, w.grad));
+    mseScFreeWires(&w);
+}
+
 int main(void) {
     UNITY_BEGIN();
+    RUN_TEST(testMseScratchFunctionsMatchRecordedPeak);
+    RUN_TEST(testMseScratchWithoutALabelIsZeroForAFloatHead);
     RUN_TEST(testMseFakeQuantWithScratchMatchesStackRun);
     RUN_TEST(testMseFakeQuantStackDoesNotGrowWithLength);
 

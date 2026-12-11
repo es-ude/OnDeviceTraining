@@ -6,6 +6,7 @@
 #include "DeathTest.h"
 #include "LayerExec.h"
 #include "LayerQuant.h"
+#include "LossFunction.h"
 #include "MemProfile.h"
 #include "QuantizationApi.h"
 #include "Scratch.h"
@@ -20,6 +21,7 @@
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 void unitTestCrossEntropySoftmaxBackward() {
@@ -1440,8 +1442,136 @@ void testCrossEntropyFakeQuantStackDoesNotGrowWithLength(void) {
     TEST_ASSERT_INT_WITHIN(64, 0, (int)peak[1] - (int)peak[0]);
 }
 
+/* ---- sizing functions: through lossFunctions[CROSS_ENTROPY], measured on a backed region ---- */
+
+#define CE_SC_CLASSES 5u /* odd: two rounded rows differ from one rounded double row */
+
+/* A [batch, 5] wire of dtype type (SYM_INT32 8-bit, BFP m8 per tensor) from float values. */
+static tensor_t *ceScTensor(qtype_t type, size_t batch, const float *row) {
+    const size_t dims[2] = {batch, CE_SC_CLASSES};
+    tensor_t *t = initTensor(buildOwnedShape(dims, 2), quantizationInitFloat(), NULL);
+    float *v = (float *)t->data;
+    for (size_t i = 0; i < batch * CE_SC_CLASSES; i++) {
+        v[i] = row != NULL ? row[i % CE_SC_CLASSES] : 0.0f;
+    }
+    if (type == SYM_INT32) {
+        quantization_t *q = quantizationInitSymInt32WithBits(HALF_AWAY, 8);
+        requantizeTensorInPlace(t, q);
+        freeQuantization(q);
+    } else if (type == BFP) {
+        quantization_t *q = quantizationInitBfp(8, 8, HALF_AWAY);
+        requantizeTensorInPlace(t, q);
+        freeQuantization(q);
+    }
+    return t;
+}
+
+typedef struct ceScWires {
+    tensor_t *output, *label, *grad;
+} ceScWires_t;
+
+/* Probabilities on every row, a one-hot label, a grad wire in the output's dtype. The quantized
+ * label of a head is its output's dtype, SYM_INT32 for the FLOAT32 head. */
+static ceScWires_t ceScWires(qtype_t outType, bool quantizedLabel, size_t batch) {
+    static const float p[CE_SC_CLASSES] = {0.125f, 0.25f, 0.375f, 0.125f, 0.125f};
+    static const float y[CE_SC_CLASSES] = {0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+    qtype_t labelType = !quantizedLabel ? FLOAT32 : outType == FLOAT32 ? SYM_INT32 : outType;
+    return (ceScWires_t){.output = ceScTensor(outType, batch, p),
+                         .label = ceScTensor(labelType, batch, y),
+                         .grad = ceScTensor(outType, batch, NULL)};
+}
+
+static void ceScFreeWires(ceScWires_t *w) {
+    freeTensor(w->output);
+    freeTensor(w->label);
+    freeTensor(w->grad);
+}
+
+/* Runs the forward or backward over a backed region of 2 * planned + 4096 bytes; returns its peak.
+ */
+static size_t ceScRecord(const ceScWires_t *w, bool backward, reduction_t reduction,
+                         size_t planned) {
+    size_t cap = 2u * planned + 4096u;
+    uint8_t *base = reserveMemory(cap);
+    odtScratch_t s;
+    odtScratchInit(&s, base, cap);
+    const layerExec_t exec = {.key = rngKeyFromSeed(0x5c4a7c4u), .scratch = &s};
+    if (backward) {
+        lossFunctions[CROSS_ENTROPY].backward(w->output, w->label, w->grad, &exec);
+    } else {
+        (void)lossFunctions[CROSS_ENTROPY].forward(w->output, w->label, reduction, &exec);
+    }
+    freeReservedMemory(base);
+    TEST_ASSERT_EQUAL_size_t(0, s.top);
+    return s.peak;
+}
+
+static const qtype_t CE_SC_HEADS[3] = {FLOAT32, SYM_INT32, BFP};
+
+/* The FLOAT32 head also writes a quantized grad wire (the loss boundary), through the fake-quant
+ * arm. */
+void testCrossEntropyScratchFunctionsMatchRecordedPeak(void) {
+    size_t cases = 0;
+    for (size_t h = 0; h < 3; h++) {
+        for (int quantized = 0; quantized < 2; quantized++) {
+            for (int symGrad = 0; symGrad < (CE_SC_HEADS[h] == FLOAT32 ? 2 : 1); symGrad++) {
+                for (size_t batch = 1; batch <= 3; batch += 2) {
+                    for (int r = 0; r < 2; r++) {
+                        size_t live = memProfileCurrentBytes();
+                        ceScWires_t w = ceScWires(CE_SC_HEADS[h], quantized, batch);
+                        if (symGrad) {
+                            freeTensor(w.grad);
+                            w.grad = ceScTensor(SYM_INT32, batch, NULL);
+                        }
+                        reduction_t reduction = r == 0 ? REDUCTION_MEAN : REDUCTION_SUM;
+                        char msg[128];
+                        snprintf(
+                            msg, sizeof msg,
+                            "head dtype %d, label dtype %d, grad dtype %d, B=%zu, reduction %d",
+                            (int)CE_SC_HEADS[h], (int)w.label->quantization->type,
+                            (int)w.grad->quantization->type, batch, r);
+                        size_t fwd = lossFunctions[CROSS_ENTROPY].forwardScratch(w.output, w.label);
+                        size_t bwd =
+                            lossFunctions[CROSS_ENTROPY].backwardScratch(w.output, w.label, w.grad);
+                        TEST_ASSERT_EQUAL_size_t_MESSAGE(fwd, ceScRecord(&w, false, reduction, fwd),
+                                                         msg);
+                        TEST_ASSERT_EQUAL_size_t_MESSAGE(bwd, ceScRecord(&w, true, reduction, bwd),
+                                                         msg);
+                        ceScFreeWires(&w);
+                        TEST_ASSERT_EQUAL_size_t_MESSAGE(live, memProfileCurrentBytes(), msg);
+                        cases++;
+                    }
+                }
+            }
+        }
+    }
+    TEST_ASSERT_EQUAL_size_t(32, cases);
+}
+
+/* A scheduler's init sees no label: the NULL size covers the FLOAT32 label and equals the
+ * quantized one, the larger of the two on every head. */
+void testCrossEntropyScratchWithoutALabelBoundsEveryAcceptedLabel(void) {
+    for (size_t h = 0; h < 3; h++) {
+        for (size_t batch = 1; batch <= 3; batch += 2) {
+            ceScWires_t f = ceScWires(CE_SC_HEADS[h], false, batch);
+            ceScWires_t q = ceScWires(CE_SC_HEADS[h], true, batch);
+            const lossFunctions_t *ce = &lossFunctions[CROSS_ENTROPY];
+            size_t fwdNone = ce->forwardScratch(f.output, NULL);
+            size_t bwdNone = ce->backwardScratch(f.output, NULL, f.grad);
+            TEST_ASSERT_TRUE(fwdNone >= ce->forwardScratch(f.output, f.label));
+            TEST_ASSERT_TRUE(bwdNone >= ce->backwardScratch(f.output, f.label, f.grad));
+            TEST_ASSERT_EQUAL_size_t(ce->forwardScratch(q.output, q.label), fwdNone);
+            TEST_ASSERT_EQUAL_size_t(ce->backwardScratch(q.output, q.label, q.grad), bwdNone);
+            ceScFreeWires(&f);
+            ceScFreeWires(&q);
+        }
+    }
+}
+
 int main() {
     UNITY_BEGIN();
+    RUN_TEST(testCrossEntropyScratchFunctionsMatchRecordedPeak);
+    RUN_TEST(testCrossEntropyScratchWithoutALabelBoundsEveryAcceptedLabel);
     RUN_TEST(testCrossEntropyFakeQuantWithScratchMatchesStackRun);
     RUN_TEST(testCrossEntropyFakeQuantStackDoesNotGrowWithLength);
     RUN_TEST(testCeIntegerHeadReadsABfpOneHotLabelExactly);

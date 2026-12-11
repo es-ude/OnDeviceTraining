@@ -1104,9 +1104,9 @@ add_dependencies(UnitTestKwtTraining generate_expected_kwt)
 target_include_directories(UnitTestKwtTraining PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 __register_target_as_unit_test(UnitTestKwtTraining)
 
-# The scheduler scratch block keeps a training or eval call's stack flat in the spatial size and
-# the sequence length (ScratchModels.h: the inverted residual block and a tiny KWT). Own binary:
-# it has no library under test.
+# The scheduler scratch block, and chain inference's per-layer block, keep a training or eval
+# call's stack flat in the spatial size and the sequence length (ScratchModels.h: the inverted
+# residual block and a tiny KWT). Own binary: it has no library under test.
 add_executable(UnitTestScratchStack UnitTestScratchStack.c)
 target_link_libraries(UnitTestScratchStack PRIVATE
         Scratch

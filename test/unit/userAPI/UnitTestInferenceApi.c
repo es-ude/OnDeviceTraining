@@ -1153,10 +1153,11 @@ void testInferenceWithLossTakesACallWithoutAScheduler(void) {
 #define EVAL_CALL_KEY_SEED 0xd21fu
 #define EVAL_EXEC_RECORDS 12
 
-/* hasKey: the step's context derives op keys (a keyless context, which only carries the
- * scheduler's scratch region, derives none). */
+/* hasKey: the call's context derives op keys (a keyless context, which only carries a scratch
+ * region, derives none). hasScratch: the call runs on a region, never on the stack. */
 typedef struct {
     bool hasKey;
+    bool hasScratch;
     rngKey_t key;
 } execRecord_t;
 
@@ -1170,6 +1171,7 @@ static void recordExec(const layerExec_t *exec) {
     if (g_execRecordCount < EVAL_EXEC_RECORDS) {
         rngKey_t opKey;
         g_execRecords[g_execRecordCount].hasKey = layerExecOpKey(exec, 0u, 0u, &opKey) != NULL;
+        g_execRecords[g_execRecordCount].hasScratch = layerExecScratch(exec) != NULL;
         if (g_execRecords[g_execRecordCount].hasKey) {
             g_execRecords[g_execRecordCount].key = exec->key;
         }
@@ -1211,6 +1213,7 @@ static void assertThreeLayerKeys(rngKey_t callKey) {
     for (uint32_t layer = 0; layer < 3u; layer++) {
         rngKey_t expected = rngFold(callKey, RNG_TAG_LAYER, layer);
         TEST_ASSERT_TRUE(g_execRecords[layer].hasKey);
+        TEST_ASSERT_TRUE(g_execRecords[layer].hasScratch);
         TEST_ASSERT_EQUAL_HEX32(expected.w[0], g_execRecords[layer].key.w[0]);
         TEST_ASSERT_EQUAL_HEX32(expected.w[1], g_execRecords[layer].key.w[1]);
         TEST_ASSERT_EQUAL_HEX32(python[layer][0], g_execRecords[layer].key.w[0]);
@@ -1244,7 +1247,8 @@ void testInferenceWithLossHandsEachLayerItsLayerKey(void) {
     freeEvalFixture(&f);
 }
 
-/* Without a key no layer gets a key, and inference() never hands one. */
+/* Without a key no layer gets a key, and inference() never hands one; every call still gets its
+ * region. */
 void testInferenceWithoutAKeyHandsNoLayerKey(void) {
     evalFixture_t f;
     buildEvalFixture(&f);
@@ -1261,6 +1265,7 @@ void testInferenceWithoutAKeyHandsNoLayerKey(void) {
     TEST_ASSERT_EQUAL_size_t(8, g_execRecordCount);
     for (size_t r = 0; r < 8; r++) {
         TEST_ASSERT_FALSE(g_execRecords[r].hasKey);
+        TEST_ASSERT_TRUE(g_execRecords[r].hasScratch);
     }
 }
 

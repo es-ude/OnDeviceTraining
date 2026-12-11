@@ -28,6 +28,7 @@
 #include "RematCheck.h"
 #include "RematScheduler.h"
 #include "RematScratch.h"
+#include "Scratch.h"
 #include "Softmax.h"
 #include "StorageApi.h"
 #include "Tensor.h"
@@ -181,29 +182,50 @@ static void deInitBuffer(tensor_t *buffer) {
     freeQuantization(buffer->quantization);
 }
 
-/* The chain forward behind inference and inferenceBatched; the caller has validated m. */
-static tensor_t *inferChain(const model_t *m, tensor_t *input) {
-    tensor_t outputNext;
+/* A chain call's region for one layer or the loss: need bytes reserved beside that call's output
+ * buffer, or an empty region when it takes nothing, so a take its function did not size exits by
+ * name. chainScratchFree releases it after the call. */
+static void chainScratchReserve(odtScratch_t *sc, size_t need) {
+    odtScratchInit(sc, need > 0u ? reserveMemory(need) : NULL, need);
+}
 
+static void chainScratchFree(odtScratch_t *sc) {
+    freeReservedMemory(sc->base);
+}
+
+/* Runs the chain's layers on input, each forward on the block its sizing function asks for;
+ * *outputLast gets the last layer's output buffer, which the caller deinits. The caller has
+ * validated m. */
+static void chainForward(const model_t *m, tensor_t *input, const rngKey_t *callKey,
+                         tensor_t *outputLast) {
+    tensor_t outputNext;
     initBufferInput(input, &outputNext);
 
     for (size_t i = 0; i < m->numLayers; i++) {
         layer_t *currentLayer = m->layers[i];
-        layerType_t currentLayerType = currentLayer->type;
-        forwardFn_t forward = layerFunctions[currentLayerType].forward;
-
         tensor_t outputCurr;
         initBufferOutput(&outputCurr, currentLayer, i, outputNext.shape, outputNext.sparsity,
                          outputNext.quantization);
-        forward(currentLayer, &outputNext, &outputCurr, NULL);
+        odtScratch_t sc;
+        chainScratchReserve(&sc, layerForwardScratchBytes(currentLayer, &outputNext, &outputCurr));
+        layerExec_t ex;
+        layerFunctions[currentLayer->type].forward(currentLayer, &outputNext, &outputCurr,
+                                                   layerExecForLayer(callKey, i, &sc, &ex));
+        chainScratchFree(&sc);
 
         deInitBuffer(&outputNext);
         outputNext = outputCurr;
     }
+    *outputLast = outputNext;
+}
 
-    tensor_t *output = getTensorLike(&outputNext);
-    convertTensor(&outputNext, output, NULL);
-    deInitBuffer(&outputNext);
+/* The chain forward behind inference and inferenceBatched; the caller has validated m. */
+static tensor_t *inferChain(const model_t *m, tensor_t *input) {
+    tensor_t outputLast;
+    chainForward(m, input, NULL, &outputLast);
+    tensor_t *output = getTensorLike(&outputLast);
+    convertTensor(&outputLast, output, NULL);
+    deInitBuffer(&outputLast);
     return output;
 }
 
@@ -376,27 +398,15 @@ inferenceStats_t *inferenceWithLoss(const model_t *m, tensor_t *input, tensor_t 
         return inferenceStats;
     }
     tensor_t outputNext;
-    initBufferInput(input, &outputNext);
-
-    for (size_t i = 0; i < m->numLayers; i++) {
-        layer_t *currentLayer = m->layers[i];
-        layerType_t currentLayerType = currentLayer->type;
-        forwardFn_t forward = layerFunctions[currentLayerType].forward;
-
-        tensor_t outputCurr;
-        initBufferOutput(&outputCurr, currentLayer, i, outputNext.shape, outputNext.sparsity,
-                         outputNext.quantization);
-        layerExec_t exStorage;
-        forward(currentLayer, &outputNext, &outputCurr,
-                layerExecForLayer(callKey, i, NULL, &exStorage));
-        deInitBuffer(&outputNext);
-        outputNext = outputCurr;
-    }
+    chainForward(m, input, callKey, &outputNext);
 
     lossFunctions_t lossFns = lossFunctions[funcType];
+    odtScratch_t sc;
+    chainScratchReserve(&sc, lossFns.forwardScratch(&outputNext, label));
     layerExec_t lossExec;
     float loss = lossFns.forward(&outputNext, label, forwardReduction,
-                                 layerExecForLayer(callKey, m->numLayers, NULL, &lossExec));
+                                 layerExecForLayer(callKey, m->numLayers, &sc, &lossExec));
+    chainScratchFree(&sc);
 
     inferenceStats_t *inferenceStats = reserveInferenceStats(&outputNext);
     convertTensor(&outputNext, inferenceStats->output, NULL);

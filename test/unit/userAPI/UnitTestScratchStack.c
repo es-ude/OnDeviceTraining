@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 #include "CalculateGradsSequential.h"
+#include "Conv1d.h"
 #include "FlattenApi.h"
 #include "InferenceApi.h"
 #include "LayerNormApi.h"
@@ -23,9 +24,10 @@
 void setUp(void) {}
 void tearDown(void) {}
 
-/* A scheduler call's stack holds frames and terms in channels, kernel size and rank, never one
- * in the spatial size or the sequence length: those buffers live in the scheduler's scratch
- * block. Each test measures one call at two sizes on an ARENA LIVENESS scheduler. */
+/* A training or eval call's stack holds frames and terms in channels, kernel size and rank, never
+ * one in the spatial size or the sequence length: those buffers live in the scheduler's scratch
+ * block, or for chain inference in a per-layer block. Each test measures one call at two sizes,
+ * on an ARENA LIVENESS scheduler unless it says otherwise. */
 #define STACK_TOLERANCE 256
 #define STACK_REGION (4u << 20)
 
@@ -172,6 +174,81 @@ void testKwtTrainingStackDoesNotGrowWithTheSequenceLength(void) {
     TEST_ASSERT_INT_WITHIN(STACK_TOLERANCE, 0, (int)longSeq - (int)shortSeq);
 }
 
+/* Chain inference has no scheduler: each layer's forward gets a block sized by its function.
+ * x [1, 4, L] -> Conv1d 4->8 k3 p1 -> ReLU -> Conv1d 8->8 k3 p1 -> Flatten -> Linear 8L->3
+ * (FLOAT32) -> Softmax (FLOAT32), packed SYM8 wires and per-channel weights under SYM_INT32
+ * math, biases SYM_INT32 @16. */
+#define CHAIN_LAYERS 6
+
+typedef struct chainCall {
+    const model_t *m;
+    tensor_t *x;
+} chainCall_t;
+
+static void chainInferenceCall(void *arg) {
+    chainCall_t *c = arg;
+    freeTensor(inference(c->m, c->x));
+}
+
+static layer_t *sym8Conv1d(const layerQuant_t *wires, quantization_t *bias, size_t in, size_t out,
+                           uint32_t node) {
+    layerQuant_t lq = *wires;
+    lq.weightStorage = lq.biasStorage = smFloatQ();
+    lq.weightGradStorage = lq.biasGradStorage = smFloatQ();
+    const rngKey_t key = rngFold(rngKeyFromSeed(5u), RNG_TAG_INIT, node);
+    layer_t *layer = conv1dLayerInit(&(conv1dInit_t){.inChannels = in,
+                                                     .outChannels = out,
+                                                     .kernelSize = 3,
+                                                     .padding = EXPLICIT,
+                                                     .paddingAmount = 1,
+                                                     .weightInit.key = &key},
+                                     &lq);
+    quantization_t *wq = quantizationInitSymGrouped(8, HALF_AWAY, out, in * 3);
+    requantizeTensorInPlace(layer->config->conv1d->weights->param, wq);
+    requantizeTensorInPlace(layer->config->conv1d->bias->param, bias);
+    freeQuantization(wq);
+    return layer;
+}
+
+static size_t sym8ChainInferenceStack(size_t L) {
+    quantization_t *act = quantizationInitSym(8, HALF_AWAY);
+    quantization_t *bias = quantizationInitSymInt32WithBits(HALF_AWAY, 16);
+    layerQuant_t wires;
+    layerQuantInitUniform(&wires, act);
+    wires.forwardMath = wires.weightGradMath = wires.biasGradMath = wires.propLossMath =
+        (arithmetic_t){ARITH_SYM_INT32, HALF_AWAY};
+    layerQuant_t head;
+    layerQuantInitUniform(&head, smFloatQ());
+    const rngKey_t key = rngFold(rngKeyFromSeed(5u), RNG_TAG_INIT, 9u);
+    layer_t *model[CHAIN_LAYERS] = {
+        sym8Conv1d(&wires, bias, 4, 8, 0),
+        reluLayerInit(&wires),
+        sym8Conv1d(&wires, bias, 8, 8, 2),
+        flattenLayerInit(),
+        linearLayerInit(
+            &(linearInit_t){.inFeatures = 8 * L, .outFeatures = 3, .weightInit.key = &key}, &head),
+        softmaxLayerInit(&head),
+    };
+    tensor_t *x = smTensor((size_t[]){1, 4, L}, 3);
+    requantizeTensorInPlace(x, act);
+    chainCall_t c = {.m = &MODEL_CHAIN(model, CHAIN_LAYERS), .x = x};
+    chainInferenceCall(&c);
+    size_t peak = measurePeakStackBytes(chainInferenceCall, &c, STACK_REGION);
+    for (size_t j = 0; j < CHAIN_LAYERS; j++) {
+        smFreeLayer(model[j]);
+    }
+    freeTensor(x);
+    freeQuantization(act);
+    freeQuantization(bias);
+    return peak;
+}
+
+void testChainInferenceStackDoesNotGrowWithTheInputLength(void) {
+    size_t shortSeq = sym8ChainInferenceStack(64);
+    size_t longSeq = sym8ChainInferenceStack(256);
+    TEST_ASSERT_INT_WITHIN(STACK_TOLERANCE, 0, (int)longSeq - (int)shortSeq);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testTrainingStackDoesNotGrowWithTheSpatialSize);
@@ -179,5 +256,6 @@ int main(void) {
     RUN_TEST(testLayerNormTrainingStackDoesNotGrowWithTheSequenceLength);
     RUN_TEST(testSoftmaxMseTrainingStackDoesNotGrowWithTheSpatialSize);
     RUN_TEST(testKwtTrainingStackDoesNotGrowWithTheSequenceLength);
+    RUN_TEST(testChainInferenceStackDoesNotGrowWithTheInputLength);
     return UNITY_END();
 }

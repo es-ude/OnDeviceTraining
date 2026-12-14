@@ -17,6 +17,7 @@
 #include "Quantization.h"
 #include "QuantizationApi.h"
 #include "Scratch.h"
+#include "StackGrowth.h"
 #include "StorageApi.h"
 #include "SumErrorBound.h"
 #include "Tensor.h"
@@ -4217,19 +4218,23 @@ void testLayerNormSymZeroGradBackwardHandsTheRegionBack(void) {
  * (G = 128 vs 8192), under every arm: the BFP kernels hold their stats in the region too. */
 void testLayerNormStackDoesNotGrowWithTheSequenceLength(void) {
     const size_t lengths[2] = {64, 4096};
+    size_t peak[LN_SC_ARMS][2];
     for (int arm = 0; arm < LN_SC_ARMS; arm++) {
-        size_t peak[2];
         for (size_t k = 0; k < 2; k++) {
             odtScratch_t s;
             odtScratchInit(&s, g_lnRegion, sizeof g_lnRegion);
             lnScCase_t c;
             lnScBuild(&c, (lnScArm_t)arm, lengths[k], &s);
-            peak[k] = measurePeakStackBytes(lnScRun, &c, 1u << 20);
+            peak[arm][k] = measurePeakStackBytes(lnScRun, &c, 1u << 20);
             TEST_ASSERT_EQUAL_size_t(0, s.top);
             lnScFree(&c);
             odtScratchDeinit(&s);
         }
-        TEST_ASSERT_INT_WITHIN_MESSAGE(64, 0, (int)peak[1] - (int)peak[0], lnScArmName[arm]);
+    }
+    ODT_SKIP_STACK_GROWTH_UNDER_ASAN();
+    for (int arm = 0; arm < LN_SC_ARMS; arm++) {
+        TEST_ASSERT_INT_WITHIN_MESSAGE(64, 0, (int)peak[arm][1] - (int)peak[arm][0],
+                                       lnScArmName[arm]);
     }
 }
 

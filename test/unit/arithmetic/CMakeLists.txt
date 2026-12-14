@@ -175,6 +175,7 @@ add_elastic_ai_unit_test(
         DyadicScale
         Tensor
         MemProfile
+        odt_test_stack_growth
         StorageApi
 )
 
@@ -262,6 +263,7 @@ add_elastic_ai_unit_test(
         Tensor
         Quantization
         MemProfile
+        odt_test_stack_growth
         StorageApi
 )
 
@@ -407,6 +409,7 @@ add_elastic_ai_unit_test(
         RNG
         Scratch
         MemProfile
+        odt_test_stack_growth
         StorageApi
         Common
         odt_test_death

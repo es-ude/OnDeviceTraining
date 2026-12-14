@@ -8,6 +8,7 @@
 #include "QuantizationApi.h"
 #include "Rounding.h"
 #include "Scratch.h"
+#include "StackGrowth.h"
 #include "StorageApi.h"
 #include "Tensor.h"
 #include "TensorApi.h"
@@ -684,6 +685,7 @@ void testMseFakeQuantStackDoesNotGrowWithLength(void) {
         mseScFree(&c);
         odtScratchDeinit(&s);
     }
+    ODT_SKIP_STACK_GROWTH_UNDER_ASAN();
     TEST_ASSERT_INT_WITHIN(64, 0, (int)peak[1] - (int)peak[0]);
 }
 

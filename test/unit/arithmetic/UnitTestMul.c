@@ -1,6 +1,7 @@
 #include "MemProfile.h"
 #include "Mul.h"
 #include "Quantization.h"
+#include "StackGrowth.h"
 #include "Tensor.h"
 #include "TestScale.h"
 #include "unity.h"
@@ -142,6 +143,7 @@ static size_t mulStackPeak(size_t n) {
 void testMulSymInt32StackDoesNotGrowWithLength(void) {
     size_t small = mulStackPeak(64);
     size_t large = mulStackPeak(MUL_STACK_LONG);
+    ODT_SKIP_STACK_GROWTH_UNDER_ASAN();
     TEST_ASSERT_INT_WITHIN(64, 0, (int)large - (int)small);
 }
 

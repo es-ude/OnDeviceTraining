@@ -19,6 +19,7 @@ add_elastic_ai_unit_test(
         LossFunction
         Scratch
         MemProfile
+        odt_test_stack_growth
         LayerExec
         RNG
         CommonLayerLibs
@@ -42,6 +43,7 @@ add_elastic_ai_unit_test(
         LossFunction
         Scratch
         MemProfile
+        odt_test_stack_growth
         LayerExec
         RNG
         CommonLayerLibs

@@ -320,6 +320,7 @@ add_elastic_ai_unit_test(
         MORE_LIBS
         Scratch
         MemProfile
+        odt_test_stack_growth
         ArithmeticType
         CommonLayerLibs
         TensorApi
@@ -669,6 +670,7 @@ add_elastic_ai_unit_test(
         MORE_LIBS
         Scratch
         MemProfile
+        odt_test_stack_growth
         LayerExec
         odt_test_scale
         odt_test_sum_bound

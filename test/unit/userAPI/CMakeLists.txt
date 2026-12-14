@@ -1152,6 +1152,7 @@ target_link_libraries(UnitTestScratchStack PRIVATE
         Rounding
         StorageApi
         MemProfile
+        odt_test_stack_growth
         LossFunction
         InferenceApi
         DataLoader

@@ -14,6 +14,7 @@
 #include "Rounding.h"
 #include "ScaleCanon.h"
 #include "Scratch.h"
+#include "StackGrowth.h"
 #include "StorageApi.h"
 #include "Tensor.h"
 #include "TensorApi.h"
@@ -4426,20 +4427,24 @@ static void scRunOnce(void *arg) {
  * not grow with the operand length. */
 void testExecuteOpStackDoesNotGrowWithLengthUnderARegion(void) {
     const size_t lengths[2] = {64u, 16384u};
+    size_t peak[SC_CLASSES][2];
     for (int cls = 0; cls < SC_CLASSES; cls++) {
-        size_t peak[2];
         for (size_t k = 0; k < 2; k++) {
             scCase_t c;
             scBuild(&c, (scClass_t)cls, lengths[k], 16u);
             odtScratch_t s;
             odtScratchInit(&s, g_scRegion, sizeof g_scRegion);
             c.spec.scratch = &s;
-            peak[k] = measurePeakStackBytes(scRunOnce, &c, 1u << 20);
+            peak[cls][k] = measurePeakStackBytes(scRunOnce, &c, 1u << 20);
             TEST_ASSERT_EQUAL_size_t_MESSAGE(0, s.top, scClassName[cls]);
             scFree(&c);
             odtScratchDeinit(&s);
         }
-        TEST_ASSERT_INT_WITHIN_MESSAGE(64, 0, (int)peak[1] - (int)peak[0], scClassName[cls]);
+    }
+    ODT_SKIP_STACK_GROWTH_UNDER_ASAN();
+    for (int cls = 0; cls < SC_CLASSES; cls++) {
+        TEST_ASSERT_INT_WITHIN_MESSAGE(64, 0, (int)peak[cls][1] - (int)peak[cls][0],
+                                       scClassName[cls]);
     }
 }
 

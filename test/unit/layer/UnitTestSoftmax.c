@@ -17,6 +17,7 @@
 #include "Scratch.h"
 #include "Softmax.h"
 #include "SoftmaxApi.h"
+#include "StackGrowth.h"
 #include "StorageApi.h"
 #include "Tensor.h"
 #include "TensorApi.h"
@@ -2446,19 +2447,22 @@ void testSoftmaxFloatBackwardWithScratchMatchesStackRun(void) {
  * FLOAT32 and SYM_INT32 wires. */
 void testSoftmaxBackwardStackDoesNotGrowWithTheRowLength(void) {
     const size_t quarterRow[2] = {16, 4096};
+    size_t peak[2][2];
     for (int sym = 0; sym < 2; sym++) {
-        size_t peak[2];
         for (size_t k = 0; k < 2; k++) {
             odtScratch_t s;
             odtScratchInit(&s, g_smRegion, sizeof g_smRegion);
             smScratchCase_t c;
             smScratchBuild(&c, sym, quarterRow[k], &s);
-            peak[k] = measurePeakStackBytes(smScratchBackward, &c, 1u << 20);
+            peak[sym][k] = measurePeakStackBytes(smScratchBackward, &c, 1u << 20);
             TEST_ASSERT_EQUAL_size_t(0, s.top);
             smScratchFree(&c);
             odtScratchDeinit(&s);
         }
-        TEST_ASSERT_INT_WITHIN_MESSAGE(64, 0, (int)peak[1] - (int)peak[0],
+    }
+    ODT_SKIP_STACK_GROWTH_UNDER_ASAN();
+    for (int sym = 0; sym < 2; sym++) {
+        TEST_ASSERT_INT_WITHIN_MESSAGE(64, 0, (int)peak[sym][1] - (int)peak[sym][0],
                                        sym ? "SYM_INT32" : "FLOAT32");
     }
 }

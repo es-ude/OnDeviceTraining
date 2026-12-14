@@ -17,6 +17,7 @@
 #include "RematScheduler.h"
 #include "ScratchModels.h"
 #include "SoftmaxApi.h"
+#include "StackGrowth.h"
 #include "StorageApi.h"
 #include "Tensor.h"
 #include "unity.h"
@@ -69,16 +70,19 @@ static size_t peakStackOf(const model_t *m, lossConfig_t loss, tensor_t *x, tens
 static const char *const g_armName[] = {"FLOAT32", "SYM8 packed", "BFP m8 g16"};
 
 static void assertBlockStackFlat(bool eval) {
+    const size_t sizes[2] = {8, 16};
+    size_t peak[SM_BFP + 1][2];
     for (int arm = SM_FLOAT32; arm <= SM_BFP; arm++) {
-        size_t peak[2];
-        const size_t sizes[2] = {8, 16};
         for (size_t k = 0; k < 2; k++) {
             smBlock_t f;
             smBlockBuild(&f, (smArm_t)arm, 4, 24, sizes[k]);
-            peak[k] = peakStackOf(&f.m, defaultLossConfig(CROSS_ENTROPY), f.x, f.y, eval);
+            peak[arm][k] = peakStackOf(&f.m, defaultLossConfig(CROSS_ENTROPY), f.x, f.y, eval);
             smBlockFree(&f);
         }
-        TEST_ASSERT_INT_WITHIN_MESSAGE(STACK_TOLERANCE, 0, (int)peak[1] - (int)peak[0],
+    }
+    ODT_SKIP_STACK_GROWTH_UNDER_ASAN();
+    for (int arm = SM_FLOAT32; arm <= SM_BFP; arm++) {
+        TEST_ASSERT_INT_WITHIN_MESSAGE(STACK_TOLERANCE, 0, (int)peak[arm][1] - (int)peak[arm][0],
                                        g_armName[arm]);
     }
 }
@@ -123,6 +127,7 @@ static size_t layerNormChainStack(size_t L) {
 void testLayerNormTrainingStackDoesNotGrowWithTheSequenceLength(void) {
     size_t shortSeq = layerNormChainStack(64);
     size_t longSeq = layerNormChainStack(256);
+    ODT_SKIP_STACK_GROWTH_UNDER_ASAN();
     TEST_ASSERT_INT_WITHIN(STACK_TOLERANCE, 0, (int)longSeq - (int)shortSeq);
 }
 
@@ -156,6 +161,7 @@ static size_t softmaxMseStack(size_t H) {
 void testSoftmaxMseTrainingStackDoesNotGrowWithTheSpatialSize(void) {
     size_t small = softmaxMseStack(8);
     size_t large = softmaxMseStack(16);
+    ODT_SKIP_STACK_GROWTH_UNDER_ASAN();
     TEST_ASSERT_INT_WITHIN(STACK_TOLERANCE, 0, (int)large - (int)small);
 }
 
@@ -171,6 +177,7 @@ static size_t kwtStack(size_t frames) {
 void testKwtTrainingStackDoesNotGrowWithTheSequenceLength(void) {
     size_t shortSeq = kwtStack(15);
     size_t longSeq = kwtStack(127);
+    ODT_SKIP_STACK_GROWTH_UNDER_ASAN();
     TEST_ASSERT_INT_WITHIN(STACK_TOLERANCE, 0, (int)longSeq - (int)shortSeq);
 }
 
@@ -246,6 +253,7 @@ static size_t sym8ChainInferenceStack(size_t L) {
 void testChainInferenceStackDoesNotGrowWithTheInputLength(void) {
     size_t shortSeq = sym8ChainInferenceStack(64);
     size_t longSeq = sym8ChainInferenceStack(256);
+    ODT_SKIP_STACK_GROWTH_UNDER_ASAN();
     TEST_ASSERT_INT_WITHIN(STACK_TOLERANCE, 0, (int)longSeq - (int)shortSeq);
 }
 

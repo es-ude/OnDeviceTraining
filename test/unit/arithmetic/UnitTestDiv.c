@@ -1,6 +1,7 @@
 #include "Div.h"
 #include "MemProfile.h"
 #include "Quantization.h"
+#include "StackGrowth.h"
 #include "Tensor.h"
 #include "TestScale.h"
 #include "unity.h"
@@ -108,6 +109,7 @@ static size_t divStackPeak(size_t n) {
 void testDivSymInt32StackDoesNotGrowWithLength(void) {
     size_t small = divStackPeak(64);
     size_t large = divStackPeak(DIV_STACK_LONG);
+    ODT_SKIP_STACK_GROWTH_UNDER_ASAN();
     TEST_ASSERT_INT_WITHIN(64, 0, (int)large - (int)small);
 }
 

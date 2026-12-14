@@ -31,7 +31,8 @@ typedef void (*opBackwardFn_t)(layer_t *layer, tensor_t *const *in, uint8_t k, t
  * - Pure: reads no ->data, writes no header, config, parameter, grad or running statistic, draws
  *   no randomness and does not read cfg->training. Callable any number of times, at any time,
  *   also on a layer no scheduler has placed.
- * - In place means the same tensor_t.
+ * - In place means the same tensor_t, or two headers with equal non-NULL data (the views the
+ *   Linear and multi-head attention walks build over one buffer).
  * - Built per op from executeOpDescScratchBytes on the bind the walk builds, from the same
  *   opDesc_t. Ops in sequence: the max. A take the layer body holds open across ops is added to
  *   every op it encloses. A take inside a kernel is never added: its arm's kernelScratch owns

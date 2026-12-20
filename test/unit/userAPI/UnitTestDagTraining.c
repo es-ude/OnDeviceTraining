@@ -27,6 +27,7 @@
 #include "LossFunction.h"
 #include "Model.h"
 #include "ModelGraphApi.h"
+#include "OdtAssert.h"
 #include "Optimizer.h"
 #include "OptimizerApi.h"
 #include "Pool1dApi.h"
@@ -716,7 +717,7 @@ void testFrozenPrefixWithSkipAcrossTheBoundary(void) {
     runTracedMseParity(&f, dagFrzX, dagFrzY, &log, got, &count, &r);
 
     TEST_ASSERT_EQUAL_size_t(3, log.n);
-    TEST_ASSERT_EQUAL_size_t_ARRAY(((size_t[]){4, 3, 2}), log.idx, 3);
+    ODT_ASSERT_EQUAL_size_t_ARRAY(((size_t[]){4, 3, 2}), log.idx, 3);
     TEST_ASSERT_EQUAL_size_t(30, count);
     TEST_ASSERT_EQUAL_size_t_MESSAGE(SIZE_MAX, firstMismatch(dagFrzGrads, got, 30, 1e-6f, 1e-4f),
                                      "grads diverge from PyTorch");
@@ -742,7 +743,7 @@ void testFrozenNodeOnTheSkipPathLeavesAGapInTheBackward(void) {
     runTracedMseParity(&f, dagGapX, dagGapY, &log, got, &count, &r);
 
     TEST_ASSERT_EQUAL_size_t(3, log.n);
-    TEST_ASSERT_EQUAL_size_t_ARRAY(((size_t[]){4, 3, 1}), log.idx, 3);
+    ODT_ASSERT_EQUAL_size_t_ARRAY(((size_t[]){4, 3, 1}), log.idx, 3);
     TEST_ASSERT_EQUAL_size_t(30, count);
     TEST_ASSERT_EQUAL_size_t_MESSAGE(SIZE_MAX, firstMismatch(dagGapGrads, got, 30, 1e-6f, 1e-4f),
                                      "grads diverge from PyTorch");

@@ -228,6 +228,7 @@ add_elastic_ai_unit_test(
         Kernel
         Tensor
         TensorApi
+        odt_test_assert
         odt_test_death
 )
 
@@ -783,6 +784,7 @@ add_custom_target(generate_expected_dag DEPENDS ${GEN_DAG_HEADER})
 
 add_executable(UnitTestDagTraining UnitTestDagTraining.c)
 target_link_libraries(UnitTestDagTraining PRIVATE
+        odt_test_assert
         Scratch
         unity
         QuantLayerApi

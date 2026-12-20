@@ -246,6 +246,7 @@ add_elastic_ai_unit_test(
         LayerNormApi
         FlattenApi
         SoftmaxApi
+        odt_test_assert
         odt_test_death
         odt_test_layer_builders
         odt_test_bfp_raw_fixture
@@ -475,6 +476,7 @@ add_elastic_ai_unit_test(
         StorageApi
         DyadicScale
         Common
+        odt_test_assert
         odt_test_death
 )
 

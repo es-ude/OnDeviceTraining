@@ -442,15 +442,16 @@ the CPU with one thread), 10 seeds per arm, final-epoch test accuracy in %:
 
 The paper reports 96.1 % for TC-ResNet8 on its 12-class setup (data A, full width); C matches it.
 
-**A known small gap.** C sits about 0.3 percentage points below the twin. Per seed (both sides start
-from the same weights), C is below PyTorch on 10 of 10 seeds for A / full and on 8 of 10 for both B
-configurations, so the gap is systematic, not noise; it is just large enough to fail the one-pooled-std
-rule for A / full (1.5 std). The same A / full cell on an arm64 macOS host gave −0.02, so the gap
-depends on the platform's rounding. A candidate cause is BatchNorm's single float32 accumulator
-over batch × time: at micro-batch 100 it sums 9,800 values per channel on data A and 3,200 on data B.
-On data A, C at micro-batch 4 (392 values per sum) is closer to the twin than C at micro-batch 100;
-on data B it is not, so this is a hypothesis, not a finding. The gap is accepted and documented; the
-summation question is tracked separately.
+**A known small gap.** C sits about 0.3 percentage points below the twin. In the sweep, each side
+initializes its weights independently from its own RNG (`run_sweep.py` unsets `TCR_SAME_START`; the
+matched-start check is a separate diagnostic). Per seed, C is below PyTorch on 10 of 10 seeds for
+A / full and on 8 of 10 for both B configurations, so the gap is systematic, not noise; it is just
+large enough to fail the one-pooled-std rule for A / full (1.5 std). The same A / full cell on an
+arm64 macOS host gave −0.02, so the gap depends on the platform's rounding. A candidate cause is
+BatchNorm's single float32 accumulator over batch × time: at micro-batch 100 it sums 9,800 values
+per channel on data A and 3,200 on data B. On data A, C at micro-batch 4 (392 values per sum) is
+closer to the twin than C at micro-batch 100; on data B it is not, so this is a hypothesis, not a
+finding. The gap is accepted and documented; the summation question is tracked separately.
 
 Training heap (heap peak minus dataset and loader index arrays; stack, static data and firmware not
 counted), against the Pico 2's 520 KiB SRAM:

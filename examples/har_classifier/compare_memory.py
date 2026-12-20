@@ -160,6 +160,7 @@ _BUDGET_DEFAULTS = {
     "optimizer": "sgd",     # absent = sgd
     "lr_schedule": "none",  # absent = constant LR (#327)
     "weight_decay": 0.0,
+    "reshuffle": 0,         # absent = shuffle once (SYM/AdamW/BFP default)
 }
 
 
@@ -219,9 +220,11 @@ def baseline_incompatibilities(
             a = sweep[config][seed]["final"]["test_acc"]
             b = baseline[config][seed]["final"]["test_acc"]
             if a != b:
+                a_str = f"{a:.6f}" if a is not None else "null"
+                b_str = f"{b:.6f}" if b is not None else "null"
                 problems.append(
                     f"code drift: {config}_seed{seed} is in both sets but scored "
-                    f"{a:.6f} (sweep) vs {b:.6f} (baseline) — identical config and seed "
+                    f"{a_str} (sweep) vs {b_str} (baseline) — identical config and seed "
                     f"must reproduce exactly, so the runs are not on a common scale"
                 )
                 break
@@ -389,15 +392,19 @@ def aggregate(runs: dict[str, dict[int, RunLog]]) -> dict:
             keeps_up = 0
             acc_gaps = []
             for s in common:
-                sym_acc = float(runs[config][s]["final"]["test_acc"])
-                flt_acc = float(float_by_seed[s]["final"]["test_acc"])
+                raw_sym = runs[config][s]["final"]["test_acc"]
+                raw_flt = float_by_seed[s]["final"]["test_acc"]
+                if raw_sym is None or raw_flt is None:
+                    continue
+                sym_acc = float(raw_sym)
+                flt_acc = float(raw_flt)
                 acc_gaps.append(flt_acc - sym_acc)
                 if sym_acc >= flt_acc - ACC_TOL:
                     keeps_up += 1
             fp = per_config["float"]["stats"]
             cp = per_config[config]["stats"]
             comparisons[config] = {
-                "n_pairs": len(common),
+                "n_pairs": len(acc_gaps),
                 "acc_keeps_up_k": keeps_up,  # SYM within ACC_TOL of FLOAT32
                 "acc_gap_mean": float(np.mean(acc_gaps)) if acc_gaps else float("nan"),
                 # Weight cost = packed payload + its group metadata. Comparing bare

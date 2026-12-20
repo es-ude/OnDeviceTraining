@@ -474,3 +474,36 @@ def test_a_budget_not_shared_by_every_seed_is_absent_never_guessed():
         per_config = _budget_runs(*budgets)
         assert "wire_budget_b" not in per_config, budgets
     assert "wire_cost_model" not in _budget_runs(41216, None)
+
+
+def test_baseline_with_different_reshuffle_is_rejected():
+    sweep_log = _budget_log(epochs=50, acc=0.8957)
+    baseline_log = _budget_log(epochs=50, acc=0.8953, params_b=40856)
+    baseline_log["config"]["reshuffle"] = 1
+    problems = baseline_incompatibilities({"sym4": {1: sweep_log}}, {"float": {1: baseline_log}})
+    assert any("reshuffle" in p for p in problems), problems
+
+
+def test_null_test_acc_is_skipped_in_paired_comparison():
+    float_ok = _log(params_b=40856, overhead=None, acc=0.90)
+    float_div = _log(params_b=40856, overhead=None, acc=0.90)
+    float_div["final"]["test_acc"] = None
+    sym_ok = _log(params_b=5107, overhead=32, acc=0.895)
+    sym_div = _log(params_b=5107, overhead=32, acc=0.895)
+    sym_div["final"]["test_acc"] = None
+    runs = {
+        "float": {1: float_ok, 2: float_div, 3: float_ok},
+        "sym4": {1: sym_ok, 2: sym_ok, 3: sym_div},
+    }
+    comp = aggregate(runs)["comparisons"]["sym4"]
+    assert comp["n_pairs"] == 1
+    assert comp["acc_keeps_up_k"] == 1
+    assert comp["acc_gap_mean"] == pytest.approx(0.005)
+
+
+def test_drift_check_formats_null_test_acc_without_crashing():
+    sweep_log = _budget_log(epochs=50, acc=0.8957)
+    baseline_log = _budget_log(epochs=50, acc=0.8957)
+    baseline_log["final"]["test_acc"] = None
+    problems = baseline_incompatibilities({"sym4": {1: sweep_log}}, {"sym4": {1: baseline_log}})
+    assert any("null" in p and "0.895700" in p for p in problems), problems

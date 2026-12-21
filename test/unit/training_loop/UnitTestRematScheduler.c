@@ -3477,9 +3477,10 @@ void testMeasureModeSchedulerMatchesFunctionSizing(void) {
     smKwtFree(&kwt);
 }
 
-/* The attention backward's dQkv, dContext and dScores live in the scheduler's block, so a model
- * with two attention layers holds one set, not one per layer. The tiny KWT's attention backward
- * is its worst step: B T = 2 x 16 rows, D = 8, in FLOAT32 bytes
+/* The attention backward's dQkv, dContext and dScores live in the scheduler's block: the block of
+ * a model with two attention layers is one set, and a call observes exactly what was planned
+ * (that the factory holds no set is testMhaFactoryHoldsOnlyTheSavedState's). The tiny KWT's
+ * attention backward is its worst step: B T = 2 x 16 rows, D = 8, in FLOAT32 bytes
  *   dQkv [32, 24] = 3072, dContext [32, 8] = 1024, held across the core backward, whose
  *   kernel takes dScores [16, 16] = 1024
  * = 5120, above the QKV grads under dQkv (3072 + the [8, 24] ACC raw 768) and every other step. */

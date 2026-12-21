@@ -438,7 +438,7 @@ static const char *nonFloat32Field(layer_t *layer, bool forwardOnly) {
         return wireNonFloat32(NO_ARITHMETIC, NO_ARITHMETIC, c->outputQ, c->propLossQ, forwardOnly);
     }
     case MULTI_HEAD_ATTENTION: {
-        /* The saved state and the scratch are FLOAT32 by construction (mhaValidateConfig). */
+        /* The saved state is FLOAT32 by construction (mhaValidateConfig). */
         const mhaConfig_t *c = layer->config->mha;
         const char *field =
             gemmNonFloat32(c->forwardMath, c->weightGradMath, c->biasGradMath, c->propLossMath,

@@ -24,8 +24,9 @@ typedef struct layerExec layerExec_t;
  * samples by the factory: one layer instance serves one forward/backward pair at a time. The
  * backward's own buffers (dQkv [N T, 3D], dContext [N T, D], dScores [T, T]) and recompute mode's
  * one-sample [h, T, T] probabilities are taken from the call's scratch region and released before
- * it returns (the stack when the call has none), and the sizing functions count them: a model
- * with L attention layers holds one such set at a time, not L. */
+ * it returns, and the sizing functions count them: a model with L attention layers holds one such
+ * set at a time, not L. Without a region the backward puts them on the stack, about N T 4D + T T
+ * floats (megabytes at N = 64 on KWT): pass a region for anything but tiny unit-test shapes. */
 typedef struct mhaConfig {
     size_t numHeads, embedDim, seqLen, maxRows;
     /* false: probs holds every sample's [h, T, T] probabilities from the forward. true: probs is

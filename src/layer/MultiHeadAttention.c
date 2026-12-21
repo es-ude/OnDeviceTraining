@@ -142,7 +142,6 @@ static tensor_t *mhaMatrixOver(mhaMatrix_t *m, const tensor_t *like, size_t rows
     return t;
 }
 
-/* The region bytes of a FLOAT32 [rows, cols] buffer. */
 static size_t mhaRowsBytes(size_t rows, size_t cols) {
     return odtScratchRound(rows * cols * sizeof(float));
 }
@@ -213,6 +212,7 @@ typedef struct mhaCoreCtx {
     float qkScale;
     bool recomputeProbs;
     float *probs;
+    /* The run paths must pass the op bind's region here too: the bind check does not see it. */
     odtScratch_t *scratch;
 } mhaCoreCtx_t;
 

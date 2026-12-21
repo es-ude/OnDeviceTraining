@@ -194,10 +194,9 @@ static void freeKwtShells(kwt_t *f) {
             break;
         case MULTI_HEAD_ATTENTION: {
             mhaConfig_t *c = layer->config->mha;
-            tensor_t *buffers[] = {c->qkv, c->probs, c->context, c->dQkv, c->dContext, c->dScores};
-            for (size_t i = 0; i < sizeof buffers / sizeof buffers[0]; i++) {
-                freeTensor(buffers[i]);
-            }
+            freeTensor(c->qkv);
+            freeTensor(c->probs);
+            freeTensor(c->context);
             freeReservedMemory(c);
             break;
         }

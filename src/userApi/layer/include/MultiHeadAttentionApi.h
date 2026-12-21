@@ -27,8 +27,9 @@ typedef struct mhaInit {
 /*! Borrowing factory: keeps lq->outputQ / lq->propLossQ, which must outlive the layer. Reads the
  *  four math slots, both accumulate modes (trainable only), lq->weightStorage, lq->biasStorage
  *  (when a bias exists; FLOAT32 storage: random init) and the grad storage knobs (FLOAT32 when
- *  NULL). Allocates the parameters and the saved-state and scratch buffers for maxRows samples,
- *  FLOAT32: store mode holds (8 + h T / D) T D floats per sample. Exits on a bad init or lq;
+ *  NULL). Allocates the parameters and the saved-state buffers for maxRows samples, FLOAT32:
+ *  4 T D floats per sample, plus h T T in store mode. The backward's buffers come from the
+ *  call's scratch region, not from here. Exits on a bad init or lq;
  *  only ARITH_FLOAT32 runs so far (a SYM_INT32 or BFP slot builds, its forward or backward
  *  exits). */
 layer_t *mhaLayerInit(mhaInit_t *init, layerQuant_t *lq);

@@ -103,8 +103,6 @@ static layer_t *buildMhaLayer(mhaInit_t *init, layerQuant_t *lq, bool owning, co
     size_t d = init->embedDim, t = init->seqLen;
     size_t threeD = checkedProduct(3u, d, who);
     size_t rows = checkedProduct(init->maxRows, t, who);
-    size_t probSlabs =
-        init->recomputeProbs ? init->numHeads : checkedProduct(init->maxRows, init->numHeads, who);
 
     weightInit_t qkvInit = init->weightInit;
     weightInit_t outInit = init->weightInit;
@@ -139,11 +137,11 @@ static layer_t *buildMhaLayer(mhaInit_t *init, layerQuant_t *lq, bool owning, co
     cfg->maxRows = init->maxRows;
     cfg->recomputeProbs = init->recomputeProbs;
     cfg->qkv = floatBuffer((size_t[]){rows, threeD}, 2);
-    cfg->probs = floatBuffer((size_t[]){probSlabs, t, t}, 3);
+    cfg->probs =
+        init->recomputeProbs
+            ? NULL
+            : floatBuffer((size_t[]){checkedProduct(init->maxRows, init->numHeads, who), t, t}, 3);
     cfg->context = floatBuffer((size_t[]){rows, d}, 2);
-    cfg->dQkv = floatBuffer((size_t[]){rows, threeD}, 2);
-    cfg->dContext = floatBuffer((size_t[]){rows, d}, 2);
-    cfg->dScores = floatBuffer((size_t[]){t, t}, 2);
 
     cfg->forwardMath = lq->forwardMath;
     cfg->weightGradMath = lq->weightGradMath;
@@ -180,11 +178,11 @@ void freeMhaLayer(layer_t *layer) {
     if (cfg->bOut != NULL) {
         freeParameter(cfg->bOut);
     }
-    tensor_t *buffers[] = {cfg->qkv,  cfg->probs,    cfg->context,
-                           cfg->dQkv, cfg->dContext, cfg->dScores};
-    for (size_t i = 0; i < sizeof buffers / sizeof buffers[0]; i++) {
-        freeTensor(buffers[i]);
+    freeTensor(cfg->qkv);
+    if (cfg->probs != NULL) {
+        freeTensor(cfg->probs);
     }
+    freeTensor(cfg->context);
     if (cfg->ownsQuantizations) {
         freeQuantization(cfg->outputQ);
         freeQuantization(cfg->propLossQ);

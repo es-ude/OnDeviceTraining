@@ -971,7 +971,8 @@ checkpointing, limitations, literature).
   AdamW), while the scheduler's block stays resident and idle; the integer BFP update paths
   use fixed-size chunks instead. Not in `scratchBytes`: the host FLOAT32 GEMM's packing
   buffer (64-bit hosts only, one `reserveMemory` per call) and MULTI_HEAD_ATTENTION's
-  factory-owned buffers; a merge never mixes the
+  factory-owned saved state (its backward buffers and recompute mode's probabilities are in
+  the block, one set for all attention layers); a merge never mixes the
   SYM class with BFP; the out-of-funnel layers read the packed codes under `ARITH_SYM_INT32`,
   which the Dropout, Relu and ReLU6 factories derive from a packed template; the dx of a Relu,
   ReLU6, Dropout or Flatten carries its dy's config (the mask reads the forward activation), so

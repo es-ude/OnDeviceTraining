@@ -19,7 +19,7 @@
 void setUp(void) {}
 void tearDown(void) {}
 
-static layer_t *buildMha(size_t maxRows, bool qkvBias, bias_t outBias) {
+static layer_t *buildMhaMode(size_t maxRows, bool qkvBias, bias_t outBias, bool recomputeProbs) {
     static rngKey_t key;
     key = rngFold(rngKeyFromSeed(4u), RNG_TAG_INIT, 0u);
     quantization_t *q = quantizationInitFloat();
@@ -31,32 +31,46 @@ static layer_t *buildMha(size_t maxRows, bool qkvBias, bias_t outBias) {
                                                      .maxRows = maxRows,
                                                      .qkvBias = qkvBias,
                                                      .outBias = outBias,
+                                                     .recomputeProbs = recomputeProbs,
                                                      .weightInit.key = &key},
                                         &lq);
     freeQuantization(q);
     return layer;
 }
 
-/* The saved state and the backward scratch are factory heap, so the memory profile sees them.
- * One more row of maxRows adds, for T = 5, D = 8, h = 2 (store mode), in FLOAT32 bytes:
- *   qkv      T * 3D * 4 = 480
- *   probs  h * T * T * 4 = 200
- *   context  T * D * 4  = 160
- *   dQkv     T * 3D * 4 = 480
- *   dContext T * D * 4  = 160
- * = 1480; dScores [T, T] does not grow with the rows. */
-void testMhaFactoryBuffersShowInMemProfile(void) {
+static layer_t *buildMha(size_t maxRows, bool qkvBias, bias_t outBias) {
+    return buildMhaMode(maxRows, qkvBias, outBias, false);
+}
+
 #ifdef ODT_MEM_PROFILE
+/* The factory heap a layer adds per row of maxRows. */
+static size_t factoryBytesPerRow(bool recomputeProbs) {
     size_t before = memProfileMark();
-    layer_t *one = buildMha(1, true, BIAS_DEFAULT);
+    layer_t *one = buildMhaMode(1, true, BIAS_DEFAULT, recomputeProbs);
     size_t withOne = memProfileMark() - before;
     freeMhaLayer(one);
     before = memProfileMark();
-    layer_t *two = buildMha(2, true, BIAS_DEFAULT);
+    layer_t *two = buildMhaMode(2, true, BIAS_DEFAULT, recomputeProbs);
     size_t withTwo = memProfileMark() - before;
     freeMhaLayer(two);
+    return withTwo - withOne;
+}
+#endif
 
-    TEST_ASSERT_EQUAL_size_t(1480u, withTwo - withOne);
+/* The factory heap holds only the saved state the forward leaves for the backward; the backward's
+ * own buffers come from the call's scratch region, so L layers do not hold L sets. One more row
+ * of maxRows adds, for T = 5, D = 8, h = 2, in FLOAT32 bytes:
+ *   qkv      T * 3D * 4 = 480
+ *   probs  h * T * T * 4 = 200 (store mode only)
+ *   context  T * D * 4  = 160
+ * = 840 in store mode, 640 in recompute mode, which keeps no probabilities at all. */
+void testMhaFactoryHoldsOnlyTheSavedState(void) {
+    layer_t *recompute = buildMhaMode(1, true, BIAS_DEFAULT, true);
+    TEST_ASSERT_NULL(recompute->config->mha->probs);
+    freeMhaLayer(recompute);
+#ifdef ODT_MEM_PROFILE
+    TEST_ASSERT_EQUAL_size_t(840u, factoryBytesPerRow(false));
+    TEST_ASSERT_EQUAL_size_t(640u, factoryBytesPerRow(true));
 #else
     TEST_IGNORE_MESSAGE("needs ODT_MEM_PROFILE");
 #endif
@@ -108,7 +122,7 @@ void testMhaParameterWalkOrderIsQkvWeightBiasOutWeightBias(void) {
 
 int main(void) {
     UNITY_BEGIN();
-    RUN_TEST(testMhaFactoryBuffersShowInMemProfile);
+    RUN_TEST(testMhaFactoryHoldsOnlyTheSavedState);
     RUN_TEST(testMhaParameterWalkOrderIsQkvWeightBiasOutWeightBias);
     return UNITY_END();
 }

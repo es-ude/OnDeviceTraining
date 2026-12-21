@@ -195,9 +195,11 @@ void testMhaRecomputeGivesBitIdenticalGradsToStore(void) {
     TEST_ASSERT_EQUAL_MEMORY(store.dbOut, recompute.dbOut, sizeof store.dbOut);
 }
 
-/* With a region in a keyless context every FLOAT32 op stays bit-identical, and the only take is
- * the ACC raw of the largest grad, wQkv's [D, 3D]: the forward and dx ops write their targets
- * directly. */
+/* With a region in a keyless context every FLOAT32 op stays bit-identical to the stack run. The
+ * forward and dx ops write their targets directly, so the peak is the backward's: N T = 10 rows,
+ * D = 8, in FLOAT32 bytes, dQkv [10, 24] = 960 held under the QKV grads, whose largest take is the
+ * ACC raw of wQkv's [8, 24] = 768: 1728. It is above dQkv + dContext [10, 8] = 320 + dScores
+ * [5, 5] (100, rounded to 104) = 1384 around the core backward. */
 void testMhaWithScratchExecMatchesStackRun(void) {
     static _Alignas(ODT_SCRATCH_ALIGN) uint8_t region[64u * 1024u];
     static runResult_t onStack;
@@ -211,7 +213,7 @@ void testMhaWithScratchExecMatchesStackRun(void) {
 
     TEST_ASSERT_EQUAL_MEMORY(&onStack, &inRegion, sizeof onStack);
     TEST_ASSERT_EQUAL_size_t(0, s.top);
-    TEST_ASSERT_EQUAL_size_t(odtScratchRound(MHA_D * 3 * MHA_D * sizeof(float)), s.peak);
+    TEST_ASSERT_EQUAL_size_t(1728u, s.peak);
 }
 
 /* The saved state is sized for maxRows samples: a bigger batch must stop before it writes past

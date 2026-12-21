@@ -3477,6 +3477,32 @@ void testMeasureModeSchedulerMatchesFunctionSizing(void) {
     smKwtFree(&kwt);
 }
 
+/* The attention backward's dQkv, dContext and dScores live in the scheduler's block, so a model
+ * with two attention layers holds one set, not one per layer. The tiny KWT's attention backward
+ * is its worst step: B T = 2 x 16 rows, D = 8, in FLOAT32 bytes
+ *   dQkv [32, 24] = 3072, dContext [32, 8] = 1024, held across the core backward, whose
+ *   kernel takes dScores [16, 16] = 1024
+ * = 5120, above the QKV grads under dQkv (3072 + the [8, 24] ACC raw 768) and every other step. */
+void testKwtAttentionLayersShareOneBackwardSetInTheBlock(void) {
+    smKwt_t kwt;
+    smKwtBuild(&kwt, 15, 2);
+    for (size_t row = 0; row < 2u; row++) {
+        rematScheduler_t s;
+        if (row == 0u) {
+            rematArenaInit(&s, &kwt.m, defaultLossConfig(CROSS_ENTROPY), kwt.x, &g_liveness);
+        } else {
+            rematHeapInit(&s, &kwt.m, defaultLossConfig(CROSS_ENTROPY), kwt.x,
+                          &(rematPlanSpec_t){.policy = REMAT_PLAN_STORE_ALL});
+        }
+        trainOnce(&kwt.m, defaultLossConfig(CROSS_ENTROPY), kwt.x, kwt.y, &s);
+        rematReport_t r = reportOf(&s);
+        TEST_ASSERT_EQUAL_size_t(5120u, r.scratchBytes);
+        TEST_ASSERT_EQUAL_size_t(r.scratchBytes, r.observedPeakScratchBytes);
+        rematSchedulerDeinit(&s);
+    }
+    smKwtFree(&kwt);
+}
+
 /* x [2, 2, 8] -> Conv1d 2->4 k1 -> BatchNorm1d (tracked, in training mode, so a forward would
  * read the batch and move its running statistics) -> ReLU -> Flatten -> Linear 32->2, FLOAT32
  * under MSE. A measured init sizes the BatchNorm1d by its function: its walk is not pure. */
@@ -3838,6 +3864,7 @@ int main(void) {
 #endif
     RUN_TEST(testDagRetainListReforwardStepsAreSized);
     RUN_TEST(testMeasureModeSchedulerMatchesFunctionSizing);
+    RUN_TEST(testKwtAttentionLayersShareOneBackwardSetInTheBlock);
     RUN_TEST(testMeasureModeInitLeavesBatchNormStatsUntouched);
     RUN_TEST(testMeasureModeInitOnFreshMaxPoolSizesByFunctions);
     RUN_TEST(testPlanScratchBytesAfterInitEqualsTheReport);

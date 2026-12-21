@@ -43,7 +43,7 @@ static bool mhaSupports(const scratchCase_t *c) {
     return trainFlagsSupported(c) && floatMath(c);
 }
 
-static void mhaBuild(const scratchCase_t *c, scFixture_t *f) {
+static void mhaBuildMode(const scratchCase_t *c, scFixture_t *f, bool recomputeProbs) {
     layerQuant_t lq;
     scLayerQuant(c->arm, &lq);
     f->layer =
@@ -53,6 +53,7 @@ static void mhaBuild(const scratchCase_t *c, scFixture_t *f) {
                                         .maxRows = MAX_ROWS,
                                         .qkvBias = c->bias,
                                         .outBias = c->bias ? BIAS_TRUE : BIAS_FALSE,
+                                        .recomputeProbs = recomputeProbs,
                                         .weightInit.key = scInitKey(),
                                         .trainable = c->frozen ? TRAINABLE_FALSE : TRAINABLE_TRUE},
                            &lq);
@@ -86,6 +87,15 @@ static void mhaBuild(const scratchCase_t *c, scFixture_t *f) {
     scWatch(f, f->dx[0]);
 }
 
+static void mhaBuild(const scratchCase_t *c, scFixture_t *f) {
+    mhaBuildMode(c, f, false);
+}
+
+/* Recompute mode takes one sample's probabilities in both directions' core kernels. */
+static void mhaRecomputeBuild(const scratchCase_t *c, scFixture_t *f) {
+    mhaBuildMode(c, f, true);
+}
+
 static void mhaRelease(scFixture_t *f) {
     scFreeWires(f);
     freeMhaLayer(f->layer);
@@ -96,25 +106,35 @@ static const scFamily_t mhaFamily = {.name = "MultiHeadAttention",
                                      .build = mhaBuild,
                                      .release = mhaRelease};
 
+static const scFamily_t mhaRecomputeFamily = {.name = "MultiHeadAttention recompute",
+                                              .supports = mhaSupports,
+                                              .build = mhaRecomputeBuild,
+                                              .release = mhaRelease};
+
+static const scratchAxes_t g_mhaAxes = {
+    .batches = (const size_t[]){1, 3},
+    .nBatches = 2,
+    .lengths = (const size_t[]){4, 9},
+    .nLengths = 2,
+    .heads = (const size_t[]){1, 2},
+    .nHeads = 2,
+    .biases = SC_BOOLS,
+    .nBiases = 2,
+    .frozens = SC_BOOLS,
+    .nFrozens = 2,
+    .withDxs = SC_BOOLS,
+    .nWithDxs = 2,
+    .trains = SC_BOOLS,
+    .nTrains = 2,
+};
+
 void testMultiHeadAttentionScratchFunctionsMatchRecordedPeak(void) {
-    scratchAxes_t ax = {
-        .batches = (const size_t[]){1, 3},
-        .nBatches = 2,
-        .lengths = (const size_t[]){4, 9},
-        .nLengths = 2,
-        .heads = (const size_t[]){1, 2},
-        .nHeads = 2,
-        .biases = SC_BOOLS,
-        .nBiases = 2,
-        .frozens = SC_BOOLS,
-        .nFrozens = 2,
-        .withDxs = SC_BOOLS,
-        .nWithDxs = 2,
-        .trains = SC_BOOLS,
-        .nTrains = 2,
-    };
-    scCount_t n = scratchRunFamily(&mhaFamily, &ax);
+    scCount_t n = scratchRunFamily(&mhaFamily, &g_mhaAxes);
     scratchPrintCount("MultiHeadAttention", &n);
+    TEST_ASSERT_TRUE(n.total >= 144);
+    assertFloatMathArmsRun(&n);
+    n = scratchRunFamily(&mhaRecomputeFamily, &g_mhaAxes);
+    scratchPrintCount("MultiHeadAttention recompute", &n);
     TEST_ASSERT_TRUE(n.total >= 144);
     assertFloatMathArmsRun(&n);
 }

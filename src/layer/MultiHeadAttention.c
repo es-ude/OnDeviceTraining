@@ -88,13 +88,12 @@ void mhaValidateConfig(const mhaConfig_t *cfg, const char *who) {
     mhaRequireBiasLength(cfg->bQkv, threeD, who, "bQkv");
     mhaRequireBiasLength(cfg->bOut, d, who, "bOut");
     size_t rows = mhaProduct(cfg->maxRows, t, who);
-    size_t probSlabs = cfg->recomputeProbs ? h : mhaProduct(cfg->maxRows, h, who);
     mhaRequireBuffer(cfg->qkv, 2, (size_t[]){rows, threeD}, who, "qkv");
-    mhaRequireBuffer(cfg->probs, 3, (size_t[]){probSlabs, t, t}, who, "probs");
+    if (!cfg->recomputeProbs) {
+        mhaRequireBuffer(cfg->probs, 3, (size_t[]){mhaProduct(cfg->maxRows, h, who), t, t}, who,
+                         "probs");
+    }
     mhaRequireBuffer(cfg->context, 2, (size_t[]){rows, d}, who, "context");
-    mhaRequireBuffer(cfg->dQkv, 2, (size_t[]){rows, threeD}, who, "dQkv");
-    mhaRequireBuffer(cfg->dContext, 2, (size_t[]){rows, d}, who, "dContext");
-    mhaRequireBuffer(cfg->dScores, 2, (size_t[]){t, t}, who, "dScores");
 }
 
 /* OP(k) of each funnel op of this layer, for layerExecOpKey. Part of the value contract:
@@ -131,6 +130,21 @@ static tensor_t *mhaMatrixOf(mhaMatrix_t *m, const tensor_t *src, size_t rows, s
     m->tensor = *src;
     m->tensor.shape = &m->shape;
     return &m->tensor;
+}
+
+/* A [rows, cols] matrix with like's dtype over data: the backward's region-backed buffers, shaped
+ * as the saved state they are the gradient of. A sizing function passes data NULL, so the header
+ * aliases no operand. */
+static tensor_t *mhaMatrixOver(mhaMatrix_t *m, const tensor_t *like, size_t rows, size_t cols,
+                               void *data) {
+    tensor_t *t = mhaMatrixOf(m, like, rows, cols);
+    t->data = data;
+    return t;
+}
+
+/* The region bytes of a FLOAT32 [rows, cols] buffer. */
+static size_t mhaRowsBytes(size_t rows, size_t cols) {
+    return odtScratchRound(rows * cols * sizeof(float));
 }
 
 /* The projection kernels. Every weight is [in, out] (y = x . W), so the forward reads it as
@@ -191,19 +205,56 @@ static void mhaPropKernel(tensor_t **ops, size_t n, tensor_t *rawOut, tensor_t *
                 (float *)rawOut->data, k, rows, k, m, NULL);
 }
 
-/* The attention core, one sample at a time on the attention kernels. probs advances by one
- * sample's [h, T, T] in store mode and stays on the one-sample scratch in recompute mode. */
+/* The attention core, one sample at a time on the attention kernels. Store mode: probs is the
+ * config's buffer and advances by one sample's [h, T, T]. Recompute mode: probs is NULL and the
+ * kernel takes one sample's [h, T, T] from scratch (the call's region; NULL = the stack). */
 typedef struct mhaCoreCtx {
     size_t seqLen, embedDim, numHeads;
     float qkScale;
     bool recomputeProbs;
     float *probs;
-    float *dScores;
+    odtScratch_t *scratch;
 } mhaCoreCtx_t;
 
-static float *mhaSampleProbs(const mhaCoreCtx_t *c, size_t sample) {
+/* One sample's [h, T, T] probabilities, the slab recompute mode takes. */
+static size_t mhaSlabBytes(const mhaCoreCtx_t *c) {
+    return odtScratchRound(c->numHeads * c->seqLen * c->seqLen * sizeof(float));
+}
+
+static size_t mhaCoreForwardKernelScratch(tensor_t *const *operands, size_t n, const void *ctx) {
+    (void)operands;
+    (void)n;
+    const mhaCoreCtx_t *c = ctx;
+    return c->recomputeProbs ? mhaSlabBytes(c) : 0;
+}
+
+/* dScores [T, T], and the recompute slab above it. */
+static size_t mhaCoreBackwardKernelScratch(tensor_t *const *operands, size_t n, const void *ctx) {
+    const mhaCoreCtx_t *c = ctx;
+    return odtScratchRound(c->seqLen * c->seqLen * sizeof(float)) +
+           mhaCoreForwardKernelScratch(operands, n, ctx);
+}
+
+/* Takes the kernel's scratch (its mhaCore*KernelScratch bytes) from c->scratch, or returns stack,
+ * the caller's VLA of as many bytes; the caller releases to *mark before it returns. */
+static float *mhaKernelTake(const mhaCoreCtx_t *c, size_t bytes, float *stack, size_t *mark,
+                            const char *who) {
+    if (c->scratch == NULL) {
+        return stack;
+    }
+    *mark = odtScratchMark(c->scratch);
+    return (float *)odtScratchTake(c->scratch, bytes, who);
+}
+
+static void mhaKernelRelease(const mhaCoreCtx_t *c, size_t mark) {
+    if (c->scratch != NULL) {
+        odtScratchRelease(c->scratch, mark);
+    }
+}
+
+static float *mhaSampleProbs(const mhaCoreCtx_t *c, float *slab, size_t sample) {
     if (c->recomputeProbs) {
-        return c->probs;
+        return slab;
     }
     return c->probs + sample * c->numHeads * c->seqLen * c->seqLen;
 }
@@ -219,10 +270,15 @@ static void mhaCoreForwardKernel(tensor_t **ops, size_t n, tensor_t *rawOut, ten
     size_t samples = ops[0]->shape->dimensions[0] / t;
     const float *qkv = (const float *)ops[0]->data;
     float *context = (float *)rawOut->data;
+    size_t bytes = mhaCoreForwardKernelScratch(NULL, 0, c);
+    float stack[c->scratch == NULL && bytes > 0 ? bytes / sizeof(float) : 1];
+    size_t mark = 0;
+    float *slab = mhaKernelTake(c, bytes, stack, &mark, "MultiHeadAttention probs");
     for (size_t s = 0; s < samples; s++) {
         attentionForwardFloat32(qkv + s * t * 3u * d, t, d, c->numHeads, c->qkScale,
-                                mhaSampleProbs(c, s), context + s * t * d);
+                                mhaSampleProbs(c, slab, s), context + s * t * d);
     }
+    mhaKernelRelease(c, mark);
 }
 
 /* ops = {qkv [R, 3D], dContext [R, D]}; rawOut dQkv [R, 3D]. */
@@ -237,26 +293,33 @@ static void mhaCoreBackwardKernel(tensor_t **ops, size_t n, tensor_t *rawOut, te
     const float *qkv = (const float *)ops[0]->data;
     const float *dContext = (const float *)ops[1]->data;
     float *dQkv = (float *)rawOut->data;
+    size_t bytes = mhaCoreBackwardKernelScratch(NULL, 0, c);
+    float stack[c->scratch == NULL ? bytes / sizeof(float) : 1];
+    size_t mark = 0;
+    float *dScores = mhaKernelTake(c, bytes, stack, &mark, "MultiHeadAttention dScores");
+    float *slab = (float *)((uint8_t *)dScores + odtScratchRound(t * t * sizeof(float)));
     for (size_t s = 0; s < samples; s++) {
         const float *sampleQkv = qkv + s * t * 3u * d;
-        float *probs = mhaSampleProbs(c, s);
+        float *probs = mhaSampleProbs(c, slab, s);
         if (c->recomputeProbs) {
             attentionProbsFloat32(sampleQkv, t, d, c->numHeads, c->qkScale, probs);
         }
         attentionBackwardFloat32(sampleQkv, probs, dContext + s * t * d, t, d, c->numHeads,
-                                 c->qkScale, c->dScores, dQkv + s * t * 3u * d);
+                                 c->qkScale, dScores, dQkv + s * t * 3u * d);
     }
+    mhaKernelRelease(c, mark);
 }
 
-static mhaCoreCtx_t mhaCoreCtxOf(const mhaConfig_t *cfg) {
+/* scratch: the call's region (NULL = the stack); a sizing function passes NULL. */
+static mhaCoreCtx_t mhaCoreCtxOf(const mhaConfig_t *cfg, odtScratch_t *scratch) {
     size_t dh = cfg->embedDim / cfg->numHeads;
     return (mhaCoreCtx_t){.seqLen = cfg->seqLen,
                           .embedDim = cfg->embedDim,
                           .numHeads = cfg->numHeads,
                           .qkScale = 1.0f / sqrtf((float)dh),
                           .recomputeProbs = cfg->recomputeProbs,
-                          .probs = (float *)cfg->probs->data,
-                          .dScores = (float *)cfg->dScores->data};
+                          .probs = cfg->recomputeProbs ? NULL : (float *)cfg->probs->data,
+                          .scratch = scratch};
 }
 
 /* FLOAT32 only: the SYM and BFP arms are absent, so executeOpDesc exits naming the op. The
@@ -269,7 +332,8 @@ static const opDesc_t mhaProjectOp = {
 
 static const opDesc_t mhaCoreForwardOp = {
     .name = "MultiHeadAttention forward (attention core)",
-    .arm = {[ARITH_FLOAT32] = {.fn = mhaCoreForwardKernel}},
+    .arm = {[ARITH_FLOAT32] = {.fn = mhaCoreForwardKernel,
+                               .kernelScratch = mhaCoreForwardKernelScratch}},
     .stage = OP_STAGE_AT_ANCHOR,
 };
 
@@ -293,7 +357,8 @@ static const opDesc_t mhaProjectDxOp = {
 
 static const opDesc_t mhaCoreBackwardOp = {
     .name = "MultiHeadAttention backward (attention core)",
-    .arm = {[ARITH_FLOAT32] = {.fn = mhaCoreBackwardKernel}},
+    .arm = {[ARITH_FLOAT32] = {.fn = mhaCoreBackwardKernel,
+                               .kernelScratch = mhaCoreBackwardKernelScratch}},
     .stage = OP_STAGE_AT_ANCHOR,
 };
 
@@ -342,7 +407,7 @@ static void mhaForwardOps(layer_t *layer, tensor_t *input, tensor_t *output,
     tensor_t *qkv = mhaMatrixOf(&qkvRows, cfg->qkv, rows, 3u * d);
     tensor_t *context = mhaMatrixOf(&contextRows, cfg->context, rows, d);
     tensor_t *y = mhaMatrixOf(&yRows, output, rows, d);
-    mhaCoreCtx_t core = mhaCoreCtxOf(cfg);
+    mhaCoreCtx_t core = mhaCoreCtxOf(cfg, layerExecScratch(exec));
     tensor_t *bQkv = cfg->bQkv != NULL ? cfg->bQkv->param : NULL;
     tensor_t *bOut = cfg->bOut != NULL ? cfg->bOut->param : NULL;
     rngKey_t opKey;
@@ -425,20 +490,35 @@ static void mhaBackwardOps(layer_t *layer, tensor_t *forwardInput, tensor_t *los
         return;
     }
     size_t d = cfg->embedDim;
+    odtScratch_t *scratch = layerExecScratch(exec);
     mhaMatrix_t xRows, dyRows, qkvRows, contextRows, dQkvRows, dContextRows;
     tensor_t *x = mhaMatrixOf(&xRows, forwardInput, rows, d);
     tensor_t *dy = mhaMatrixOf(&dyRows, lossGrad, rows, d);
     tensor_t *qkv = mhaMatrixOf(&qkvRows, cfg->qkv, rows, 3u * d);
     tensor_t *context = mhaMatrixOf(&contextRows, cfg->context, rows, d);
-    tensor_t *dQkv = mhaMatrixOf(&dQkvRows, cfg->dQkv, rows, 3u * d);
-    tensor_t *dContext = mhaMatrixOf(&dContextRows, cfg->dContext, rows, d);
-    mhaCoreCtx_t core = mhaCoreCtxOf(cfg);
+    mhaCoreCtx_t core = mhaCoreCtxOf(cfg, scratch);
     rngKey_t opKey;
 
     if (!cfg->frozen) {
         mhaWeightAndBiasGrads(cfg, dy, context, cfg->wOut, cfg->bOut, MHA_OP_OUT_WEIGHT_GRAD,
                               MHA_OP_OUT_BIAS_GRAD, exec);
     }
+    /* dQkv below dContext, so dContext goes back to the region once the core has read it. */
+    float dQkvStack[scratch == NULL ? rows * 3u * d : 1];
+    float dContextStack[scratch == NULL ? rows * d : 1];
+    size_t dQkvMark = 0;
+    size_t dContextMark = 0;
+    void *dQkvData = dQkvStack;
+    void *dContextData = dContextStack;
+    if (scratch != NULL) {
+        dQkvMark = odtScratchMark(scratch);
+        dQkvData = odtScratchTake(scratch, mhaRowsBytes(rows, 3u * d), "MultiHeadAttention dQkv");
+        dContextMark = odtScratchMark(scratch);
+        dContextData =
+            odtScratchTake(scratch, mhaRowsBytes(rows, d), "MultiHeadAttention dContext");
+    }
+    tensor_t *dQkv = mhaMatrixOver(&dQkvRows, cfg->qkv, rows, 3u * d, dQkvData);
+    tensor_t *dContext = mhaMatrixOver(&dContextRows, cfg->context, rows, d, dContextData);
     executeOpDesc(&mhaProjectDxOp,
                   &(opBind_t){
                       .inputs = {dy, cfg->wOut->param},
@@ -460,6 +540,9 @@ static void mhaBackwardOps(layer_t *layer, tensor_t *forwardInput, tensor_t *los
                       .scratch = layerExecScratch(exec),
                   },
                   dQkv);
+    if (scratch != NULL) {
+        odtScratchRelease(scratch, dContextMark);
+    }
     if (!cfg->frozen) {
         mhaWeightAndBiasGrads(cfg, dQkv, x, cfg->wQkv, cfg->bQkv, MHA_OP_QKV_WEIGHT_GRAD,
                               MHA_OP_QKV_BIAS_GRAD, exec);
@@ -476,6 +559,9 @@ static void mhaBackwardOps(layer_t *layer, tensor_t *forwardInput, tensor_t *los
                           .scratch = layerExecScratch(exec),
                       },
                       mhaMatrixOf(&dxRows, propLoss, rows, d));
+    }
+    if (scratch != NULL) {
+        odtScratchRelease(scratch, dQkvMark);
     }
 }
 
@@ -500,6 +586,7 @@ size_t mhaForwardScratchBytes(layer_t *layer, tensor_t *const *in, uint8_t k, te
     tensor_t *context = mhaMatrixOf(&contextRows, cfg->context, rows, d);
     tensor_t *bQkv = cfg->bQkv != NULL ? cfg->bQkv->param : NULL;
     tensor_t *bOut = cfg->bOut != NULL ? cfg->bOut->param : NULL;
+    mhaCoreCtx_t core = mhaCoreCtxOf(cfg, NULL);
     size_t bytes = executeOpDescScratchBytes(&mhaProjectOp,
                                              &(opBind_t){
                                                  .inputs = {x, cfg->wQkv->param, bQkv},
@@ -514,6 +601,7 @@ size_t mhaForwardScratchBytes(layer_t *layer, tensor_t *const *in, uint8_t k, te
                                                                .nInputs = 1,
                                                                .arithmetic = cfg->forwardMath,
                                                                .mode = OUT_WRITE,
+                                                               .ctx = &core,
                                                            },
                                                            context));
     return odtScratchMax(bytes,
@@ -551,6 +639,8 @@ static size_t mhaGradsScratchBytes(const mhaConfig_t *cfg, tensor_t *dOut, tenso
     return bytes;
 }
 
+/* The body holds dQkv from the context grad to the end and dContext on top of it through the core
+ * backward; the out-projection grads run before either is taken. */
 size_t mhaBackwardScratchBytes(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *dy,
                                tensor_t *const *dx, const uint8_t *dxMode) {
     (void)k;
@@ -566,35 +656,41 @@ size_t mhaBackwardScratchBytes(layer_t *layer, tensor_t *const *in, uint8_t k, t
     tensor_t *dyM = mhaMatrixOf(&dyRows, dy, rows, d);
     tensor_t *qkv = mhaMatrixOf(&qkvRows, cfg->qkv, rows, 3u * d);
     tensor_t *context = mhaMatrixOf(&contextRows, cfg->context, rows, d);
-    tensor_t *dQkv = mhaMatrixOf(&dQkvRows, cfg->dQkv, rows, 3u * d);
-    tensor_t *dContext = mhaMatrixOf(&dContextRows, cfg->dContext, rows, d);
+    tensor_t *dQkv = mhaMatrixOver(&dQkvRows, cfg->qkv, rows, 3u * d, NULL);
+    tensor_t *dContext = mhaMatrixOver(&dContextRows, cfg->context, rows, d, NULL);
+    mhaCoreCtx_t core = mhaCoreCtxOf(cfg, NULL);
     size_t bytes = 0;
     if (!cfg->frozen) {
         bytes = mhaGradsScratchBytes(cfg, dyM, context, cfg->wOut, cfg->bOut);
     }
-    bytes = odtScratchMax(bytes, executeOpDescScratchBytes(&mhaProjectDxOp,
-                                                           &(opBind_t){
-                                                               .inputs = {dyM, cfg->wOut->param},
-                                                               .nInputs = 2,
-                                                               .arithmetic = cfg->propLossMath,
-                                                               .mode = OUT_WRITE,
-                                                           },
-                                                           dContext));
-    bytes = odtScratchMax(bytes, executeOpDescScratchBytes(&mhaCoreBackwardOp,
-                                                           &(opBind_t){
-                                                               .inputs = {qkv, dContext},
-                                                               .nInputs = 2,
-                                                               .arithmetic = cfg->propLossMath,
-                                                               .mode = OUT_WRITE,
-                                                           },
-                                                           dQkv));
+    size_t underContext =
+        odtScratchMax(executeOpDescScratchBytes(&mhaProjectDxOp,
+                                                &(opBind_t){
+                                                    .inputs = {dyM, cfg->wOut->param},
+                                                    .nInputs = 2,
+                                                    .arithmetic = cfg->propLossMath,
+                                                    .mode = OUT_WRITE,
+                                                },
+                                                dContext),
+                      executeOpDescScratchBytes(&mhaCoreBackwardOp,
+                                                &(opBind_t){
+                                                    .inputs = {qkv, dContext},
+                                                    .nInputs = 2,
+                                                    .arithmetic = cfg->propLossMath,
+                                                    .mode = OUT_WRITE,
+                                                    .ctx = &core,
+                                                },
+                                                dQkv));
+    size_t dQkvBytes = mhaRowsBytes(rows, 3u * d);
+    bytes = odtScratchMax(bytes, dQkvBytes + mhaRowsBytes(rows, d) + underContext);
+    size_t underQkv = 0;
     if (!cfg->frozen) {
-        bytes = odtScratchMax(bytes, mhaGradsScratchBytes(cfg, dQkv, x, cfg->wQkv, cfg->bQkv));
+        underQkv = mhaGradsScratchBytes(cfg, dQkv, x, cfg->wQkv, cfg->bQkv);
     }
     if (dx[0] != NULL) {
         mhaMatrix_t dxRows;
-        bytes =
-            odtScratchMax(bytes, executeOpDescScratchBytes(&mhaProjectDxOp,
+        underQkv = odtScratchMax(underQkv,
+                                 executeOpDescScratchBytes(&mhaProjectDxOp,
                                                            &(opBind_t){
                                                                .inputs = {dQkv, cfg->wQkv->param},
                                                                .nInputs = 2,
@@ -603,5 +699,5 @@ size_t mhaBackwardScratchBytes(layer_t *layer, tensor_t *const *in, uint8_t k, t
                                                            },
                                                            mhaMatrixOf(&dxRows, dx[0], rows, d)));
     }
-    return bytes;
+    return odtScratchMax(bytes, dQkvBytes + underQkv);
 }

@@ -21,22 +21,25 @@ typedef struct layerExec layerExec_t;
  * transpose of Linear's [out, in] and of torch's in_proj_weight / out_proj.weight.
  *
  * The forward keeps what the backward needs in the config's own buffers, sized for maxRows
- * samples by the factory: one layer instance serves one forward/backward pair at a time. */
+ * samples by the factory: one layer instance serves one forward/backward pair at a time. The
+ * backward's own buffers (dQkv [N T, 3D], dContext [N T, D], dScores [T, T]) and recompute mode's
+ * one-sample [h, T, T] probabilities are taken from the call's scratch region and released before
+ * it returns (the stack when the call has none), and the sizing functions count them: a model
+ * with L attention layers holds one such set at a time, not L. */
 typedef struct mhaConfig {
     size_t numHeads, embedDim, seqLen, maxRows;
     /* false: probs holds every sample's [h, T, T] probabilities from the forward. true: probs is
-     * one sample's [h, T, T] scratch, rebuilt per sample in the backward from the saved qkv
-     * (bit-identical grads, maxRows times less memory, one more Q K^T + softmax per sample). */
+     * NULL; forward and backward build one sample's [h, T, T] at a time in the call's region, the
+     * backward from the saved qkv (bit-identical grads, no per-layer probs, one more
+     * Q K^T + softmax per sample). */
     bool recomputeProbs;
     parameter_t *wQkv; /* [D, 3D] */
     parameter_t *bQkv; /* [3D] or NULL */
     parameter_t *wOut; /* [D, D] */
     parameter_t *bOut; /* [D] or NULL */
-    /* Saved state: qkv [maxRows T, 3D], probs [maxRows h, T, T] (store) or [h, T, T]
-     * (recompute), context [maxRows T, D]. */
+    /* Saved state: qkv [maxRows T, 3D], probs [maxRows h, T, T] (store; NULL in recompute mode),
+     * context [maxRows T, D]. */
     tensor_t *qkv, *probs, *context;
-    /* Backward scratch: dQkv [maxRows T, 3D], dContext [maxRows T, D], dScores [T, T]. */
-    tensor_t *dQkv, *dContext, *dScores;
     /* The GEMM family's slots. The attention core runs in forwardMath in the forward and in
      * propLossMath in the backward. */
     arithmetic_t forwardMath, weightGradMath, biasGradMath, propLossMath;
@@ -48,9 +51,9 @@ typedef struct mhaConfig {
 
 /* The one check of a config, shared by the factory and the loader: numHeads divides embedDim;
  * each math slot is FLOAT32, SYM_INT32 or BFP; wQkv [D, 3D], bQkv [3D], wOut [D, D], bOut [D];
- * every buffer is FLOAT32 and shaped for maxRows, numHeads and recomputeProbs as documented
- * above. Exits naming `who`. Only ARITH_FLOAT32 runs so far: forward and backward exit on the
- * other two. */
+ * every saved-state buffer is FLOAT32 and shaped for maxRows and numHeads as documented above
+ * (probs is not read in recompute mode). Exits naming `who`. Only ARITH_FLOAT32 runs so far:
+ * forward and backward exit on the other two. */
 void mhaValidateConfig(const mhaConfig_t *cfg, const char *who);
 
 /* Input and output dense [N, T, D] with N <= maxRows; overwrites the saved state. */

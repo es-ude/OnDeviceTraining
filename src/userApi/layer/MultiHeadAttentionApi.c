@@ -103,6 +103,10 @@ static layer_t *buildMhaLayer(mhaInit_t *init, layerQuant_t *lq, bool owning, co
     size_t d = init->embedDim, t = init->seqLen;
     size_t threeD = checkedProduct(3u, d, who);
     size_t rows = checkedProduct(init->maxRows, t, who);
+    /* The call sizes dScores (T T floats) and one sample's recompute probabilities (h T T floats)
+     * unchecked; both fit once this product does. */
+    (void)checkedProduct(checkedProduct(checkedProduct(t, t, who), sizeof(float), who),
+                         init->numHeads, who);
 
     weightInit_t qkvInit = init->weightInit;
     weightInit_t outInit = init->weightInit;

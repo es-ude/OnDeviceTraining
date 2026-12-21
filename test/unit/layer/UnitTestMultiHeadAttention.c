@@ -3,6 +3,7 @@
 #include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -240,6 +241,33 @@ void testMhaRejectsHeadsNotDividingEmbedDim(void) {
     freeQuantization(q);
 }
 
+/* One sample's recompute probabilities h T T floats and dScores T T floats are sized unchecked
+ * in the call, so the factory must refuse a shape whose byte count wraps. T = 2^31 - 1: T T 4
+ * still fits a 64-bit size_t, times h = 2 it does not; the factory stops before any buffer. */
+static void buildMhaWithWrappingSeqLen(void) {
+    static rngKey_t key;
+    key = rngFold(rngKeyFromSeed(9u), RNG_TAG_INIT, 0u);
+    quantization_t *q = quantizationInitFloat();
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, q);
+    (void)mhaLayerInit(&(mhaInit_t){.embedDim = MHA_D,
+                                    .numHeads = 2,
+                                    .seqLen = ((size_t)1u << 31) - 1u,
+                                    .maxRows = 1,
+                                    .recomputeProbs = true,
+                                    .weightInit.key = &key},
+                       &lq);
+}
+
+void testMhaRejectsASeqLenWhoseProbabilityBytesOverflow(void) {
+#if SIZE_MAX > UINT32_MAX
+    ASSERT_EXITS_WITH_OUTPUT(1, "mhaLayerInit: a buffer size overflows size_t",
+                             buildMhaWithWrappingSeqLen());
+#else
+    TEST_IGNORE_MESSAGE("needs a 64-bit size_t for this seqLen");
+#endif
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testMhaForwardBackwardFloat32MatchesTorch);
@@ -247,5 +275,6 @@ int main(void) {
     RUN_TEST(testMhaWithScratchExecMatchesStackRun);
     RUN_TEST(testMhaRejectsMoreRowsThanMaxRows);
     RUN_TEST(testMhaRejectsHeadsNotDividingEmbedDim);
+    RUN_TEST(testMhaRejectsASeqLenWhoseProbabilityBytesOverflow);
     return UNITY_END();
 }

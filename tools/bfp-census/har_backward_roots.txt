@@ -37,6 +37,8 @@ TensorConversion.c  accumulateBfpRawIntoBfpRescale
 # then the kernel adapters (each walks its core: matmulBfpRawTensors, the bias fold
 # and its raw emit). The engine and the re-block are the roots above.
 Linear.c            linearBackward           self
+# (its body, out of line: the shape checks, the rows views and the three binds)
+Linear.c            linearBackwardOps        self
 Linear.c            propLossKernelBfp
 Linear.c            weightGradKernelBfpRaw
 Linear.c            biasGradKernelBfpRaw

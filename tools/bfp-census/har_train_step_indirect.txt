@@ -33,6 +33,14 @@ site OpTable.c                  opUnaryBackward       1 layerFunctions[].backwar
 site OpTable.c                  opUnaryShape          1 layerFunctions[].calcOutputShape (the HAR layers' output-shape functions)
 site ExecuteOp.c                executeOp             1 spec->kernel: the layers' BFP kernels and engines (roots)
 site ExecuteOp.c                writeOutConversion    2 conversionMatrix[BFP_RAW][BFP] (reblockBfpRawTensor)
+site ExecuteOp.c                executeOpDesc         1 arm->kernelScratch, in the measuring branch only (a measuring region: the *Measured sizing, which the step's LIVENESS scheduler never runs); no HAR arm sets one (the LayerNorm stats and MHA core kernels only)
+# The scratch sizing the step's ephemeral scheduler runs per call (rematSchedulerReserveScratch):
+site RematScratch.c             rematStepScratchBytes 2 lossFunctions[CE].forwardScratch / .backwardScratch (crossEntropyForwardScratchBytes, crossEntropySoftmaxBackwardScratchBytes)
+site OpTable.c                  opForwardScratchBytes 1 opFunctions[].forwardScratch: the HAR layers' forward sizing functions (roots; opNoScratchForward for ReLU and Flatten)
+site OpTable.c                  opBackwardScratchBytes 1 opFunctions[].backwardScratch: the HAR layers' backward sizing functions (roots; opNoScratchBackward for ReLU and Flatten)
+site ExecuteOp.c                executeOpDescScratchBytes 1 arm->kernelScratch: NULL on every HAR arm (the LayerNorm stats and MHA core kernels only), never taken
+site OpTable.c                  opForwardScratchBytesMeasured 1 opFunctions[].forward (opUnaryForward) on a measuring region: the measured sizing, never on the step (the ephemeral scheduler's LIVENESS spec does not set measureScratch)
+site OpTable.c                  opBackwardScratchBytesMeasured 1 opFunctions[].backward (opUnaryBackward) on a measuring region: the measured sizing, never on the step (the ephemeral scheduler's LIVENESS spec does not set measureScratch)
 site TensorConversion.c         convertTensor         1 conversionMatrix cells: FLOAT32 -> BFP (the float head's one conversion), BFP -> FLOAT32 (loss value, the float head's logits and BFP label)
 site Optimizer.c                optimizerStep         1 optimizerFunctions[SGD_M].step (sgdStepM)
 site OdtHook.c                  odtHookFire           1 the application's phase hook (odtHookSet): none in the HAR trainer, a host timer in timing builds; outside the objects
@@ -48,17 +56,21 @@ exclude AdaptiveAvgPool1d.c adaptiveAvgPool1dBackward               AdaptiveAvgP
 exclude AdaptiveAvgPool1d.c adaptiveAvgPool1dBackwardKernelBfp      AdaptiveAvgPool1d: not a HAR layer (its layerFunctions[] entry and kernels)
 exclude AdaptiveAvgPool1d.c adaptiveAvgPool1dBackwardKernelFloat    AdaptiveAvgPool1d: not a HAR layer (its layerFunctions[] entry and kernels)
 exclude AdaptiveAvgPool1d.c adaptiveAvgPool1dBackwardKernelSymInt32 AdaptiveAvgPool1d: not a HAR layer (its layerFunctions[] entry and kernels)
+exclude AdaptiveAvgPool1d.c adaptiveAvgPool1dBackwardScratchBytes   AdaptiveAvgPool1d: not a HAR layer (its opFunctions[] scratch sizing)
 exclude AdaptiveAvgPool1d.c adaptiveAvgPool1dCalcOutputShape        AdaptiveAvgPool1d: not a HAR layer (its layerFunctions[] entry and kernels)
 exclude AdaptiveAvgPool1d.c adaptiveAvgPool1dForward                AdaptiveAvgPool1d: not a HAR layer (its layerFunctions[] entry and kernels)
 exclude AdaptiveAvgPool1d.c adaptiveAvgPool1dForwardKernel          AdaptiveAvgPool1d: not a HAR layer (its layerFunctions[] entry and kernels)
 exclude AdaptiveAvgPool1d.c adaptiveAvgPool1dForwardKernelBfp       AdaptiveAvgPool1d: not a HAR layer (its layerFunctions[] entry and kernels)
 exclude AdaptiveAvgPool1d.c adaptiveAvgPool1dForwardKernelSymInt32  AdaptiveAvgPool1d: not a HAR layer (its layerFunctions[] entry and kernels)
+exclude AdaptiveAvgPool1d.c adaptiveAvgPool1dForwardScratchBytes    AdaptiveAvgPool1d: not a HAR layer (its opFunctions[] scratch sizing)
 exclude Add.c               addFloats                               element-wise op callback of the float/int arithmetic ops: no HAR op calls them
 exclude AddLayer.c          addBackward                             ADD: the DAG fan-in op (its opFunctions[] row and kernels): HAR is a chain
+exclude AddLayer.c          addBackwardScratchBytes                 ADD: the DAG fan-in op (its opFunctions[] row and kernels): HAR is a chain
 exclude AddLayer.c          addBfpDxCopyKernel                      ADD: the DAG fan-in op (its opFunctions[] row and kernels): HAR is a chain
 exclude AddLayer.c          addBfpRawKernel                         ADD: the DAG fan-in op (its opFunctions[] row and kernels): HAR is a chain
 exclude AddLayer.c          addFloatKernel                          ADD: the DAG fan-in op (its opFunctions[] row and kernels): HAR is a chain
 exclude AddLayer.c          addForward                              ADD: the DAG fan-in op (its opFunctions[] row and kernels): HAR is a chain
+exclude AddLayer.c          addForwardScratchBytes                  ADD: the DAG fan-in op (its opFunctions[] row and kernels): HAR is a chain
 exclude AddLayer.c          addShape                                ADD: the DAG fan-in op (its opFunctions[] row and kernels): HAR is a chain
 exclude AddLayer.c          addSymInt32Kernel                       ADD: the DAG fan-in op (its opFunctions[] row and kernels): HAR is a chain
 exclude AvgPool1d.c         avgPool1dBackwardKernelFloat            FLOAT32 arm kernel: every HAR wire and param is BFP (WIRE / PARAM / FULL gates)
@@ -68,8 +80,18 @@ exclude AvgPool1d.c         avgPool1dForwardKernelSymInt32          SYM_INT32 ar
 exclude BatchNorm1d.c       batchNorm1dBackward                     BatchNorm1d: not a HAR layer (its layerFunctions[] entry and kernels)
 exclude BatchNorm1d.c       batchNorm1dCalcOutputShape              BatchNorm1d: not a HAR layer (its layerFunctions[] entry and kernels)
 exclude BatchNorm1d.c       batchNorm1dForward                      BatchNorm1d: not a HAR layer (its layerFunctions[] entry and kernels)
+exclude BatchNorm1d.c       batchNorm1dForwardScratchBytes          BatchNorm1d: not a HAR layer (its opFunctions[] scratch sizing)
 exclude BatchNorm1d.c       bnForwardKernelFloat                    BatchNorm1d: not a HAR layer (its layerFunctions[] entry and kernels)
 exclude Bernoulli.c         bernoulliFillMaskReference              Bernoulli mask fill: Dropout only, no Dropout in HAR
+exclude ClsPosEmbed.c       clsPosEmbedBackward                     ClsPosEmbed: not a HAR layer (its layerFunctions[] entry and kernels)
+exclude ClsPosEmbed.c       clsPosEmbedBackwardScratchBytes         ClsPosEmbed: not a HAR layer (its layerFunctions[] entry and kernels)
+exclude ClsPosEmbed.c       clsPosEmbedCalcOutputShape              ClsPosEmbed: not a HAR layer (its layerFunctions[] entry and kernels)
+exclude ClsPosEmbed.c       clsPosEmbedClsGradKernel                ClsPosEmbed: not a HAR layer (its layerFunctions[] entry and kernels)
+exclude ClsPosEmbed.c       clsPosEmbedDxKernel                     ClsPosEmbed: not a HAR layer (its layerFunctions[] entry and kernels)
+exclude ClsPosEmbed.c       clsPosEmbedForward                      ClsPosEmbed: not a HAR layer (its layerFunctions[] entry and kernels)
+exclude ClsPosEmbed.c       clsPosEmbedForwardKernel                ClsPosEmbed: not a HAR layer (its layerFunctions[] entry and kernels)
+exclude ClsPosEmbed.c       clsPosEmbedForwardScratchBytes          ClsPosEmbed: not a HAR layer (its layerFunctions[] entry and kernels)
+exclude ClsPosEmbed.c       clsPosEmbedPosGradKernel                ClsPosEmbed: not a HAR layer (its layerFunctions[] entry and kernels)
 exclude Conv1d.c            biasGradKernelBfp                       float-bridge grad kernel (FIXED_SCALE or non-BFP grad): the FULL GATE requires BFP grads under DYNAMIC_RESCALE
 exclude Conv1d.c            biasGradKernelFloat                     FLOAT32 arm kernel: every HAR wire and param is BFP (WIRE / PARAM / FULL gates)
 exclude Conv1d.c            biasGradKernelSym                       SYM arm kernel: every HAR wire and param is BFP (WIRE / PARAM / FULL gates)
@@ -84,8 +106,10 @@ exclude Conv1dTransposed.c  biasGradKernelBfp                       ConvTranspos
 exclude Conv1dTransposed.c  biasGradKernelFloat                     ConvTranspose1d: not a HAR layer (its layerFunctions[] entry and kernels)
 exclude Conv1dTransposed.c  biasGradKernelSym                       ConvTranspose1d: not a HAR layer (its layerFunctions[] entry and kernels)
 exclude Conv1dTransposed.c  conv1dTransposedBackward                ConvTranspose1d: not a HAR layer (its layerFunctions[] entry and kernels)
+exclude Conv1dTransposed.c  conv1dTransposedBackwardScratchBytes    ConvTranspose1d: not a HAR layer (its opFunctions[] scratch sizing)
 exclude Conv1dTransposed.c  conv1dTransposedCalcOutputShape         ConvTranspose1d: not a HAR layer (its layerFunctions[] entry and kernels)
 exclude Conv1dTransposed.c  conv1dTransposedForward                 ConvTranspose1d: not a HAR layer (its layerFunctions[] entry and kernels)
+exclude Conv1dTransposed.c  conv1dTransposedForwardScratchBytes     ConvTranspose1d: not a HAR layer (its opFunctions[] scratch sizing)
 exclude Conv1dTransposed.c  forwardKernelBfp                        ConvTranspose1d: not a HAR layer (its layerFunctions[] entry and kernels)
 exclude Conv1dTransposed.c  forwardKernelFloat                      ConvTranspose1d: not a HAR layer (its layerFunctions[] entry and kernels)
 exclude Conv1dTransposed.c  forwardKernelSym                        ConvTranspose1d: not a HAR layer (its layerFunctions[] entry and kernels)
@@ -100,8 +124,10 @@ exclude Conv2d.c            biasGradKernelBfpRaw                    Conv2d: not 
 exclude Conv2d.c            biasGradKernelFloat                     Conv2d: not a HAR layer (its layerFunctions[] entry and kernels)
 exclude Conv2d.c            biasGradKernelSym                       Conv2d: not a HAR layer (its layerFunctions[] entry and kernels)
 exclude Conv2d.c            conv2dBackward                          Conv2d: not a HAR layer (its layerFunctions[] entry and kernels)
+exclude Conv2d.c            conv2dBackwardScratchBytes              Conv2d: not a HAR layer (its opFunctions[] scratch sizing)
 exclude Conv2d.c            conv2dCalcOutputShape                   Conv2d: not a HAR layer (its layerFunctions[] entry and kernels)
 exclude Conv2d.c            conv2dForward                           Conv2d: not a HAR layer (its layerFunctions[] entry and kernels)
+exclude Conv2d.c            conv2dForwardScratchBytes               Conv2d: not a HAR layer (its opFunctions[] scratch sizing)
 exclude Conv2d.c            forwardKernelBfpRaw                     Conv2d: not a HAR layer (its layerFunctions[] entry and kernels)
 exclude Conv2d.c            forwardKernelFloat                      Conv2d: not a HAR layer (its layerFunctions[] entry and kernels)
 exclude Conv2d.c            forwardKernelSym                        Conv2d: not a HAR layer (its layerFunctions[] entry and kernels)
@@ -117,10 +143,19 @@ exclude Dropout.c           dropoutBackward                         Dropout: not
 exclude Dropout.c           dropoutCalcOutputShape                  Dropout: not a HAR layer (its layerFunctions[] entry and kernels)
 exclude Dropout.c           dropoutForward                          Dropout: not a HAR layer (its layerFunctions[] entry and kernels)
 exclude ExecuteOp.c         executeOpIdentityKernel                 identity kernel of the GroupNorm / LayerNorm / PPCA ops: not on the HAR step
+exclude Gelu.c              geluBackward                            GELU: not a HAR layer (its layerFunctions[] entry and kernels)
+exclude Gelu.c              geluBackwardKernel                      GELU: not a HAR layer (its layerFunctions[] entry and kernels)
+exclude Gelu.c              geluBackwardScratchBytes                GELU: not a HAR layer (its layerFunctions[] entry and kernels)
+exclude Gelu.c              geluForward                             GELU: not a HAR layer (its layerFunctions[] entry and kernels)
+exclude Gelu.c              geluForwardKernel                       GELU: not a HAR layer (its layerFunctions[] entry and kernels)
+exclude Gelu.c              geluForwardScratchBytes                 GELU: not a HAR layer (its layerFunctions[] entry and kernels)
 exclude GlobalAvgPool2d.c   globalAvgPool2dBackward                 GlobalAvgPool2d: not a HAR layer (its layerFunctions[] entry and kernels)
+exclude GlobalAvgPool2d.c   globalAvgPool2dBackwardScratchBytes     GlobalAvgPool2d: not a HAR layer (its opFunctions[] scratch sizing)
 exclude GlobalAvgPool2d.c   globalAvgPool2dCalcOutputShape          GlobalAvgPool2d: not a HAR layer (its layerFunctions[] entry and kernels)
 exclude GlobalAvgPool2d.c   globalAvgPool2dForward                  GlobalAvgPool2d: not a HAR layer (its layerFunctions[] entry and kernels)
+exclude GlobalAvgPool2d.c   globalAvgPool2dForwardScratchBytes      GlobalAvgPool2d: not a HAR layer (its opFunctions[] scratch sizing)
 exclude GroupNorm.c         groupNormBackward                       GroupNorm: not a HAR layer (its layerFunctions[] entry and kernels)
+exclude GroupNorm.c         groupNormBackwardScratchBytes           GroupNorm: not a HAR layer (its opFunctions[] scratch sizing)
 exclude GroupNorm.c         groupNormCalcOutputShape                GroupNorm: not a HAR layer (its layerFunctions[] entry and kernels)
 exclude GroupNorm.c         groupNormDbetaKernelBfp                 GroupNorm: not a HAR layer (its layerFunctions[] entry and kernels)
 exclude GroupNorm.c         groupNormDgammaKernelBfp                GroupNorm: not a HAR layer (its layerFunctions[] entry and kernels)
@@ -129,12 +164,14 @@ exclude GroupNorm.c         groupNormForward                        GroupNorm: n
 exclude GroupNorm.c         groupNormForwardKernelBfp               GroupNorm: not a HAR layer (its layerFunctions[] entry and kernels)
 exclude GroupNorm.c         groupNormForwardKernelFloat             GroupNorm: not a HAR layer (its layerFunctions[] entry and kernels)
 exclude GroupNorm.c         groupNormForwardKernelSym               GroupNorm: not a HAR layer (its layerFunctions[] entry and kernels)
+exclude GroupNorm.c         groupNormForwardScratchBytes            GroupNorm: not a HAR layer (its opFunctions[] scratch sizing)
 exclude Layer.c             addChainBackwardStub                    the ADD row of layerFunctions[] (exits: ADD runs through opFunctions[]): HAR is a chain
 exclude Layer.c             addChainForwardStub                     the ADD row of layerFunctions[] (exits: ADD runs through opFunctions[]): HAR is a chain
 exclude Layer.c             addChainShapeStub                       the ADD row of layerFunctions[] (exits: ADD runs through opFunctions[]): HAR is a chain
 exclude LayerConfigAccess.c layerForwardNonFloat32Field             FLOAT32-model check of the stacked paths (micro-batch m > 1, stacked eval): HAR trains at m = 1
 exclude LayerConfigAccess.c layerNonFloat32Field                    FLOAT32-model check of the stacked paths (micro-batch m > 1, stacked eval): HAR trains at m = 1
 exclude LayerNorm.c         layerNormBackward                       LayerNorm: not a HAR layer (its layerFunctions[] entry and kernels)
+exclude LayerNorm.c         layerNormBackwardScratchBytes           LayerNorm: not a HAR layer (its opFunctions[] scratch sizing)
 exclude LayerNorm.c         layerNormCalcOutputShape                LayerNorm: not a HAR layer (its layerFunctions[] entry and kernels)
 exclude LayerNorm.c         layerNormDbetaKernelBfp                 LayerNorm: not a HAR layer (its layerFunctions[] entry and kernels)
 exclude LayerNorm.c         layerNormDgammaKernelBfp                LayerNorm: not a HAR layer (its layerFunctions[] entry and kernels)
@@ -143,6 +180,8 @@ exclude LayerNorm.c         layerNormForward                        LayerNorm: n
 exclude LayerNorm.c         layerNormForwardKernelBfp               LayerNorm: not a HAR layer (its layerFunctions[] entry and kernels)
 exclude LayerNorm.c         layerNormForwardKernelFloat             LayerNorm: not a HAR layer (its layerFunctions[] entry and kernels)
 exclude LayerNorm.c         layerNormForwardKernelSym               LayerNorm: not a HAR layer (its layerFunctions[] entry and kernels)
+exclude LayerNorm.c         layerNormForwardScratchBytes            LayerNorm: not a HAR layer (its opFunctions[] scratch sizing)
+exclude LayerNorm.c         layerNormStatsKernelScratch             LayerNorm: not a HAR layer (its layerFunctions[] entry and kernels)
 exclude Linear.c            biasGradKernelBfp                       float-bridge grad kernel (FIXED_SCALE or non-BFP grad): the FULL GATE requires BFP grads under DYNAMIC_RESCALE
 exclude Linear.c            biasGradKernelFloat                     FLOAT32 arm kernel: every HAR wire and param is BFP (WIRE / PARAM / FULL gates)
 exclude Linear.c            biasGradKernelSym                       SYM arm kernel: every HAR wire and param is BFP (WIRE / PARAM / FULL gates)
@@ -153,20 +192,36 @@ exclude Linear.c            propLossKernelSym                       SYM arm kern
 exclude Linear.c            weightGradKernelBfp                     float-bridge grad kernel (FIXED_SCALE or non-BFP grad): the FULL GATE requires BFP grads under DYNAMIC_RESCALE
 exclude Linear.c            weightGradKernelFloat                   FLOAT32 arm kernel: every HAR wire and param is BFP (WIRE / PARAM / FULL gates)
 exclude Linear.c            weightGradKernelSym                     SYM arm kernel: every HAR wire and param is BFP (WIRE / PARAM / FULL gates)
-exclude LrScheduler.c       cosineAnnealingLrComputeLr              LR schedule: per epoch in trainingRun, outside the step; bfp8full runs LR_SCHEDULE=none
-exclude LrScheduler.c       exponentialLrComputeLr                  LR schedule: per epoch in trainingRun, outside the step; bfp8full runs LR_SCHEDULE=none
-exclude LrScheduler.c       linearWarmupLrComputeLr                 LR schedule: per epoch in trainingRun, outside the step; bfp8full runs LR_SCHEDULE=none
-exclude LrScheduler.c       stepLrComputeLr                         LR schedule: per epoch in trainingRun, outside the step; bfp8full runs LR_SCHEDULE=none
+exclude LrScheduler.c       cosineAnnealingLrComputeLr              LR schedule: per epoch in trainingRun, outside the step, or per optimizer step (lrStepPerOptimizerStep, never set by the HAR trainer); bfp8full runs LR_SCHEDULE=none
+exclude LrScheduler.c       exponentialLrComputeLr                  LR schedule: per epoch in trainingRun, outside the step, or per optimizer step (lrStepPerOptimizerStep, never set by the HAR trainer); bfp8full runs LR_SCHEDULE=none
+exclude LrScheduler.c       linearWarmupLrComputeLr                 LR schedule: per epoch in trainingRun, outside the step, or per optimizer step (lrStepPerOptimizerStep, never set by the HAR trainer); bfp8full runs LR_SCHEDULE=none
+exclude LrScheduler.c       stepLrComputeLr                         LR schedule: per epoch in trainingRun, outside the step, or per optimizer step (lrStepPerOptimizerStep, never set by the HAR trainer); bfp8full runs LR_SCHEDULE=none
+exclude LrScheduler.c       warmupCosineLrComputeLr                 LR schedule: per epoch in trainingRun, outside the step, or per optimizer step (lrStepPerOptimizerStep, never set by the HAR trainer); bfp8full runs LR_SCHEDULE=none
 exclude MSE.c               computeMeanDivisorMSE                   MSE: the HAR loss is CrossEntropy (lossFunctions[CROSS_ENTROPY])
 exclude MSE.c               computeMeanScaleMSE                     MSE: the HAR loss is CrossEntropy (lossFunctions[CROSS_ENTROPY])
 exclude MSE.c               mseLossBackward                         MSE: the HAR loss is CrossEntropy (lossFunctions[CROSS_ENTROPY])
+exclude MSE.c               mseLossBackwardScratchBytes             MSE: the HAR loss is CrossEntropy (lossFunctions[CROSS_ENTROPY])
 exclude MSE.c               mseLossForward                          MSE: the HAR loss is CrossEntropy (lossFunctions[CROSS_ENTROPY])
+exclude MSE.c               mseLossForwardScratchBytes              MSE: the HAR loss is CrossEntropy (lossFunctions[CROSS_ENTROPY])
 exclude MaxPool1d.c         maxPool1dBackwardKernelFloat            FLOAT32 arm kernel: every HAR wire and param is BFP (WIRE / PARAM / FULL gates)
 exclude MaxPool1d.c         maxPool1dBackwardKernelSymInt32         SYM_INT32 arm kernel: every HAR wire and param is BFP (WIRE / PARAM / FULL gates)
 exclude MaxPool1d.c         maxPool1dForwardKernel                  FLOAT32 arm kernel: every HAR wire and param is BFP (WIRE / PARAM / FULL gates)
 exclude MaxPool1d.c         maxPool1dForwardKernelSymInt32          SYM_INT32 arm kernel: every HAR wire and param is BFP (WIRE / PARAM / FULL gates)
 exclude Model.c             compareNodeLayers                       qsort comparator of the model check for non-chain models: HAR is a chain
 exclude Mul.c               mulFloats                               element-wise op callback of the float/int arithmetic ops: no HAR op calls them
+exclude MultiHeadAttention.c mhaBackward                             MultiHeadAttention: not a HAR layer (its layerFunctions[] entry and kernels)
+exclude MultiHeadAttention.c mhaBackwardScratchBytes                 MultiHeadAttention: not a HAR layer (its layerFunctions[] entry and kernels)
+exclude MultiHeadAttention.c mhaBiasGradKernel                       MultiHeadAttention: not a HAR layer (its layerFunctions[] entry and kernels)
+exclude MultiHeadAttention.c mhaCalcOutputShape                      MultiHeadAttention: not a HAR layer (its layerFunctions[] entry and kernels)
+exclude MultiHeadAttention.c mhaCoreBackwardKernel                   MultiHeadAttention: not a HAR layer (its layerFunctions[] entry and kernels)
+exclude MultiHeadAttention.c mhaCoreBackwardKernelScratch            MultiHeadAttention: not a HAR layer (its layerFunctions[] entry and kernels)
+exclude MultiHeadAttention.c mhaCoreForwardKernel                    MultiHeadAttention: not a HAR layer (its layerFunctions[] entry and kernels)
+exclude MultiHeadAttention.c mhaCoreForwardKernelScratch             MultiHeadAttention: not a HAR layer (its layerFunctions[] entry and kernels)
+exclude MultiHeadAttention.c mhaForward                              MultiHeadAttention: not a HAR layer (its layerFunctions[] entry and kernels)
+exclude MultiHeadAttention.c mhaForwardScratchBytes                  MultiHeadAttention: not a HAR layer (its layerFunctions[] entry and kernels)
+exclude MultiHeadAttention.c mhaProjectKernel                        MultiHeadAttention: not a HAR layer (its layerFunctions[] entry and kernels)
+exclude MultiHeadAttention.c mhaPropKernel                           MultiHeadAttention: not a HAR layer (its layerFunctions[] entry and kernels)
+exclude MultiHeadAttention.c mhaWeightGradKernel                     MultiHeadAttention: not a HAR layer (its layerFunctions[] entry and kernels)
 exclude Optimizer.c         countParameter                          parameter-walk callback of optimizer construction: before training, outside the step
 exclude OptimizerApi.c      assignVisited                           parameter-walk callback of optimizer construction: before training, outside the step
 exclude OptimizerApi.c      fillSlot                                parameter-walk callback of optimizer construction: before training, outside the step
@@ -185,11 +240,14 @@ exclude RematArena.c        rematArenaDeinit                        ARENA schedu
 exclude RematArena.c        rematArenaDone                          ARENA scheduler row and placement policies: the step's ephemeral scheduler is HEAP
 exclude RematArena.c        rematArenaEnd                           ARENA scheduler row and placement policies: the step's ephemeral scheduler is HEAP
 exclude RematArena.c        rematArenaNext                          ARENA scheduler row and placement policies: the step's ephemeral scheduler is HEAP
-exclude Sgd.c               sgdGetLr                                LR get / set: trainingRun per epoch (logging, schedule), outside the step
+exclude SelectToken.c       selectTokenBackward                     SelectToken: not a HAR layer (its layerFunctions[] entry and kernels)
+exclude SelectToken.c       selectTokenCalcOutputShape              SelectToken: not a HAR layer (its layerFunctions[] entry and kernels)
+exclude SelectToken.c       selectTokenForward                      SelectToken: not a HAR layer (its layerFunctions[] entry and kernels)
+exclude Sgd.c               sgdGetLr                                LR get / set: trainingRun per epoch (logging, schedule) and the per-optimizer-step schedule the HAR trainer never sets: outside the step
 exclude Sgd.c               sgdMFusedKernel                         SGD executeOp kernel of the non-BFP storage arms: BFP state + param run the in-place engines (rooted)
 exclude Sgd.c               sgdMParamKernel                         SGD executeOp kernel of the non-BFP storage arms: BFP state + param run the in-place engines (rooted)
 exclude Sgd.c               sgdMStateKernel                         SGD executeOp kernel of the non-BFP storage arms: BFP state + param run the in-place engines (rooted)
-exclude Sgd.c               sgdSetLr                                LR get / set: trainingRun per epoch (logging, schedule), outside the step
+exclude Sgd.c               sgdSetLr                                LR get / set: trainingRun per epoch (logging, schedule) and the per-optimizer-step schedule the HAR trainer never sets: outside the step
 exclude Sgd.c               sgdUpdateKernel                         SGD executeOp kernel of the non-BFP storage arms: BFP state + param run the in-place engines (rooted)
 exclude TensorConversion.c  convertAsymTensorToBfpTensor            conversionMatrix cell ASYM -> BFP: the step converts only FLOAT32 -> BFP, BFP -> FLOAT32 and BFP_RAW -> BFP
 exclude TensorConversion.c  convertAsymTensorToFloatTensor          conversionMatrix cell ASYM -> FLOAT32: the step converts only FLOAT32 -> BFP, BFP -> FLOAT32 and BFP_RAW -> BFP
@@ -263,6 +321,7 @@ boundary Sgd.c                  sgdStepM                     Sgd.c              
 boundary Softmax.c              softmaxBackward              Softmax.c           bfpRequireNoBfpWire                    standalone Softmax backward: HAR never runs it (CrossEntropy's combined p - y replaces it)
 boundary Softmax.c              softmaxBackward              Softmax.c           softmaxVjpRows                         standalone Softmax backward: HAR never runs it (CrossEntropy's combined p - y replaces it)
 boundary TrainingBatchDefault.c trainingBatchDefault         TrainingBatchDefault.c trainingBatchStacked                   micro-batch m > 1 path: HAR trains at m = 1
+boundary TrainingEpochDefault.c trainingEpochDefault         LrScheduler.c       lrSchedulerStep                        per-optimizer-step LR schedule (perStepLr): NULL unless trainingRunOptions_t.lrStepPerOptimizerStep, which the HAR trainer never sets; bfp8full runs LR_SCHEDULE=none
 #
 # ---- Executed on the step (har_train_step_trace.txt), walked by no root ------
 # The roots file's `trace` line: every <translation unit, function> of the
@@ -275,7 +334,6 @@ boundary TrainingBatchDefault.c trainingBatchDefault         TrainingBatchDefaul
 # Inside the stopped float boundaries (the loss island; the samples cross no
 # float boundary any more -- they are pre-converted):
 trace-exclude CrossEntropy.c      crossEntropyForwardFloat  the loss VALUE's float core: stopped under CrossEntropy.c:crossEntropyForward
-trace-exclude Softmax.c           softmaxValuesFloat        the float head's FLOAT32 Softmax: inside the softmaxForwardKernel island root
 trace-exclude TensorConversion.c  packFloatBufferAsBfp      FLOAT32 -> BFP packing: inside the float head's convertFloatTensorToBfpTensor boundary root
 trace-exclude TensorConversion.c  deriveBfpStoredExponent   FLOAT32 -> BFP block exponent: inside the float head's convertFloatTensorToBfpTensor boundary root
 trace-exclude Quantization.c      bfpGroupScale             the float scale of a block: only the float head's FLOAT32 <-> BFP boundary roots and dequantChunkToFloat reach it

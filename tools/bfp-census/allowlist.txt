@@ -22,21 +22,24 @@ TensorConversion.c:convertBfpTensorToFloat32Tensor convertBfpTensorToFloat32Tens
 Conv1d.c:forwardKernelBfpRaw conv1dKernelBfpRaw __aeabi_uidivmod 2
 Conv1d.c:forwardKernelBfpRaw conv1dKernelBfpRaw __aeabi_uidiv 1
 Conv1d.c:forwardKernelBfpRaw conv1dKernelBfpRawWalk __aeabi_uidiv 2
-# Shared window geometry (per call) and window slice (per OUTPUT element).
-Conv1d.c:forwardKernelBfpRaw windowGeometry1dCalc __aeabi_uidiv 3
+# Shared window geometry (per call) and window slice (per OUTPUT element). The
+# geometry's four sites are one division by the stride per padding arm (VALID,
+# SAME, EXPLICIT, CAUSAL's ceil): a call takes one. HAR's Conv1d layers pad SAME,
+# its pools VALID; the CAUSAL arm (Conv1d only) never runs on the step.
+Conv1d.c:forwardKernelBfpRaw windowGeometry1dCalc __aeabi_uidiv 4
 Conv1d.c:forwardKernelBfpRaw windowSlice1dAt __aeabi_uidiv 2
 
 # ---- MaxPool1d ---------------------------------------------------------------
 # Two bfpGroupAt recomputes (per group change); shared window math as above.
 MaxPool1d.c:maxPool1dForwardKernelBfpRaw maxPool1dForwardKernelBfpRaw __aeabi_uidiv 2
-MaxPool1d.c:maxPool1dForwardKernelBfpRaw windowGeometry1dCalc __aeabi_uidiv 3
+MaxPool1d.c:maxPool1dForwardKernelBfpRaw windowGeometry1dCalc __aeabi_uidiv 4
 MaxPool1d.c:maxPool1dForwardKernelBfpRaw windowSlice1dAt __aeabi_uidiv 2
 
 # ---- AvgPool1d ---------------------------------------------------------------
 # One bfpGroupAt recompute; shared window math as above. The mean is an
 # exponent shift: BFP math takes a power-of-two K only (ruling R1).
 AvgPool1d.c:avgPool1dForwardKernelBfpRaw avgPool1dForwardKernelBfpRaw __aeabi_uidiv 1
-AvgPool1d.c:avgPool1dForwardKernelBfpRaw windowGeometry1dCalc __aeabi_uidiv 3
+AvgPool1d.c:avgPool1dForwardKernelBfpRaw windowGeometry1dCalc __aeabi_uidiv 4
 AvgPool1d.c:avgPool1dForwardKernelBfpRaw windowSlice1dAt __aeabi_uidiv 2
 
 # ---- Linear ------------------------------------------------------------------
@@ -76,7 +79,7 @@ Conv1d.c:propLossKernelBfp convTranspose1dKernelBfpScatterWalk __aeabi_uidiv 2
 # divisions by the dilation (the FLOAT32 scatter calls the same helper).
 Conv1d.c:propLossKernelBfp convTValidTapRange __aeabi_uidiv 3
 # Shared window geometry via convT1dResolveGeometry (per call).
-Conv1d.c:propLossKernelBfp windowGeometry1dCalc __aeabi_uidiv 3
+Conv1d.c:propLossKernelBfp windowGeometry1dCalc __aeabi_uidiv 4
 
 # ---- Conv1d weightGrad into BFP grads (weightGradKernelBfpRaw) ----------------
 # The shared scatter (weightGradBfpScatter, the C4 loop, unchanged): two uidiv at
@@ -91,7 +94,7 @@ Conv1d.c:weightGradKernelBfpRaw weightGradBfpScatterWalk __aeabi_uidiv 2
 Conv1d.c:weightGradKernelBfpRaw Conv1d.c:weightGradKernelBfpRaw __aeabi_uidiv 1
 # Shared window geometry (per call), tap ranges (per tap, per call) and window
 # slice (per (batch, output channel, output position) -- the FLOAT32 loop's own).
-Conv1d.c:weightGradKernelBfpRaw windowGeometry1dCalc __aeabi_uidiv 3
+Conv1d.c:weightGradKernelBfpRaw windowGeometry1dCalc __aeabi_uidiv 4
 Conv1d.c:weightGradKernelBfpRaw windowTapOutputRange1d __aeabi_uidiv 2
 Conv1d.c:weightGradKernelBfpRaw windowSlice1dAt __aeabi_uidiv 2
 
@@ -164,10 +167,10 @@ TensorConversion.c:convertFloatTensorToBfpTensor convertFloatTensorToBfpTensor
 # only, ruling R1), no division.
 MaxPool1d.c:maxPool1dBackwardKernelBfpRaw maxPool1dBackwardKernelBfpRaw __aeabi_uidiv 1
 MaxPool1d.c:maxPool1dBackwardKernelBfpRaw maxPool1dBackwardBfpWalk __aeabi_uidiv 1
-MaxPool1d.c:maxPool1dBackwardKernelBfpRaw windowGeometry1dCalc __aeabi_uidiv 3
+MaxPool1d.c:maxPool1dBackwardKernelBfpRaw windowGeometry1dCalc __aeabi_uidiv 4
 AvgPool1d.c:avgPool1dBackwardKernelBfpRaw avgPool1dBackwardKernelBfpRaw __aeabi_uidiv 1
 AvgPool1d.c:avgPool1dBackwardKernelBfpRaw avgPool1dBackwardBfpWalk __aeabi_uidiv 1
-AvgPool1d.c:avgPool1dBackwardKernelBfpRaw windowGeometry1dCalc __aeabi_uidiv 3
+AvgPool1d.c:avgPool1dBackwardKernelBfpRaw windowGeometry1dCalc __aeabi_uidiv 4
 AvgPool1d.c:avgPool1dBackwardKernelBfpRaw windowSlice1dAt __aeabi_uidiv 2
 
 # ---- Softmax dx (the integer VJP, softmaxBackwardKernelBfp) --------------------
@@ -209,8 +212,16 @@ TrainingRng.c:trainingRngUpdateKey rngFold __aeabi_uidivmod 2
 TrainingRng.c:trainingCallForIndex rngFold __aeabi_uidivmod 2
 # The remat wire table, built per calculate-grads call (the ephemeral HEAP
 # scheduler): a BFP wire's elements % groupSize check and its group count (the
-# shared rematBfpWireGrouping), once per WIRE per call.
-CalculateGradsSequential.c:calculateGradsSequential rematBfpWireGrouping __aeabi_uidivmod 1
+# shared rematBfpWireGrouping), once per WIRE per call. The arm build inlines
+# its one uidivmod into both callers: the facts pass (setWireFacts) and the
+# header write (writeWireConfig).
+CalculateGradsSequential.c:calculateGradsSequential setWireFacts __aeabi_uidivmod 1
+CalculateGradsSequential.c:calculateGradsSequential writeWireConfig __aeabi_uidivmod 1
+# The plan's recompute cost (layerForwardCost, per layer per plan build, i.e. per
+# call): two uidiv in its MULTI_HEAD_ATTENTION arm (rows = inElements / embedDim,
+# samples = rows / seqLen); HAR has no attention layer, so they never run on the
+# step (HAR's layers take the multiply-only arms).
+CalculateGradsSequential.c:calculateGradsSequential layerForwardCost __aeabi_uidiv 2
 # The DAG fan-in grad accumulate (a wire with several consumers) runs only off a
 # chain: HAR is a chain, so it never runs on the step (absent from the trace).
 # Traversal stops there, else it walks the funnel's every dtype arm.
@@ -218,15 +229,16 @@ CalculateGradsSequential.c:calculateGradsSequential addAccumulate
 
 # ---- Reached through a pointer on every step (the indirect closure) ----------
 # The scheduler's per-call wire table also binds wires inside rematHeapNext
-# (s->fns->next): the same once-per-WIRE-per-call group-count check as above.
-RematHeap.c:rematHeapNext rematBfpWireGrouping __aeabi_uidivmod 1
+# (s->fns->next): the same once-per-WIRE-per-call group-count check as above,
+# inlined into the header write.
+RematHeap.c:rematHeapNext writeWireConfig __aeabi_uidivmod 1
 # The output-shape functions the wire table and the plan run per call
 # (layerFunctions[].calcOutputShape): the shared window geometry, the same
 # per-call uidivs the conv / pool forward kernels' entries above allow. Per
 # calculate-grads call, i.e. per SAMPLE with the ephemeral scheduler.
-Conv1d.c:conv1dCalcOutputShape windowGeometry1dCalc __aeabi_uidiv 3
-MaxPool1d.c:maxPool1dCalcOutputShape windowGeometry1dCalc __aeabi_uidiv 3
-AvgPool1d.c:avgPool1dCalcOutputShape windowGeometry1dCalc __aeabi_uidiv 3
+Conv1d.c:conv1dCalcOutputShape windowGeometry1dCalc __aeabi_uidiv 4
+MaxPool1d.c:maxPool1dCalcOutputShape windowGeometry1dCalc __aeabi_uidiv 4
+AvgPool1d.c:avgPool1dCalcOutputShape windowGeometry1dCalc __aeabi_uidiv 4
 # The BFP -> FLOAT32 dequant's chunk reader: part of that loss-facing boundary.
 TensorConversion.c:dequantChunkToFloat dequantChunkToFloat
 
@@ -251,7 +263,9 @@ OptimizerKeys.c:optimizerScaleStream rngFold __aeabi_uidivmod 2
 OptimizerKeys.c:optimizerUpdateOpKey rngFold __aeabi_uidivmod 2
 TrainingRng.c:trainingRngCallKey rngFold __aeabi_uidivmod 2
 # The trainer's first step enters the same interpreter as calculateGradsSequential:
-# its key fold and the per-wire table checks, as there.
+# its key fold, the per-wire table checks and the plan's cost arms, as there.
 CalculateGradsSequential.c:tracedGrads rngFold __aeabi_uidivmod 2
-CalculateGradsSequential.c:tracedGrads rematBfpWireGrouping __aeabi_uidivmod 1
+CalculateGradsSequential.c:tracedGrads setWireFacts __aeabi_uidivmod 1
+CalculateGradsSequential.c:tracedGrads writeWireConfig __aeabi_uidivmod 1
+CalculateGradsSequential.c:tracedGrads layerForwardCost __aeabi_uidiv 2
 CalculateGradsSequential.c:tracedGrads addAccumulate

@@ -210,11 +210,17 @@ CalculateGradsSequential.c:calculateGradsSequential rngFold __aeabi_uidivmod 2
 TrainingRng.c:trainingRngStepKey rngFold __aeabi_uidivmod 2
 TrainingRng.c:trainingRngUpdateKey rngFold __aeabi_uidivmod 2
 TrainingRng.c:trainingCallForIndex rngFold __aeabi_uidivmod 2
-# The remat wire table, built per calculate-grads call (the ephemeral HEAP
-# scheduler): a BFP wire's elements % groupSize check and its group count (the
-# shared rematBfpWireGrouping), once per WIRE per call. The arm build inlines
-# its one uidivmod into both callers: the facts pass (setWireFacts) and the
-# header write (writeWireConfig).
+# The remat wire table of the ephemeral HEAP scheduler, built per calculate-grads
+# call (per sample): a BFP wire's elements % groupSize check and its group count
+# (the shared rematBfpWireGrouping, one uidivmod; it divides for a grouped wire --
+# bfp8full's wire block is 16 -- and returns early for a per-tensor one). The arm
+# build inlines it into both callers. Per call, per BFP slab wire (the borrowed
+# input ACT 0 never divides), never per element:
+#   setWireFacts 3x -- the facts of rematWireTableInit, of the sizing pass's bind
+#     (rematHeapInit -> rematPlanScratchBytes) and of beginCall's bind;
+#   writeWireConfig 2x for an ACT or type-derived GRAD wire (the header writes of
+#     those two binds); for an inherited GRAD wire once in the sizing pass
+#     (rematWireTableDeriveInherited) and once per range open in rematHeapNext.
 CalculateGradsSequential.c:calculateGradsSequential setWireFacts __aeabi_uidivmod 1
 CalculateGradsSequential.c:calculateGradsSequential writeWireConfig __aeabi_uidivmod 1
 # The plan's recompute cost (layerForwardCost, per layer per plan build, i.e. per
@@ -228,9 +234,10 @@ CalculateGradsSequential.c:calculateGradsSequential layerForwardCost __aeabi_uid
 CalculateGradsSequential.c:calculateGradsSequential addAccumulate
 
 # ---- Reached through a pointer on every step (the indirect closure) ----------
-# The scheduler's per-call wire table also binds wires inside rematHeapNext
-# (s->fns->next): the same once-per-WIRE-per-call group-count check as above,
-# inlined into the header write.
+# rematHeapNext (s->fns->next) binds each range as it opens; an inherited GRAD wire
+# (the CE seed's, the dx of a ReLU or Flatten) re-derives its header there
+# (rematWireBind -> deriveInheritedHeader -> writeWireConfig): the same uidivmod as
+# above, once per inherited wire per range open.
 RematHeap.c:rematHeapNext writeWireConfig __aeabi_uidivmod 1
 # The output-shape functions the wire table and the plan run per call
 # (layerFunctions[].calcOutputShape): the shared window geometry, the same

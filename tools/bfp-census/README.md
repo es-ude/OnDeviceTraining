@@ -24,9 +24,13 @@ On macOS run `trace_step.py` with `CC=clang`: it builds with `$CC`, and a gcc bu
 
 The data files fit arm-none-eabi-gcc 10.3.1 (GNU Arm Embedded 10.3-2021.10), the compiler the
 Pico SDK builds of the training step use, so the census checks the code that runs on the board.
-Other versions inline differently (gcc 13 keeps `rematBfpWireGrouping` out of line and loads some
-pointers from literal pools), so their `--strict` runs report stale and uncovered entries; this
-includes devenv's Arm GNU 13.3, so run the census with gcc 10.3.1 first on `PATH`.
+Other versions inline differently, so their `--strict` runs report stale entries and hits. With
+devenv's Arm GNU 13.3, `rematBfpWireGrouping` stays out of line (five stale allow-list entries
+and one gated division) and `trainingEpochDefault` makes 6 indirect calls instead of 7. Run the
+census with gcc 10.3.1 first on `PATH`. The census reads every `*.c.obj` under the build
+directory, so build it with `cmake --build --preset arm_cross_m0plus` (the preset's target list),
+not an `all` build: the extra objects add pointer targets and trace functions the files do not
+cover.
 
 - `har_forward_roots.txt` (default): the HAR classifier's integer forward, the gate set.
   `forward_roots.txt`: every BFP forward kernel, including ops not yet integer (report).
@@ -44,7 +48,10 @@ includes devenv's Arm GNU 13.3, so run the census with gcc 10.3.1 first on `PATH
   (epoch and batch loops, the calculate-grads interpreter, the loss value, the
   optimizer step, the grad reset, the RNG keys) and the targets the step reaches only
   through a pointer (the remat HEAP scheduler's rows, every HAR layer's
-  `calcOutputShape`, the loader's `getBatch`); the --strict gate of the full path.
+  `calcOutputShape`, the scratch sizing that scheduler runs per call: each HAR layer's
+  `opFunctions[]` forward and backward sizer, the ReLU / Flatten no-scratch rows and the
+  CrossEntropy loss's two `lossFunctions[]` sizers; and the loader's `getBatch`); the --strict
+  gate of the full path.
   Its only float is the loss island of the float head and the loss value (both
   heads): the samples and labels are pre-converted to BFP, and the input layer's
   converting arm is a declared boundary.

@@ -73,6 +73,28 @@ Softmax.c                   softmaxCalcOutputShape
 OpTable.c                   opUnaryForward
 OpTable.c                   opUnaryBackward
 OpTable.c                   opUnaryShape
+# - the scratch sizing the same scheduler runs per call over the whole plan
+#   (rematSchedulerReserveScratch -> rematStepScratchBytes): every HAR layer's
+#   opFunctions[].forwardScratch / .backwardScratch (ReLU and Flatten take the
+#   no-scratch rows) and the loss's lossFunctions[CE].forwardScratch /
+#   .backwardScratch; the Softmax and input-layer backward sizing never runs (no
+#   such BACKWARD step), rooted like their layer entries;
+QuantizationLayer.c         quantizationForwardScratchBytes
+QuantizationLayer.c         quantizationBackwardScratchBytes
+Conv1d.c                    conv1dForwardScratchBytes
+Conv1d.c                    conv1dBackwardScratchBytes
+MaxPool1d.c                 maxPool1dForwardScratchBytes
+MaxPool1d.c                 maxPool1dBackwardScratchBytes
+AvgPool1d.c                 avgPool1dForwardScratchBytes
+AvgPool1d.c                 avgPool1dBackwardScratchBytes
+Linear.c                    linearForwardScratchBytes
+Linear.c                    linearBackwardScratchBytes
+Softmax.c                   softmaxForwardScratchBytes
+Softmax.c                   softmaxBackwardScratchBytes
+OpTable.c                   opNoScratchForward
+OpTable.c                   opNoScratchBackward
+CrossEntropy.c              crossEntropyForwardScratchBytes
+CrossEntropy.c              crossEntropySoftmaxBackwardScratchBytes
 # - the loader's batch assembly (dataLoader->getBatch, per batch); the samples
 #   come from the trainer's getSample, outside the objects;
 DataLoaderApi.c             getBatch
@@ -90,12 +112,17 @@ TensorConversion.c          dequantChunkToFloat
 Linear.c                    linearForwardBfpRaw
 Linear.c                    linearCalcPropLossBfp
 Linear.c                    linearCalcWeightGradsBfpRaw
+# (Linear's [rows, features] view of its wires, a no-op at HAR's rank 2)
+Linear.c                    linearRowsOf
 Softmax.c                   softmaxBfpRequireSingleRow
 Softmax.c                   softmaxRequireWire
 Softmax.c                   softmaxRequireShiftStream
 QuantizationLayer.c         quantizationRequireSameLayout
 AvgPool1d.c                 bfpWireAnchor
 MaxPool1d.c                 bfpWireAnchor
+# - the descriptor entry's region test (executeOpDesc self: false on the step, the
+#   measuring branch is the sizing pass's);
+Scratch.c                   odtScratchMeasuring
 # - the funnel's raw-output setup (executeOp self) and the parameter accessors;
 Quantization.c              initBfpRawQuantization
 Quantization.c              initBfpQConfigGrouped

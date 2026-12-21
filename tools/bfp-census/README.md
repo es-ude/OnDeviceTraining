@@ -22,6 +22,12 @@ uv run tools/bfp-census/trace_step.py               # regenerate har_train_step_
 
 On macOS run `trace_step.py` with `CC=clang`: it builds with `$CC`, and a gcc build there cannot be symbolized.
 
+The data files fit arm-none-eabi-gcc 10.3.1 (GNU Arm Embedded 10.3-2021.10), the compiler the
+Pico SDK builds of the training step use, so the census checks the code that runs on the board.
+Other versions inline differently (gcc 13 keeps `rematBfpWireGrouping` out of line and loads some
+pointers from literal pools), so their `--strict` runs report stale and uncovered entries; this
+includes devenv's Arm GNU 13.3, so run the census with gcc 10.3.1 first on `PATH`.
+
 - `har_forward_roots.txt` (default): the HAR classifier's integer forward, the gate set.
   `forward_roots.txt`: every BFP forward kernel, including ops not yet integer (report).
   `har_backward_roots.txt`: the HAR backward paths that are integer so far (today the

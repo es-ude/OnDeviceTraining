@@ -46,7 +46,9 @@ bool rematHeapNext(rematScheduler_t *s, rematStep_t *st) {
         /* The id comes from the range, never from rematGradId. */
         uint16_t w = p->ranges[r].wire;
         size_t bytes = rematWireBytes(s->wires, w);
-        uint8_t *b = reserveMemory(bytes); /* exact bytes: an exact right-boundary ASan redzone */
+        /* exact keyed bytes: an exact right-boundary ASan redzone (an eval tail's payload
+         * ends before it) */
+        uint8_t *b = reserveMemory(bytes);
         rematWireBind(s->wires, w, b);
     }
     *st = p->steps[s->walk.step];

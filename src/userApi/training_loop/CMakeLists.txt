@@ -29,4 +29,6 @@ target_link_libraries(TrainingLoopApi PRIVATE
         DataLoaderApi
         InferenceApi
         StorageApi
+        RematPlan
+        RematScheduler
 )

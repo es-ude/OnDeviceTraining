@@ -204,9 +204,10 @@ void rematHeapInitEval(rematScheduler_t *s, const model_t *m, const tensor_t *in
  * calls it. A caller may call it again between calls after a change the bind does not key (a
  * requantized parameter, a BFP group size), to learn the size a re-init would reserve; this
  * scheduler keeps its block. A keyed change (shape, frozen, wire dtype, loss) exits at the bind,
- * as a call would. lt: the scheduler's loss (required on a training scheduler); on an eval-only
- * one the loss it was sized for, NULL for none. Changes no scheduler field and reserves
- * nothing; exits inside a call. */
+ * as a call would, except that an eval-only scheduler binds in EVAL: an inputLike with a smaller
+ * dims[0] is admitted and the result is the need at its dims[0]. lt: the scheduler's loss (required
+ * on a training scheduler); on an eval-only one the loss it was sized for, NULL for none. Changes
+ * no scheduler field and reserves nothing; exits inside a call. */
 size_t rematPlanScratchBytes(rematScheduler_t *s, const model_t *m, const lossFuncType_t *lt,
                              const tensor_t *inputLike);
 /* NULL-safe and idempotent: the row's blocks (fns->deinit), the scratch block,
@@ -251,9 +252,11 @@ void rematSchedulerReport(const rematScheduler_t *s, rematReport_t *out);
 void rematBegin(rematScheduler_t *s, const model_t *m, lossConfig_t loss, tensor_t *input);
 /* An evaluation call on the same instance: the same guards and key check, then
  * the plan's EVAL program (FORWARD and LOSS_FORWARD only); no GRAD header is
- * written. The eval caller has only the loss type, which is all the bind
- * keys. On an eval-only scheduler lossType is not keyed: an inference
- * caller without a loss passes any value. */
+ * written. The key check also admits any smaller dims[0] than the key's and runs
+ * that shorter input as the no-scheduler path would; trainingRun's stacks lead with their rows,
+ * so for them it is an evaluation tail (rematWireTableBind). The eval caller has only
+ * the loss type, which is all the bind keys. On an eval-only scheduler lossType is not keyed: an
+ * inference caller without a loss passes any value. */
 void rematBeginEval(rematScheduler_t *s, const model_t *m, lossFuncType_t lossType,
                     tensor_t *input);
 bool rematNext(rematScheduler_t *s, rematStep_t *step);

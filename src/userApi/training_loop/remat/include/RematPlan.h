@@ -60,7 +60,9 @@ typedef struct rematWire {
                              that wire's id, REMAT_NONE otherwise (the CrossEntropy seed of a
                              BFP-declaring head is the last Softmax's dx: its propLossQ). The shape
                              is always ACT index's */
-    size_t bytes;         /* exact dtype-aware payload bytes, dims[0] = B (key); never padded */
+    size_t bytes; /* exact dtype-aware payload bytes at dims[0] = B (key): the slot size, which an
+                     evaluation tail's shorter payload keeps; never padded. ACT 0 has no slot:
+                     its bytes are the live input's, set at every table bind */
     size_t expCapacity; /* BFP exponent slots reserved in the slab; a bind needs numGroups <= it */
     uint32_t bindGen;   /* ++ on every rematWireBind; 0 after every rematWireTableBind */
     tensor_t *hdr; /* slab header; ACT 0: the caller's tensor between bind and unbind, else NULL */
@@ -158,9 +160,20 @@ void rematWireTableFree(rematWireTable_t *t);
  * Inherited GRAD headers are derived later, by rematWireBind. Reserves
  * nothing. An EVAL bind runs the same key check and ACT derivation but writes
  * no GRAD header: eval binds no GRAD wire. On an eval-only table lt is ignored: the
- * key holds no loss type and no runsBackward. */
+ * key holds no loss type and no runsBackward. An EVAL bind also takes any smaller dims[0],
+ * 1 <= dims[0] < B, and runs that shorter input as the no-scheduler path would; trainingRun's
+ * stacks lead with their rows, so for them it is an evaluation tail. It checks every wire key at
+ * the keyed dims[0], then writes the ACT headers at the live one; every slot keeps its keyed
+ * bytes, the size the plan placed. A TRAIN bind takes the exact key only. */
 void rematWireTableBind(rematWireTable_t *t, const model_t *m, lossFuncType_t lt, rematMode_t mode,
                         tensor_t *input);
+/* Whether an EVAL bind of s takes input by the bind's own input-key rule, without its exit: rank,
+ * order, dtype and every dim after dims[0] as keyed, and 1 <= dims[0] <= the keyed rows. For a
+ * caller that evaluates inputs of more than one shape with one scheduler (trainingRun): it hands
+ * s only to the calls whose input fits and runs the others without a scheduler. An
+ * uninitialised s (zeroed or deinitialised) exits by name, as at a begin. The model key is not
+ * asked: a changed model still exits at the bind. */
+bool rematEvalFitsKey(const rematScheduler_t *s, const tensor_t *input);
 void rematWireTableUnbind(rematWireTable_t *t); /* ACT 0 hdr = NULL, inPlace = NULL */
 /* After a TRAIN rematWireTableBind and outside a call: derives every inherited GRAD header's
  * content (config and shape) in id order, as rematWireBind would, and binds no data. Sizing

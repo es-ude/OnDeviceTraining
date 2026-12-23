@@ -1322,6 +1322,135 @@ void testEvalBindRunsTheFullKeyCheck(void) {
     freeModel(model, HAR_N);
 }
 
+/* An evaluation tail: EVAL binds 1 <= rows < B. The headers take the rows as
+ * an exact bind of a table keyed to them writes them; every slot keeps its keyed bytes, the size
+ * the plan placed; ACT 0, the caller's input, takes its live bytes. */
+void testEvalBindTakesFewerRowsThanTheKey(void) {
+    layer_t *model[HAR_N];
+    buildHar(model, false);
+    inputLike_t in;
+    rematWireTable_t *t =
+        initTable(model, HAR_N, CROSS_ENTROPY, makeInput(&in, (size_t[]){3, 9, 128}, 3, &g_floatQ));
+    size_t keyedBytes[32];
+    TEST_ASSERT_TRUE(t->numWires <= 32);
+    for (size_t id = 0; id < t->numWires; id++) {
+        keyedBytes[id] = t->wires[id].bytes;
+    }
+    for (size_t rows = 1; rows < 3; rows++) {
+        inputLike_t inShort;
+        tensor_t *x = makeInput(&inShort, (size_t[]){rows, 9, 128}, 3, &g_floatQ);
+        rematWireTable_t *oracle = initTable(model, HAR_N, CROSS_ENTROPY, x);
+        rematWireTableBind(oracle, &MODEL_CHAIN(model, HAR_N), CROSS_ENTROPY, REMAT_MODE_EVAL, x);
+        rematWireTableBind(t, &MODEL_CHAIN(model, HAR_N), CROSS_ENTROPY, REMAT_MODE_EVAL, x);
+        for (size_t j = 1; j <= HAR_N; j++) {
+            const shape_t *want = oracle->wires[j].hdr->shape;
+            assertDims(t->wires[j].hdr->shape, want->dimensions, want->numberOfDimensions);
+        }
+        TEST_ASSERT_EQUAL_size_t(oracle->wires[0].bytes, t->wires[0].bytes);
+        for (size_t id = 1; id < t->numWires; id++) {
+            TEST_ASSERT_EQUAL_size_t(keyedBytes[id], t->wires[id].bytes);
+        }
+        rematWireTableFree(oracle);
+    }
+    rematWireTableFree(t);
+    freeModel(model, HAR_N);
+}
+
+/* Zero rows is no chunk: the tail rule admits 1 <= rows < B only. */
+void testEvalBindExitsOnZeroRows(void) {
+    layer_t *model[1] = {makeRelu(&g_floatQ)};
+    inputLike_t in;
+    inputLike_t in0;
+    rematWireTable_t *t = initTable(model, 1, MSE, makeInput(&in, (size_t[]){2, 4}, 2, &g_floatQ));
+    tensor_t *x0 = makeInput(&in0, (size_t[]){0, 4}, 2, &g_floatQ);
+    ASSERT_EXITS_WITH_OUTPUT(
+        1, "key mismatch on wire ACT 0, field 'dims[0]': built 2, live 0",
+        rematWireTableBind(t, &MODEL_CHAIN(model, 1), MSE, REMAT_MODE_EVAL, x0));
+    rematWireTableFree(t);
+    freeModel(model, 1);
+}
+
+/* An EVAL bind takes a smaller dims[0] on a rank-1 key too, the [rows] stack of rank-0 samples
+ * (an (N,) array's): it binds a [4] tail of an [8] key, ACT 1 at the live rows in its keyed slot.
+ */
+void testEvalBindOnARank1KeyTakesATail(void) {
+    layer_t *model[1] = {makeRelu(&g_floatQ)};
+    inputLike_t in;
+    inputLike_t inShort;
+    rematWireTable_t *t = initTable(model, 1, MSE, makeInput(&in, (size_t[]){8}, 1, &g_floatQ));
+    tensor_t *x = makeInput(&inShort, (size_t[]){4}, 1, &g_floatQ);
+    ASSERT_EXITS_WITH_OUTPUT(
+        0, "", rematWireTableBind(t, &MODEL_CHAIN(model, 1), MSE, REMAT_MODE_EVAL, x));
+    rematWireTableBind(t, &MODEL_CHAIN(model, 1), MSE, REMAT_MODE_EVAL, x);
+    assertDims(t->wires[1].hdr->shape, (size_t[]){4}, 1);
+    TEST_ASSERT_EQUAL_size_t(32, t->wires[1].bytes);
+    TEST_ASSERT_EQUAL_size_t(16, t->wires[0].bytes);
+    rematWireTableFree(t);
+    freeModel(model, 1);
+}
+
+/* A tail admits fewer rows only: every other dim of ACT 0 stays exact, so a [1, 32] tail of a
+ * [2, 8] key (fewer bytes, but a row twice as long) exits naming dims[1]. */
+void testEvalBindOnATailExitsOnAnotherChangedDim(void) {
+    layer_t *model[1] = {makeRelu(&g_floatQ)};
+    inputLike_t in;
+    inputLike_t inShort;
+    rematWireTable_t *t = initTable(model, 1, MSE, makeInput(&in, (size_t[]){2, 8}, 2, &g_floatQ));
+    tensor_t *x = makeInput(&inShort, (size_t[]){1, 32}, 2, &g_floatQ);
+    ASSERT_EXITS_WITH_OUTPUT(
+        1, "key mismatch on wire ACT 0, field 'dims[1]': built 8, live 32",
+        rematWireTableBind(t, &MODEL_CHAIN(model, 1), MSE, REMAT_MODE_EVAL, x));
+    rematWireTableFree(t);
+    freeModel(model, 1);
+}
+
+/* A tail bind still checks the full wire key at the keyed rows: a BFP width edit (16 -> 8 bytes
+ * for 16 elements) exits there, though the edited tail (4 bytes) would fit the slot. */
+void testShortEvalBindStillExitsOnAWireByteEdit(void) {
+    uint8_t exponent[1];
+    bfpQConfig_t tmplQc;
+    initBfpQConfigInto(8, 8, HALF_AWAY, exponent, &tmplQc);
+    quantization_t tmplQ = {.type = BFP, .qConfig = &tmplQc};
+    layer_t *model[1] = {makeQuant(&tmplQ, &g_floatQ)};
+    inputLike_t in;
+    inputLike_t inShort;
+    rematWireTable_t *t = initTable(model, 1, MSE, makeInput(&in, (size_t[]){2, 8}, 2, &g_floatQ));
+    tensor_t *x = makeInput(&inShort, (size_t[]){1, 8}, 2, &g_floatQ);
+    tmplQc.mantissaBits = 4;
+    ASSERT_EXITS_WITH_OUTPUT(
+        1, "key mismatch on wire ACT 1, field 'bytes': built 16, live 8",
+        rematWireTableBind(t, &MODEL_CHAIN(model, 1), MSE, REMAT_MODE_EVAL, x));
+    rematWireTableFree(t);
+    freeModel(model, 1);
+}
+
+/* A tail binds no gradient wire, so a training table's gradient templates do not constrain it: a
+ * grouped BFP dx template (groupSize 4) divides the keyed 12 elements of GRAD 1 but not a 1-row
+ * tail's 6, and the EVAL tail still binds, with its ACT headers at the live rows. */
+void testEvalTailBindIgnoresTheGradientWireGrouping(void) {
+    uint8_t tmplExponents[3];
+    bfpQConfig_t tmplQc;
+    initBfpQConfigGroupedInto(8, 8, HALF_AWAY, 3, 4, tmplExponents, &tmplQc);
+    quantization_t groupedQ = {.type = BFP, .qConfig = &tmplQc};
+    layer_t *model[2] = {makeLinear(6, 6, false, 0), makeQuant(&g_floatQ, &groupedQ)};
+    inputLike_t in;
+    inputLike_t inShort;
+    rematWireTable_t *t = initTable(model, 2, MSE, makeInput(&in, (size_t[]){2, 6}, 2, &g_floatQ));
+    const rematWire_t *dx = &t->wires[t->numWires - 1u];
+    TEST_ASSERT_EQUAL_UINT8(REMAT_WIRE_GRAD, dx->kind);
+    TEST_ASSERT_EQUAL_UINT16(1, dx->index);
+    TEST_ASSERT_EQUAL_UINT16(REMAT_NONE, dx->inheritFrom);
+    TEST_ASSERT_EQUAL_size_t(3, dx->expCapacity);
+    tensor_t *x = makeInput(&inShort, (size_t[]){1, 6}, 2, &g_floatQ);
+    ASSERT_EXITS_WITH_OUTPUT(
+        0, "", rematWireTableBind(t, &MODEL_CHAIN(model, 2), MSE, REMAT_MODE_EVAL, x));
+    rematWireTableBind(t, &MODEL_CHAIN(model, 2), MSE, REMAT_MODE_EVAL, x);
+    assertDims(t->wires[1].hdr->shape, (size_t[]){1, 6}, 2);
+    assertDims(t->wires[2].hdr->shape, (size_t[]){1, 6}, 2);
+    rematWireTableFree(t);
+    freeModel(model, 2);
+}
+
 /* Forward wires copy the upstream order (ReLU, LayerNorm); a dx wire always
  * gets identity order, as the pre-remat driver's dx allocator did. */
 void testBindCopiesForwardOrderAndGivesGradsIdentityOrder(void) {
@@ -6860,6 +6989,12 @@ int main(void) {
     RUN_TEST(testEvalBindLeavesTheGradHeadersAsTheyAre);
     RUN_TEST(testEvalBindResetsTheBindGenerationsAndTheObservedPeak);
     RUN_TEST(testEvalBindRunsTheFullKeyCheck);
+    RUN_TEST(testEvalBindTakesFewerRowsThanTheKey);
+    RUN_TEST(testEvalBindExitsOnZeroRows);
+    RUN_TEST(testEvalBindOnARank1KeyTakesATail);
+    RUN_TEST(testEvalBindOnATailExitsOnAnotherChangedDim);
+    RUN_TEST(testShortEvalBindStillExitsOnAWireByteEdit);
+    RUN_TEST(testEvalTailBindIgnoresTheGradientWireGrouping);
     RUN_TEST(testBindCopiesForwardOrderAndGivesGradsIdentityOrder);
 #ifdef ODT_MEM_PROFILE
     RUN_TEST(testBindAllocatesNothing);

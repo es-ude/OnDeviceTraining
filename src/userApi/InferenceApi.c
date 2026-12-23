@@ -61,10 +61,14 @@ static void initBufferOutput(tensor_t *buffer, layer_t *currentLayer, size_t lay
     requireTransparentCopyWidth(currentLayer, layerIndex, "forward", inputQ, currentQ);
 
     size_t sizeDims = inputShape->numberOfDimensions;
+    /* Flatten yields rank 2 from any input rank (a [rows] stack of rank-0 samples included);
+     * every other layer keeps or lowers its input rank, so max(rank, 2) slots hold any output
+     * shape, as tableInit's maxRank. */
+    size_t slots = sizeDims > 2u ? sizeDims : 2u;
 
     shape_t *outShape = reserveMemory(sizeof(shape_t));
-    size_t *outDims = reserveMemory(sizeDims * sizeof(size_t));
-    size_t *outOrder = reserveMemory(sizeDims * sizeof(size_t));
+    size_t *outDims = reserveMemory(slots * sizeof(size_t));
+    size_t *outOrder = reserveMemory(slots * sizeof(size_t));
 
     outShape->dimensions = outDims;
     outShape->numberOfDimensions = sizeDims;

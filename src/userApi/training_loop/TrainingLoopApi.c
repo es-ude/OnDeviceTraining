@@ -17,6 +17,7 @@
 #include "LrScheduler.h"
 #include "Model.h"
 #include "Optimizer.h"
+#include "RematPlan.h"
 #include "StackGather.h"
 #include "StorageApi.h"
 #include "TensorApi.h"
@@ -223,8 +224,7 @@ static void requireNonEmptyFirstBatch(batch_t *firstBatch, const char *caller) {
     }
 }
 
-/* The NOMINAL eval sample count, the samples of the loader's full batches.
- * The chunk check and trainingRun's scheduler gate must count alike. */
+/* The NOMINAL eval sample count, the samples of the loader's full batches. */
 static size_t evalNominalCount(dataLoader_t *dataLoader) {
     return (dataLoader->getDatasetSize() / dataLoader->batchSize) * dataLoader->batchSize;
 }
@@ -242,6 +242,20 @@ static void requireEvaluableChunks(const model_t *model, dataLoader_t *dataLoade
     if (nominal > m && tail != 0) {
         requireUntrackedBatchNormsEvaluable(model, firstItem, tail, caller);
     }
+}
+
+/* The call for evaluation call callIndex on input: trainingCallForIndex's, holding the caller's
+ * scheduler only when input fits its key (rematEvalFitsKey). An input that does not fit
+ * evaluates without one, as with a NULL scheduler, so an eval set of other shapes or dtypes runs
+ * as it would without options->remat. */
+static const trainingCall_t *evalCallFor(const trainingCall_t *call, size_t callIndex,
+                                         const tensor_t *input, trainingCall_t *next,
+                                         rngKey_t *callKey) {
+    const trainingCall_t *c = trainingCallForIndex(call, callIndex, next, callKey);
+    if (c != NULL && c->remat != NULL && !rematEvalFitsKey(c->remat, input)) {
+        next->remat = NULL;
+    }
+    return c;
 }
 
 /* Runs once, on the first streamed sample of every evaluation, whatever m. */
@@ -328,7 +342,7 @@ static float evaluateChunk(const char *caller, const model_t *model, lossFuncTyp
     trainingCall_t next;
     rngKey_t callKey;
     inferenceStats_t *stats = inferenceFn(model, item, label, funcType, forwardReduction,
-                                          trainingCallForIndex(call, callIndex, &next, &callKey));
+                                          evalCallFor(call, callIndex, item, &next, &callKey));
     requireChunkOutput(caller, stats, rows, C, chunkFirst);
     if (counts != NULL) {
         const float *out = (const float *)stats->output->data;
@@ -434,10 +448,10 @@ static float evaluateSamples(const char *caller, const model_t *model, lossFuncT
         batchView_t labelView;
         trainingCall_t next;
         rngKey_t callKey;
-        inferenceStats_t *stats = inferenceFn(
-            model, batchViewOf(&itemView, batch->samples[i]->item),
-            batchViewOf(&labelView, batch->samples[i]->label), funcType, forwardReduction,
-            trainingCallForIndex(call, callBase + i, &next, &callKey));
+        tensor_t *item = batchViewOf(&itemView, batch->samples[i]->item);
+        inferenceStats_t *stats =
+            inferenceFn(model, item, batchViewOf(&labelView, batch->samples[i]->label), funcType,
+                        forwardReduction, evalCallFor(call, callBase + i, item, &next, &callKey));
         totalLoss += stats->loss;
 
         if (counts != NULL) {
@@ -651,9 +665,9 @@ trainingRunResult_t trainingRun(const model_t *model, lossConfig_t lossConfig,
     size_t evalMicroBatchSize = (options != NULL && options->evalMicroBatchSize != 0)
                                     ? options->evalMicroBatchSize
                                     : microBatchSize;
-    /* Every training call gets the options' scheduler; evaluation gets it
-     * behind the entry check below. The epoch level reads rng;
-     * evaluation gets one key per epoch in the loop below. */
+    /* Every training call gets the options' scheduler; each eval call gets it
+     * through evalCallFor when its input fits the key. The epoch level reads
+     * rng; evaluation gets one key per epoch in the loop below. */
     trainingRng_t *rng = (options != NULL) ? options->rng : NULL;
     const trainingCall_t trainCall = {.remat = (options != NULL) ? options->remat : NULL,
                                       .rng = rng};
@@ -760,12 +774,9 @@ trainingRunResult_t trainingRun(const model_t *model, lossConfig_t lossConfig,
     }
     requireEvaluableChunks(model, evalDataLoader, firstBatch->samples[0]->item, evalMicroBatchSize,
                            "trainingRun");
-    /* Share the training scheduler only for matching evaluation row counts
-     * without a nominal tail; live shape mismatches are checked when binding. */
-    size_t evalNominal = evalNominalCount(evalDataLoader);
-    bool evalOnTheScheduler =
-        evalMicroBatchSize == microBatchSize && evalNominal % evalMicroBatchSize == 0;
-    const trainingCall_t evalCall = {.remat = evalOnTheScheduler ? trainCall.remat : NULL};
+    /* Evaluation offers every call the training scheduler; evalCallFor keeps it
+     * only for an input that fits the key. */
+    const trainingCall_t evalCall = {.remat = trainCall.remat};
     for (size_t i = 0; i < firstBatch->size; i++) {
         freeSample(firstBatch->samples[i]);
     }

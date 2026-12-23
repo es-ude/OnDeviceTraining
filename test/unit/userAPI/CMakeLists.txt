@@ -128,6 +128,9 @@ add_elastic_ai_unit_test(
         CommonLayerLibs
         TensorApi
         LinearApi
+        FlattenApi
+        Conv1dApi
+        AdaptivePool1dApi
         ArithmeticType
         ReluApi
         SgdApi

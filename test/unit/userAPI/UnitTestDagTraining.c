@@ -1089,6 +1089,48 @@ void testTrainingRunWithEvaluationIsBitIdenticalOnEveryScheduler(void) {
                                      "trained params diverge from PyTorch");
 }
 
+/* An evaluation tail on a DAG: every admitted plan keyed to [3, 4] evaluates [1, 4] and [2, 4]
+ * chunks of model R bit for bit as the NULL path does (its own eval-only scheduler, keyed to the
+ * chunk), and the observed peak stays the EVAL program's. */
+void testATailEvalChunkOnEveryDagSchedulerMatchesTheNullPath(void) {
+    dagGraph_t f;
+    uint16_t h4 =
+        buildResidualTrunk(&f, dagRunInit, dagRunInit + 16, dagRunInit + 20, dagRunInit + 36);
+    (void)graphNode(&f.g, goldLinear(4, 2, TRAINABLE_DEFAULT, dagRunInit + 40, dagRunInit + 48, 4),
+                    h4);
+    f.m = graphFinish(&f.g);
+    tensor_t *key = buildFloatTensor((size_t[]){3, 4}, 2, dagRunX);
+    for (size_t rows = 1; rows < 3; rows++) {
+        tensor_t *x = buildFloatTensor((size_t[]){rows, 4}, 2, dagRunX + 4);
+        tensor_t *y = buildFloatTensor((size_t[]){rows, 2}, 2, dagRunY + 2);
+        inferenceStats_t *ref = inferenceWithLoss(&f.m, x, y, MSE, REDUCTION_MEAN, NULL);
+        float refOut[DAG_MAX_OUT];
+        copyOutputAsFloat(ref->output, 2 * rows, refOut);
+        for (size_t c = 0; c < DAG_CELLS; c++) {
+            rematScheduler_t s;
+            cellInit(&s, &kCells[c], &f.m, defaultLossConfig(MSE), key);
+            inferenceStats_t *got =
+                inferenceWithLoss(&f.m, x, y, MSE, REDUCTION_MEAN, &(trainingCall_t){.remat = &s});
+            float gotOut[DAG_MAX_OUT];
+            copyOutputAsFloat(got->output, 2 * rows, gotOut);
+            rematReport_t rep;
+            rematSchedulerReport(&s, &rep);
+            size_t evalPeak = rematPlanProgram(s.plan, REMAT_MODE_EVAL)->peakLiveBytes;
+            TEST_ASSERT_EQUAL_MEMORY_MESSAGE(&ref->loss, &got->loss, sizeof(float), kCells[c].name);
+            TEST_ASSERT_EQUAL_MEMORY_MESSAGE(refOut, gotOut, 2 * rows * sizeof(float),
+                                             kCells[c].name);
+            TEST_ASSERT_EQUAL_size_t_MESSAGE(evalPeak, rep.observedPeakLiveBytes, kCells[c].name);
+            freeInferenceStats(got);
+            rematSchedulerDeinit(&s);
+        }
+        freeInferenceStats(ref);
+        freeTensor(y);
+        freeTensor(x);
+    }
+    freeTensor(key);
+    dagGraphFree(&f);
+}
+
 /* ---- memory of the fan-out scheme ---------------------------------------------------------- */
 
 /* The plan numbers of m under policy p; a HEAP row, since the plan peaks are placement-free. */
@@ -1716,6 +1758,7 @@ int main(void) {
     RUN_TEST(testTrainingRunOnResidualModelMatchesPyTorch);
     RUN_TEST(testTrainingRunOnResidualModelWithMicroBatchTwoMatchesPyTorch);
     RUN_TEST(testTrainingRunWithEvaluationIsBitIdenticalOnEveryScheduler);
+    RUN_TEST(testATailEvalChunkOnEveryDagSchedulerMatchesTheNullPath);
     RUN_TEST(testResidualPeaksAgainstTheChainTwin);
     RUN_TEST(testPartWireLivesExactlyTwoSteps);
     RUN_TEST(testObservedPeakEqualsPlanPeakOnADag);

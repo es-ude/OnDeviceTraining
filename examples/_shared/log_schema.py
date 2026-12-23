@@ -55,7 +55,7 @@ class TrainConfig(TypedDict):
     bfp_math: NotRequired[str]  # "native" | "fq" (fq = GEMM slots + softmax forward pinned FLOAT32)
     bfp_grads: NotRequired[int]  # 0 | 1 per-tensor BFP grad storage
     bfp_state: NotRequired[int]  # 0 | 1 per-tensor BFP momentum storage
-    bfp_rounding: NotRequired[str]  # "sr" | "det" (training-side seams only; inference deterministic)
+    bfp_rounding: NotRequired[str]  # "sr" | "det" | "half_even" (training-side seams only; inference deterministic)
     bfp_head: NotRequired[str]  # "float" | "bfp": the model head (Softmax + CE p - y), BFP_HEAD
 
     # Remat scheduler (#4): the scheme the run chose (REMAT_STORAGE / REMAT_PLAN); a scheduler

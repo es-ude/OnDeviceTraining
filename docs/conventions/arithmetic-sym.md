@@ -26,7 +26,7 @@ scheme and is out of scope.
 ## Rounding modes, the SYM_INT32 grid, encode and requant
 
 **Rounding modes** (`src/arithmetic/include/Rounding.h`, `roundByMode`; the BFP doc
-uses the same two). `HALF_AWAY` is `roundHalfAway` = C `round()` on the float:
+uses the same three). `HALF_AWAY` is `roundHalfAway` = C `round()` on the float:
 nearest integer, an exact `.5` goes away from zero (`round(-2.5) = -3`), result
 converted to `int32_t`. `SR_HALF_AWAY` is stochastic rounding (Connolly, Higham & Mary, SIAM J. Sci.
 Comput. 43(1), 2021) with ONE law, stated here and in `Rounding.h`: **lift iff
@@ -52,6 +52,12 @@ exactly representable saturated value (`qMax` or `qMin` after the float clamp)
 never moves under SR; the integer clamps after SR emit sites are defensive
 there and remain needed where the float grid bound is inexact (wide SYM grids,
 `q >= 25`). `SR_HALF_AWAY` without a stream aborts.
+`HALF_EVEN` is `roundHalfEven`, round half to even (IEEE 754 roundTiesToEven): nearest
+integer, an exact `.5` goes to the even neighbour (`2.5 -> 2`, `-1.5 -> -2`), decided on the
+float's bits like SR (no FP environment, no double, same `[-2^31, 2^31)` domain). It never
+draws and takes a NULL stream. The integer paths (`symMulShiftRound`, `bfpQrRound`, the
+`BFP_RAW` re-block) apply the same rule to the exact remainder, so a tail below the visible
+fraction bits breaks a tie in its own direction. Wire tag 2 (0 and 1 are unchanged).
 
 **Grid.** A SYM_INT32 tensor of width `b = qMaxBits` holds int32 codes on the
 full two's-complement grid `[qMin, qMax] = [-2^(b-1), 2^(b-1) - 1]` (2047 and

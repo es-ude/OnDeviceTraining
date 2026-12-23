@@ -484,6 +484,9 @@ void testSweepConfigParsesTheAnchorConfig(void) {
     TEST_ASSERT_NULL(bfpSweepConfigFromEnv(&c));
     TEST_ASSERT_EQUAL_INT(GROUP_MODE_CHANNEL, c.weightMode);
     TEST_ASSERT_EQUAL_INT(WIRE_BLOCK_TENSOR, c.wireMode);
+    setenv("BFP_ROUNDING", "half_even", 1);
+    TEST_ASSERT_NULL(bfpSweepConfigFromEnv(&c));
+    TEST_ASSERT_EQUAL_INT(BFP_ROUNDING_HALF_EVEN, c.rounding);
     clearSweepEnv();
 }
 
@@ -494,9 +497,9 @@ void testSweepConfigRejectsEachInvalidValue(void) {
         {"BFP_EXPONENT_BITS", "1"},  {"BFP_EXPONENT_BITS", "9"},   {"BFP_WEIGHT_BLOCK", "0"},
         {"BFP_WEIGHT_BLOCK", "-4"},  {"BFP_WEIGHT_BLOCK", "chan"}, {"BFP_WIRE_BLOCK", "0"},
         {"BFP_WIRE_BLOCK", "fp32"},  {"BFP_MATH", "fake"},         {"BFP_GRADS", "2"},
-        {"BFP_STATE", "yes"},        {"BFP_ROUNDING", "sr_half"},  {"BFP_WEIGHT_BLOCK", " 32"},
-        {"BFP_WEIGHT_BLOCK", "+32"}, {"BFP_MANTISSA_BITS", "+6"},  {"BFP_HEAD", "int"},
-        {"BFP_HEAD", "Float"},
+        {"BFP_STATE", "yes"},        {"BFP_ROUNDING", "sr_half"},  {"BFP_ROUNDING", "even"},
+        {"BFP_WEIGHT_BLOCK", " 32"}, {"BFP_WEIGHT_BLOCK", "+32"},  {"BFP_MANTISSA_BITS", "+6"},
+        {"BFP_HEAD", "int"},         {"BFP_HEAD", "Float"},
     };
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
         clearSweepEnv();

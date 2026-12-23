@@ -315,8 +315,10 @@ const char *bfpSweepConfigFromEnv(bfpSweepConfig_t *out) {
             out->rounding = BFP_ROUNDING_SR;
         } else if (strcmp(s, "det") == 0) {
             out->rounding = BFP_ROUNDING_DET;
+        } else if (strcmp(s, "half_even") == 0) {
+            out->rounding = BFP_ROUNDING_HALF_EVEN;
         } else {
-            return "BFP_ROUNDING must be sr or det";
+            return "BFP_ROUNDING must be sr, det or half_even";
         }
     }
     s = envOrEmpty("BFP_HEAD");

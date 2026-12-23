@@ -86,7 +86,7 @@ extern optimizerFunctions_t optimizerFunctions[];
 void optimizerZeroGrad(optimizer_t *optimizer);
 
 /* The explicit opt-out from the factories' seeded-SR training
- * write-back default. Call with HALF_AWAY for deterministic write-backs
+ * write-back default. Call with HALF_AWAY (or HALF_EVEN) for deterministic write-backs
  * (bit-parity twins, storage round-trip tests) -- stating it in one call
  * instead of silently inheriting a non-learning default is the point. */
 void optimizerSetWriteBackRounding(optimizer_t *optimizer, roundingMode_t writeBackRounding);

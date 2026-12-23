@@ -2714,6 +2714,54 @@ static void pinDequantBits(tensor_t *t, uint32_t bits[PIN_N]) {
     memcpy(bits, values, sizeof(values));
 }
 
+/* HALF_EVEN write-back: plain SGD (lr 1, no momentum, no weight decay) moves params 7, 1, 2, 3,
+ * -1, -2, -3, -7 by 0, -0.5, ..., 0 onto 7, 0.5, 1.5, 2.5, -0.5, -1.5, -2.5, -7. On a SYM@4 or
+ * BFP m=4 grid of step 1 every inner value is a tie, so the stored codes must be the even
+ * neighbours. Covered: the float update op's OUT_WRITE into SYM and into BFP, and the native
+ * integer BFP update (BFP param and BFP grad). No update key: the write-back must not draw. */
+void testSgdHalfEvenWriteBackRoundsTiesToEven(void) {
+    static const float paramValues[PIN_N] = {7.f, 1.f, 2.f, 3.f, -1.f, -2.f, -3.f, -7.f};
+    static const float gradValues[PIN_N] = {0.f, 0.5f, 0.5f, 0.5f, -0.5f, -0.5f, -0.5f, 0.f};
+    enum { N_PARAMS = 3 };
+    tensor_t *p[N_PARAMS] = {
+        pinTensor(paramValues, quantizationInitSym(4, HALF_AWAY)),
+        pinTensor(paramValues, quantizationInitBfp(4, 8, HALF_AWAY)),
+        pinTensor(paramValues, quantizationInitBfp(4, 8, HALF_AWAY)),
+    };
+    tensor_t *g[N_PARAMS] = {
+        pinTensor(gradValues, NULL),
+        pinTensor(gradValues, NULL),
+        pinTensor(gradValues, quantizationInitBfp(4, 8, HALF_AWAY)),
+    };
+    parameter_t *params[N_PARAMS];
+    for (size_t i = 0; i < N_PARAMS; i++) {
+        params[i] = parameterInit(p[i], g[i]);
+    }
+    sgd_t sgd;
+    sgdInit(&sgd, 1.0f, 0.0f, 0.0f,
+            (arithmetic_t){.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY});
+    optimImpl_t impl = {.sgd = &sgd};
+    optimizer_t optim = {.type = SGD_M,
+                         .impl = &impl,
+                         .parameter = params,
+                         .states = NULL,
+                         .sizeStates = N_PARAMS,
+                         .writeBackRounding = SR_HALF_AWAY};
+    optimizerSetWriteBackRounding(&optim, HALF_EVEN);
+
+    optimizerStep(&optim, NULL);
+
+    float got[N_PARAMS][PIN_N];
+    for (size_t i = 0; i < N_PARAMS; i++) {
+        pinDequantBits(p[i], (uint32_t *)got[i]);
+        freeParameter(params[i]);
+    }
+    static const float even[PIN_N] = {7.f, 0.f, 2.f, 2.f, 0.f, -2.f, -2.f, -7.f};
+    for (size_t i = 0; i < N_PARAMS; i++) {
+        TEST_ASSERT_EQUAL_FLOAT_ARRAY(even, got[i], PIN_N);
+    }
+}
+
 /* Momentum SGD with FLOAT32 state, SR write-back under an update key, nonzero
  * weight decay, two steps (the state feeds back), over every param dtype a
  * FLOAT32 state serves: FLOAT32, SYM, grouped SYM, grouped ASYM, BFP, and SYM
@@ -4127,6 +4175,7 @@ int main() {
     RUN_TEST(testSgdStepWritesEachParamBackUnderItsUpdateOpKey);
     RUN_TEST(testOptimizerStepWithoutAnUpdateKeyExitsOnAnSrWriteBack);
     RUN_TEST(testSgdMomentumStepWritesStateThenParamUnderTheirOpKeys);
+    RUN_TEST(testSgdHalfEvenWriteBackRoundsTiesToEven);
     RUN_TEST(testSgdMomentumFloatStateStepPinsParamAndStateBits);
     RUN_TEST(testSgdMomentumFusesOnlyWhenStateAndGradAreFloat32);
     RUN_TEST(testSgdFloat32SrWriteBackStepsWithoutAnUpdateKey);

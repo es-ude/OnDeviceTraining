@@ -232,9 +232,9 @@ void scaleBfpTensorInPlace(tensor_t *t, float factor, rngStream_t *rs);
  * (cancellation included) by the integer exponent rule, floored at E_c (a sum
  * cancelled below the working grid's top m - 1 bits keeps E_c), then the
  * exponent-saturation clamp; ONE rounding per element by the target config's roundingMode
- * (HALF_AWAY, or SR "lift iff u < frac" on a 32-bit fraction: exact for a
- * remainder of up to 32 bits, below 2^-32 of a code step the probability is
- * truncated -- the documented cutoff), clamped to [-2^(m-1), qMax]. Under SR
+ * (HALF_AWAY; HALF_EVEN, exact on the whole remainder; or SR "lift iff u < frac" on a 32-bit
+ * fraction: exact for a remainder of up to 32 bits, below 2^-32 of a code step the probability
+ * is truncated -- the documented cutoff), clamped to [-2^(m-1), qMax]. Under SR
  * exactly one draw per element in element order on every path (zero, exact,
  * saturated). An all-zero sum is the zero state (stored = bias); n == 0
  * leaves the zero state too. A raw so large that it exceeds the
@@ -357,7 +357,7 @@ void paramUpdateBfpInPlace(tensor_t *param, const tensor_t *update, struct bfpSc
  * then the exponent-saturation clamp to [0, min(2^e - 1, bias + 127)]; an all-zero group
  * is the zero state, stored = bias); then ONE two-sided shift per group,
  * k = stored - bias - rawE: k in [1, 31] rounds by the target config's
- * roundingMode -- HALF_AWAY on the magnitude, or SR in integer form (lift
+ * roundingMode -- HALF_AWAY or HALF_EVEN on the magnitude, or SR in integer form (lift
  * iff u < rem, u = the draw's top k bits, rem = the k dropped bits: the
  * shipped "lift iff u < frac" law on a k-bit grid); k >= 32 flushes to 0;
  * k <= 0 is an exact left shift that saturates. Codes clamp to

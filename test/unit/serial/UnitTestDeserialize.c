@@ -2543,8 +2543,8 @@ static void testDeserializeArithmeticRejectsUnknownTypeTag(void) {
 
 /*! BFP epic PR2 (Task 1): roundingMode-tag sibling of
  *  testDeserializeArithmeticRejectsUnknownTypeTag above -- an unvalidated
- *  roundingMode byte one past SR_HALF_AWAY (2) would alias to whatever future
- *  3rd roundingMode_t member gets appended, silently misinterpreting the
+ *  roundingMode byte one past HALF_EVEN (3) would alias to whatever future
+ *  4th roundingMode_t member gets appended, silently misinterpreting the
  *  op's rounding policy. The type tag is left VALID (ARITH_FLOAT32) so this
  *  isolates the second guard from the first -- if only the type-tag guard
  *  existed, this record would parse the type byte fine and only misbehave
@@ -2559,7 +2559,7 @@ static void testDeserializeArithmeticRejectsUnknownRoundingModeTag(void) {
     fwrite(&tag, 1, 1, f);
     uint8_t floatType = (uint8_t)ARITH_FLOAT32;
     fwrite(&floatType, 1, 1, f);       /* forwardMath.type -- valid */
-    uint8_t badRoundingMode = 2;       /* one past SR_HALF_AWAY (1) -- unknown wire tag */
+    uint8_t badRoundingMode = 3;       /* one past HALF_EVEN (2) -- unknown wire tag */
     fwrite(&badRoundingMode, 1, 1, f); /* forwardMath.roundingMode */
     fwrite(&floatType, 1, 1, f);       /* propLossMath.type */
     uint8_t halfAway = (uint8_t)HALF_AWAY;
@@ -2576,12 +2576,55 @@ static void testDeserializeArithmeticRejectsUnknownRoundingModeTag(void) {
     layer_t *model[] = {layer};
 
     f = fopen(FILE_PATH, "rb");
-    ASSERT_EXITS_WITH_OUTPUT(1, "deserializeArithmetic: unknown roundingMode wire tag 2",
+    ASSERT_EXITS_WITH_OUTPUT(1, "deserializeArithmetic: unknown roundingMode wire tag 3",
                              deserializeModel(&MODEL_CHAIN(model, 1), f));
     fclose(f);
 
     freeReluLayer(layer);
     freeQuantization(floatQ);
+}
+
+/*! Every roundingMode tag round-trips as itself: HALF_AWAY 0, SR_HALF_AWAY 1, HALF_EVEN 2, on
+ *  both arithmetic slots and on a SYM wire qConfig, into a skeleton that holds other modes. */
+static void testRoundingModeTagsRoundTrip(void) {
+    static const roundingMode_t modes[3][3] = {{HALF_EVEN, SR_HALF_AWAY, HALF_AWAY},
+                                               {HALF_AWAY, HALF_EVEN, SR_HALF_AWAY},
+                                               {SR_HALF_AWAY, HALF_AWAY, HALF_EVEN}};
+    for (size_t c = 0; c < 3; c++) {
+        quantization_t *floatQ = quantizationInitFloat();
+        quantization_t *wireQ = quantizationInitSym(4, modes[c][2]);
+        quantization_t *skeletonWireQ = quantizationInitSym(4, modes[(c + 1) % 3][2]);
+        layerQuant_t lq;
+        layerQuantInitUniform(&lq, floatQ);
+        lq.forwardMath = (arithmetic_t){.type = ARITH_FLOAT32, .roundingMode = modes[c][0]};
+        lq.propLossMath = (arithmetic_t){.type = ARITH_FLOAT32, .roundingMode = modes[c][1]};
+        lq.outputQ = wireQ;
+        layer_t *written = reluLayerInit(&lq);
+        lq.forwardMath.roundingMode = modes[(c + 1) % 3][0];
+        lq.propLossMath.roundingMode = modes[(c + 1) % 3][1];
+        lq.outputQ = skeletonWireQ;
+        layer_t *read = reluLayerInit(&lq);
+        layer_t *writtenModel[] = {written};
+        layer_t *readModel[] = {read};
+
+        FILE *f = fopen(FILE_PATH, "wb");
+        serializeModel(&MODEL_CHAIN(writtenModel, 1), f);
+        fclose(f);
+        f = fopen(FILE_PATH, "rb");
+        deserializeModel(&MODEL_CHAIN(readModel, 1), f);
+        fclose(f);
+
+        reluConfig_t *cfg = read->config->relu;
+        TEST_ASSERT_EQUAL_INT(modes[c][0], cfg->forwardMath.roundingMode);
+        TEST_ASSERT_EQUAL_INT(modes[c][1], cfg->propLossMath.roundingMode);
+        TEST_ASSERT_EQUAL_INT(modes[c][2], ((symQConfig_t *)cfg->outputQ->qConfig)->roundingMode);
+
+        freeReluLayer(read);
+        freeReluLayer(written);
+        freeQuantization(skeletonWireQ);
+        freeQuantization(wireQ);
+        freeQuantization(floatQ);
+    }
 }
 
 /* BATCHNORM1D reader tests (#460, wire format v6). Byte offsets below are
@@ -3701,6 +3744,7 @@ int main(void) {
     RUN_TEST(testDeserializeArithmeticRoundTripsBfp);
     RUN_TEST(testDeserializeArithmeticRejectsUnknownTypeTag);
     RUN_TEST(testDeserializeArithmeticRejectsUnknownRoundingModeTag);
+    RUN_TEST(testRoundingModeTagsRoundTrip);
     RUN_TEST(testDeserializeBatchNormRejectsChannelMismatch);
     RUN_TEST(testDeserializeBatchNormRejectsAffineMismatch);
     RUN_TEST(testDeserializeBatchNormRejectsNonFiniteEps);

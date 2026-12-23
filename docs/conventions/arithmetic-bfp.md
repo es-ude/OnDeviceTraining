@@ -315,7 +315,7 @@ Every `ARITH_BFP` kernel (`matmulBfpTensors`, `conv1dKernelBfp`,
   (`opSpec_t.bfpRawOut`) emits `BFP_RAW` and the epilogue re-blocks in
   integers; without the opt-in (every backward op) this bullet stands.
 - **Kernels are rounding-free** (Decision 7). Every `roundByMode` call in
-  the BFP path (`HALF_AWAY` and `SR_HALF_AWAY` are defined once, in
+  the BFP path (`HALF_AWAY`, `SR_HALF_AWAY` and `HALF_EVEN` are defined once, in
   [arithmetic-sym.md](arithmetic-sym.md) "Rounding modes, the SYM_INT32 grid,
   encode and requant") lives at exactly two seams: staging (quantizing a FLOAT32
   operand into scratch) and the `OUT_WRITE` epilogue (packing the raw FLOAT32
@@ -1920,7 +1920,8 @@ exponent.
    the zero state for every group and no payload (R7 parity).
 3. ONE shift per group, `k = stored − bias − rawE` (right; negative = left).
    `k` in `[1, 31]`: HALF_AWAY in magnitude form (`t = mag >> k;
-   t += (mag & (2^k − 1)) >= 2^(k−1)`) or integer SR (`t += (draw >> (32 − k))
+   t += (mag & (2^k − 1)) >= 2^(k−1)`), HALF_EVEN in the same form (an exact
+   half lifts only an odd `t`), or integer SR (`t += (draw >> (32 − k))
    < rem`, `rem` = the `k` dropped bits) — the shipped law "lift iff u < frac"
    with `u` = the draw's top `k` bits on a `k`-bit grid; for `k <= 24` this is
    the SAME decision the float path takes from the same draw (`u` on the 24-bit
@@ -2643,7 +2644,9 @@ shift.
 (SR odd per draw, the `Rounding.h` law); a negative value converts exactly
 via `sticky` (`floor((1 − f)·2^32)` is `~frac` with a tail, `2^32 − frac`
 without). With `F` = the magnitude remainder's top 32 bits: HALF_AWAY lifts
-iff `F >= 2^31`; SR lifts iff `u < F` (one draw). For a remainder of at most
+iff `F >= 2^31`; HALF_EVEN lifts iff `F > 2^31`, or `F == 2^31` and either
+`sticky` (a tail below `F`) or the magnitude's integer part is odd, so it is
+exact on the whole remainder and draws nothing; SR lifts iff `u < F` (one draw). For a remainder of at most
 32 bits this is exact and draw-for-draw the decision of `reblockBfpRawTensor`
 (`(u >> (32 − k)) < rem` ⇔ `u < rem · 2^(32 − k)`). **Cutoff:** beyond 32
 remainder bits the probability is truncated to `F/2^32` — low by less than

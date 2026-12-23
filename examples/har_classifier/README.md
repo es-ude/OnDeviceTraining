@@ -185,7 +185,8 @@ Key design points (see `docs/CONVENTIONS.md` and the source comments):
   (the #279 dead-zone escape). Since #279 this is the **framework default**: the
   optimizer factories set seeded-SR write-back rounding (optimizer-owned, param
   storage qConfigs stay deterministic `HALF_AWAY`). `SYM_ROUNDING=det` opts out via
-  `optimizerSetWriteBackRounding`.
+  `optimizerSetWriteBackRounding`; `SYM_ROUNDING=half_even` opts out to deterministic
+  `HALF_EVEN` instead, and any other value stops the run.
 
 ### Cosine LR schedule on the SYM trainer (#327)
 
@@ -338,7 +339,7 @@ value is an error, exit 1 — see "Model head" below), `BFP_MANTISSA_BITS` (2..1
 a weight's element count — conv1 at 32/64, like the SYM g32/g64 arms), `BFP_WIRE_BLOCK=
 float|tensor|N` (`float` keeps FLOAT32 wires; N resolves PER WIRE and falls back to
 per-tensor on the 6-element head wires), `BFP_MATH=native|fq`, `BFP_GRADS=0|1`,
-`BFP_STATE=0|1` (needs GRADS=1), `BFP_ROUNDING=sr|det`; plus `LR/MOMENTUM/EPOCHS/SEED/
+`BFP_STATE=0|1` (needs GRADS=1), `BFP_ROUNDING=sr|det|half_even`; plus `LR/MOMENTUM/EPOCHS/SEED/
 LR_SCHEDULE/LR_MIN/LOG_PATH`. `MOMENTUM` must be finite and > 0 — rejected at
 the env gate (exit 1); behind it the STATE gate expects the optimizer's eight momentum
 buffers to exist (`MOMENTUM=0` would allocate none). `LOG_CODE_MOVEMENT=1` (the SYM

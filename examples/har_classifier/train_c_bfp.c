@@ -30,9 +30,9 @@
  *   - rounding: OUT_WRITE rounds by the OPERATION's mode, so the
  *     carriers are the math slots: forward/weightGrad/biasGrad HALF_AWAY
  *     (deterministic inference + staging), propLossMath SR_HALF_AWAY under
- *     BFP_ROUNDING=sr (dx packs), grad/state templates and the optimizer
- *     write-back likewise. The CE loss-grad pack (both heads) rounds by the
- *     loss-grad wire's template, built with the same training-side mode.
+ *     BFP_ROUNDING=sr (dx packs; HALF_AWAY under det, HALF_EVEN under
+ *     half_even), grad/state templates and the optimizer write-back likewise. The CE loss-grad pack
+ * (both heads) rounds by the loss-grad wire's template, built with the same training-side mode.
  *   - grads / momentum: FLOAT32 by default; BFP_GRADS=1 / BFP_STATE=1 opt
  *     into per-tensor BFP storage (grouped BFP grads are rejected upstream).
  *   - optimizer: SGD-M via optimizerStep; updateMath FLOAT32 (#310).
@@ -176,7 +176,27 @@ static const bool kIsGemm[MODEL_SIZE] = {true, false, false, true,  false, false
                                          true, false, false, false, true,  false};
 
 static roundingMode_t trainingSideRounding(void) {
-    return (g_cfg.rounding == BFP_ROUNDING_SR) ? SR_HALF_AWAY : HALF_AWAY;
+    switch (g_cfg.rounding) {
+    case BFP_ROUNDING_SR:
+        return SR_HALF_AWAY;
+    case BFP_ROUNDING_DET:
+        return HALF_AWAY;
+    case BFP_ROUNDING_HALF_EVEN:
+        return HALF_EVEN;
+    }
+    return HALF_AWAY;
+}
+
+static const char *trainingSideRoundingName(void) {
+    switch (g_cfg.rounding) {
+    case BFP_ROUNDING_SR:
+        return "sr";
+    case BFP_ROUNDING_DET:
+        return "det";
+    case BFP_ROUNDING_HALF_EVEN:
+        return "half_even";
+    }
+    return "sr";
 }
 
 static quantization_t *makeWireTemplateRounded(groupShape_t gs, roundingMode_t mode) {
@@ -1261,7 +1281,7 @@ int main(int argc, char **argv) {
     g_lrMin = envFloat("LR_MIN", g_lrMin);
     const char *logPath = getenv("LOG_PATH");
     const char *mathStr = (g_cfg.math == BFP_MATH_FQ) ? "fq" : "native";
-    const char *roundingStr = (g_cfg.rounding == BFP_ROUNDING_DET) ? "det" : "sr";
+    const char *roundingStr = trainingSideRoundingName();
     const char *headStr = (g_cfg.head == BFP_HEAD_BFP) ? "bfp" : "float";
 
     fprintf(stdout,

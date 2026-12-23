@@ -1569,6 +1569,22 @@ static void reblockBfpRawBuffer(const int32_t *mant, const int16_t *rawE, size_t
                         }
                         out[i] = neg ? -(int32_t)t : (int32_t)t;
                     }
+                } else if (rm == HALF_EVEN) {
+                    /* the magnitude is exact (no sticky): an exact half lifts an odd t */
+                    const uint32_t half = 1u << (uk - 1u);
+                    for (size_t i = 0; i < runLen; i++) {
+                        int32_t v = in[i];
+                        bool neg = v < 0;
+                        uint32_t mag = neg ? 0u - (uint32_t)v : (uint32_t)v;
+                        uint32_t t = mag >> uk;
+                        uint32_t rem = mag & mask;
+                        t += rem > half || (rem == half && (t & 1u) != 0u);
+                        uint32_t cap = neg ? negCap : posCap;
+                        if (t > cap) {
+                            t = cap;
+                        }
+                        out[i] = neg ? -(int32_t)t : (int32_t)t;
+                    }
                 } else {
                     const uint32_t half = 1u << (uk - 1u);
                     for (size_t i = 0; i < runLen; i++) {

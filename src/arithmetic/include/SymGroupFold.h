@@ -32,15 +32,16 @@
 #define ODT_GROUP_FOLD_SEED_LIMIT (2147483647u - 32768u * 32767u)
 
 /* round(v * m * 2^-s); m in [0, 32768], any s >= 0 (s > 63 is treated as 63: |v*m| < 2^46,
- * so the true result already rounds to 0 under HALF_AWAY and the SR lift probability
+ * so the true result already rounds to 0 under HALF_AWAY and HALF_EVEN and the SR lift probability
  * changes by < 2^-17 -- documented clamp, as bfpShiftRightRounded clamps at 31); int32-only.
  * HALF_AWAY: exact. SR_HALF_AWAY: floor + lift iff u < frac, u = rngNextU32(rs),
  * frac = the top 32 bits of the dropped s-bit fraction (exact for s <= 32);
  * exactly one draw iff s > 0; zero fraction never lifts; SR with s > 0 and rs == NULL ->
  * named error, exit(1) (SR with s == 0 draws nothing and accepts a NULL stream).
+ * HALF_EVEN: exact, ties to the even result; never draws.
  * Precondition (caller-proved, not checked): the returned value fits int32 -- for HALF_AWAY
- * the rounded result, for SR whichever of floor / floor + 1 the draw picks (both, for
- * every draw, when the real value v*m*2^-s lies in [INT32_MIN, INT32_MAX]). */
+ * and HALF_EVEN the rounded result, for SR whichever of floor / floor + 1 the draw picks
+ * (both, for every draw, when the real value v*m*2^-s lies in [INT32_MIN, INT32_MAX]). */
 int32_t symMulShiftRound(int32_t v, uint16_t m, uint32_t s, roundingMode_t mode, rngStream_t *rs);
 
 typedef struct symGroupFold {

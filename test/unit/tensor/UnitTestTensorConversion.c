@@ -8386,7 +8386,7 @@ static int32_t rawNextMant(unsigned magBits) {
  * division from crossing a power of two, a power-of-two scale keeps the
  * quotient exact, and k <= 24 keeps the SR fraction on the float path's
  * 24-bit grid -- so stored exponents AND codes must agree bit for bit, under
- * HALF_AWAY and under SR from the same key (one draw per element in element
+ * HALF_AWAY, under HALF_EVEN, and under SR from the same key (one draw per element in element
  * order, zero groups included). Group 1 is all zero. Above 2^24 the two
  * legitimately diverge ((float) rounds the magnitude; the integer rule is
  * the exact one). */
@@ -8447,19 +8447,21 @@ void testBfpRawToBfpMatchesFloatAuthorityWhereFloatIsExact(void) {
             assertRawReblockMatchesFloatAuthority(64, 4, 16, ms[mi], es[ei], HALF_AWAY, 0u);
             assertRawReblockMatchesFloatAuthority(64, 4, 16, ms[mi], es[ei], SR_HALF_AWAY,
                                                   42u + ms[mi]);
+            assertRawReblockMatchesFloatAuthority(64, 4, 16, ms[mi], es[ei], HALF_EVEN, 0u);
         }
     }
 }
 
 /* Groups straddling the 256-element conversion chunk: n = 600, groupSize 50
  * (12 groups; the chunk boundaries at 256 and 512 fall mid-group), and a
- * per-tensor n = 600. Same float authority, HALF_AWAY and SR. */
+ * per-tensor n = 600. Same float authority, HALF_AWAY, HALF_EVEN and SR. */
 void testBfpRawToBfpMultiChunkGroupsStraddleChunkBoundaries(void) {
     rawLcg = 0x600u;
     assertRawReblockMatchesFloatAuthority(600, 12, 50, 8, -2, HALF_AWAY, 0u);
     assertRawReblockMatchesFloatAuthority(600, 12, 50, 8, -2, SR_HALF_AWAY, 9u);
     assertRawReblockMatchesFloatAuthority(600, 1, 0, 6, 3, HALF_AWAY, 0u);
     assertRawReblockMatchesFloatAuthority(600, 1, 0, 6, 3, SR_HALF_AWAY, 10u);
+    assertRawReblockMatchesFloatAuthority(600, 12, 50, 8, -2, HALF_EVEN, 0u);
 }
 
 /* Stack BFP_RAW view over mant[n] at one geometry (death-test bodies; the
@@ -8530,6 +8532,151 @@ void testBfpRawToBfpRejectsShapeNotCoveringElements(void) {
 
 void testBfpRawToBfpSrWithoutStreamDies(void) {
     ASSERT_EXITS_WITH_FAILURE(bfpRawSrWithoutStreamBody());
+}
+
+/* ---- Tie-heavy encodes under every rounding mode ----------------------------------------- */
+
+#define TIE_N 8
+/* SYM@4 and BFP m=4 (qMax 7): absmax 7, so the scale is exactly 1 and every quotient is the
+ * value itself. ASYM@4 (qMax 15): band [-3, 12], scale exactly 1, zero point 3 (odd, so rounding
+ * the shifted quotient instead of the value quotient would show). */
+static const float TIE_SYM_VALUES[TIE_N] = {7.f, 0.5f, 1.5f, 2.5f, -0.5f, -1.5f, -2.5f, -7.f};
+static const float TIE_ASYM_VALUES[TIE_N] = {-3.f, 12.f, -0.5f, -1.5f, -2.5f, 0.5f, 1.5f, 2.5f};
+/* BFP_RAW at m=4: absmax 56 re-blocks by 2^3, so the quotients are 7, +-0.5, +-1.5, +-2.5, 0.25. */
+static const int32_t TIE_RAW_MANT[TIE_N] = {56, 4, 12, 20, -4, -12, -20, 2};
+
+static void encodeTiesFloat(qtype_t type, roundingMode_t rm, rngStream_t *rs, int32_t *codes) {
+    size_t dims[] = {TIE_N};
+    size_t order[] = {0};
+    shape_t shape = {.dimensions = dims, .numberOfDimensions = 1, .orderOfDimensions = order};
+    float vals[TIE_N];
+    memcpy(vals, type == ASYM ? TIE_ASYM_VALUES : TIE_SYM_VALUES, sizeof vals);
+    quantization_t floatQ;
+    initFloat32Quantization(&floatQ);
+    tensor_t src;
+    setTensorValues(&src, (uint8_t *)vals, &shape, &floatQ, NULL);
+
+    odtScale_t scales[1] = {odtTestScale(1.f)};
+    uint16_t zps[1] = {0};
+    uint8_t exps[1] = {0};
+    symQConfig_t symQC = {
+        .scales = scales, .numGroups = 1, .groupSize = 0, .roundingMode = rm, .qBits = 4};
+    asymQConfig_t asymQC = {.scales = scales,
+                            .zeroPoints = zps,
+                            .numGroups = 1,
+                            .groupSize = 0,
+                            .qBits = 4,
+                            .roundingMode = rm};
+    bfpQConfig_t bfpQC = {.exponents = exps,
+                          .numGroups = 1,
+                          .groupSize = 0,
+                          .roundingMode = rm,
+                          .mantissaBits = 4,
+                          .exponentBits = 8};
+    quantization_t dstQ;
+    if (type == SYM) {
+        initSymQuantization(&symQC, &dstQ);
+    } else if (type == ASYM) {
+        initAsymQuantization(&asymQC, &dstQ);
+    } else {
+        initBfpQuantization(&bfpQC, &dstQ);
+    }
+    uint8_t data[calcNumberOfBytesForData(&dstQ, TIE_N)];
+    tensor_t dst;
+    setTensorValues(&dst, data, &shape, &dstQ, NULL);
+    convertTensor(&src, &dst, rs);
+
+    if (type == ASYM) {
+        uint8_t u8[TIE_N];
+        byteConversion(dst.data, 4, u8, 8, TIE_N);
+        for (size_t i = 0; i < TIE_N; i++) {
+            codes[i] = u8[i];
+        }
+        TEST_ASSERT_EQUAL_UINT16(3, zps[0]);
+        TEST_ASSERT_EQUAL_FLOAT(1.f, odtScaleToFloat(scales[0]));
+    } else if (type == SYM) {
+        symTestUnpackSignExtend(dst.data, 4, codes, TIE_N);
+        TEST_ASSERT_EQUAL_FLOAT(1.f, odtScaleToFloat(scales[0]));
+    } else {
+        unpackSignExtend(dst.data, 4, 0, codes, TIE_N);
+        TEST_ASSERT_EQUAL_UINT8(127, exps[0]); /* bias 127: scale 2^0 */
+    }
+}
+
+static void reblockTies(roundingMode_t rm, rngStream_t *rs, int32_t *codes) {
+    int16_t rawE[1] = {0};
+    uint8_t stored[1];
+    reblockRaw(TIE_RAW_MANT, rawE, TIE_N, 1, 0, 4, 8, rm, rs, stored, codes);
+    TEST_ASSERT_EQUAL_UINT8(130, stored[0]);
+}
+
+/* The state a fresh stream of `seed` reaches after `draws` draws. */
+static uint32_t stateAfterDraws(uint32_t seed, size_t draws) {
+    rngStream_t rs = rngOpen(rngKeyFromSeed(seed));
+    for (size_t i = 0; i < draws; i++) {
+        (void)rngNextU32(&rs);
+    }
+    return rs.state;
+}
+
+/* HALF_AWAY and SR_HALF_AWAY on the tie-heavy encodes, pinned from the tree before HALF_EVEN
+ * existed: codes, and under SR the draw count (one per element; ASYM one more for its zero
+ * point). Adding a rounding mode must not move a single code or draw here. */
+void testTieEncodesPinHalfAwayAndSrCodesAndDraws(void) {
+    int32_t codes[TIE_N];
+
+    encodeTiesFloat(SYM, HALF_AWAY, NULL, codes);
+    TEST_ASSERT_EQUAL_INT32_ARRAY(((int32_t[]){7, 1, 2, 3, -1, -2, -3, -7}), codes, TIE_N);
+    encodeTiesFloat(BFP, HALF_AWAY, NULL, codes);
+    TEST_ASSERT_EQUAL_INT32_ARRAY(((int32_t[]){7, 1, 2, 3, -1, -2, -3, -7}), codes, TIE_N);
+    encodeTiesFloat(ASYM, HALF_AWAY, NULL, codes);
+    TEST_ASSERT_EQUAL_INT32_ARRAY(((int32_t[]){0, 15, 2, 1, 0, 4, 5, 6}), codes, TIE_N);
+    reblockTies(HALF_AWAY, NULL, codes);
+    TEST_ASSERT_EQUAL_INT32_ARRAY(((int32_t[]){7, 1, 2, 3, -1, -2, -3, 0}), codes, TIE_N);
+
+    /* SR from seed 77 (78 for the re-block), values captured before HALF_EVEN existed */
+    const qtype_t types[3] = {SYM, BFP, ASYM};
+    const int32_t srCodes[3][TIE_N] = {
+        {7, 0, 1, 3, 0, -2, -2, -7}, {7, 0, 1, 3, 0, -2, -2, -7}, {0, 15, 2, 2, 0, 3, 5, 6}};
+    for (size_t t = 0; t < 3; t++) {
+        rngStream_t rs = rngOpen(rngKeyFromSeed(77u));
+        encodeTiesFloat(types[t], SR_HALF_AWAY, &rs, codes);
+        TEST_ASSERT_EQUAL_INT32_ARRAY(srCodes[t], codes, TIE_N);
+        TEST_ASSERT_EQUAL_HEX32(stateAfterDraws(77u, TIE_N + (types[t] == ASYM)), rs.state);
+    }
+    rngStream_t rs = rngOpen(rngKeyFromSeed(78u));
+    reblockTies(SR_HALF_AWAY, &rs, codes);
+    TEST_ASSERT_EQUAL_INT32_ARRAY(((int32_t[]){7, 0, 1, 2, 0, -2, -2, 0}), codes, TIE_N);
+    TEST_ASSERT_EQUAL_HEX32(stateAfterDraws(78u, TIE_N), rs.state);
+}
+
+/* HALF_EVEN on the same encodes: every tie goes to the even code in either sign (ASYM rounds the
+ * value quotient, then adds its odd zero point), with no stream and without touching one handed
+ * in, on the re-block's hot and cold paths. */
+void testTieEncodesUnderHalfEvenGoToEvenWithoutDraws(void) {
+    int32_t codes[TIE_N];
+    const int32_t evenSym[TIE_N] = {7, 0, 2, 2, 0, -2, -2, -7};
+    rngStream_t rs = rngOpen(rngKeyFromSeed(77u));
+    const uint32_t untouched = rs.state;
+
+    encodeTiesFloat(SYM, HALF_EVEN, NULL, codes);
+    TEST_ASSERT_EQUAL_INT32_ARRAY(evenSym, codes, TIE_N);
+    encodeTiesFloat(SYM, HALF_EVEN, &rs, codes);
+    TEST_ASSERT_EQUAL_INT32_ARRAY(evenSym, codes, TIE_N);
+    encodeTiesFloat(BFP, HALF_EVEN, &rs, codes);
+    TEST_ASSERT_EQUAL_INT32_ARRAY(evenSym, codes, TIE_N);
+    encodeTiesFloat(ASYM, HALF_EVEN, &rs, codes);
+    TEST_ASSERT_EQUAL_INT32_ARRAY(((int32_t[]){0, 15, 3, 1, 1, 3, 5, 5}), codes, TIE_N);
+    reblockTies(HALF_EVEN, &rs, codes);
+    TEST_ASSERT_EQUAL_INT32_ARRAY(((int32_t[]){7, 0, 2, 2, 0, -2, -2, 0}), codes, TIE_N);
+    reblockTies(HALF_EVEN, NULL, codes);
+    TEST_ASSERT_EQUAL_INT32_ARRAY(((int32_t[]){7, 0, 2, 2, 0, -2, -2, 0}), codes, TIE_N);
+    /* the re-block's cold path (k = -5, an exact left shift) does not draw either */
+    int16_t rawE[1] = {0};
+    uint8_t stored[1];
+    reblockRaw(((int32_t[]){3, -1, 2, 0}), rawE, 4, 1, 0, 8, 8, HALF_EVEN, &rs, stored, codes);
+    TEST_ASSERT_EQUAL_INT32_ARRAY(((int32_t[]){96, -32, 64, 0}), codes, 4);
+    TEST_ASSERT_EQUAL_HEX32(untouched, rs.state);
 }
 
 /* BFP_RAW -> FLOAT32 is the loss-facing dequant: value = mant * 2^E per
@@ -9039,6 +9186,8 @@ int main(void) {
     RUN_TEST(testBfpRawToBfpRejectsGeometryMismatchWithTarget);
     RUN_TEST(testBfpRawToBfpRejectsShapeNotCoveringElements);
     RUN_TEST(testBfpRawToBfpSrWithoutStreamDies);
+    RUN_TEST(testTieEncodesPinHalfAwayAndSrCodesAndDraws);
+    RUN_TEST(testTieEncodesUnderHalfEvenGoToEvenWithoutDraws);
     RUN_TEST(testBfpRawToFloat32IsExactPerGroup);
     RUN_TEST(testBfpRawHasNoOtherConversionCells);
     RUN_TEST(testRequantGridFromMaxMagnitudeCodeIsCanonicalCeil);

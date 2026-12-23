@@ -41,7 +41,7 @@ int32_t symMulShiftRound(int32_t v, uint16_t m, uint32_t s, roundingMode_t mode,
 
     /* floor(v * m / 2^s), the top 32 bits of the dropped s-bit fraction, and
      * whether any dropped bit lies below those 32 (only for 32 < s < 48 can
-     * a lower bit decide a HALF_AWAY tie). The floor sums wrap through uint32;
+     * a lower bit decide a HALF_AWAY or HALF_EVEN tie). The floor sums wrap through uint32;
      * the precondition makes the final value fit. */
     int32_t floorQ;
     uint32_t frac32;
@@ -72,6 +72,12 @@ int32_t symMulShiftRound(int32_t v, uint16_t m, uint32_t s, roundingMode_t mode,
     bool lift;
     if (mode == SR_HALF_AWAY) {
         lift = u < frac32;
+    } else if (mode == HALF_EVEN) {
+        /* half to even in the floor domain: an exact half (no sticky bit below frac32) lifts an
+         * odd floor, so the result is even in either sign (-1.5: floor -2 stays; -0.5: floor -1
+         * lifts to 0). The parity of a floor wrapped through uint32 is the true floor's. */
+        lift = frac32 > HALF_FRAC32 ||
+               (frac32 == HALF_FRAC32 && (sticky || ((uint32_t)floorQ & 1u) != 0u));
     } else {
         /* half away from zero in the floor domain: above half always lifts; an
          * exact half lifts a non-negative product (away = up) and keeps a

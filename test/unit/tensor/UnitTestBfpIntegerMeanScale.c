@@ -350,6 +350,22 @@ void testScalePowerOfTwoIsAnExactExponentShiftWithoutDraws(void) {
     }
 }
 
+/* HALF_EVEN at the exponent floor: the same 3-step shift makes ties 12.5, -9.5, 2.5, which go to
+ * 12, -10, 2 (an exact 64 / 8 stays 8); a handed stream is not drawn from. */
+void testScaleAtTheExponentFloorHalfEvenRoundsTiesToEvenWithoutDraws(void) {
+    const int32_t codes[4] = {100, -76, 64, 20};
+    const uint8_t stored[1] = {3};
+    rngStream_t s = rngOpen((rngKey_t){{0x5151u, 1u}});
+    const uint32_t untouched = s.state;
+    scInit(&fix, 4, 1, 0, 8, 8, HALF_EVEN, codes, stored);
+    scaleBfpTensorByScalarInPlace(&fix.t, bfpScalarFromCount(64, "t"), &s);
+    int32_t got[4];
+    scCodes(&fix, got);
+    TEST_ASSERT_EQUAL_UINT8(0, fix.exps[0]);
+    TEST_ASSERT_EQUAL_INT32_ARRAY(((int32_t[]){12, -10, 8, 2}), got, 4);
+    TEST_ASSERT_EQUAL_HEX32(untouched, s.state);
+}
+
 /* The exponent floor: stored 3, count 64 would need stored -3. The group
  * saturates at stored 0 and its codes shift right by the 3 missing steps,
  * rounded by SR from the stream: 100 / 8 = 12.5 lifts iff u < 2^31, -77 / 8 =
@@ -558,6 +574,7 @@ int main(void) {
     RUN_TEST(testScaleMatchesExactReferenceOnRandomTargets);
     RUN_TEST(testScalePowerOfTwoIsAnExactExponentShiftWithoutDraws);
     RUN_TEST(testScaleAtTheExponentFloorRoundsTheShiftedCodes);
+    RUN_TEST(testScaleAtTheExponentFloorHalfEvenRoundsTiesToEvenWithoutDraws);
     RUN_TEST(testScaleNonPowerOfTwoIsUnbiasedUnderSr);
     RUN_TEST(testScaleZeroGroupsAndEmptyTensorAreZeroState);
     RUN_TEST(testScaleRejectsBadInputs);

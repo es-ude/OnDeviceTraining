@@ -477,6 +477,9 @@ static inline uint32_t bfpQrCeilMagnitude(bfpQr_t x) {
  * to [-negCap, posCap]. With |value| = M + (F + t) / 2^32, t in [0, 1):
  *   HALF_AWAY: lift iff F >= 2^31 (an exact half lifts; t cannot reach the
  *              next half);
+ *   HALF_EVEN: lift iff F > 2^31, or F == 2^31 and (a tail t > 0 is left --
+ *              the sticky bit -- or M is odd): only an exact half goes to the
+ *              even M or M + 1, a half plus any tail is above half;
  *   SR:        lift iff u < F, u = the draw -- the shipped "lift iff u <
  *              frac" law on a 32-bit grid. For a remainder of k <= 32 bits
  *              F is the whole remainder, so this is EXACT and makes the same
@@ -488,7 +491,10 @@ static inline uint32_t bfpQrCeilMagnitude(bfpQr_t x) {
  *              §15).
  * A negative value converts to magnitude form exactly, using sticky:
  * |q + f| = (-q - 1) + (1 - f), and floor((1 - f) 2^32) is ~frac when a tail
- * below frac exists, else 2^32 - frac. `u` is ignored under HALF_AWAY. */
+ * below frac exists, else 2^32 - frac. That tail stays a tail of the
+ * magnitude (|value| = M + (~frac + 1 - t) / 2^32 with 1 - t in (0, 1)), so
+ * x.sticky is the magnitude's sticky bit too: a tie in magnitude is a tie in
+ * value, and an odd M makes an odd result. `u` is ignored unless SR. */
 static inline int32_t bfpQrRound(bfpQr_t x, roundingMode_t rm, uint32_t u, uint32_t posCap,
                                  uint32_t negCap) {
     const bool neg = x.q < 0;
@@ -504,7 +510,14 @@ static inline int32_t bfpQrRound(bfpQr_t x, roundingMode_t rm, uint32_t u, uint3
         mag = ~(uint32_t)x.q; /* -q - 1 */
         f = x.sticky ? ~x.frac : 0u - x.frac;
     }
-    const bool lift = rm == SR_HALF_AWAY ? u < f : f >= 0x80000000u;
+    bool lift;
+    if (rm == SR_HALF_AWAY) {
+        lift = u < f;
+    } else if (rm == HALF_EVEN) {
+        lift = f > 0x80000000u || (f == 0x80000000u && (x.sticky || (mag & 1u) != 0u));
+    } else {
+        lift = f >= 0x80000000u;
+    }
     const uint32_t cap = neg ? negCap : posCap;
     uint32_t t = mag > cap ? cap : mag + (uint32_t)lift;
     if (t > cap) {

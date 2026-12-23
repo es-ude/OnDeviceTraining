@@ -30,7 +30,8 @@
  *     Update arithmetic itself = FLOAT32 via the `updateMath` knob (fail-fast
  *     on anything else, #310); write-back rounding is OPTIMIZER-owned (#279):
  *     the factory defaults to seeded SR_HALF_AWAY, `SYM_ROUNDING=det` opts
- *     out to deterministic HALF_AWAY via optimizerSetWriteBackRounding.
+ *     out to deterministic HALF_AWAY (`SYM_ROUNDING=half_even` to HALF_EVEN)
+ *     via optimizerSetWriteBackRounding.
  *     Param storage qConfigs stay HALF_AWAY (deterministic init encode +
  *     serialization truth).
  *
@@ -748,6 +749,35 @@ int main(void) {
         return 2;
     }
 
+    /* Stochastic rounding (SR_HALF_AWAY) on the training write-back is the
+     * dead-zone escape (#279, sweep-ratified default): a FLOAT32 grad step
+     * smaller than one SYM level would deterministically round back to the
+     * same int under HALF_AWAY and vanish; SR_HALF_AWAY rounds it up with
+     * probability equal to the fractional part, so sub-ULP updates move the
+     * weight IN EXPECTATION. Since #279 the mode is OPTIMIZER-owned (set on
+     * the optimizer below); the param storage qConfig stays HALF_AWAY so the
+     * initial requantize + any storage encode stay deterministic.
+     * SYM_ROUNDING=det forces deterministic HALF_AWAY write-backs, to compare
+     * against the SR write-backs;
+     * SYM_ROUNDING=half_even forces deterministic round-half-to-even ones.
+     * Unset, empty or sr keep the SR default; anything else stops the run. */
+    const char *roundingEnv = getenv("SYM_ROUNDING");
+    roundingMode_t symRounding = SR_HALF_AWAY;
+    const char *symRoundingStr = "sr";
+    if (roundingEnv != NULL && roundingEnv[0] != '\0' && strcmp(roundingEnv, "sr") != 0) {
+        if (strcmp(roundingEnv, "det") == 0) {
+            symRounding = HALF_AWAY;
+            symRoundingStr = "det";
+        } else if (strcmp(roundingEnv, "half_even") == 0) {
+            symRounding = HALF_EVEN;
+            symRoundingStr = "half_even";
+        } else {
+            fprintf(stderr, "SYM_ROUNDING=%s not supported (only: sr, det, half_even)\n",
+                    roundingEnv);
+            exit(1);
+        }
+    }
+
     const char *weightDtypeStr = (g_weightDtype == WEIGHT_DTYPE_ASYM) ? "asym" : "sym";
     const char *groupModeStr = (g_groupMode == GROUP_MODE_CHANNEL) ? "channel"
                                : (g_groupMode == GROUP_MODE_SIZE)  ? "size"
@@ -756,9 +786,9 @@ int main(void) {
 
     fprintf(stdout,
             "CONFIG sym_bits=%d sym_wires=%d sym_bwd=%d lr=%.5f momentum=%.3f epochs=%d seed=%u "
-            "group_mode=%s group_size=%d weight_dtype=%s\n",
+            "group_mode=%s group_size=%d weight_dtype=%s sym_rounding=%s\n",
             g_symBits, g_symWires, g_symBwd, (double)g_lr, (double)g_momentum, g_epochs, g_seed,
-            groupModeStr, groupSizeForLog, weightDtypeStr);
+            groupModeStr, groupSizeForLog, weightDtypeStr, symRoundingStr);
 
 #ifdef ODT_MEM_PROFILE
     /* Reset the heap counter to 0 BEFORE the first allocation so dataset_b is
@@ -772,20 +802,6 @@ int main(void) {
 #ifdef ODT_MEM_PROFILE
     size_t markDataset = memProfileMark(); /* dataset_b */
 #endif
-
-    /* Stochastic rounding (SR_HALF_AWAY) on the training write-back is the
-     * dead-zone escape (#279, sweep-ratified default): a FLOAT32 grad step
-     * smaller than one SYM level would deterministically round back to the
-     * same int under HALF_AWAY and vanish; SR_HALF_AWAY rounds it up with
-     * probability equal to the fractional part, so sub-ULP updates move the
-     * weight IN EXPECTATION. Since #279 the mode is OPTIMIZER-owned (set on
-     * the optimizer below); the param storage qConfig stays HALF_AWAY so the
-     * initial requantize + any storage encode stay deterministic.
-     * SYM_ROUNDING=det forces deterministic HALF_AWAY write-backs, to compare
-     * against the SR write-backs. */
-    const char *roundingEnv = getenv("SYM_ROUNDING");
-    roundingMode_t symRounding =
-        (roundingEnv != NULL && strcmp(roundingEnv, "det") == 0) ? HALF_AWAY : SR_HALF_AWAY;
 
     symQuant_t sq = {
         .floatQ = quantizationInitFloat(),

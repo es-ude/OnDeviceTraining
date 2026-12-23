@@ -277,7 +277,7 @@ static void deserializeArithmetic(arithmetic_t *arithmetic, FILE *f) {
     arithmetic->type = (arithmeticType_t)typeTag;
 
     uint8_t roundingTag = serialReadU8(f);
-    if (roundingTag > (uint8_t)SR_HALF_AWAY) {
+    if (roundingTag > (uint8_t)HALF_EVEN) {
         PRINT_ERROR("deserializeArithmetic: unknown roundingMode wire tag %u", roundingTag);
         exit(1);
     }

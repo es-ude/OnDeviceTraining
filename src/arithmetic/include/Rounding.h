@@ -13,8 +13,11 @@
  *                u < -frac. The up-probability is the fractional part; no sum x + u is
  *                formed, so an exact integer stays put for every u, and SR(-x) = -SR(x)
  *                for the same u
+ * HALF_EVEN = round half to even (IEEE 754 roundTiesToEven): nearest integer, an exact tie
+ *             goes to the even neighbour (2.5 -> 2, -1.5 -> -2). Deterministic, never draws
+ * The tags 0, 1, 2 are the serialized wire values: append new modes, never reorder.
  */
-typedef enum roundingMode { HALF_AWAY, SR_HALF_AWAY } roundingMode_t;
+typedef enum roundingMode { HALF_AWAY, SR_HALF_AWAY, HALF_EVEN } roundingMode_t;
 
 /* The per-element helpers below are static inline: the encode loops and requant kernels call them
  * once per element across translation units, and without LTO an out-of-line call (and the mode
@@ -28,6 +31,34 @@ _Noreturn void roundByModeMissingStream(void);
  * off the double path */
 static inline int32_t roundHalfAway(const float input) {
     return roundf(input);
+}
+
+/* Round half to even, decided on the float's bits: no FP environment (rintf would follow the
+ * current rounding direction), no double promotion, no float call on a soft-float MCU. With
+ * |x| = t + rem / 2^dropped, lift iff rem is above half, or exactly half and t is odd; the sign
+ * goes on after, so ties are even in both signs. Same contract as roundSRHalfAway: the caller
+ * guarantees a finite x in [-2^31, 2^31). */
+static inline int32_t roundHalfEven(const float input) {
+    uint32_t bits;
+    memcpy(&bits, &input, sizeof bits);
+    const uint32_t biased = (bits >> 23) & 0xFFu;
+    uint32_t r;
+    if (biased < 126u) {
+        r = 0u; /* |x| < 0.5, zero and subnormals included */
+    } else {
+        const uint32_t m = (bits & 0x7FFFFFu) | 0x800000u;
+        const int32_t e = (int32_t)biased - 127; /* >= -1 */
+        if (e >= 23) {
+            r = m << (e - 23);
+        } else {
+            const uint32_t dropped = (uint32_t)(23 - e); /* [1, 24] */
+            const uint32_t t = m >> dropped;
+            const uint32_t rem = m & ((1u << dropped) - 1u);
+            const uint32_t half = 1u << (dropped - 1u);
+            r = t + (uint32_t)(rem > half || (rem == half && (t & 1u) != 0u));
+        }
+    }
+    return (bits >> 31) ? (int32_t)(0u - r) : (int32_t)r;
 }
 
 /* Stochastic rounding: lift iff u < frac (law: roundingMode_t above and
@@ -85,6 +116,8 @@ static inline int32_t roundByMode(const float input, const roundingMode_t roundi
             roundByModeMissingStream();
         }
         return roundSRHalfAway(input, rs);
+    case HALF_EVEN:
+        return roundHalfEven(input);
     }
     return 0;
 }

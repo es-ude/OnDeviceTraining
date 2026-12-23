@@ -1,3 +1,4 @@
+#include <fenv.h>
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -87,6 +88,108 @@ void testRoundHalfAwayMatchesDoubleRoundOverFloatSweep() {
                            -8388607.5f, 2147483520.0f, -2147483520.0f, -2147483648.0f};
     for (size_t i = 0; i < sizeof edges / sizeof edges[0]; i++) {
         assertMatchesDoubleRound(edges[i]);
+    }
+}
+
+/* HALF_EVEN: an exact tie goes to the even neighbour in either sign; one float step either side
+ * of a tie rounds to the nearest integer. It never draws: a NULL stream is fine and a handed
+ * stream does not move. The rescale helpers pass the mode through. */
+void testRoundHalfEvenTiesGoToEvenAndNeverDraw() {
+    const float ties[] = {-3.5f, -2.5f, -1.5f, -0.5f,      0.5f,
+                          1.5f,  2.5f,  3.5f,  8388606.5f, -8388607.5f};
+    const int32_t even[] = {-4, -2, -2, 0, 0, 2, 2, 4, 8388606, -8388608};
+    rngStream_t rs = rngOpen(rngKeyFromSeed(31u));
+    const uint32_t untouched = rs.state;
+    for (size_t i = 0; i < sizeof ties / sizeof ties[0]; i++) {
+        TEST_ASSERT_EQUAL_INT32(even[i], roundByMode(ties[i], HALF_EVEN, NULL));
+        TEST_ASSERT_EQUAL_INT32(even[i], roundByMode(ties[i], HALF_EVEN, &rs));
+        const float up = nextafterf(ties[i], INFINITY);
+        const float down = nextafterf(ties[i], -INFINITY);
+        TEST_ASSERT_EQUAL_INT32((int32_t)ceilf(ties[i]), roundByMode(up, HALF_EVEN, NULL));
+        TEST_ASSERT_EQUAL_INT32((int32_t)floorf(ties[i]), roundByMode(down, HALF_EVEN, NULL));
+    }
+    TEST_ASSERT_EQUAL_HEX32(untouched, rs.state);
+
+    TEST_ASSERT_EQUAL_INT32(0, roundByMode(-0.0f, HALF_EVEN, NULL));
+    TEST_ASSERT_EQUAL_INT32(0, roundByMode(0x1p-149f, HALF_EVEN, NULL));
+    TEST_ASSERT_EQUAL_INT32(INT32_MIN, roundByMode(-2147483648.0f, HALF_EVEN, NULL));
+    TEST_ASSERT_EQUAL_INT32(2147483520, roundByMode(2147483520.0f, HALF_EVEN, NULL));
+    TEST_ASSERT_EQUAL_INT32(-2147483520, roundByMode(-2147483520.0f, HALF_EVEN, NULL));
+
+    TEST_ASSERT_EQUAL_INT32(2, rescaleIntoAccumulatorScale(5, 1.0f, 2.0f, HALF_EVEN, NULL));
+    TEST_ASSERT_EQUAL_INT32(-2, rescaleIntoAccumulatorScale(-5, 1.0f, 2.0f, HALF_EVEN, NULL));
+    TEST_ASSERT_EQUAL_INT32(4, rescalePartialIntoAccumulatorScale(7, 1.0f, 2.0f, HALF_EVEN, NULL));
+}
+
+/* HALF_EVEN must not follow the FP rounding direction (rintf and nearbyint do): under every
+ * fesetround mode the ties and non-ties below give the to-nearest-even answers. The inputs are
+ * volatile so no call is folded at compile time under the default direction; the results are
+ * collected first and asserted after FE_TONEAREST is back, so a failing assertion (Unity
+ * longjmps) never leaves the process in another direction. */
+void testRoundHalfEvenIgnoresTheFpRoundingDirection() {
+    static volatile float inputs[] = {0.5f, -0.5f, 1.5f, -1.5f, 2.5f,  -2.5f,    8388607.5f,
+                                      2.4f, -2.6f, 0.7f, -0.3f, 3.75f, -1000.25f};
+    static const int32_t expected[] = {0, 0, 2, -2, 2, -2, 8388608, 2, -3, 1, 0, 4, -1000};
+    enum { N_IN = sizeof inputs / sizeof inputs[0] };
+    static const int directions[] = {FE_TONEAREST, FE_TOWARDZERO, FE_UPWARD, FE_DOWNWARD};
+    enum { N_DIR = sizeof directions / sizeof directions[0] };
+    int32_t got[N_DIR][N_IN];
+    int setFailed[N_DIR];
+    for (size_t d = 0; d < N_DIR; d++) {
+        setFailed[d] = fesetround(directions[d]);
+        for (size_t i = 0; i < N_IN; i++) {
+            got[d][i] = roundByMode(inputs[i], HALF_EVEN, NULL);
+        }
+        fesetround(FE_TONEAREST);
+    }
+    for (size_t d = 0; d < N_DIR; d++) {
+        TEST_ASSERT_EQUAL_INT_MESSAGE(0, setFailed[d], "fesetround refused a direction");
+        TEST_ASSERT_EQUAL_INT32_ARRAY(expected, got[d], N_IN);
+    }
+}
+
+static void assertMatchesNearbyint(const float x) {
+    const int32_t expected = (int32_t)nearbyint((double)x);
+    const int32_t actual = roundByMode(x, HALF_EVEN, NULL);
+    if (actual != expected) {
+        char msg[48];
+        snprintf(msg, sizeof msg, "x=%a", (double)x);
+        TEST_ASSERT_EQUAL_INT32_MESSAGE(expected, actual, msg);
+    }
+}
+
+/* HALF_EVEN must give the value nearbyint() gives on the float promoted to double (the host's
+ * default round-to-nearest-even), over ties, their float neighbours, a strided sweep of all
+ * finite floats inside int32 range, and the int32 edges. */
+void testRoundHalfEvenMatchesNearbyintOverFloatSweep() {
+    for (int32_t k = -70000; k <= 70000; k++) {
+        const float tie = (float)k + 0.5f;
+        assertMatchesNearbyint(tie);
+        assertMatchesNearbyint(nextafterf(tie, -INFINITY));
+        assertMatchesNearbyint(nextafterf(tie, INFINITY));
+    }
+    for (int32_t e = 22; e <= 30; e++) {
+        for (int32_t j = -8; j <= 8; j++) {
+            const float tie = ldexpf(1.0f, e) + (float)j * ldexpf(1.0f, e - 23);
+            assertMatchesNearbyint(tie);
+            assertMatchesNearbyint(-tie);
+        }
+    }
+
+    for (uint64_t bits = 0; bits <= UINT32_MAX; bits += 4099u) {
+        const uint32_t pattern = (uint32_t)bits;
+        float x;
+        memcpy(&x, &pattern, sizeof x);
+        if (isfinite(x) && fabsf(x) < 2147483520.0f) {
+            assertMatchesNearbyint(x);
+        }
+    }
+
+    const float edges[] = {0.0f,        -0.0f,         0.49999997f,    -0.49999997f,  0x1p-149f,
+                           -0x1p-149f,  0x1p-126f,     8388607.5f,     -8388607.5f,   8388608.0f,
+                           16777216.0f, 2147483520.0f, -2147483520.0f, -2147483648.0f};
+    for (size_t i = 0; i < sizeof edges / sizeof edges[0]; i++) {
+        assertMatchesNearbyint(edges[i]);
     }
 }
 
@@ -274,6 +377,9 @@ int main(void) {
     RUN_TEST(testRescalePartialKeepsOnlyCastSafety);
     RUN_TEST(testRoundHalfAway);
     RUN_TEST(testRoundHalfAwayMatchesDoubleRoundOverFloatSweep);
+    RUN_TEST(testRoundHalfEvenTiesGoToEvenAndNeverDraw);
+    RUN_TEST(testRoundHalfEvenMatchesNearbyintOverFloatSweep);
+    RUN_TEST(testRoundHalfEvenIgnoresTheFpRoundingDirection);
     RUN_TEST(testRescaleIntoAccumulatorScale);
     RUN_TEST(testRoundByModeSrDrawsOneUnitFloatFromItsStream);
     RUN_TEST(testRoundByModeSrWithoutAStreamExits);

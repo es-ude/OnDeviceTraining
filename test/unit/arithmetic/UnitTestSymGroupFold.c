@@ -53,6 +53,20 @@ static void refFloorFrac(int32_t v, uint16_t m, uint32_t s, int64_t *floorOut, u
     *frac32 = s <= 32u ? (uint32_t)(rem << (32u - s)) : (uint32_t)(rem >> (s - 32u));
 }
 
+/* round half to even of v * m * 2^-s, on the exact int64 remainder */
+static int64_t refHalfEven(int32_t v, uint16_t m, uint32_t s) {
+    s = clampShift(s);
+    int64_t p = (int64_t)v * m;
+    if (s == 0) {
+        return p;
+    }
+    int64_t fl = p >> s;
+    uint64_t rem = (uint64_t)p & (((uint64_t)1 << s) - 1u);
+    uint64_t half = (uint64_t)1 << (s - 1u);
+    bool lift = rem > half || (rem == half && (fl & 1) != 0);
+    return fl + (lift ? 1 : 0);
+}
+
 static bool fitsInt32(int64_t x) {
     return x >= INT32_MIN && x <= INT32_MAX;
 }
@@ -273,6 +287,56 @@ void testMulShiftRoundHalfAwayTieNeedsLowBits(void) {
     TEST_ASSERT_EQUAL_INT32(1, symMulShiftRound(1 << 24, 32768, 40u, HALF_AWAY, NULL));
 }
 
+/* HALF_EVEN against the exact int64 reference over the HALF_AWAY triples, and it never draws:
+ * the stream handed in does not move. */
+void testMulShiftRoundMatchesInt64ReferenceHalfEven(void) {
+    lcgState = 0x12345678u;
+    rngStream_t rs = rngOpen(rngKeyFromSeed(9u));
+    const uint32_t untouched = rs.state;
+    size_t checked = 0;
+    for (size_t i = 0; i < N_TRIPLES; i++) {
+        int32_t v = pickV();
+        uint16_t m = pickM();
+        uint32_t s = lcgNext() % 64u;
+        int64_t ref = refHalfEven(v, m, s);
+        if (!fitsInt32(ref)) {
+            continue;
+        }
+        int32_t got = symMulShiftRound(v, m, s, HALF_EVEN, (i & 1u) ? &rs : NULL);
+        if ((int64_t)got != ref) {
+            char msg[128];
+            snprintf(msg, sizeof msg, "v=%ld m=%u s=%u", (long)v, (unsigned)m, (unsigned)s);
+            TEST_ASSERT_EQUAL_INT64_MESSAGE(ref, (int64_t)got, msg);
+        }
+        checked++;
+    }
+    TEST_ASSERT_GREATER_THAN_size_t(200000, checked);
+    TEST_ASSERT_EQUAL_HEX32(untouched, rs.state);
+    /* the floor INT32_MIN - 1 lifting to INT32_MIN (v*m / 2^14 = -2^31 - 0.000488) */
+    TEST_ASSERT_EQUAL_INT32(INT32_MIN, symMulShiftRound(-2147352584, 16385, 14u, HALF_EVEN, NULL));
+}
+
+/* Exact ties at every shift that can hold one (s = 1..45): -1.5, -0.5, 0.5, 1.5 go to -2, 0, 0, 2,
+ * whether the floor is even or odd, in both signs. Then 32 < s < 48, where a bit below the top 32
+ * fraction bits decides: 2.5 + 140 * 2^-40 lifts to 3 and -1.5 + 217 * 2^-40 to -1 (both read as
+ * an exact half without that bit, and would go to the even 2 and -2). */
+void testMulShiftRoundHalfEvenTiesAndStickyBits(void) {
+    static const int32_t odd[] = {-3, -1, 1, 3};
+    static const int32_t even[] = {-2, 0, 0, 2};
+    for (uint32_t s = 1u; s <= 45u; s++) {
+        for (size_t i = 0; i < 4; i++) {
+            const uint16_t m = s <= 16u ? (uint16_t)(1u << (s - 1u)) : 32768u;
+            const int32_t v = s <= 16u ? odd[i] : odd[i] * (1 << (s - 16u));
+            TEST_ASSERT_EQUAL_INT64((int64_t)odd[i] * ((int64_t)1 << (s - 1u)), (int64_t)v * m);
+            TEST_ASSERT_EQUAL_INT32(even[i], symMulShiftRound(v, m, s, HALF_EVEN, NULL));
+        }
+    }
+    TEST_ASSERT_EQUAL_INT64(((int64_t)5 << 39) + 140, (int64_t)84580420 * 32499);
+    TEST_ASSERT_EQUAL_INT32(3, symMulShiftRound(84580420, 32499, 40u, HALF_EVEN, NULL));
+    TEST_ASSERT_EQUAL_INT64(-3 * ((int64_t)1 << 39) + 217, (int64_t)-51457597 * 32051);
+    TEST_ASSERT_EQUAL_INT32(-1, symMulShiftRound(-51457597, 32051, 40u, HALF_EVEN, NULL));
+}
+
 static void srWithoutAStream(void) {
     (void)symMulShiftRound(13, 16384, 3u, SR_HALF_AWAY, NULL);
 }
@@ -475,6 +539,8 @@ int main(void) {
     RUN_TEST(testMulShiftRoundExactValuesNeverLift);
     RUN_TEST(testMulShiftRoundHugeShift);
     RUN_TEST(testMulShiftRoundHalfAwayTieNeedsLowBits);
+    RUN_TEST(testMulShiftRoundMatchesInt64ReferenceHalfEven);
+    RUN_TEST(testMulShiftRoundHalfEvenTiesAndStickyBits);
     RUN_TEST(testMulShiftRoundSrWithoutAStreamExits);
     RUN_TEST(testGroupFoldInitPicksLargestProvableF);
     RUN_TEST(testGroupFoldInitLegacyWhenAccScaleLeavesCanonicalRange);

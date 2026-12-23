@@ -113,7 +113,11 @@ size_t packedMetadataBytes(qtype_t type, size_t numGroups);
  * silent misconfiguration, so each sets its LEGACY_KNOB_* bit for the trainer
  * to WARN. */
 typedef enum bfpMathSweep { BFP_MATH_NATIVE, BFP_MATH_FQ } bfpMathSweep_t;
-typedef enum bfpRoundingSweep { BFP_ROUNDING_SR, BFP_ROUNDING_DET } bfpRoundingSweep_t;
+typedef enum bfpRoundingSweep {
+    BFP_ROUNDING_SR,
+    BFP_ROUNDING_DET,
+    BFP_ROUNDING_HALF_EVEN
+} bfpRoundingSweep_t;
 /* BFP_HEAD (REQUIRED, no default -- ruling R2): the model head, i.e. the
  * Softmax forward + CrossEntropy's combined gradient p - y. float: float
  * Softmax and p - y, ONE float -> BFP conversion onto the loss-grad wire;

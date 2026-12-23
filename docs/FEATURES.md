@@ -330,7 +330,8 @@ Notes on the qualified cells:
   `SR_HALF_AWAY`** (the sweep-ratified dead-zone escape: sub-ULP updates on
   quantized storage survive in expectation).
   `optimizerSetWriteBackRounding(optim, HALF_AWAY)` is the explicit deterministic
-  opt-out (bit-parity twins, storage round-trip tests). The tensor's own qConfig
+  opt-out (bit-parity twins, storage round-trip tests); `HALF_EVEN` (round half to
+  even, never draws) is the other deterministic choice. The tensor's own qConfig
   roundingMode stays authoritative for storage/inference encodes and serialization —
   the epilogue never leaves it mutated.
 - **Quant grads** — ✓. The update kernels route through `executeOp` like every other
@@ -605,6 +606,9 @@ Notes on the qualified cells:
   record (tag 17) is the layer tail only (the area comes from the input at run time).
   The kernel record's `paddingType` tag 3 is `CAUSAL` (appended, same bytes, no bump);
   CONV2D and the pool records reject it at load.
+  Every `u8 rounding` byte (arithmetic records and qconfigs) carries `roundingMode_t`:
+  0 `HALF_AWAY`, 1 `SR_HALF_AWAY`, 2 `HALF_EVEN` (appended, same bytes, no bump); the
+  arithmetic reader rejects a tag above 2.
   Since v11: the GELU record (tag 18), the layer tail only (`arithmetic forwardMath,
   propLossMath`, `quantization outputQ, propLossQ`); the reader re-checks it with
   `geluValidateConfig`. The CLS_POS_EMBED record (tag 19, also new in v11): `parameter

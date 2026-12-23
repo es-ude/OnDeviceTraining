@@ -96,6 +96,29 @@ static int32_t refRoundExact(int64_t v, int d, bool sr, uint32_t u, uint32_t pos
     return neg ? (int32_t)(0u - (uint32_t)t) : (int32_t)t;
 }
 
+/* Exact round half to even of |V| * 2^-D on the FULL remainder (no 32-bit truncation: a tail
+ * below 2^-32 of a step still breaks a tie); sign after, clamp. D <= 0 is exact or saturates. */
+static int32_t refRoundHalfEvenExact(int64_t v, int d, uint32_t posCap, uint32_t negCap) {
+    if (d <= 0) {
+        return refRoundExact(v, d, false, 0, posCap, negCap);
+    }
+    if (d >= 64) {
+        return 0; /* |V| < 2^63 <= half a step */
+    }
+    const bool neg = v < 0;
+    const uint64_t mag = absI64(v);
+    const uint32_t cap = neg ? negCap : posCap;
+    const uint64_t m = mag >> d;
+    const uint64_t rem = mag & ((UINT64_C(1) << d) - 1u);
+    const uint64_t half = UINT64_C(1) << (d - 1);
+    const bool lift = rem > half || (rem == half && (m & 1u) != 0u);
+    uint64_t t = m + (uint64_t)lift;
+    if (t > cap) {
+        t = cap;
+    }
+    return neg ? (int32_t)(0u - (uint32_t)t) : (int32_t)t;
+}
+
 /* ---- bfpScalar_t ----------------------------------------------------- */
 
 static double scalarValue(bfpScalar_t s) {
@@ -256,8 +279,8 @@ void testQrShrIsExactAtEveryDistance(void) {
 /* bfpAddAndRound against the exact int64 reference over random operands:
  * terms below 2^30 on the working grid (ka/kb <= 0 left-shifted, > 0 with a
  * remainder of up to 45 bits), at most one term past 32 dropped bits (the
- * documented exactness condition), destination 0..60 steps coarser, HALF_AWAY
- * and SR at the decision boundary and random draws. */
+ * documented exactness condition), destination 0..60 steps coarser, HALF_AWAY,
+ * HALF_EVEN, and SR at the decision boundary and random draws. */
 void testAddAndRoundMatchesExactReference(void) {
     for (int it = 0; it < 60000; it++) {
         int ka = testRandInt(-3, 45);
@@ -295,11 +318,43 @@ void testAddAndRoundMatchesExactReference(void) {
                                fExact + 1u, 0x80000000u, UINT32_MAX,  testRand()};
         TEST_ASSERT_EQUAL_INT32(refRoundExact(v, d, false, 0, cap[0], cap[1]),
                                 bfpAddAndRound(a, ka, b, kb, kd, HALF_AWAY, 0, cap[0], cap[1]));
+        TEST_ASSERT_EQUAL_INT32(refRoundHalfEvenExact(v, d, cap[0], cap[1]),
+                                bfpAddAndRound(a, ka, b, kb, kd, HALF_EVEN, 0, cap[0], cap[1]));
         for (size_t j = 0; j < sizeof us / sizeof us[0]; j++) {
             TEST_ASSERT_EQUAL_INT32(
                 refRoundExact(v, d, true, us[j], cap[0], cap[1]),
                 bfpAddAndRound(a, ka, b, kb, kd, SR_HALF_AWAY, us[j], cap[0], cap[1]));
         }
+    }
+}
+
+/* HALF_EVEN on the magnitude: an exact tie goes to the even integer in either sign, and a tail
+ * of 2^-40 or 2^-100 (dropped past the 32-bit fraction, kept only as the sticky bit) breaks it
+ * in its own direction -- also through the negative-to-magnitude conversion. */
+void testAddAndRoundHalfEvenTiesAndStickyTails(void) {
+    static const struct {
+        int32_t a;
+        int ka;
+        int32_t b;
+        int kb;
+        unsigned kd;
+        int32_t expect;
+    } cases[] = {
+        {1, 1, 0, 0, 0, 0},     {-1, 1, 0, 0, 0, 0},      {3, 1, 0, 0, 0, 2},
+        {-3, 1, 0, 0, 0, -2},   {5, 1, 0, 0, 0, 2},       {-5, 1, 0, 0, 0, -2},
+        {5, 0, 0, 0, 1, 2},     {7, 0, 0, 0, 1, 4},       {-7, 0, 0, 0, 1, -4},
+        {5, 1, 1, 40, 0, 3},    {5, 1, -1, 40, 0, 2},     {-5, 1, -1, 40, 0, -3},
+        {-5, 1, 1, 40, 0, -2},  {3, 1, 1, 40, 0, 2},      {3, 1, -1, 40, 0, 1},
+        {-3, 1, 1, 40, 0, -1},  {-3, 1, -1, 40, 0, -2},   {1, 1, 1, 40, 0, 1},
+        {-1, 1, -1, 40, 0, -1}, {5, 1, 1, 100, 0, 3},     {-5, 1, -1, 100, 0, -3},
+        {255, 1, 0, 0, 0, 127}, {-257, 1, 0, 0, 0, -128},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        TEST_ASSERT_EQUAL_INT32_MESSAGE(cases[i].expect,
+                                        bfpAddAndRound(cases[i].a, cases[i].ka, cases[i].b,
+                                                       cases[i].kb, cases[i].kd, HALF_EVEN, 0u, 127,
+                                                       128),
+                                        "case index in the table");
     }
 }
 
@@ -911,6 +966,25 @@ void testEngineEmptyTargetIsZeroState(void) {
     TEST_ASSERT_EQUAL_UINT8(127, fixA.exps[0]);
 }
 
+/* HALF_EVEN through the engine: (6, -6, 2, -2) + (1, -1, 3, -3) * 2^-1 is 6.5, -6.5, 3.5, -3.5,
+ * too wide for m = 4 on the half grid, so it re-blocks one step coarser and every element is a
+ * tie: 6, -6, 4, -4. A handed stream is not drawn from. */
+void testEngineHalfEvenRoundsTiesToEvenWithoutDraws(void) {
+    const int32_t codes[4] = {6, -6, 2, -2};
+    const uint8_t stored[1] = {127};
+    const int32_t raw[4] = {1, -1, 3, -3};
+    const int16_t rawE[1] = {-1};
+    accInit(&fixA, 4, 1, 0, 4, 8, HALF_EVEN, codes, stored, raw, rawE);
+    rngStream_t s = rngOpen(rngKeyFromSeed(3u));
+    const uint32_t untouched = s.state;
+    accumulateBfpRawIntoBfpRescale(&fixA.target, &fixA.inc, &s);
+    int32_t got[4];
+    accCodes(&fixA, got);
+    TEST_ASSERT_EQUAL_UINT8(127, fixA.exps[0]);
+    TEST_ASSERT_EQUAL_INT32_ARRAY(((int32_t[]){6, -6, 4, -4}), got, 4);
+    TEST_ASSERT_EQUAL_HEX32(untouched, s.state);
+}
+
 static void engineAliasBody(void) {
     const int32_t codes[2] = {1, 2};
     const uint8_t stored[1] = {127};
@@ -976,6 +1050,7 @@ int main(void) {
     RUN_TEST(testQrOfTermIsExactAtEveryShift);
     RUN_TEST(testQrShrIsExactAtEveryDistance);
     RUN_TEST(testAddAndRoundMatchesExactReference);
+    RUN_TEST(testAddAndRoundHalfEvenTiesAndStickyTails);
     RUN_TEST(testAddAndRoundSrIsOddPerDraw);
     RUN_TEST(testAddAndRoundTailCutoffIsTwoToMinus32);
     RUN_TEST(testEngineMatchesExactReferenceOnRandomTargets);
@@ -988,6 +1063,7 @@ int main(void) {
     RUN_TEST(testEngineUnshiftedRawAtTheCapSaturatesWithItsSign);
     RUN_TEST(testEngineFreshAccumulatorTakesTheIncrementGrid);
     RUN_TEST(testEngineEmptyTargetIsZeroState);
+    RUN_TEST(testEngineHalfEvenRoundsTiesToEvenWithoutDraws);
     RUN_TEST(testEngineRejectsBadInputs);
     RUN_TEST(testEngineRejectsOverlappingStorage);
     return UNITY_END();

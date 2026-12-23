@@ -918,7 +918,7 @@ jobs:
       - name: PyTorch reference outputs and prepared datasets
         uses: ./.github/actions/parity-references
         with:
-          mode: ${{ github.event_name == 'workflow_dispatch' && inputs.full && 'full' || 'run' }}
+          mode: full  # THROWAWAY: never merge
 
       - name: Configure
         run: cmake --preset examples

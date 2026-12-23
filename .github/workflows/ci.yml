@@ -29,18 +29,55 @@ jobs:
   # covers. Skip (not cancel) the redundant push run before any real job
   # starts, so duplicates show a clean "skipped" rather than a cancelled/
   # failed-looking check.
+  #
+  # PRs land on develop by a fast-forward push, so the develop push run would
+  # re-test a commit its PR's pull_request run already tested. A develop push
+  # is skipped too when all of these hold:
+  #   - tools/ci/reuse_pr_run.py finds a green same-repo pull_request run of
+  #     this workflow for the exact pushed SHA, with every job green;
+  #   - the push was a fast-forward (github.event.forced is false). That run
+  #     tested the merge of the SHA into the base tip of its time; an earlier
+  #     develop tip is an ancestor of a fast-forwarded SHA, so that merge tree
+  #     is the pushed tree;
+  #   - as a backstop, the SHA is ahead of (or equal to) the PR's base SHA.
+  # Pushes to main never reuse. Any lookup error, missing data or ambiguity
+  # means a full run, and the gate itself never fails: its reuse steps
+  # continue on error.
   gate:
     runs-on: ubuntu-24.04
+    # Job permissions replace the workflow default, so contents: read is
+    # restated for the checkout and the compare API.
     permissions:
+      contents: read
       pull-requests: read
+      actions: read
     outputs:
       proceed: ${{ steps.check.outputs.proceed }}
 
     steps:
-      - name: Skip push runs already covered by an open PR's checks
+      - name: Check out the reuse script (fast-forward develop pushes only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/develop' && github.event.forced == false
+        continue-on-error: true
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: tools/ci
+
+      # Stdlib Python only: this runs before any uv setup. It writes
+      # reuse=true only when the evidence is complete.
+      - name: Reuse the green PR run of this exact commit (fast-forward develop pushes only)
+        id: reuse
+        if: github.event_name == 'push' && github.ref == 'refs/heads/develop' && github.event.forced == false
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 tools/ci/reuse_pr_run.py --repo "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA"
+
+      - name: Skip push runs already covered by a PR's checks
         id: check
         env:
           GH_TOKEN: ${{ github.token }}
+          REUSE: ${{ steps.reuse.outputs.reuse }}
+          FORCED: ${{ github.event.forced }}
         run: |
           proceed=true
           if [ "${{ github.event_name }}" = "push" ]; then
@@ -52,8 +89,40 @@ jobs:
               echo "Commit ${{ github.sha }} is already the head of an open PR; that PR's pull_request-triggered run covers this commit."
               proceed=false
             fi
+            # Only a literal FORCED=false counts as a fast-forward push.
+            if [ "${{ github.ref }}" = "refs/heads/develop" ] && [ "$FORCED" = "false" ] && [ "$REUSE" = "true" ]; then
+              echo "Commit ${{ github.sha }} passed a green pull_request run of this workflow and the push was a fast-forward; reusing it."
+              proceed=false
+            fi
           fi
           echo "proceed=$proceed" >> "$GITHUB_OUTPUT"
+
+  # When the gate skips a push run, this job still fills the PyTorch reference
+  # caches of c-bit-parity under the pushed branch, where later PRs restore
+  # them. It tests nothing and is not a required check. It must stay in
+  # NON_TEST_JOBS of tools/ci/reuse_pr_run.py, since every pull_request run
+  # lists it as skipped.
+  cache-warm:
+    needs: gate
+    if: needs.gate.outputs.proceed == 'false' && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+
+      - name: Set up Python
+        run: uv python install 3.12
+
+      - name: Sync Python deps
+        run: uv sync
+
+      - name: Warm the PyTorch reference caches
+        uses: ./.github/actions/parity-references
+        with:
+          mode: warm
 
   alloc-locality:
     needs: gate

@@ -1165,26 +1165,10 @@ jobs:
       - name: Build instrumented HAR trainers
         run: cmake --build --preset examples_memprofile --target train_c_har_classifier train_c_har_classifier_sym train_c_har_classifier_adamw train_c_har_classifier_finetune train_c_har_classifier_bfp
 
+      # The seven probes (float, sym8, adamw, finetune, bfp, bfp8full_float, bfp8full_bfp)
+      # run up to four at a time; the script writes /tmp/wm_<name>.json for the check below.
       - name: Run 1-epoch watermark probes
-        run: |
-          EPOCHS=1 SEED=1 LOG_PATH=/tmp/wm_float.json \
-            build/examples_memprofile/examples/har_classifier/train_c_har_classifier
-          EPOCHS=1 SEED=1 SYM_BITS=8 LOG_PATH=/tmp/wm_sym8.json \
-            build/examples_memprofile/examples/har_classifier/train_c_har_classifier_sym
-          EPOCHS=1 SEED=1 LOG_PATH=/tmp/wm_adamw.json \
-            build/examples_memprofile/examples/har_classifier/train_c_har_classifier_adamw
-          STAGE1_EPOCHS=1 STAGE2_EPOCHS=1 SEED=1 LOG_PATH=/tmp/wm_finetune.json \
-            build/examples_memprofile/examples/har_classifier/train_c_har_classifier_finetune
-          EPOCHS=1 SEED=1 BFP_HEAD=bfp BFP_WEIGHT_BLOCK=32 BFP_WIRE_BLOCK=16 BFP_MANTISSA_BITS=6 BFP_EXPONENT_BITS=8 LOG_PATH=/tmp/wm_bfp.json \
-            build/examples_memprofile/examples/har_classifier/train_c_har_classifier_bfp
-          # bfp8full, both heads: the full-integer training path behind the FULL gate.
-          # It trains on pre-converted BFP data: write it once (same data for both heads).
-          BFP_HEAD=bfp BFP_WEIGHT_BLOCK=channel BFP_WIRE_BLOCK=16 BFP_MANTISSA_BITS=8 BFP_EXPONENT_BITS=8 BFP_GRADS=1 BFP_STATE=1 \
-            build/examples_memprofile/examples/har_classifier/train_c_har_classifier_bfp --write-bfp-data
-          for head in float bfp; do
-            EPOCHS=1 SEED=1 BFP_HEAD=$head BFP_WEIGHT_BLOCK=channel BFP_WIRE_BLOCK=16 BFP_MANTISSA_BITS=8 BFP_EXPONENT_BITS=8 BFP_GRADS=1 BFP_STATE=1 LOG_PATH=/tmp/wm_bfp8full_$head.json \
-              build/examples_memprofile/examples/har_classifier/train_c_har_classifier_bfp
-          done
+        run: bash tools/ci/run_watermark_probes.sh build/examples_memprofile /tmp
 
       - name: Check stack watermarks (report-only)
         run: uv run examples/_shared/check_stack_watermark.py --platform linux /tmp/wm_float.json /tmp/wm_sym8.json /tmp/wm_adamw.json /tmp/wm_finetune.json /tmp/wm_bfp.json /tmp/wm_bfp8full_float.json /tmp/wm_bfp8full_bfp.json

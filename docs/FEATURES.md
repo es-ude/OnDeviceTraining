@@ -277,6 +277,10 @@ Notes on the qualified cells:
   Softmax under CrossEntropy) trains end to end in FLOAT32 (matches PyTorch on every remat
   plan), SYM_INT32, packed SYM 8 (bit-identical to SYM_INT32 @8 at a quarter of its wire
   bytes), BFP and SYM8w + ASYM8a, each tracking PyTorch (`UnitTestCnn2dTraining`).
+- **MobileNetV2-0.35** — `examples/mbv2_finetune` (`train_c_mbv2`) builds the 17-block network from a
+  text file, loads the ImageNet weights with BatchNorm folded into the convs, and fine-tunes all
+  layers or the last two blocks in FLOAT32, SYM 8, SYM8w + ASYM8a or BFP. In FLOAT32 it matches its
+  PyTorch twin update by update on a three-block network (`test_mbv2_twin_parity.py`).
 
 ## Optimizer (`optimizerType_t`)
 
@@ -414,8 +418,10 @@ Notes on the qualified cells:
   `lastEpoch - warmupEpochs` (or holds at `baseLr` when `main == NULL`) —
   torch `SequentialLR(opt, [LinearLR(startFactor, end_factor=1.0,
   total_iters=warmupEpochs), main], milestones=[warmupEpochs])` parity,
-  goldgen-verified. `linearWarmupLrInit` writes `baseLr*startFactor` through
-  `setLr` immediately (torch applies `LinearLR`'s factor at construction) —
+  goldgen-verified. `startFactor` is in [0, 1]; torch's `LinearLR` refuses 0, so there
+  the reference is the closed form (a twin uses `LambdaLR`). `linearWarmupLrInit`
+  writes `baseLr*startFactor` through `setLr` immediately (torch applies `LinearLR`'s
+  factor at construction) —
   the one scheduler type whose LR right after init is not `baseLr`. Delegation
   reads a **local copy** of `main` with `lastEpoch` patched to the delegated
   epoch, so `main`'s own struct is never mutated. Ordering requirement: if
@@ -1095,7 +1101,7 @@ checkpointing, limitations, literature).
   The peak stack of a training call under a recompute plan is the larger of a
   layer forward and a layer backward, as without recompute; the CI stack
   measurement runs the default plan only.
-- **Examples** — 10 end-to-end training examples: `har_classifier`
+- **Examples** — 11 end-to-end training examples: `har_classifier`
   (`train_c_har_classifier` plus the `train_c_har_classifier_{adamw,sym,bfp,finetune}`
   variants — `_finetune` is the pretrain → freeze → fine-tune flow, #380 PR3 — the
   skip-connection `train_c_har_residual` and the continual-learning `train_c_continual`),
@@ -1104,9 +1110,11 @@ checkpointing, limitations, literature).
   TC-ResNet8 on Speech Commands against a PyTorch twin), `kws_kwt` (`train_c_kws_kwt`: KWT-1,
   the Keyword Transformer, on Speech Commands against a PyTorch twin), `har_tcn`
   (`train_c_har_tcn`: a dilated residual TCN with a `LAST_STEP` head on HAR, FLOAT32 variants
-  without normalization, with Conv1d weight norm and with gLN, against a PyTorch twin); plus
-  `matmul_bench` (`bench_matmul`), a FLOAT32 GEMM speed bench on the KWT shapes that trains
-  nothing.
+  without normalization, with Conv1d weight norm and with gLN, against a PyTorch twin),
+  `mbv2_finetune` (`train_c_mbv2`: MobileNetV2-0.35 fine-tuned from ImageNet weights on
+  Flowers102 and Oxford-IIIT Pets, in FLOAT32 and the `sym8`, `asym8a` and `bfp` arms, against a
+  PyTorch twin); plus `matmul_bench` (`bench_matmul`), a FLOAT32 GEMM speed bench on the KWT
+  shapes that trains nothing.
   `train_c_har_classifier_bfp` (epic #410 PR7) runs the HAR model end to end on
   BFP storage + `ARITH_BFP` compute with sweepable weight/wire blocks, widths,
   rounding and grad/state storage. Its `bfp8full_hflt` / `bfp8full_hbfp` configs run the

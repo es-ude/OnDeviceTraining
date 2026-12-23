@@ -9,6 +9,7 @@ constructs that complicate hand-written JSON emission.
 # optional-key declarations below become runtime lies (pinned by
 # python/tests/test_log_schema.py).
 import json
+import os
 import re
 from pathlib import Path
 from typing import NotRequired, TypedDict
@@ -87,11 +88,17 @@ class TrainConfig(TypedDict):
     adam_eps: NotRequired[float]
     recompute_probs: NotRequired[int]  # kws_kwt C: 0/1 attention recomputes P in the backward (KWT_RECOMPUTE_PROBS)
 
-    # har_tcn: the normalization arm (TCN_NORM), the number format of wires, weights and grads
-    # (TCN_ARM; the C program only, the twin is FLOAT32) and the Dropout p (TCN_DROPOUT)
+    # har_tcn: the normalization arm (TCN_NORM) and the Dropout p (TCN_DROPOUT)
     norm: NotRequired[str]  # "none" | "wn" | "gln"
-    arm: NotRequired[str]  # "fp32" | "sym8" | "bfp8"
     dropout: NotRequired[float]
+    # the number format of wires, weights and grads. har_tcn (TCN_ARM; the C program only, the twin
+    # is FLOAT32): "fp32" | "sym8" | "bfp8". mbv2_finetune: "float32" | "sym8" | "asym8a" | "bfp"
+    arm: NotRequired[str]
+    # mbv2_finetune (also micro_batch, num_params): the run's update scheme and dataset, and the
+    # warm-up epochs of the per-update warm-up + cosine schedule (lr_schedule "warmup_cosine")
+    scheme: NotRequired[str]  # "full" | "last2"
+    dataset: NotRequired[str]  # "flowers" | "pets"
+    warmup_epochs: NotRequired[int]
 
 
 class EpochLog(TypedDict):
@@ -104,10 +111,13 @@ class EpochLog(TypedDict):
     lr: NotRequired[float]  # LR this epoch trained with (#327)
     batch_size: NotRequired[int]  # train batch this epoch trained with (epochInfo_t)
     parameter_updates: NotRequired[int]  # optimizer steps this epoch = datasetSize // batch_size
+    # mbv2_finetune: the full test split, scored only at the eval epochs (val_* is a monitor subset)
+    test_loss: NotRequired[float]
+    test_acc: NotRequired[float]
 
 
 class FinalLog(TypedDict):
-    test_loss: float
+    test_loss: float | None  # None: an mbv2_finetune memory run, which scores no test split
     test_acc: float | None
     test_auc: float | None
     # 2026-09-19 best-val-loss snapshot + graceful divergence (HAR float32 harness only;
@@ -167,8 +177,38 @@ class MemoryLog(TypedDict):
     train_heap_peak_b: NotRequired[int]
     # har_tcn writes only the four kws_tcresnet8 keys, params_b, grads_b, optstate_analytic_b
     # and, with a remat scheduler, its wires_peak_b, activations_peak_b, arena_b and scratch_b
-    # (the layers' and the loss's scratch block, the worst step's need: rematReport_t.scratchBytes)
+    # (the layers' and the loss's scratch block, the worst step's need: rematReport_t.scratchBytes).
+    # mbv2_finetune: the scheduler's region for kernel temporaries, a heap block
     scratch_b: NotRequired[int]
+    # mbv2_finetune, MBV2_MEM=1 (mbv2_mem.c): one epoch of 4 updates at micro-batch 1. Some keys
+    # above mean something else here:
+    #   params_b: weights only, with their scales or exponents, frozen layers included
+    #   optstate_b: analytic, the momentum buffers
+    #   heap_peak_b: the peak of the training steps; loading the data and the weights is left
+    #                 out, and so is every evaluation
+    #   io_b: one sample as the first conv reads it (the arm's wire dtype) + its FLOAT32 label
+    #   mcu_total_b = params_b + bias_b + grads_b + optstate_b + arena_b + scratch_b
+    #                 + wire_metadata_b + io_b
+    #   reconciliation_gap_b = train_heap_peak_b - mcu_total_b; it holds -io_b, because on the
+    #                 host the sample is part of dataset_b
+    #   stack_peak_b: call frames and what the meter's thread needs by itself; in the
+    #                 quantized arms also the optimizer step's float copies of a parameter
+    #   rss_peak_kb: includes the painted stack region
+    bias_b: NotRequired[int]  # biases, with their scales or exponents
+    # the sample bytes that io_b and arena_b both count: a quantized arm's packed input wire, as
+    # far as it raises the arena's peak (0: no such wire, or it is gone by the peak). ram_total_b
+    # counts them twice. The wire's scales or exponents are in wire_metadata_b, not here
+    io_arena_overlap_b: NotRequired[int]
+    # the FLOAT32 matmul's packing buffer, which only 64-bit hosts reserve (0: a build without
+    # it). Inside train_heap_peak_b, ram_total_b and reconciliation_gap_b, not subtracted there
+    host_pack_b: NotRequired[int]
+    stack_region_b: NotRequired[int]  # painted stack; a peak near it counts as saturated
+    store_all_arena_b: NotRequired[int]  # arena_b, wires_peak_b, ... of the STORE_ALL plan
+    store_all_wires_peak_b: NotRequired[int]  # (the run itself uses LIVENESS)
+    store_all_activations_peak_b: NotRequired[int]
+    store_all_scratch_b: NotRequired[int]
+    # train_heap_peak_b + io_b + stack_peak_b; scratch_b is already inside train_heap_peak_b
+    ram_total_b: NotRequired[int]
 
 
 class RunLog(TypedDict, total=False):
@@ -202,7 +242,12 @@ def _sanitize_nonfinite(text: str) -> str:
 
 
 def dump_log(path: Path | str, log: RunLog) -> None:
-    Path(path).write_text(json.dumps(log, indent=2))
+    """Writes by rename: a caller that resumes may treat an existing log as a finished run, so a
+    kill during the write must leave no cut file under the final name."""
+    path = Path(path)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(log, indent=2))
+    os.replace(tmp, path)
 
 
 def load_log(path: Path | str) -> RunLog:

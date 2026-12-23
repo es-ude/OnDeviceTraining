@@ -16,6 +16,7 @@ describes — except `mixed_width_mlp/` (a C-only acceptance demo) and
 | `kws_mfcc/` | SpeechCommands keyword spotting (MFCC features) | Stage 3 ✅ |
 | `kws_raw/` | SpeechCommands keyword spotting (raw waveform + in-model downsample) | Stage 3 ✅ |
 | `mixed_width_mlp/` | Mixed-width SYM_INT32 MLP on MNIST (C-only, no PyTorch twin) | ✅ |
+| `mbv2_finetune/` | Fine-tuning a pretrained MobileNetV2-0.35 on Flowers102 and Oxford-IIIT Pets, in FLOAT32 and three quantized arms | C trainer + PyTorch twin |
 | `matmul_bench/` | FLOAT32 GEMM speed bench on the KWT shapes (C-only, no model; see its README) | ✅ |
 | `kws_tcresnet8/` | SpeechCommands keyword spotting with TC-ResNet8 (residual 1D CNN with BatchNorm on MFCC) against a PyTorch twin (same-start check, no `BIT_PARITY` mode); see its README | FLOAT32 C trainer and twin |
 | `kws_kwt/` | SpeechCommands keyword spotting with KWT-1 (Keyword Transformer, 12 attention blocks, SpecAugment) against a PyTorch twin (same-start check, no `BIT_PARITY` mode); see its README | FLOAT32 C trainer and twin |
@@ -38,6 +39,10 @@ uv run python examples/<name>/compare.py
 directly. It reads `examples/mnist_mlp/data/`, so run the `mnist_mlp`
 prepare step first (see [`mixed_width_mlp/README.md`](mixed_width_mlp/README.md)).
 
+`mbv2_finetune/` needs pretrained weights and about 14.4 GiB of data per seed
+before it trains; its steps are in
+[`mbv2_finetune/README.md`](mbv2_finetune/README.md).
+
 Eight binaries have a **bit-parity** mode: `train_c_mnist_mlp`,
 `train_c_mnist_cnn`, `train_c_har_classifier`, `train_c_har_classifier_adamw`,
 `train_c_har_residual`, `train_c_ecg_anomaly_ae`, `train_c_kws_mfcc` and
@@ -50,8 +55,10 @@ all of them except `train_c_har_classifier_adamw`; see each example's README
 for the precise `compare_predictions.py` invocation. The other trainers
 (`train_c_mixed_width_mlp`, `train_c_continual`,
 `train_c_har_classifier_{sym,bfp,finetune}`, `train_c_kws_tcresnet8`,
-`train_c_kws_kwt` and `train_c_har_tcn`) have none; the last three can instead
-start from their twin's exported initial state (see their READMEs).
+`train_c_kws_kwt`, `train_c_har_tcn` and `train_c_mbv2`) have none;
+`train_c_kws_tcresnet8`, `train_c_kws_kwt` and `train_c_har_tcn` can instead
+start from their twin's exported initial state, and `train_c_mbv2` loads the
+same exported weights as its twin (see their READMEs).
 
 Some examples build additional targets beyond `train_c_<name>`:
 

@@ -94,9 +94,12 @@ void cosineAnnealingLrInit(lrScheduler_t *sched, optimizer_t *optimizer, size_t 
  *  Warm up from baseLr*startFactor to baseLr, then evaluate mainSched at the local
  *  post-warmup epoch (lastEpoch - warmupEpochs), or hold baseLr when NULL (torch
  *  SequentialLR(LinearLR, mainSched) parity). Requires warmupEpochs >= 1, finite
- *  startFactor in (0, 1], and mainSched wired to the same optimizer. Initialize mainSched
+ *  startFactor in [0, 1], and mainSched wired to the same optimizer. Initialize mainSched
  *  first, against the same optimizer, so it captures the original LR; this order is not
- *  checked. Initialization immediately writes the warmup LR. */
+ *  checked. Initialization immediately writes the warmup LR.
+ *  At startFactor 0 the first update runs at LR 0, so step it per optimizer step: stepped per
+ *  epoch, the whole first epoch trains nothing. torch's LinearLR needs start_factor > 0; a
+ *  PyTorch twin uses LambdaLR there. */
 void linearWarmupLrInit(lrScheduler_t *sched, optimizer_t *optimizer, size_t warmupEpochs,
                         float startFactor, lrScheduler_t *mainSched);
 

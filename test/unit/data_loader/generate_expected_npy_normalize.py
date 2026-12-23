@@ -52,8 +52,8 @@ def normalize_input() -> np.ndarray:
     return x
 
 
-def torchvision_reference(x: np.ndarray) -> np.ndarray:
-    pipeline = transforms.Compose([transforms.ToTensor(), transforms.Normalize(MEAN, STD)])
+def torchvision_reference(x: np.ndarray, mean=MEAN, std=STD) -> np.ndarray:
+    pipeline = transforms.Compose([transforms.ToTensor(), transforms.Normalize(mean, std)])
     out = [pipeline(np.ascontiguousarray(sample.transpose(1, 2, 0))) for sample in x]
     y = torch.stack(out).numpy()
     assert y.dtype == np.float32 and y.shape == x.shape

@@ -118,8 +118,8 @@ void linearWarmupLrInit(lrScheduler_t *sched, optimizer_t *optimizer, size_t war
         PRINT_ERROR("linearWarmupLrInit: warmupEpochs must be >= 1");
         exit(1);
     }
-    if (!isfinite(startFactor) || startFactor <= 0.0f || startFactor > 1.0f) {
-        PRINT_ERROR("linearWarmupLrInit: startFactor must be finite and in (0, 1]");
+    if (!isfinite(startFactor) || startFactor < 0.0f || startFactor > 1.0f) {
+        PRINT_ERROR("linearWarmupLrInit: startFactor must be finite and in [0, 1]");
         exit(1);
     }
     if (mainSched != NULL && mainSched->optimizer != optimizer) {

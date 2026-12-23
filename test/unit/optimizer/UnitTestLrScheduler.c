@@ -213,16 +213,45 @@ void testLinearWarmupLrBoundarySteps(void) {
                       optimizerFunctions[SGD_M].getLr(&optim), 6); /* W+1 = 6: main's epoch 1 */
 }
 
+void testLinearWarmupStartFactorZeroWritesZeroAtInit(void) {
+    optimizer_t optim = makeSgdOptimizer(0.025f);
+    lrScheduler_t warmup;
+    linearWarmupLrInit(&warmup, &optim, 155, 0.0f, NULL);
+    assertLrBitsEqual(0.0f, optimizerFunctions[SGD_M].getLr(&optim), 0);
+}
+
+void testLinearWarmupFromZeroThenCosineMatchesCosineLRwithWarmup(void) {
+    /* tiny-training's fine-tuning recipe at 31 updates per epoch: 5 warm-up epochs from LR 0,
+     * then 50 cosine epochs, stepped once per optimizer step. */
+    static const size_t keySteps[] = {0, 1, 154, 155, 156, 1549, 1704};
+    TEST_ASSERT_EQUAL_size_t(sizeof keySteps / sizeof keySteps[0],
+                             lr_gold_warmup0_cos_b0025_w155_t1550_len);
+    optimizer_t optim = makeSgdOptimizer(0.025f);
+    lrScheduler_t main;
+    cosineAnnealingLrInit(&main, &optim, 50 * 31, 0.0f);
+    lrScheduler_t warmup;
+    linearWarmupLrInit(&warmup, &optim, 5 * 31, 0.0f, &main);
+    size_t t = 0;
+    for (size_t k = 0; k < lr_gold_warmup0_cos_b0025_w155_t1550_len; k++) {
+        while (t < keySteps[k]) {
+            lrSchedulerStep(&warmup);
+            t++;
+        }
+        assertLrBitsEqual(lr_gold_warmup0_cos_b0025_w155_t1550[k],
+                          optimizerFunctions[SGD_M].getLr(&optim), t);
+    }
+}
+
 void testLinearWarmupLrInitRejectsZeroWarmupEpochs(void) {
     optimizer_t optim = makeSgdOptimizer(0.1f);
     lrScheduler_t sched;
     ASSERT_EXITS_WITH_FAILURE(linearWarmupLrInit(&sched, &optim, 0, 0.3f, NULL));
 }
 
-void testLinearWarmupLrInitRejectsZeroStartFactor(void) {
+void testLinearWarmupLrInitRejectsNegativeStartFactor(void) {
     optimizer_t optim = makeSgdOptimizer(0.1f);
     lrScheduler_t sched;
-    ASSERT_EXITS_WITH_FAILURE(linearWarmupLrInit(&sched, &optim, 5, 0.0f, NULL));
+    ASSERT_EXITS_WITH_FAILURE(linearWarmupLrInit(&sched, &optim, 5, -0.1f, NULL));
 }
 
 void testLinearWarmupLrInitRejectsStartFactorAboveOne(void) {
@@ -352,8 +381,10 @@ int main() {
     RUN_TEST(testLinearWarmupLrNullMainWideMatchesTorchGold);
     RUN_TEST(testLinearWarmupLrInitTimeLrIsBaseTimesStartFactor);
     RUN_TEST(testLinearWarmupLrBoundarySteps);
+    RUN_TEST(testLinearWarmupStartFactorZeroWritesZeroAtInit);
+    RUN_TEST(testLinearWarmupFromZeroThenCosineMatchesCosineLRwithWarmup);
     RUN_TEST(testLinearWarmupLrInitRejectsZeroWarmupEpochs);
-    RUN_TEST(testLinearWarmupLrInitRejectsZeroStartFactor);
+    RUN_TEST(testLinearWarmupLrInitRejectsNegativeStartFactor);
     RUN_TEST(testLinearWarmupLrInitRejectsStartFactorAboveOne);
     RUN_TEST(testLinearWarmupLrInitRejectsNonFiniteStartFactor);
     RUN_TEST(testLinearWarmupLrInitRejectsMainWiredToDifferentOptimizer);

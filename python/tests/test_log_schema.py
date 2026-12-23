@@ -41,6 +41,27 @@ def test_dump_then_load_roundtrips(tmp_path):
     assert loaded == log
 
 
+def test_a_write_killed_half_way_leaves_no_log_under_the_final_name(tmp_path, monkeypatch):
+    """A resuming caller may treat an existing log as a finished run, so a kill during the write
+    must not leave a cut file under the log's name."""
+    real_write_text = Path.write_text
+
+    def killed_half_way(self, data, *args, **kwargs):
+        real_write_text(self, data[: len(data) // 2], *args, **kwargs)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(Path, "write_text", killed_half_way)
+    path = tmp_path / "pytorch.json"
+    log = {"impl": "pytorch", "example": "mbv2_finetune",
+           "config": {"epochs": 1, "batch": 8, "lr": 0.01, "seed": 0}, "epochs": [],
+           "final": {"test_loss": 0.5, "test_acc": 0.5, "test_auc": None}}
+    try:
+        dump_log(path, log)
+    except KeyboardInterrupt:
+        pass
+    assert not path.exists()
+
+
 def test_load_validates_required_top_level_keys(tmp_path):
     path = tmp_path / "bad.json"
     path.write_text(json.dumps({"impl": "pytorch"}))  # missing fields
@@ -187,6 +208,24 @@ def test_c_bfp_log_with_the_input_layer_wire_loads(tmp_path):
     assert loaded == log
     assert loaded["config"]["wires_resolved"]["input.out"] == [72, 16]
     assert "wires_resolved" in TrainConfig.__optional_keys__
+
+
+def test_mbv2_keys_are_declared_optional():
+    """The MobileNetV2 fine-tuning logs (C and twin) name their run and carry the full-test
+    scores of the eval epochs; no other example writes these keys."""
+    assert {"arm", "scheme", "dataset", "warmup_epochs"} <= TrainConfig.__optional_keys__
+    assert {"test_loss", "test_acc"} <= EpochLog.__optional_keys__
+
+
+def test_mbv2_memory_keys_are_declared_optional():
+    """MBV2_MEM=1 logs its own analytic lines, the STORE_ALL plan next to the LIVENESS one and
+    the RAM total; no other example writes these keys. Such a run scores no test split."""
+    assert {
+        "bias_b", "scratch_b", "stack_region_b", "ram_total_b", "store_all_arena_b",
+        "store_all_wires_peak_b", "store_all_activations_peak_b", "store_all_scratch_b",
+        "io_arena_overlap_b", "host_pack_b",
+    } <= MemoryLog.__optional_keys__
+    assert get_type_hints(FinalLog)["test_loss"] == float | None
 
 
 def test_remat_keys_are_declared_optional():

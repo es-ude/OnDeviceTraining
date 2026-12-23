@@ -95,6 +95,24 @@ def test_every_cache_save_stores_what_its_restore_reads():
         assert paths[save] == paths[save.removeprefix("save-")], save
 
 
+def test_every_cache_save_uses_its_restore_key():
+    # A save under any other key than its restore's primary key (e.g. one without the
+    # epoch) is never restored, and the next run downloads or trains again.
+    steps = re.split(r"^    - ", ACTION.read_text(), flags=re.M)[1:]
+    keys = {}
+    for step in steps:
+        step_id = re.search(r"^\s*id:\s*(\S+)", step, re.M)
+        key = re.search(r"^\s*key:\s*(.+)$", step, re.M)
+        if step_id and key:
+            keys[step_id[1]] = key[1].strip()
+    saves = {step_id for step_id in keys if step_id.startswith("save-")}
+    assert {"save-datasets-raw", "save-speechcommands-raw"} <= saves
+    for save in saves:
+        restore = save.removeprefix("save-")
+        assert keys[save] == f"${{{{ steps.{restore}.outputs.cache-primary-key }}}}", save
+        assert restore in keys, save
+
+
 def test_kws_processed_keys_include_uv_lock_the_epoch_and_the_torch_build():
     # One REF_CACHE_EPOCH bump must also drop the processed kws data the references train on.
     # kws_mfcc computes its features with torchaudio, so the torch build is part of the key.
@@ -123,6 +141,26 @@ def test_every_reference_key_carries_the_epoch_and_torch_build_from_keyparts():
             line,
         ), line
     assert "env.REF_CACHE_EPOCH" not in ACTION.read_text()
+
+
+def test_every_dataset_cache_key_carries_the_epoch():
+    # docs/conventions/ci.md says a bump refreshes data that changed upstream, so every
+    # dataset cache (raw downloads and processed data) is keyed by the epoch. Only the
+    # sha256-checked toolchain downloads are not.
+    epoch = {
+        ACTION: "${{ steps.keyparts.outputs.epoch }}",
+        WORKFLOW: "${{ env.REF_CACHE_EPOCH }}",
+    }
+    names = []
+    for path, part in epoch.items():
+        for line in path.read_text().splitlines():
+            key = re.match(r"\s*key:\s*([a-z][a-z0-9_-]*?)-\$\{\{", line)
+            if key and not key[1].startswith("arm-gnu-toolchain"):
+                names.append(key[1])
+                assert line.strip().startswith(f"key: {key[1]}-{part}-"), line
+    for raw in ("datasets-raw", "speechcommands-raw"):
+        assert raw in names, f"no {raw} key"
+    assert names.count("datasets-raw") == 2, names  # the parity action and the watermark job
 
 
 def test_the_torch_key_part_carries_the_cpu_capability_and_vendor():

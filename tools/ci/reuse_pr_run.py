@@ -8,6 +8,7 @@ means a full run.
 import argparse
 import json
 import os
+import re
 import sys
 import urllib.request
 from typing import Any, Callable
@@ -18,6 +19,10 @@ MAX_PAGES = 20
 # push and is therefore skipped in every pull_request run. A new job that skips on
 # pull_request runs must join this set, or reuse never fires.
 NON_TEST_JOBS = {"gate", "cache-warm"}
+# ci.yml's run-name starts every pull_request run's name with this marker, holding the PR
+# base of the event that started the run. Anchored at the start, where a PR title (which
+# follows the marker) cannot reach; exactly 40 lowercase hex digits, then a space or the end.
+MARKER = re.compile(r"base ([0-9a-f]{40})(?: |\Z)")
 
 
 def _all_pages(api: Callable[[str], Any], path: str, key: str | None = None) -> list:
@@ -35,17 +40,14 @@ def _all_pages(api: Callable[[str], Any], path: str, key: str | None = None) -> 
     raise RuntimeError(f"{path}: more than {MAX_PAGES} pages")
 
 
-def _base_sha(api: Callable[[str], Any], repo: str, sha: str, run: dict) -> str | None:
-    """The PR base the run merged `sha` into; None when it is unknown or ambiguous."""
-    prs = run["pull_requests"]
-    if not prs:
-        prs = [
-            pr
-            for pr in _all_pages(api, f"repos/{repo}/commits/{sha}/pulls")
-            if pr["head"]["sha"] == sha and pr["head"]["repo"]["full_name"] == repo
-        ]
-    bases = {pr["base"]["sha"] for pr in prs}
-    return bases.pop() if len(bases) == 1 else None
+def marker_base(display_title: str | None) -> str | None:
+    """The run-time PR base recorded in a run's display title; None without a valid marker.
+
+    Only this marker names the base the run merged with. The PR itself, and the run's
+    pull_requests while the PR is open, show the PR's current base, which differs once the
+    PR is retargeted; a merged PR's run lists no pull_requests at all."""
+    match = MARKER.match(display_title or "")
+    return match[1] if match else None
 
 
 def _check_run(api: Callable[[str], Any], repo: str, sha: str, run: dict) -> tuple[bool, str]:
@@ -53,13 +55,13 @@ def _check_run(api: Callable[[str], Any], repo: str, sha: str, run: dict) -> tup
     compare status it checked, or why it does not prove it."""
     if run["head_repository"]["full_name"] != repo:
         return False, f"run {run['id']} comes from another repository"
+    base = marker_base(run.get("display_title"))
+    if base is None:
+        return False, f"run {run['id']}: its name records no run-time PR base"
     jobs = _all_pages(api, f"repos/{repo}/actions/runs/{run['id']}/jobs", "jobs")
     bad = [f"{j['name']}={j['conclusion']}" for j in jobs if j["name"] not in NON_TEST_JOBS and j["conclusion"] != "success"]
     if bad:
         return False, f"run {run['id']} has jobs that did not succeed: {', '.join(bad)}"
-    base = _base_sha(api, repo, sha, run)
-    if base is None:
-        return False, f"run {run['id']}: no single PR base is known for {sha}"
     status = api(f"repos/{repo}/compare/{base}...{sha}")["status"]
     if status not in ("ahead", "identical"):
         # The run tested a merge with the base, not this commit's own tree.
@@ -71,9 +73,10 @@ def decide(
     api: Callable[[str], Any], repo: str, sha: str, workflow_path: str = ".github/workflows/ci.yml"
 ) -> tuple[bool, str]:
     """(reuse, reason): reuse is True only when a green same-repo pull_request run of
-    `workflow_path` tested exactly `sha`. `api(path)` returns the parsed JSON of
-    GET https://api.github.com/<path>. The base compare is only a backstop: the caller
-    must also know the push was a fast-forward (the gate checks github.event.forced)."""
+    `workflow_path` tested exactly `sha`: `sha` must be ahead of (or equal to) the PR base
+    the run merged it with, which the run's name records (marker_base). `api(path)` returns
+    the parsed JSON of GET https://api.github.com/<path>. The caller must also know the push
+    was a fast-forward (the gate checks github.event.forced)."""
     try:
         runs = _all_pages(api, f"repos/{repo}/actions/runs?head_sha={sha}&event=pull_request", "workflow_runs")
         green = [

@@ -1,4 +1,15 @@
 name: CI
+# A pull_request run's name starts with "base <sha>": the PR base this run merges the head
+# into, as the event reported it. tools/ci/reuse_pr_run.py reads it from the run's
+# display_title to prove which tree the run tested; the PR shows only its current base,
+# which changes when the PR is retargeted. The marker comes first, so a long title cannot
+# push it out and a title that copies it comes after it. Other events evaluate to an empty
+# name; GitHub documents that a run-name that is "only whitespace" falls back to its default
+# name (the commit message for a push). Only cosmetic: those runs are never reused.
+run-name: >-
+  ${{ github.event_name == 'pull_request'
+  && format('base {0} {1}', github.event.pull_request.base.sha, github.event.pull_request.title)
+  || '' }}
 
 on:
   push:
@@ -21,8 +32,8 @@ permissions:
 
 env:
   # Epoch of the PyTorch reference caches of c-bit-parity
-  # (.github/actions/parity-references): bump it to drop every cached reference
-  # (docs/conventions/ci.md).
+  # (.github/actions/parity-references) and of every dataset cache (raw downloads and
+  # processed kws data): bump it to drop all of them (docs/conventions/ci.md).
   REF_CACHE_EPOCH: v1
 
 jobs:
@@ -49,11 +60,12 @@ jobs:
   # is skipped too when all of these hold:
   #   - tools/ci/reuse_pr_run.py finds a green same-repo pull_request run of
   #     this workflow for the exact pushed SHA, with every job green;
-  #   - the push was a fast-forward (github.event.forced is false). That run
-  #     tested the merge of the SHA into the base tip of its time; an earlier
-  #     develop tip is an ancestor of a fast-forwarded SHA, so that merge tree
-  #     is the pushed tree;
-  #   - as a backstop, the SHA is ahead of (or equal to) the PR's base SHA.
+  #   - the push was a fast-forward (github.event.forced is false);
+  #   - the SHA is ahead of (or equal to) the PR base that run merged it with,
+  #     read from the "base <sha>" marker of that run's name (run-name above).
+  #     The merge of a SHA into one of its ancestors is the SHA's own tree, so
+  #     the run tested exactly the pushed tree. A run without the marker (made
+  #     by a ci.yml without this run-name) is never reused.
   # Pushes to main never reuse. Any lookup error, missing data or ambiguity
   # means a full run, and the gate itself never fails: its reuse steps
   # continue on error. docs/conventions/ci.md describes both rules.
@@ -1236,7 +1248,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: examples/har_classifier/data/raw
-          key: datasets-raw-${{ hashFiles('examples/har_classifier/prepare_data.py', 'examples/ecg_anomaly_ae/prepare_data.py', 'examples/mnist_mlp/prepare_data.py', 'examples/mnist_cnn/prepare_data.py') }}
+          key: datasets-raw-${{ env.REF_CACHE_EPOCH }}-${{ hashFiles('examples/har_classifier/prepare_data.py', 'examples/ecg_anomaly_ae/prepare_data.py', 'examples/mnist_mlp/prepare_data.py', 'examples/mnist_cnn/prepare_data.py') }}
 
       - name: Prepare HAR data
         run: uv run examples/har_classifier/prepare_data.py

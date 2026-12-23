@@ -56,10 +56,18 @@ although none of the keyed files changed, for instance:
 - a dependency outside `uv.lock` changes PyTorch's numbers.
 
 Any new value works; the old entries are never read again and expire on their own. The
-epoch is also part of the processed keyword-spotting data keys, so a bump drops those
-caches too; so are the torch build and the CPU, since `kws_mfcc` computes its features
-with torchaudio. The first run after the bump prepares that data again, trains every
-example and fills the new entries.
+epoch is in the key of every dataset cache as well as the references, so one bump drops:
+
+- every PyTorch reference entry;
+- the processed keyword-spotting data (its keys also carry the torch build and the CPU,
+  since `kws_mfcc` computes its features with torchaudio);
+- the raw dataset downloads: HAR, ECG and MNIST (in `c-bit-parity` and the
+  `c-stack-watermark` job) and the large SpeechCommands archive.
+
+It leaves the Arm toolchain downloads, which are pinned by sha256, and the uv package
+cache. The first run after the bump downloads every dataset again from its external
+host, prepares the data, trains every example and fills the new entries. A flaky host
+can fail that run; a rerun tries the downloads again.
 
 ## Full runs
 
@@ -105,8 +113,14 @@ running. It never fails: any lookup error, missing data or doubt means a normal 
    run covers that commit.
 2. **A fast-forward push to `develop` of a commit that a pull request run already tested.**
    `tools/ci/reuse_pr_run.py` looks for a green `pull_request` run of `ci.yml` from this
-   repository for the exact commit, with every job green and the commit ahead of the PR's
-   base. Pushes to `main` and forced pushes never reuse.
+   repository for the exact commit, with every job green and the commit ahead of (or
+   equal to) the PR base that run merged it with. The run records that base itself: the
+   `run-name` of `ci.yml` starts every `pull_request` run's name with `base <sha>`, taken
+   from the event that started the run. The PR shows only its current base, which is a
+   different commit once the PR is retargeted, and a merged PR's runs no longer list their
+   PR, so neither is used. A run whose name has no such marker is never reused, for
+   instance a run made before the marker existed; a new push to the PR (or a rebase) gets a
+   new run that has it. Pushes to `main` and forced pushes never reuse.
 
 ## The cache-warm job
 

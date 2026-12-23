@@ -300,7 +300,8 @@ runs:
 
     # Raw dataset downloads (zip + extracted files): the flaky external hosts
     # (timeseriesclassification.com, archive.ics.uci.edu) are only hit on a miss, since _download_if_missing() skips the network call when the zip is present.
-    # Keyed on the prepare scripts, so a URL or download-logic change forces a fresh fetch.
+    # Keyed on the epoch and the prepare scripts: a URL or download-logic change forces a
+    # fresh fetch, and an epoch bump refetches data that changed upstream.
     # The C runs, the planner goldens and the continual step need the prepared data on every
     # run, so only warm mode with every reference present skips the restore.
     - name: Restore raw datasets
@@ -319,7 +320,7 @@ runs:
           examples/ecg_anomaly_ae/data/raw
           examples/mnist_mlp/data/raw
           examples/mnist_cnn/data/raw
-        key: datasets-raw-${{ hashFiles('examples/har_classifier/prepare_data.py', 'examples/ecg_anomaly_ae/prepare_data.py', 'examples/mnist_mlp/prepare_data.py', 'examples/mnist_cnn/prepare_data.py') }}
+        key: datasets-raw-${{ steps.keyparts.outputs.epoch }}-${{ hashFiles('examples/har_classifier/prepare_data.py', 'examples/ecg_anomaly_ae/prepare_data.py', 'examples/mnist_mlp/prepare_data.py', 'examples/mnist_cnn/prepare_data.py') }}
 
     - name: Prepare HAR data
       if: >-
@@ -383,6 +384,7 @@ runs:
 
     # The shared SpeechCommands download is large and slow to restore; only a kws prepare
     # reads it, and a prepare runs only in full mode or when its processed-data cache missed.
+    # Keyed on the epoch like the other raw downloads, so a bump downloads it again.
     - name: Restore SpeechCommands raw download (shared)
       id: speechcommands-raw
       if: >-
@@ -391,7 +393,7 @@ runs:
       uses: actions/cache/restore@v4
       with:
         path: examples/_shared/data/speech_commands
-        key: speechcommands-raw-${{ hashFiles('examples/_shared/speechcommands_data.py') }}
+        key: speechcommands-raw-${{ steps.keyparts.outputs.epoch }}-${{ hashFiles('examples/_shared/speechcommands_data.py') }}
 
     - name: Prepare kws_mfcc data (6-class)
       if: inputs.mode == 'full' || steps.kws-mfcc-cache.outputs.cache-hit != 'true'

@@ -23,8 +23,9 @@ typedef struct trainingCall {
      * training call's default plan (remat D15, D30).
      * Otherwise borrowed: initialised and deinitialised by the caller, keyed
      * to the model and to the input shape the grads level receives. Read by
-     * the grads and the eval level; the batch and epoch levels pass it down
-     * (remat D19). */
+     * the grads and the eval level; the batch and epoch levels pass it down,
+     * and trainingRun's evaluation clears it for a call whose input does not
+     * fit its key (rematEvalFitsKey, remat D19). */
     rematScheduler_t *remat;
     /* NULLable, borrowed for the call: the key of this level. The grads level
      * (calculateGradsFn_t) and the eval level (inferenceWithLossFn_t) read it

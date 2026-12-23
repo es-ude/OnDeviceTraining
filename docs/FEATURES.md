@@ -999,9 +999,10 @@ checkpointing, limitations, literature).
   the unknown-kind exit; the `unit_test_nocheck` preset runs the suite OFF in
   CI). Training calls take a caller's
   scheduler through `trainingCall_t.remat` / `trainingRunOptions_t.remat`;
-  `trainingRun` evaluates on the same scheduler when the evaluation micro-batch
-  equals the training one and divides the evaluation loader's nominal sample
-  count (the samples of its full batches). Without a scheduler a
+  `trainingRun` hands each eval call the same scheduler when that call's input
+  fits the key (at most the keyed rows, otherwise the training shape and
+  dtype; else the call runs without it): a chunk of fewer rows than the key (an
+  evaluation tail) binds the keyed slots, so a tail keeps the run's heap peak. Without a scheduler a
   training call builds an ephemeral HEAP one on its own default plan, LIVENESS
   (`calculateGradsDefaultPlanSpec()`); evaluation and `inference()` without one
   keep their own buffers. `rematSchedulerReport` gives the plan's numbers (TRAIN

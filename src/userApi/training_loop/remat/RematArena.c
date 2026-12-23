@@ -634,7 +634,8 @@ bool rematArenaNext(rematScheduler_t *s, rematStep_t *st) {
         /* The id comes from the range that was placed, never from rematGradId. */
         uint16_t w = p->ranges[r].wire;
         uint8_t *b = s->row.arena.base + arenaOffset(s, p, r);
-        ODT_ASAN_UNPOISON(b, rematWireBytes(s->wires, w)); /* exact bytes: the pad stays poisoned */
+        /* exact keyed bytes: the pad stays poisoned (an eval tail's payload ends before them) */
+        ODT_ASAN_UNPOISON(b, rematWireBytes(s->wires, w));
         rematWireBind(s->wires, w, b);
     }
     *st = p->steps[s->walk.step];

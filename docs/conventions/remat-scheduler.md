@@ -78,7 +78,8 @@ A scheduler binds against the model as it is at each call.
   without a scheduler: a template's qMaxBits or rounding mode, or a
   `deserializeModel` into a skeleton whose wire widths differ.
 - **An edit that changes a key fact exits at the next bind**, naming the wire
-  and the field (`rematWireTableBind: key mismatch on …`): the batch size, a
+  and the field (`rematWireTableBind: key mismatch on …`): the batch size of a
+  training call (evaluation also takes a tail of fewer rows, below), a
   rank, a dtype, a byte count, a layer type, `numGroups` above `expCapacity`,
   and **freezing or unfreezing a layer mid-run**. The exit fires before any
   header is written. To change a key fact, call `rematSchedulerDeinit` and
@@ -104,18 +105,28 @@ A scheduler binds against the model as it is at each call.
 - **The report's recompute numbers are those of the init** (`refwdSteps`,
   `forwardCost`, `recomputeCost`): a later edit that changes a layer's forward
   cost but no key fact shows in them only after a fresh init.
-- **Evaluation binds the same key.** `inferenceWithLoss` on a scheduler
-  exits at bind when its input differs from the training input the
-  scheduler was keyed to (batch rows, rank, order, dtype), naming ACT 0's
-  field. `trainingRun` avoids that for its own micro-batch artefacts: it
-  hands evaluation the scheduler only when every eval chunk has the training
-  row count (remat D19), judged once at entry on the eval loader's nominal
-  count. A loader whose stream differs from its nominal count (a replay
-  wrapper, for example) can still end on a ragged chunk, which exits at that
-  chunk's bind. An eval sample whose own shape or dtype differs from the
-  training sample's exits too: at its call's bind, or, when evaluation stacks
-  samples (m > 1), already at the gather check if it is not FLOAT32 or
-  differs from the first eval sample.
+- **Evaluation binds the same key, and also takes an evaluation tail.**
+  `inferenceWithLoss` on a scheduler exits at bind when its input differs
+  from the training input the scheduler was keyed to (more rows, rank,
+  order, dtype, any other dim), naming ACT 0's field. It admits any smaller
+  dims[0], 1 <= dims[0] < B, and runs that shorter input to the NULL path's
+  output and loss bit for bit (remat D17, D19); `trainingRun`'s stacks lead with their rows, so for
+  them it is an evaluation tail of fewer rows. The bind checks every wire key
+  at the keyed dims[0], then writes the ACT headers at the live one into the
+  keyed slots, so a tail moves no offset and changes no slot's byte count, report
+  or peak (ACT 0, the borrowed input, has no slot: its bytes are the live
+  input's). Only the ACT facts are derived at the live rows, so a gradient
+  template's BFP grouping does not constrain a tail. One pairing does: for a
+  Flatten on ACT 0 the keyed check takes the live input's config at the
+  keyed element count, so a grouped BFP input that groups the tail but not
+  the keyed rows exits there. On a tail, ASan's poison bounds the keyed slot, not the shorter
+  payload; the `ODT_REMAT_VERIFY` poison, written over the whole slot at each
+  bind, still turns a read past the payload into poison values.
+  `rematEvalFitsKey` (`RematPlan.h`) asks the same input-key rule without the
+  exit; `trainingRun` hands each eval call the scheduler only when that
+  call's input fits (remat D19), so every full chunk, the nominal tail and
+  the ragged last chunk of a stream shorter than its nominal count run on it,
+  and an input of another shape or dtype runs without it.
 
 ## Three tiers of checking
 
@@ -300,8 +311,17 @@ decisions and those with nothing in force yet are left out.
   and Dropout the set is every backward that only moves or masks values
   element by element, at the cost of two pointer-equality guards in the
   Flatten backward (an aliased copy is skipped) and one test.
-- **remat D17** The schedule key fixes the batch size exactly: a scheduler
-  keyed to batch B exits at bind on any other B. No plan-per-B cache.
+- **remat D17** The schedule key fixes a training call's batch size exactly: a
+  scheduler keyed to batch B exits at a TRAIN bind on any other B. An EVAL
+  bind also takes any smaller dims[0], 1 <= dims[0] < B, and runs that
+  shorter input to the NULL path's output and loss bit for bit (remat D19);
+  every `trainingRun` chunk is
+  a `batchViewOf` stack that leads with its rows, so for it this is an
+  evaluation tail. Every wire's bytes, BFP group count and scratch take grow
+  with dims[0], so the slots, exponent capacity and scratch block sized for B
+  hold the shorter input (`docs/CONVENTIONS.md`,
+  "Adding a layer type", keeps a new layer to this). More
+  rows than B exit in every mode. No plan-per-B cache.
 - **remat D18** The planner is a host-only Python package,
   `python/odt/planner/`. It reads a problem file from either of two
   producers: `odt.providers.build_problem` on the PyTorch model (the
@@ -330,17 +350,26 @@ decisions and those with nothing in force yet are left out.
   LOSS_FORWARD only) in that scheduler's memory, with ACT 0 the caller's
   input, borrowed. Output values, shape, dtype, dynamic quantization state
   (SYM scale, BFP exponents), the loss and the model state after the call
-  are bit-identical to the NULL path's; the one difference is an input's
-  sparsity marker, which this path drops (the output is unmarked) while the
-  NULL path keeps it. `trainingRun` hands its eval calls `options->remat` only
-  when every eval chunk has the training row count: `evalMicroBatchSize ==
-  microBatchSize`, and the eval loader's nominal count
-  (`datasetSize / batchSize * batchSize`) a multiple of it. Otherwise its
-  eval calls get no scheduler, and the run completes as without one. The
-  sample shape is not judged at entry: an eval sample whose shape or dtype
-  differs from the key exits with a named error, at its call's bind or, when
-  evaluation stacks samples, at the gather check. The public `evaluation*`
-  functions pass none.
+  are bit-identical to the NULL path's; neither path's output carries an
+  input's sparsity marker (the NULL path passes it between its layer buffers,
+  where nothing reads it). This holds for an evaluation tail too
+  (remat D17), which the NULL path runs at the same rows. `trainingRun`
+  decides per eval call: a call gets `options->remat` when its own input
+  (the `batchViewOf` chunk it evaluates) fits the key by the bind's
+  input-key rule (`rematEvalFitsKey`: rank, order, dtype, every dim after
+  dims[0], and 1 <= dims[0] <= the keyed rows), and NULL otherwise. Every
+  chunk of a training-shaped eval set, a tail included, so stays in the
+  scheduler's memory; a chunk of more rows (`evalMicroBatchSize >
+  microBatchSize`) or of another shape or dtype (another length for a
+  length-agnostic model, say) runs without it, call by call, so such inputs
+  never stop a run that completes without a scheduler. A packed input (SYM,
+  ASYM, BFP) of the key's dtype but another bit width or grouping fits the
+  key, and with a Flatten first it still exits at the bind: ACT 1 takes the
+  live input's config, so `requireWireKey` names its bytes or numGroups
+  (training at m > 1 stacks FLOAT32 only, so this needs m = 1). At m_eval > 1 the
+  gather check still exits on a sample that is not FLOAT32 or differs from
+  the first eval sample, with or without a scheduler. The public
+  `evaluation*` functions pass none.
 - **remat D20** n = 1 under CrossEntropy: the Softmax head has no parameters
   and its input needs no gradient, so no node runs backward (`runsBackward`
   is false everywhere) and nothing trains: the TRAIN stream is FORWARD 0 and
@@ -360,7 +389,8 @@ decisions and those with nothing in force yet are left out.
   DAG's EVAL program reuses the training offsets, since each EVAL range lies
   inside its training range (the init verifies it for every model). HEAP
   reserves one block per EVAL range. An eval bind runs the full key check
-  and writes no GRAD header. `inference()`, `inferenceBatched()` and the
+  (at the keyed rows for a tail) and writes no GRAD header; a tail binds the
+  keyed slots, so it adds no byte either. `inference()`, `inferenceBatched()` and the
   public `evaluation*` functions keep their signatures and their per-call
   buffers.
 - **remat D26** ARENA's arena is resident: reserved at init, held until

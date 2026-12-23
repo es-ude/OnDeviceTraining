@@ -75,6 +75,11 @@ cannot be planned. Details: [`conventions/arithmetic-sym.md`](conventions/arithm
   written, no take outside the funnel) and valid on a freshly built layer: it
   checks no state a forward builds (a measured init runs no forward first).
   Otherwise leave it clear; the function sizes it.
+- **No growth as `dims[0]` shrinks:** the layer's output shape and forward
+  scratch must not grow when the input's `dims[0]` shrinks. An evaluation tail binds
+  the slots and the scratch block sized for the keyed rows
+  ([`conventions/remat-scheduler.md`](conventions/remat-scheduler.md), remat
+  D17), and on firmware nothing checks the live bytes against the slot.
 
 ## Subsystem conventions
 

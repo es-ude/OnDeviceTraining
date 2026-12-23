@@ -36,7 +36,10 @@ tensor_t **inferenceBatched(const model_t *m, batch_t *batch);
  *  for inference()). A non-NULL call->remat runs it on that
  *  scheduler's EVAL program inside its memory: the scheduler must
  *  be keyed to this model and to input's shape, or the call exits at bind
- *  naming the field. input is borrowed, never copied or written. Output
+ *  naming the field; an input with a smaller dims[0] than the key's also runs in it,
+ *  as on the NULL path (trainingRun's stacks lead with their rows, so for them it is an
+ *  evaluation tail of fewer rows). input is borrowed,
+ *  never copied or written. Output
  *  values, shape, dtype, dynamic quantization state and the loss equal the
  *  NULL path's bit for bit. Every path drops an input's sparsity marker: the
  *  output is unmarked. A non-NULL call->key is this call's key: layer i gets it folded with

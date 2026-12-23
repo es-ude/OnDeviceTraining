@@ -6,14 +6,17 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "AdaptivePool1dApi.h"
 #include "ArithmeticType.h"
 #include "BatchView.h"
 #include "BorrowedLayer.h"
 #include "BsScheduler.h"
 #include "CalculateGradsSequential.h"
+#include "Conv1dApi.h"
 #include "DataLoaderApi.h"
 #include "Dataset.h"
 #include "DeathTest.h"
+#include "FlattenApi.h"
 #include "InferenceApi.h"
 #include "Linear.h"
 #include "LinearApi.h"
@@ -3328,7 +3331,8 @@ typedef struct remRun {
  * sample, the real driver and inferenceWithLoss), with or without a HEAP
  * scheduler in the options. The scheduler is keyed to the [1, 2] batch view
  * the per-sample path hands the driver. */
-static remRun_t runTwoEpochs(bool withScheduler, bool deinitBeforeTheRun) {
+static remRun_t runTwoEpochs(bool withScheduler, bool deinitBeforeTheRun,
+                             calculateGradsFn_t gradsFn) {
     tensor_t *wParam = buildFloatTensor2D(2, 2, (float[]){1.f, 0.f, 0.f, 1.f}, 4);
     tensor_t *wGrad = gradInitFloat(wParam, NULL);
     parameter_t *w = parameterInit(wParam, wGrad);
@@ -3360,7 +3364,7 @@ static remRun_t runTwoEpochs(bool withScheduler, bool deinitBeforeTheRun) {
         }
     }
     run.result =
-        trainingRun(&MODEL_CHAIN(model, 1), cfg, trainDl, evalDl, sgd, 2, calculateGradsSequential,
+        trainingRun(&MODEL_CHAIN(model, 1), cfg, trainDl, evalDl, sgd, 2, gradsFn,
                     inferenceWithLoss, &(trainingRunOptions_t){.remat = withScheduler ? &s : NULL});
     if (withScheduler) {
         rematSchedulerReport(&s, &run.report);
@@ -3383,8 +3387,8 @@ static remRun_t runTwoEpochs(bool withScheduler, bool deinitBeforeTheRun) {
  * the real inferenceWithLoss, and the losses equal a run without one:
  * STORE_ALL HEAP is today's values. */
 void testTrainingRunTrainsOnTheOptionsScheduler(void) {
-    remRun_t plain = runTwoEpochs(false, false);
-    remRun_t onScheduler = runTwoEpochs(true, false);
+    remRun_t plain = runTwoEpochs(false, false, calculateGradsSequential);
+    remRun_t onScheduler = runTwoEpochs(true, false, calculateGradsSequential);
     TEST_ASSERT_EQUAL_size_t(2, onScheduler.result.epochsCompleted);
     TEST_ASSERT_TRUE(onScheduler.evalPeak > 0);
     TEST_ASSERT_TRUE(onScheduler.evalPeak < onScheduler.report.peakLiveBytes);
@@ -3402,7 +3406,23 @@ void testTrainingRunExitsOnADeinitialisedOptionsScheduler(void) {
     ASSERT_EXITS_WITH_OUTPUT(1,
                              "rematCheckNumWires: scheduler not initialised (never initialised, "
                              "or deinitialised)",
-                             (void)runTwoEpochs(true, true));
+                             (void)runTwoEpochs(true, true, calculateGradsSequential));
+}
+
+static trainingStats_t *gradsIgnoringTheScheduler(const model_t *model, lossConfig_t lossConfig,
+                                                  reduction_t forwardReduction, tensor_t *input,
+                                                  tensor_t *label, const trainingCall_t *call) {
+    (void)call;
+    return calculateGradsSequential(model, lossConfig, forwardReduction, input, label, NULL);
+}
+
+/* A grads function that never uses the options' scheduler leaves a
+ * deinitialised one to the first eval call, which exits by name. */
+void testTrainingRunExitsAtTheFirstEvalCallOnADeinitialisedSchedulerTheGradsIgnore(void) {
+    ASSERT_EXITS_WITH_OUTPUT(1,
+                             "rematEvalFitsKey: scheduler not initialised (never initialised, "
+                             "or deinitialised)",
+                             (void)runTwoEpochs(true, true, gradsIgnoringTheScheduler));
 }
 
 /* The eval loader's dataset: the first g_evalCount epoch samples. */
@@ -3416,6 +3436,19 @@ static size_t getEvalCountDatasetSize() {
  * g_baseGetBatch, the loader's own). */
 static getBatchFn_t g_evalGetBatchOverride;
 static getBatchFn_t g_baseGetBatch;
+
+/* A run's eval loader: batchSize 1 over the first g_evalCount samples, with the
+ * pending override (consumed here) as its getBatch. */
+static dataLoader_t *evalCountLoader(getSampleFn_t getSample) {
+    dataLoader_t *evalDl =
+        dataLoaderInit(getSample, getEvalCountDatasetSize, 1, NULL, NULL, false, true);
+    if (g_evalGetBatchOverride != NULL) {
+        g_baseGetBatch = evalDl->getBatch;
+        evalDl->getBatch = g_evalGetBatchOverride;
+        g_evalGetBatchOverride = NULL;
+    }
+    return evalDl;
+}
 
 /* An inferenceWithLossFn_t conformer that wraps the real one: it records the
  * scheduler of every call it gets and forwards the call unchanged. */
@@ -3433,49 +3466,43 @@ static inferenceStats_t *forwardingInference(const model_t *model, tensor_t *inp
     return inferenceWithLoss(model, input, label, funcType, forwardReduction, call);
 }
 
-/* runTwoEpochs at training micro-batch m, evaluated at mEval over the first
- * evalCount samples (eval batchSize 1, so evalCount is the nominal count),
- * with or without a HEAP scheduler keyed to the [m, 2] training batch. */
-static remRun_t runMicroBatched(size_t m, size_t mEval, size_t evalCount,
-                                inferenceWithLossFn_t inferenceFn, bool withScheduler) {
-    tensor_t *wParam = buildFloatTensor2D(2, 2, (float[]){1.f, 0.f, 0.f, 1.f}, 4);
-    tensor_t *wGrad = gradInitFloat(wParam, NULL);
-    parameter_t *w = parameterInit(wParam, wGrad);
-    tensor_t *bParam = buildFloatTensor2D(1, 2, (float[]){0.f, 0.f}, 2);
-    tensor_t *bGrad = gradInitFloat(bParam, NULL);
-    parameter_t *b = parameterInit(bParam, bGrad);
-    quantization_t testQ;
-    initFloat32Quantization(&testQ);
-    layer_t *linear = buildBorrowedLinearLayer(w, b, &testQ);
-    layer_t *model[] = {linear};
+/* A model and its datasets for two micro-batched epochs: both loaders read
+ * getDatasetSize samples, the eval one through getEvalSample. */
+typedef struct microBatchedFixture {
+    model_t model;
+    getSampleFn_t getSample;
+    getSampleFn_t getEvalSample;
+    getDatasetSizeFn_t getDatasetSize;
+    tensor_t *trainBatchLike; /* the scheduler's key: the [m, ...] training batch */
+} microBatchedFixture_t;
+
+/* Two epochs of the fixture under MSE at training micro-batch m, evaluated at
+ * mEval over the first evalCount samples (eval batchSize 1, so evalCount is
+ * the nominal count), with or without a HEAP scheduler keyed to the training
+ * batch. The SGD it builds frees the model's parameters. */
+static remRun_t runFixtureMicroBatched(microBatchedFixture_t *f, size_t m, size_t mEval,
+                                       size_t evalCount, inferenceWithLossFn_t inferenceFn,
+                                       bool withScheduler) {
     quantization_t *momentumQ = quantizationInitFloat();
     optimizer_t *sgd =
-        sgdMCreateOptim(0.01f, 0.f, 0.f, &MODEL_CHAIN(model, 1), momentumQ,
+        sgdMCreateOptim(0.01f, 0.f, 0.f, &f->model, momentumQ,
                         (arithmetic_t){.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY});
-    initEpochDataset();
     g_evalCount = evalCount;
     dataLoader_t *trainDl =
-        dataLoaderInit(getEpochSample, getEpochDatasetSize, (uint16_t)m, NULL, NULL, false, true);
-    dataLoader_t *evalDl =
-        dataLoaderInit(getEpochSample, getEvalCountDatasetSize, 1, NULL, NULL, false, true);
-    if (g_evalGetBatchOverride != NULL) {
-        g_baseGetBatch = evalDl->getBatch;
-        evalDl->getBatch = g_evalGetBatchOverride;
-        g_evalGetBatchOverride = NULL;
-    }
+        dataLoaderInit(f->getSample, f->getDatasetSize, (uint16_t)m, NULL, NULL, false, true);
+    dataLoader_t *evalDl = evalCountLoader(f->getEvalSample);
     lossConfig_t cfg = defaultLossConfig(MSE);
-    tensor_t *trainBatchLike = buildFloatTensor2D(m, 2, (float[8]){0}, 2 * m);
 
     remRun_t run = {0};
     rematScheduler_t s;
     if (withScheduler) {
-        rematHeapInit(&s, &MODEL_CHAIN(model, 1), cfg, trainBatchLike, NULL);
+        rematHeapInit(&s, &f->model, cfg, f->trainBatchLike, NULL);
     }
     g_forwardedCalls = 0;
     g_forwardedOnScheduler = 0;
     g_expectedRemat = withScheduler ? &s : NULL;
     run.result = trainingRun(
-        &MODEL_CHAIN(model, 1), cfg, trainDl, evalDl, sgd, 2, calculateGradsSequential, inferenceFn,
+        &f->model, cfg, trainDl, evalDl, sgd, 2, calculateGradsSequential, inferenceFn,
         &(trainingRunOptions_t){
             .remat = withScheduler ? &s : NULL, .microBatchSize = m, .evalMicroBatchSize = mEval});
     g_expectedRemat = NULL; /* s ends with this frame */
@@ -3485,13 +3512,323 @@ static remRun_t runMicroBatched(size_t m, size_t mEval, size_t evalCount,
         rematSchedulerDeinit(&s);
     }
 
-    freeTensor(trainBatchLike);
     freeOptim(sgd);
     freeQuantization(momentumQ);
     freeDataLoader(evalDl);
     freeDataLoader(trainDl);
-    freeLinearLayerShellOnly(linear);
+    return run;
+}
+
+/* A borrowed FLOAT32 Linear(in -> out) with these weights and zero bias. */
+static layer_t *borrowedFloatLinear(size_t in, size_t out, const float *weights,
+                                    quantization_t *q) {
+    tensor_t *wParam = buildFloatTensor2D(out, in, weights, out * in);
+    parameter_t *w = parameterInit(wParam, gradInitFloat(wParam, NULL));
+    float *zeros = reserveMemory(out * sizeof(float)); /* reserveMemory zero-fills */
+    tensor_t *bParam = buildFloatTensor2D(1, out, zeros, out);
+    freeReservedMemory(zeros);
+    parameter_t *b = parameterInit(bParam, gradInitFloat(bParam, NULL));
+    return buildBorrowedLinearLayer(w, b, q);
+}
+
+/* runTwoEpochs' Linear(2 -> 2) trained on the epoch dataset, micro-batched,
+ * and evaluated through getEvalSample. */
+static remRun_t runMicroBatchedEvaluating(getSampleFn_t getEvalSample, size_t m, size_t mEval,
+                                          size_t evalCount, inferenceWithLossFn_t inferenceFn,
+                                          bool withScheduler) {
+    quantization_t testQ;
+    initFloat32Quantization(&testQ);
+    layer_t *model[] = {borrowedFloatLinear(2, 2, (float[]){1.f, 0.f, 0.f, 1.f}, &testQ)};
+    initEpochDataset();
+    microBatchedFixture_t f = {.model = MODEL_CHAIN(model, 1),
+                               .getSample = getEpochSample,
+                               .getEvalSample = getEvalSample,
+                               .getDatasetSize = getEpochDatasetSize,
+                               .trainBatchLike = buildFloatTensor2D(m, 2, (float[8]){0}, 2 * m)};
+    remRun_t run = runFixtureMicroBatched(&f, m, mEval, evalCount, inferenceFn, withScheduler);
+    freeTensor(f.trainBatchLike);
+    freeLinearLayerShellOnly(model[0]);
     freeEpochDataset();
+    return run;
+}
+
+static remRun_t runMicroBatched(size_t m, size_t mEval, size_t evalCount,
+                                inferenceWithLossFn_t inferenceFn, bool withScheduler) {
+    return runMicroBatchedEvaluating(getEpochSample, m, mEval, evalCount, inferenceFn,
+                                     withScheduler);
+}
+
+/* The epoch dataset, repeated: eval sample id is epoch sample id mod 4. */
+static sample_t *getRepeatedEpochSample(size_t id) {
+    return getEpochSample(id % 4u);
+}
+
+/* runMicroBatched over an eval set of evalCount repeated epoch samples. */
+static remRun_t runMicroBatchedOnRepeatedEvalSamples(size_t m, size_t mEval, size_t evalCount,
+                                                     inferenceWithLossFn_t inferenceFn,
+                                                     bool withScheduler) {
+    return runMicroBatchedEvaluating(getRepeatedEpochSample, m, mEval, evalCount, inferenceFn,
+                                     withScheduler);
+}
+
+/* An (N,) array's samples: rank-0 items, so a stacked chunk of them is
+ * [rows], a rank-1 key; the labels are [1]. */
+#define RANK0_SAMPLES 4
+static const float rank0ItemValues[RANK0_SAMPLES] = {2.f, -1.f, 3.f, .5f};
+static const float rank0LabelValues[RANK0_SAMPLES] = {1.f, -1.f, 2.f, 0.f};
+static tensor_t *rank0Items[RANK0_SAMPLES];
+static tensor_t *rank0EvalItems[RANK0_SAMPLES];
+static tensor_t *rank0Labels[RANK0_SAMPLES];
+
+static tensor_t *buildFloatTensor0D(float value) {
+    /* one slot each: a zero-byte reservation is implementation-defined */
+    size_t *dims = reserveMemory(sizeof(size_t));
+    size_t *order = reserveMemory(sizeof(size_t));
+    shape_t *shape = reserveMemory(sizeof(shape_t));
+    setShape(shape, dims, 0, order);
+    tensor_t *t = initTensor(shape, quantizationInitFloat(), NULL);
+    tensorFillFromFloatBuffer(t, &value, 1);
+    return t;
+}
+
+static sample_t *sampleOf(tensor_t *item, tensor_t *label) {
+    sample_t *s = reserveMemory(sizeof(sample_t));
+    s->item = item;
+    s->label = label;
+    return s;
+}
+
+static sample_t *getRank0Sample(size_t id) {
+    return sampleOf(rank0Items[id], rank0Labels[id]);
+}
+
+static sample_t *getRank0EvalSample(size_t id) {
+    return sampleOf(rank0EvalItems[id], rank0Labels[id]);
+}
+
+static size_t getRank0DatasetSize(void) {
+    return RANK0_SAMPLES;
+}
+
+/* Flatten -> Linear(1 -> 1) trained on the rank-0 samples, micro-batched:
+ * Flatten turns a [rows] chunk into [rows, 1], and the scheduler is keyed to
+ * [m]. It evaluates on the same samples, or with evalAsRank1 on the same
+ * values as [1] samples, whose [rows, 1] chunks Flatten passes through. */
+static remRun_t runRank0FlattenEvaluating(bool evalAsRank1, size_t m, size_t mEval,
+                                          size_t evalCount, inferenceWithLossFn_t inferenceFn,
+                                          bool withScheduler) {
+    for (size_t i = 0; i < RANK0_SAMPLES; i++) {
+        rank0Items[i] = buildFloatTensor0D(rank0ItemValues[i]);
+        rank0EvalItems[i] =
+            evalAsRank1 ? buildFloatTensor1D(1, &rank0ItemValues[i]) : rank0Items[i];
+        rank0Labels[i] = buildFloatTensor1D(1, &rank0LabelValues[i]);
+    }
+    quantization_t testQ;
+    initFloat32Quantization(&testQ);
+    layer_t *model[] = {flattenLayerInit(), borrowedFloatLinear(1, 1, (float[]){.5f}, &testQ)};
+    microBatchedFixture_t f = {.model = MODEL_CHAIN(model, 2),
+                               .getSample = getRank0Sample,
+                               .getEvalSample = getRank0EvalSample,
+                               .getDatasetSize = getRank0DatasetSize,
+                               .trainBatchLike = buildFloatTensor1D(m, (float[RANK0_SAMPLES]){0})};
+    remRun_t run = runFixtureMicroBatched(&f, m, mEval, evalCount, inferenceFn, withScheduler);
+    freeTensor(f.trainBatchLike);
+    freeLinearLayerShellOnly(model[1]);
+    freeFlattenLayer(model[0]);
+    for (size_t i = 0; i < RANK0_SAMPLES; i++) {
+        if (evalAsRank1) {
+            freeTensor(rank0EvalItems[i]);
+        }
+        freeTensor(rank0Items[i]);
+        freeTensor(rank0Labels[i]);
+    }
+    return run;
+}
+
+static remRun_t runRank0Flatten(size_t m, size_t mEval, size_t evalCount,
+                                inferenceWithLossFn_t inferenceFn, bool withScheduler) {
+    return runRank0FlattenEvaluating(false, m, mEval, evalCount, inferenceFn, withScheduler);
+}
+
+static remRun_t runRank0FlattenOnRank1EvalSamples(size_t m, size_t mEval, size_t evalCount,
+                                                  inferenceWithLossFn_t inferenceFn,
+                                                  bool withScheduler) {
+    return runRank0FlattenEvaluating(true, m, mEval, evalCount, inferenceFn, withScheduler);
+}
+
+/* A length-agnostic model, Conv1d(1 -> 2, k 3) -> AdaptiveAvgPool1d(1) ->
+ * Flatten -> Linear(2 -> 1), trained on [1, 4] samples and evaluated on the
+ * same values, at [1, 6] from eval sample firstLong on (two longer) and at
+ * the training length before it. */
+#define LA_SAMPLES 4
+#define LA_TRAIN_LENGTH 4
+#define LA_EVAL_LENGTH 6
+static tensor_t *laTrainItems[LA_SAMPLES];
+static tensor_t *laEvalItems[LA_SAMPLES];
+static tensor_t *laLabels[LA_SAMPLES];
+static quantization_t g_floatWireQ = {.type = FLOAT32, .qConfig = NULL};
+
+static sample_t *getLaTrainSample(size_t id) {
+    return sampleOf(laTrainItems[id], laLabels[id]);
+}
+
+static sample_t *getLaEvalSample(size_t id) {
+    return sampleOf(laEvalItems[id], laLabels[id]);
+}
+
+static size_t getLaDatasetSize(void) {
+    return LA_SAMPLES;
+}
+
+static tensor_t *buildZeroFloatTensor3D(size_t d0, size_t d1, size_t d2) {
+    size_t *dims = reserveMemory(3 * sizeof(size_t));
+    dims[0] = d0;
+    dims[1] = d1;
+    dims[2] = d2;
+    size_t *order = reserveMemory(3 * sizeof(size_t));
+    setOrderOfDimsForNewTensor(3, order);
+    shape_t *shape = reserveMemory(sizeof(shape_t));
+    setShape(shape, dims, 3, order);
+    return initTensor(shape, quantizationInitFloat(), NULL); /* reserveMemory zero-fills */
+}
+
+static remRun_t runLengthAgnosticEvaluating(size_t firstLong, size_t m, size_t mEval,
+                                            size_t evalCount, inferenceWithLossFn_t inferenceFn,
+                                            bool withScheduler) {
+    for (size_t i = 0; i < LA_SAMPLES; i++) {
+        float values[LA_EVAL_LENGTH];
+        for (size_t k = 0; k < LA_EVAL_LENGTH; k++) {
+            values[k] = (float)((i * 7u + k * 3u) % 5u) - 2.f;
+        }
+        float label = (float)i - 1.5f;
+        size_t evalLength = i >= firstLong ? LA_EVAL_LENGTH : LA_TRAIN_LENGTH;
+        laTrainItems[i] = buildFloatTensor2D(1, LA_TRAIN_LENGTH, values, LA_TRAIN_LENGTH);
+        laEvalItems[i] = buildFloatTensor2D(1, evalLength, values, evalLength);
+        laLabels[i] = buildFloatTensor1D(1, &label);
+    }
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, &g_floatWireQ);
+    const rngKey_t convKey = rngFold(rngKeyFromSeed(1u), RNG_TAG_INIT, 0u);
+    const rngKey_t linearKey = rngFold(rngKeyFromSeed(1u), RNG_TAG_INIT, 3u);
+    layer_t *model[] = {
+        conv1dLayerInit(
+            &(conv1dInit_t){
+                .inChannels = 1, .outChannels = 2, .kernelSize = 3, .weightInit.key = &convKey},
+            &lq),
+        adaptiveAvgPool1dLayerInit(&(adaptiveAvgPool1dInit_t){.outputSize = 1}, &lq),
+        flattenLayerInit(),
+        linearLayerInit(
+            &(linearInit_t){.inFeatures = 2, .outFeatures = 1, .weightInit.key = &linearKey}, &lq)};
+    microBatchedFixture_t f = {.model = MODEL_CHAIN(model, 4),
+                               .getSample = getLaTrainSample,
+                               .getEvalSample = getLaEvalSample,
+                               .getDatasetSize = getLaDatasetSize,
+                               .trainBatchLike = buildZeroFloatTensor3D(m, 1, LA_TRAIN_LENGTH)};
+    remRun_t run = runFixtureMicroBatched(&f, m, mEval, evalCount, inferenceFn, withScheduler);
+    freeTensor(f.trainBatchLike);
+    /* freeOptim has freed the parameters: free the rest of each layer. */
+    model[0]->config->conv1d->weights = NULL;
+    model[0]->config->conv1d->bias = NULL;
+    freeConv1dLayer(model[0]);
+    freeAdaptiveAvgPool1dLayer(model[1]);
+    freeFlattenLayer(model[2]);
+    freeLinearLayerShellOnly(model[3]);
+    for (size_t i = 0; i < LA_SAMPLES; i++) {
+        freeTensor(laTrainItems[i]);
+        freeTensor(laEvalItems[i]);
+        freeTensor(laLabels[i]);
+    }
+    return run;
+}
+
+static remRun_t runLengthAgnostic(size_t m, size_t mEval, size_t evalCount,
+                                  inferenceWithLossFn_t inferenceFn, bool withScheduler) {
+    return runLengthAgnosticEvaluating(0, m, mEval, evalCount, inferenceFn, withScheduler);
+}
+
+static remRun_t runLengthAgnosticOnMixedLengths(size_t m, size_t mEval, size_t evalCount,
+                                                inferenceWithLossFn_t inferenceFn,
+                                                bool withScheduler) {
+    return runLengthAgnosticEvaluating(2, m, mEval, evalCount, inferenceFn, withScheduler);
+}
+
+/* runMicroBatched's Linear(2 -> 2), trained on the FLOAT32 epoch dataset and
+ * evaluated on its values requantized to SYM_INT32: the training shape in
+ * another dtype. */
+static tensor_t *symEvalItems[4];
+
+static sample_t *getSymEvalSample(size_t id) {
+    sample_t *s = getEpochSample(id);
+    s->item = symEvalItems[id];
+    return s;
+}
+
+static remRun_t runMicroBatchedOnSymEvalSamples(size_t m, size_t mEval, size_t evalCount,
+                                                inferenceWithLossFn_t inferenceFn,
+                                                bool withScheduler) {
+    quantization_t *symQ = quantizationInitSymInt32WithBits(HALF_AWAY, 8);
+    for (size_t i = 0; i < 4; i++) {
+        symEvalItems[i] = buildFloatTensor1D(2, epochItemDataLiteral[i]);
+        requantizeTensorInPlace(symEvalItems[i], symQ);
+    }
+    remRun_t run = runMicroBatchedEvaluating(getSymEvalSample, m, mEval, evalCount, inferenceFn,
+                                             withScheduler);
+    for (size_t i = 0; i < 4; i++) {
+        freeTensor(symEvalItems[i]);
+    }
+    freeQuantization(symQ);
+    return run;
+}
+
+/* Flatten -> Linear(4 -> 1) trained on [2, 2] samples and evaluated on the
+ * same buffers viewed transposed (order {1, 0}): Flatten copies the raw
+ * values, so a transposed sample runs like its untransposed twin. */
+#define TR_SAMPLES 4
+static tensor_t *trItems[TR_SAMPLES];
+static tensor_t *trEvalItems[TR_SAMPLES];
+static tensor_t *trLabels[TR_SAMPLES];
+
+static sample_t *getTrSample(size_t id) {
+    return sampleOf(trItems[id], trLabels[id]);
+}
+
+static sample_t *getTrEvalSample(size_t id) {
+    return sampleOf(trEvalItems[id], trLabels[id]);
+}
+
+static size_t getTrDatasetSize(void) {
+    return TR_SAMPLES;
+}
+
+static remRun_t runTransposedEval(size_t m, size_t mEval, size_t evalCount,
+                                  inferenceWithLossFn_t inferenceFn, bool withScheduler) {
+    for (size_t i = 0; i < TR_SAMPLES; i++) {
+        const float values[4] = {(float)i, 1.f - (float)i, .5f, -.25f * (float)i};
+        float label = .5f * (float)i - 1.f;
+        trItems[i] = buildFloatTensor2D(2, 2, values, 4);
+        trEvalItems[i] = buildFloatTensor2D(2, 2, values, 4);
+        trEvalItems[i]->shape->orderOfDimensions[0] = 1;
+        trEvalItems[i]->shape->orderOfDimensions[1] = 0;
+        trLabels[i] = buildFloatTensor1D(1, &label);
+    }
+    quantization_t testQ;
+    initFloat32Quantization(&testQ);
+    layer_t *model[] = {flattenLayerInit(),
+                        borrowedFloatLinear(4, 1, (float[]){.5f, -.25f, .125f, 1.f}, &testQ)};
+    microBatchedFixture_t f = {.model = MODEL_CHAIN(model, 2),
+                               .getSample = getTrSample,
+                               .getEvalSample = getTrEvalSample,
+                               .getDatasetSize = getTrDatasetSize,
+                               .trainBatchLike = buildZeroFloatTensor3D(m, 2, 2)};
+    remRun_t run = runFixtureMicroBatched(&f, m, mEval, evalCount, inferenceFn, withScheduler);
+    freeTensor(f.trainBatchLike);
+    freeLinearLayerShellOnly(model[1]);
+    freeFlattenLayer(model[0]);
+    for (size_t i = 0; i < TR_SAMPLES; i++) {
+        freeTensor(trItems[i]);
+        freeTensor(trEvalItems[i]);
+        freeTensor(trLabels[i]);
+    }
     return run;
 }
 
@@ -3509,35 +3846,122 @@ void testTrainingRunHandsEveryEvalCallTheOptionsScheduler(void) {
     TEST_ASSERT_EQUAL_size_t(stacked.evalPeak, stacked.report.observedPeakLiveBytes);
 }
 
-/* With options->remat set, a run whose eval chunks would not all have the
- * training row count m evaluates without the scheduler: it completes (the
- * death-test wrapper keeps a wrong exit from ending the binary), its last
- * bind is a training call's (TRAIN peak), and its losses equal the
- * scheduler-less run's. */
-static void assertEvaluationFallsBackToNoScheduler(size_t m, size_t mEval, size_t evalCount) {
-    ASSERT_EXITS_WITH_OUTPUT(0, "",
-                             (void)runMicroBatched(m, mEval, evalCount, inferenceWithLoss, true));
-    remRun_t plain = runMicroBatched(m, mEval, evalCount, inferenceWithLoss, false);
-    remRun_t run = runMicroBatched(m, mEval, evalCount, inferenceWithLoss, true);
+/* runMicroBatched or a twin on another model and dataset. */
+typedef remRun_t (*microBatchedRunFn_t)(size_t m, size_t mEval, size_t evalCount,
+                                        inferenceWithLossFn_t inferenceFn, bool withScheduler);
+
+/* With options->remat set, a run whose eval inputs do not all fit the
+ * scheduler's key completes (the death-test wrapper keeps a wrong exit from
+ * ending the binary): of its evalCalls eval calls, the onScheduler whose input
+ * fits get the options' scheduler and the rest run without it, and the
+ * training loss and every eval statistic equal the scheduler-less run's. */
+static void assertEvaluationMatchesTheNullPath(microBatchedRunFn_t runFn, size_t m, size_t mEval,
+                                               size_t evalCount, size_t evalCalls,
+                                               size_t onScheduler) {
+    ASSERT_EXITS_WITH_OUTPUT(0, "", (void)runFn(m, mEval, evalCount, forwardingInference, true));
+    remRun_t plain = runFn(m, mEval, evalCount, forwardingInference, false);
+    remRun_t run = runFn(m, mEval, evalCount, forwardingInference, true);
     TEST_ASSERT_EQUAL_size_t(2, run.result.epochsCompleted);
-    TEST_ASSERT_EQUAL_size_t_MESSAGE(run.report.peakLiveBytes, run.report.observedPeakLiveBytes,
-                                     "evaluation ran on options->remat");
+    TEST_ASSERT_EQUAL_size_t(evalCalls, g_forwardedCalls);
+    TEST_ASSERT_EQUAL_size_t_MESSAGE(onScheduler, g_forwardedOnScheduler,
+                                     "eval calls on options->remat");
     TEST_ASSERT_EQUAL_MEMORY(&plain.result.finalTrainLoss, &run.result.finalTrainLoss,
                              sizeof(float));
-    TEST_ASSERT_EQUAL_MEMORY(&plain.result.finalEvalStats.loss, &run.result.finalEvalStats.loss,
+    TEST_ASSERT_EQUAL_MEMORY(&plain.result.finalEvalStats, &run.result.finalEvalStats,
+                             sizeof(epochStats_t));
+}
+
+/* m_eval = 2 above m = 1: no [2, 2] chunk fits the [1, 2] key (2 chunks per
+ * epoch). */
+void testTrainingRunEvaluatesWithoutTheSchedulerAtALargerEvalMicroBatch(void) {
+    assertEvaluationMatchesTheNullPath(runMicroBatched, 1, 2, 4, 4, 0);
+}
+
+/* m_eval = 4 above m = 2 over 5 eval samples: per epoch, the [4, 2] chunk is
+ * too long for the [2, 2] key and runs without the scheduler, while the
+ * ragged [1, 2] chunk fits and runs on it. */
+void testTrainingRunEvaluatesTheRaggedChunkOfALargerEvalMicroBatchOnTheScheduler(void) {
+    assertEvaluationMatchesTheNullPath(runMicroBatchedOnRepeatedEvalSamples, 2, 4, 5, 4, 2);
+}
+
+/* A length-agnostic model trained on [1, 4] samples and evaluated on [1, 6]
+ * ones at m_eval = 1 below m = 2: no eval input has the key's length, so every
+ * eval call (4 per epoch) runs without the scheduler. */
+void testTrainingRunEvaluatesAnotherSampleLengthWithoutTheScheduler(void) {
+    assertEvaluationMatchesTheNullPath(runLengthAgnostic, 2, 1, 4, 8, 0);
+}
+
+/* The same model evaluated on two samples of the training length, then two
+ * longer ones (fixed-length training crops, variable-length recordings at
+ * evaluation): the first two calls of each epoch fit the key and run on the
+ * scheduler, the longer two without it. */
+void testTrainingRunEvaluatesEachEvalInputOnTheSchedulerOnlyIfItFits(void) {
+    assertEvaluationMatchesTheNullPath(runLengthAgnosticOnMixedLengths, 2, 1, 4, 8, 4);
+}
+
+/* Trained on rank-0 samples, evaluated on the same values as [1] samples at
+ * m_eval = m = 2: the eval chunks' rank differs from the key's (the order and
+ * every dim the two share agree), so evaluation runs without the scheduler. */
+void testTrainingRunEvaluatesAnotherSampleRankWithoutTheScheduler(void) {
+    assertEvaluationMatchesTheNullPath(runRank0FlattenOnRank1EvalSamples, 2, 2, 4, 4, 0);
+}
+
+/* Trained on [2, 2] samples, evaluated on transposed [2, 2] ones at m_eval = 1
+ * below m = 2: the dims agree but the order differs from the key's, so every
+ * eval call (4 per epoch) runs without the scheduler. */
+void testTrainingRunEvaluatesAnotherSampleOrderWithoutTheScheduler(void) {
+    assertEvaluationMatchesTheNullPath(runTransposedEval, 2, 1, 4, 8, 0);
+}
+
+/* Trained on FLOAT32 [2] samples, evaluated on the same values in SYM_INT32
+ * at m_eval = 1 below m = 2: the shape fits but the dtype differs from the
+ * key's, so every eval call (4 per epoch) runs without the scheduler. */
+void testTrainingRunEvaluatesAnotherSampleDtypeWithoutTheScheduler(void) {
+    assertEvaluationMatchesTheNullPath(runMicroBatchedOnSymEvalSamples, 2, 1, 4, 8, 0);
+}
+
+/* With options->remat set, a run whose eval micro-batch is at most m evaluates
+ * every chunk on the scheduler, a tail of fewer rows included: it completes
+ * (the death-test wrapper keeps a wrong exit from ending the binary), each of
+ * its evalCalls eval calls gets the options' scheduler, its last bind is an
+ * eval call's (EVAL peak), and the training loss and every eval statistic
+ * equal the scheduler-less run's. A non-NULL override is the eval loader's
+ * getBatch in every run. */
+static void assertEvaluationRunsOnTheScheduler(microBatchedRunFn_t runFn, size_t m, size_t mEval,
+                                               size_t evalCount, getBatchFn_t override,
+                                               size_t evalCalls) {
+    ASSERT_EXITS_WITH_OUTPUT(0, "",
+                             (g_evalGetBatchOverride = override,
+                              (void)runFn(m, mEval, evalCount, forwardingInference, true)));
+    g_evalGetBatchOverride = override;
+    remRun_t plain = runFn(m, mEval, evalCount, forwardingInference, false);
+    g_evalGetBatchOverride = override;
+    remRun_t run = runFn(m, mEval, evalCount, forwardingInference, true);
+    TEST_ASSERT_EQUAL_size_t(2, run.result.epochsCompleted);
+    TEST_ASSERT_EQUAL_size_t(evalCalls, g_forwardedCalls);
+    TEST_ASSERT_EQUAL_size_t_MESSAGE(evalCalls, g_forwardedOnScheduler,
+                                     "an eval call ran without options->remat");
+    TEST_ASSERT_EQUAL_size_t_MESSAGE(run.evalPeak, run.report.observedPeakLiveBytes,
+                                     "the last bind was not an eval call's");
+    TEST_ASSERT_EQUAL_MEMORY(&plain.result.finalTrainLoss, &run.result.finalTrainLoss,
                              sizeof(float));
+    TEST_ASSERT_EQUAL_MEMORY(&plain.result.finalEvalStats, &run.result.finalEvalStats,
+                             sizeof(epochStats_t));
 }
 
-void testTrainingRunEvaluatesWithoutTheSchedulerAtAnotherEvalMicroBatch(void) {
-    assertEvaluationFallsBackToNoScheduler(1, 2, 4);
+/* 3 samples at m = 2: a [2, 2] chunk, then a [1, 2] tail; 2 calls per epoch. */
+void testTrainingRunEvaluatesATailChunkOnTheScheduler(void) {
+    assertEvaluationRunsOnTheScheduler(runMicroBatched, 2, 2, 3, NULL, 4);
 }
 
-void testTrainingRunEvaluatesWithoutTheSchedulerOverATailChunk(void) {
-    assertEvaluationFallsBackToNoScheduler(2, 2, 3);
+/* 1 sample at m = 2: the one chunk is a [1, 2] tail. */
+void testTrainingRunEvaluatesBelowOneChunkOnTheScheduler(void) {
+    assertEvaluationRunsOnTheScheduler(runMicroBatched, 2, 2, 1, NULL, 2);
 }
 
-void testTrainingRunEvaluatesWithoutTheSchedulerBelowOneChunk(void) {
-    assertEvaluationFallsBackToNoScheduler(2, 2, 1);
+/* m_eval = 1 below m = 2: every eval call is a [1, 2] tail of the [2, 2] key. */
+void testTrainingRunEvaluatesOnTheSchedulerAtASmallerEvalMicroBatch(void) {
+    assertEvaluationRunsOnTheScheduler(runMicroBatched, 2, 1, 4, NULL, 8);
 }
 
 /* The control: every chunk is [2, 2], so evaluation runs on the scheduler. */
@@ -3552,10 +3976,8 @@ void testTrainingRunEvaluatesOnTheSchedulerWhenEveryChunkHasTheTrainingRowCount(
                              sizeof(float));
 }
 
-/* The entry check judges the nominal count, as requireEvaluableChunks does: a
- * loader whose stream is shorter than nominal (here its last batch comes back
- * empty, so 3 of 4 samples stream at m = 2) passes it, and the ragged last
- * chunk meets the scheduler's bind check, which names the row count. */
+/* A loader whose stream is shorter than its nominal count: its last batch
+ * comes back empty, so 3 of 4 samples stream at m = 2. */
 static batch_t *droppingTheLastSample(dataLoader_t *dataLoader, size_t index,
                                       const rngKey_t *stepKey) {
     batch_t *batch = g_baseGetBatch(dataLoader, index, stepKey);
@@ -3567,19 +3989,123 @@ static batch_t *droppingTheLastSample(dataLoader_t *dataLoader, size_t index,
     return batch;
 }
 
-/* Runs as the death test's statement, so only the forked child ever sets the
- * override: a failing assertion in the parent cannot leave it set. */
-static void runOnAStreamShorterThanItsNominalCount(void) {
-    g_evalGetBatchOverride = droppingTheLastSample;
-    (void)runMicroBatched(2, 2, 4, inferenceWithLoss, true);
+/* The ragged last chunk of such a stream is one more tail: it evaluates on
+ * the scheduler like the tail of a short nominal count. */
+void testTrainingRunEvaluatesTheRaggedChunkOfAShortStreamOnTheScheduler(void) {
+    assertEvaluationRunsOnTheScheduler(runMicroBatched, 2, 2, 4, droppingTheLastSample, 4);
 }
 
-void testTrainingRunExitsAtTheRaggedChunkOfAStreamShorterThanItsNominalCount(void) {
-    ASSERT_EXITS_WITH_OUTPUT(1,
-                             "rematWireTableBind: key mismatch on wire ACT 0, field 'dims[0]': "
-                             "built 2, live 1",
-                             runOnAStreamShorterThanItsNominalCount());
+/* Rank-0 samples stack into a rank-1 key, [rows]: 3 samples at m = 2 give a
+ * [2] chunk and a [1] tail, both on the scheduler. */
+void testTrainingRunEvaluatesATailOfRank0SamplesOnTheScheduler(void) {
+    assertEvaluationRunsOnTheScheduler(runRank0Flatten, 2, 2, 3, NULL, 4);
 }
+
+#ifdef ODT_MEM_PROFILE
+/* Wide enough that a chunk's off-arena buffers raise trainingRun's heap peak. */
+#define PROBE_HIDDEN 256
+
+/* An inferenceWithLossFn_t conformer that drops the call's scheduler: every
+ * eval call runs off the arena, as a tail run did before tails stayed on it. */
+static inferenceStats_t *offSchedulerInference(const model_t *model, tensor_t *input,
+                                               tensor_t *label, lossFuncType_t funcType,
+                                               reduction_t forwardReduction,
+                                               const trainingCall_t *call) {
+    trainingCall_t off = *call;
+    off.remat = NULL;
+    return inferenceWithLoss(model, input, label, funcType, forwardReduction, &off);
+}
+
+static layer_t *probeLinear(size_t in, size_t out, uint32_t position) {
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, &g_floatWireQ);
+    const rngKey_t key = rngFold(rngKeyFromSeed(1u), RNG_TAG_INIT, position);
+    return linearLayerInit(
+        &(linearInit_t){.inFeatures = in, .outFeatures = out, .weightInit.key = &key}, &lq);
+}
+
+/* Two epochs of Linear(2 -> PROBE_HIDDEN) -> ReLU -> Linear(PROBE_HIDDEN -> 2)
+ * under MSE at m = 2 on an ARENA scheduler keyed to the [2, 2] training batch,
+ * evaluated at m_eval = 2 over the first evalCount samples. *peak is
+ * trainingRun's own heap high-water mark: the counters are reset right before
+ * the call and again after the teardown, which frees blocks reserved before
+ * the first reset. */
+static remRun_t runArenaMlp(size_t evalCount, inferenceWithLossFn_t inferenceFn, size_t *peak) {
+    layer_t *model[3] = {
+        probeLinear(2, PROBE_HIDDEN, 0),
+        reluLayerInit(&(layerQuant_t){.outputQ = &g_floatWireQ, .propLossQ = &g_floatWireQ}),
+        probeLinear(PROBE_HIDDEN, 2, 2)};
+    quantization_t *momentumQ = quantizationInitFloat();
+    optimizer_t *sgd =
+        sgdMCreateOptim(0.01f, 0.f, 0.f, &MODEL_CHAIN(model, 3), momentumQ,
+                        (arithmetic_t){.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY});
+    initEpochDataset();
+    g_evalCount = evalCount;
+    dataLoader_t *trainDl =
+        dataLoaderInit(getEpochSample, getEpochDatasetSize, 2, NULL, NULL, false, true);
+    dataLoader_t *evalDl =
+        dataLoaderInit(getEpochSample, getEvalCountDatasetSize, 1, NULL, NULL, false, true);
+    lossConfig_t cfg = defaultLossConfig(MSE);
+    tensor_t *trainBatchLike = buildFloatTensor2D(2, 2, (float[4]){0}, 4);
+    rematScheduler_t s;
+    rematArenaInit(&s, &MODEL_CHAIN(model, 3), cfg, trainBatchLike, NULL);
+
+    g_forwardedCalls = 0;
+    g_forwardedOnScheduler = 0;
+    g_expectedRemat = &s;
+    memProfileReset();
+    remRun_t run = {0};
+    run.result = trainingRun(
+        &MODEL_CHAIN(model, 3), cfg, trainDl, evalDl, sgd, 2, calculateGradsSequential, inferenceFn,
+        &(trainingRunOptions_t){.remat = &s, .microBatchSize = 2, .evalMicroBatchSize = 2});
+    *peak = memProfilePeakBytes();
+    TEST_ASSERT_EQUAL_size_t_MESSAGE(0, memProfileCurrentBytes(),
+                                     "trainingRun kept or freed a block outside its own bracket");
+    g_expectedRemat = NULL; /* s ends with this frame */
+    rematSchedulerReport(&s, &run.report);
+    run.evalPeak = rematPlanProgram(s.plan, REMAT_MODE_EVAL)->peakLiveBytes;
+    rematSchedulerDeinit(&s);
+
+    freeTensor(trainBatchLike);
+    freeOptim(sgd);
+    freeQuantization(momentumQ);
+    freeDataLoader(evalDl);
+    freeDataLoader(trainDl);
+    freeLinearLayerShellOnly(model[0]);
+    freeReluLayer(model[1]);
+    freeLinearLayerShellOnly(model[2]);
+    freeEpochDataset();
+    memProfileReset();
+    return run;
+}
+
+/* An eval tail keeps trainingRun's heap high-water mark at the no-tail run's:
+ * 3 samples at m = 2 (a [1, 2] tail) peak where 4 samples (no tail) do, and
+ * below the same tail run with every eval call off the arena, whose chunk
+ * buffers the probe sees. The tail run matches that off-arena run bit for bit. */
+void testTrainingRunEvalTailKeepsTheNoTailHeapPeak(void) {
+    size_t noTailPeak = 0;
+    size_t tailPeak = 0;
+    size_t offPeak = 0;
+    (void)runArenaMlp(4, forwardingInference, &noTailPeak);
+    TEST_ASSERT_EQUAL_size_t_MESSAGE(4, g_forwardedOnScheduler, "the control left the arena");
+    remRun_t tail = runArenaMlp(3, forwardingInference, &tailPeak);
+    size_t tailCalls = g_forwardedCalls;
+    size_t tailOnScheduler = g_forwardedOnScheduler;
+    remRun_t off = runArenaMlp(3, offSchedulerInference, &offPeak);
+    char msg[128];
+    (void)snprintf(msg, sizeof msg, "heap peak: no tail %zu, tail %zu, tail off the arena %zu",
+                   noTailPeak, tailPeak, offPeak);
+    TEST_ASSERT_EQUAL_size_t_MESSAGE(4, tailCalls, msg);
+    TEST_ASSERT_EQUAL_size_t_MESSAGE(4, tailOnScheduler, msg);
+    TEST_ASSERT_EQUAL_size_t_MESSAGE(noTailPeak, tailPeak, msg);
+    TEST_ASSERT_TRUE_MESSAGE(offPeak > tailPeak, msg);
+    TEST_ASSERT_EQUAL_MEMORY(&off.result.finalTrainLoss, &tail.result.finalTrainLoss,
+                             sizeof(float));
+    TEST_ASSERT_EQUAL_MEMORY(&off.result.finalEvalStats, &tail.result.finalEvalStats,
+                             sizeof(epochStats_t));
+}
+#endif /* ODT_MEM_PROFILE */
 
 /* ---- training-stream keys: trainingRng_t and its helpers ---- */
 
@@ -4611,12 +5137,24 @@ int main(void) {
     RUN_TEST(testTrainingRun_StopOnNonFiniteLoss_DoesNotStepSchedulersOnTheStoppingEpoch);
     RUN_TEST(testTrainingRunTrainsOnTheOptionsScheduler);
     RUN_TEST(testTrainingRunExitsOnADeinitialisedOptionsScheduler);
+    RUN_TEST(testTrainingRunExitsAtTheFirstEvalCallOnADeinitialisedSchedulerTheGradsIgnore);
     RUN_TEST(testTrainingRunHandsEveryEvalCallTheOptionsScheduler);
-    RUN_TEST(testTrainingRunEvaluatesWithoutTheSchedulerAtAnotherEvalMicroBatch);
-    RUN_TEST(testTrainingRunEvaluatesWithoutTheSchedulerOverATailChunk);
-    RUN_TEST(testTrainingRunEvaluatesWithoutTheSchedulerBelowOneChunk);
+    RUN_TEST(testTrainingRunEvaluatesWithoutTheSchedulerAtALargerEvalMicroBatch);
+    RUN_TEST(testTrainingRunEvaluatesTheRaggedChunkOfALargerEvalMicroBatchOnTheScheduler);
+    RUN_TEST(testTrainingRunEvaluatesAnotherSampleLengthWithoutTheScheduler);
+    RUN_TEST(testTrainingRunEvaluatesAnotherSampleRankWithoutTheScheduler);
+    RUN_TEST(testTrainingRunEvaluatesAnotherSampleOrderWithoutTheScheduler);
+    RUN_TEST(testTrainingRunEvaluatesAnotherSampleDtypeWithoutTheScheduler);
+    RUN_TEST(testTrainingRunEvaluatesEachEvalInputOnTheSchedulerOnlyIfItFits);
+    RUN_TEST(testTrainingRunEvaluatesATailChunkOnTheScheduler);
+    RUN_TEST(testTrainingRunEvaluatesBelowOneChunkOnTheScheduler);
+    RUN_TEST(testTrainingRunEvaluatesOnTheSchedulerAtASmallerEvalMicroBatch);
     RUN_TEST(testTrainingRunEvaluatesOnTheSchedulerWhenEveryChunkHasTheTrainingRowCount);
-    RUN_TEST(testTrainingRunExitsAtTheRaggedChunkOfAStreamShorterThanItsNominalCount);
+    RUN_TEST(testTrainingRunEvaluatesTheRaggedChunkOfAShortStreamOnTheScheduler);
+    RUN_TEST(testTrainingRunEvaluatesATailOfRank0SamplesOnTheScheduler);
+#ifdef ODT_MEM_PROFILE
+    RUN_TEST(testTrainingRunEvalTailKeepsTheNoTailHeapPeak);
+#endif
     RUN_TEST(testTrainingRngInitSetsTheRootAndClearsTheCounters);
     RUN_TEST(testTrainingRngStepKeyIsTheStepFoldOfTheRoot);
     RUN_TEST(testTrainingRngCallKeyIsTheCallFoldOfItsParent);

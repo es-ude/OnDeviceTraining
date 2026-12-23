@@ -851,6 +851,57 @@ static void exitInputKeyAt(const char *field, size_t k, size_t built, size_t liv
     exit(1);
 }
 
+/* The first field of ACT 0's key that an input breaks, in the order the bind checks them; field
+ * NULL when none. index is the dim, for dims and order. */
+typedef struct inputKeyBreak {
+    const char *field;
+    bool indexed;
+    size_t index;
+    size_t built;
+    size_t live;
+} inputKeyBreak_t;
+
+/* The one input-key rule: the bind exits on a break, rematEvalFitsKey only asks. input must match
+ * the key in rank, order, dtype and every dim, except that in EVAL a key of rank >= 1 admits any
+ * smaller dims[0], 1 <= dims[0] < B (the row count of a trainingRun stack): an evaluation tail,
+ * written to *tail. */
+static inputKeyBreak_t inputKeyBreak(const rematWireTable_t *t, rematMode_t mode,
+                                     const tensor_t *input, bool *tail) {
+    const shape_t *shape = input->shape;
+    *tail = false;
+    if (shape->numberOfDimensions != t->inputRank) {
+        return (inputKeyBreak_t){"rank", false, 0, t->inputRank, shape->numberOfDimensions};
+    }
+    *tail = mode == REMAT_MODE_EVAL && t->inputRank >= 1 && shape->dimensions[0] >= 1 &&
+            shape->dimensions[0] < t->inputDims[0];
+    for (size_t k = *tail ? 1u : 0u; k < t->inputRank; k++) {
+        if (shape->dimensions[k] != t->inputDims[k]) {
+            return (inputKeyBreak_t){"dims", true, k, t->inputDims[k], shape->dimensions[k]};
+        }
+    }
+    for (size_t k = 0; k < t->inputRank; k++) {
+        if (shape->orderOfDimensions[k] != t->inputOrder[k]) {
+            return (inputKeyBreak_t){"order", true, k, t->inputOrder[k],
+                                     shape->orderOfDimensions[k]};
+        }
+    }
+    if ((uint8_t)input->quantization->type != t->inputType) {
+        return (inputKeyBreak_t){"dtype", false, 0, t->inputType,
+                                 (size_t)input->quantization->type};
+    }
+    return (inputKeyBreak_t){0};
+}
+
+bool rematEvalFitsKey(const rematScheduler_t *s, const tensor_t *input) {
+    if (s->fns == NULL || s->wires == NULL || s->plan == NULL) {
+        PRINT_ERROR("rematEvalFitsKey: scheduler not initialised (never initialised, or "
+                    "deinitialised)");
+        exit(1);
+    }
+    bool tail;
+    return inputKeyBreak(s->wires, REMAT_MODE_EVAL, input, &tail).field == NULL;
+}
+
 /* The gradient facts of a training table, from the live model under lt. The live flags go into
  * the bind scratch, unused until phase 1 derives into it; it holds numWires facts, far more than
  * the 2n + 1 bytes. */
@@ -879,9 +930,10 @@ static void requireBackwardKey(const rematWireTable_t *t, const model_t *m, loss
  * caller-scheduler path nothing validates the live model: only its match with the built wiring,
  * which the init validated, makes the live CSR safe for the readers after it (modelGradFlags in
  * requireBackwardKey, modelShapePass and rematDeriveGradWires in phase 1). The live side goes
- * through modelIsChain, so a builder-made chain keys as the MODEL_CHAIN it encodes. */
-static void requireModelKey(const rematWireTable_t *t, const model_t *m, lossFuncType_t lt,
-                            const tensor_t *input) {
+ * through modelIsChain, so a builder-made chain keys as the MODEL_CHAIN it encodes.
+ * Returns whether input is an evaluation tail (inputKeyBreak). */
+static bool requireModelKey(const rematWireTable_t *t, const model_t *m, lossFuncType_t lt,
+                            rematMode_t mode, const tensor_t *input) {
     size_t n = m->numLayers;
     if (n != t->modelSize) {
         exitModelKey("modelSize", t->modelSize, n);
@@ -919,23 +971,15 @@ static void requireModelKey(const rematWireTable_t *t, const model_t *m, lossFun
             exitModelKeyAt("frozen", i, t->frozen[i], frozen);
         }
     }
-    const shape_t *shape = input->shape;
-    if (shape->numberOfDimensions != t->inputRank) {
-        exitWireKey(&t->wires[0], "rank", t->inputRank, shape->numberOfDimensions);
-    }
-    for (size_t k = 0; k < t->inputRank; k++) {
-        if (shape->dimensions[k] != t->inputDims[k]) {
-            exitInputKeyAt("dims", k, t->inputDims[k], shape->dimensions[k]);
+    bool tail;
+    inputKeyBreak_t broken = inputKeyBreak(t, mode, input, &tail);
+    if (broken.field != NULL) {
+        if (broken.indexed) {
+            exitInputKeyAt(broken.field, broken.index, broken.built, broken.live);
         }
+        exitWireKey(&t->wires[0], broken.field, broken.built, broken.live);
     }
-    for (size_t k = 0; k < t->inputRank; k++) {
-        if (shape->orderOfDimensions[k] != t->inputOrder[k]) {
-            exitInputKeyAt("order", k, t->inputOrder[k], shape->orderOfDimensions[k]);
-        }
-    }
-    if ((uint8_t)input->quantization->type != t->inputType) {
-        exitWireKey(&t->wires[0], "dtype", t->inputType, (size_t)input->quantization->type);
-    }
+    return tail;
 }
 
 /* Phase 2 of the table bind: check the full per-wire key, before phase 3
@@ -962,13 +1006,23 @@ static void requireWireKey(const rematWireTable_t *t, const rematWireFact_t *fac
 
 void rematWireTableBind(rematWireTable_t *t, const model_t *m, lossFuncType_t lt, rematMode_t mode,
                         tensor_t *input) {
-    requireModelKey(t, m, lt, input);
-    /* Phase 1 writes only into the table block: the shapes, then the per-wire facts. */
-    modelShapePass(m, input->shape, t->actShapes);
+    bool tail = requireModelKey(t, m, lt, mode, input);
+    /* Phase 1 writes only into the table block: the shapes, then the per-wire facts, at the keyed
+     * shape (the live one unless input is a tail), so phase 2 checks the keyed slots. */
+    shape_t keyed = {.numberOfDimensions = t->inputRank,
+                     .dimensions = t->inputDims,
+                     .orderOfDimensions = t->inputOrder};
+    modelShapePass(m, &keyed, t->actShapes);
     rematWireFact_t *facts = t->bindScratch;
     numberWires(facts, m, t->lossType, t->needsGrad, t->runsBackward, t->dxWire, t->dxMode);
     deriveFacts(facts, t->numWires, m, t->actShapes, input, t->dxWire, t->dxMode);
     requireWireKey(t, facts);
+    if (tail) {
+        /* The headers take a tail's own rows. An EVAL bind writes ACT headers only, so only the
+         * ACT facts are derived again: a gradient template has no say in a tail. */
+        modelShapePass(m, input->shape, t->actShapes);
+        deriveFacts(facts, t->modelSize + 1u, m, t->actShapes, input, t->dxWire, t->dxMode);
+    }
     writeHeaders(t, mode, input, facts);
 }
 

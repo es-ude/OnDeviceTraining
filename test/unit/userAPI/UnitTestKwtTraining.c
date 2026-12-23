@@ -227,6 +227,49 @@ static void freeKwtShells(kwt_t *f) {
     }
 }
 
+static void freeParam(const paramRef_t *ref, void *ctx) {
+    (void)ctx;
+    freeParameter(ref->parameter);
+}
+
+/* An evaluation tail through every KWT layer: an ARENA and a HEAP scheduler keyed to the
+ * [KWT_MICRO, ...] chunk evaluate a 1-row chunk bit for bit as the NULL path does. */
+void testTinyKwtEvaluatesATailChunkOnTheSchedulerAsWithoutIt(void) {
+    quantization_t *q = quantizationInitFloat();
+    kwt_t f;
+    buildKwt(&f, q);
+    const lossConfig_t ce = defaultLossConfig(CROSS_ENTROPY);
+    tensor_t *chunkLike = buildFloatTensor((size_t[]){KWT_MICRO, KWT_CIN, KWT_FRAMES}, 3, NULL);
+    tensor_t *x = buildFloatTensor((size_t[]){1, KWT_CIN, KWT_FRAMES}, 3, kwtX);
+    tensor_t *y = buildFloatTensor((size_t[]){1, KWT_CLASSES}, 2, kwtY);
+    inferenceStats_t *ref = inferenceWithLoss(&f.m, x, y, CROSS_ENTROPY, REDUCTION_MEAN, NULL);
+    for (size_t arena = 0; arena < 2; arena++) {
+        rematScheduler_t s;
+        if (arena) {
+            rematArenaInit(&s, &f.m, ce, chunkLike, NULL);
+        } else {
+            rematHeapInit(&s, &f.m, ce, chunkLike, NULL);
+        }
+        inferenceStats_t *got = inferenceWithLoss(&f.m, x, y, CROSS_ENTROPY, REDUCTION_MEAN,
+                                                  &(trainingCall_t){.remat = &s});
+        const char *row = arena ? "ARENA" : "HEAP";
+        TEST_ASSERT_EQUAL_MEMORY_MESSAGE(&ref->loss, &got->loss, sizeof(float), row);
+        TEST_ASSERT_EQUAL_size_t_MESSAGE(KWT_CLASSES, calcNumberOfElementsByTensor(got->output),
+                                         row);
+        TEST_ASSERT_EQUAL_MEMORY_MESSAGE(ref->output->data, got->output->data,
+                                         KWT_CLASSES * sizeof(float), row);
+        freeInferenceStats(got);
+        rematSchedulerDeinit(&s);
+    }
+    freeInferenceStats(ref);
+    freeTensor(y);
+    freeTensor(x);
+    freeTensor(chunkLike);
+    forEachTrainableParameter(&f.m, freeParam, NULL);
+    freeKwtShells(&f);
+    freeQuantization(q);
+}
+
 /* ---- training through trainingRun ---------------------------------------------------------- */
 
 /* File-scope because the loader and epoch callbacks take no context. */
@@ -422,5 +465,6 @@ int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testTinyKwtFloat32TrainingMatchesPyTorch);
     RUN_TEST(testTinyKwtTrainsBitEqualUnderLivenessAndStoreAll);
+    RUN_TEST(testTinyKwtEvaluatesATailChunkOnTheSchedulerAsWithoutIt);
     return UNITY_END();
 }

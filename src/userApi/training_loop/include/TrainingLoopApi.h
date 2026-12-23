@@ -220,10 +220,11 @@ typedef struct trainingRunOptions {
                                     Otherwise a borrowed, initialized scheduler (rematHeapInit /
                                     rematArenaInit), keyed to every training input: [1, ...] at
                                     microBatchSize 1, [m, ...] at m > 1; the caller deinits it
-                                    after the run. Evaluation shares it only when its micro-batch
-                                    size matches training and its nominal sample count has no
-                                    tail; otherwise evaluation runs without it. Live
-                                    input/key mismatches fail. */
+                                    after the run. Each eval call gets it when its own input
+                                    fits the key (rematEvalFitsKey: at most the keyed rows,
+                                    otherwise the training shape and dtype), a tail of fewer
+                                    rows included; any other eval call runs without it.
+                                    Live training input/key mismatches fail. */
     trainingRng_t *rng;         /* NULLable; NULL runs without keys, so a shuffle = true train
                                     or eval loader stops at its shuffle. Otherwise
                                     caller-initialised (trainingRngInit) and caller-owned: the

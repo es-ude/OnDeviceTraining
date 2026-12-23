@@ -650,8 +650,8 @@ static void recordingSink(void *ctx, size_t layerIdx, layerType_t layerType, con
     captureTensor(b, tensor);
 }
 
-/* remat P9: the caller's input header and bytes. */
-#define INPUT_MAX_BYTES 8192u
+/* remat P9: the caller's input header and bytes; room for a 3-row HAR tail (13824 B). */
+#define INPUT_MAX_BYTES 16384u
 typedef struct inputSnapshot {
     tensor_t header;
     shape_t shape;
@@ -1930,6 +1930,78 @@ void testEvalOverTheZooMatchesTheNullPathOnHeap(void) {
     assertEvalMatchesTheNullPath(REMAT_HEAP);
 }
 
+/* The fixture's input and label restacked to rows rows: trailing dims kept, fresh values, a
+ * one-hot per row under CrossEntropy. */
+static void restackRows(zooFixture_t *f, size_t rows) {
+    size_t xDims[TEST_MAX_RANK];
+    size_t yDims[TEST_MAX_RANK];
+    const shape_t *xs = f->x->shape;
+    const shape_t *ys = f->y->shape;
+    memcpy(xDims, xs->dimensions, xs->numberOfDimensions * sizeof(size_t));
+    memcpy(yDims, ys->dimensions, ys->numberOfDimensions * sizeof(size_t));
+    xDims[0] = rows;
+    yDims[0] = rows;
+    tensor_t *x = makeFloatTensor(xDims, xs->numberOfDimensions, 1.0f);
+    bool oneHot = f->loss.funcType == CROSS_ENTROPY;
+    tensor_t *y = makeFloatTensor(yDims, ys->numberOfDimensions, oneHot ? 0.0f : 0.5f);
+    if (oneHot) {
+        size_t classes = yDims[1];
+        for (size_t r = 0; r < rows; r++) {
+            ((float *)y->data)[r * classes + r % classes] = 1.0f;
+        }
+    }
+    freeTensor(f->x);
+    freeTensor(f->y);
+    f->x = x;
+    f->y = y;
+}
+
+#define TAIL_KEY_ROWS 4
+
+/* An evaluation tail: every zoo fixture on every cell of one row, keyed to TAIL_KEY_ROWS rows and
+ * evaluated on 1 and on 3 rows, matches the NULL path on those rows as the full-batch call does
+ * (output, loss, state, P5); the observed peak stays the EVAL program's (P8), since a tail binds
+ * the keyed slots. */
+static void assertTailEvalMatchesTheNullPath(rematSchedulerType_t row) {
+    static const size_t tailRows[] = {1, 3};
+    for (size_t z = 0; z < ZOO_FIXTURES; z++) {
+        for (size_t k = 0; k < MATRIX_CELLS; k++) {
+            const matrixCell_t *cell = &g_cells[k];
+            if (cell->row != row) {
+                continue;
+            }
+            for (size_t r = 0; r < sizeof tailRows / sizeof tailRows[0]; r++) {
+                zooFixture_t f;
+                g_zoo[z].build(&f);
+                restackRows(&f, TAIL_KEY_ROWS);
+                rematScheduler_t s;
+                initCell(&s, cell, &f);
+                restackRows(&f, tailRows[r]);
+                captureEval(&f, NULL, &g_evalNull);
+                captureEval(&f, &(trainingCall_t){.remat = &s}, &g_evalCell);
+                rematReport_t report = reportOf(&s);
+                size_t evalPeak = rematPlanProgram(s.plan, REMAT_MODE_EVAL)->peakLiveBytes;
+                rematSchedulerDeinit(&s);
+                freeZoo(&f);
+                const char *name = g_zoo[z].name;
+                assertEvalCaptureMatches(name, cell->name, "the tail output");
+                TEST_ASSERT_EQUAL_size_t_MESSAGE(evalPeak, report.observedPeakLiveBytes,
+                                                 sayEval(name, cell->name, "remat P8 on a tail"));
+                TEST_ASSERT_EQUAL_size_t_MESSAGE(g_evalCell.memBefore, g_evalCell.memAfter,
+                                                 sayEval(name, cell->name, "remat P5 on a tail"));
+            }
+        }
+    }
+}
+
+void testTailEvalOverTheZooMatchesTheNullPathOnArena(void) {
+    assertTailEvalMatchesTheNullPath(REMAT_ARENA);
+}
+
+void testTailEvalOverTheZooMatchesTheNullPathOnHeap(void) {
+    assertTailEvalMatchesTheNullPath(REMAT_HEAP);
+}
+
 #ifdef ODT_MEM_PROFILE
 /* Every successful init reserves exactly what its report accounts for
  * (arenaBytes + metadataBytes + scratchBytes), on every zoo fixture and cell. Measured here
@@ -2710,6 +2782,8 @@ int main(void) {
     RUN_TEST(testAMarkedInputEvaluatesToAnUnmarkedOutputOnEitherRow);
     RUN_TEST(testEvalOverTheZooMatchesTheNullPathOnArena);
     RUN_TEST(testEvalOverTheZooMatchesTheNullPathOnHeap);
+    RUN_TEST(testTailEvalOverTheZooMatchesTheNullPathOnArena);
+    RUN_TEST(testTailEvalOverTheZooMatchesTheNullPathOnHeap);
     RUN_TEST(testTrainEvalTrainOnOneArenaMatchesTheReference);
     RUN_TEST(testTrainEvalTrainOnOneHeapMatchesTheReference);
     RUN_TEST(testMlpRecomputePlanMatchesTheReferenceOnArena);

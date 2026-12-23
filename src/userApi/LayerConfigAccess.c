@@ -17,6 +17,7 @@
 #include "Gelu.h"
 #include "GlobalAvgPool2d.h"
 #include "GroupNorm.h"
+#include "LastStep.h"
 #include "LayerConfigAccess.h"
 #include "LayerNorm.h"
 #include "Linear.h"
@@ -28,7 +29,7 @@
 #include "SelectToken.h"
 #include "Softmax.h"
 
-/* Flatten/Quantization/SelectToken have no consumed arithmetic -- the universal float
+/* Flatten/Quantization/SelectToken/LastStep have no consumed arithmetic -- the universal float
  * bridge, matching arithmeticFromQuantizationOrDefault(NULL). */
 static const arithmetic_t NO_ARITHMETIC = {.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY};
 
@@ -73,6 +74,8 @@ quantization_t *layerOutputQ(layer_t *layer) {
         return layer->config->selectToken->outputQ;
     case MULTI_HEAD_ATTENTION:
         return layer->config->mha->outputQ;
+    case LAST_STEP:
+        return layer->config->lastStep->outputQ;
     case DROPOUT:
         return layer->config->dropout->outputQ;
     case LAYERNORM:
@@ -176,6 +179,8 @@ quantization_t *backwardWireQ(layer_t *layer) {
         return layer->config->selectToken->propLossQ;
     case MULTI_HEAD_ATTENTION:
         return layer->config->mha->propLossQ;
+    case LAST_STEP:
+        return layer->config->lastStep->propLossQ;
     case RELU:
     case RELU6:
         return layer->config->relu->propLossQ;
@@ -232,6 +237,8 @@ arithmetic_t layerForwardMath(layer_t *layer) {
         return NO_ARITHMETIC;
     case MULTI_HEAD_ATTENTION:
         return layer->config->mha->forwardMath;
+    case LAST_STEP:
+        return NO_ARITHMETIC;
     case DROPOUT:
         return layer->config->dropout->forwardMath;
     case LAYERNORM:
@@ -437,6 +444,10 @@ static const char *nonFloat32Field(layer_t *layer, bool forwardOnly) {
         const selectTokenConfig_t *c = layer->config->selectToken;
         return wireNonFloat32(NO_ARITHMETIC, NO_ARITHMETIC, c->outputQ, c->propLossQ, forwardOnly);
     }
+    case LAST_STEP: {
+        const lastStepConfig_t *c = layer->config->lastStep;
+        return wireNonFloat32(NO_ARITHMETIC, NO_ARITHMETIC, c->outputQ, c->propLossQ, forwardOnly);
+    }
     case MULTI_HEAD_ATTENTION: {
         /* The saved state is FLOAT32 by construction (mhaValidateConfig). */
         const mhaConfig_t *c = layer->config->mha;
@@ -514,6 +525,7 @@ bool layerForwardUpdatesState(const layer_t *layer) {
     case GELU:
     case CLS_POS_EMBED:
     case SELECT_TOKEN:
+    case LAST_STEP:
     case MULTI_HEAD_ATTENTION:
     case SOFTMAX:
     case MAXPOOL1D:
@@ -595,6 +607,8 @@ size_t layerForwardCost(const layer_t *layer, size_t inElements, size_t outEleme
     case CLS_POS_EMBED:
     /* One copy per output element: D per sample. */
     case SELECT_TOKEN:
+    /* One copy per output element: C per sample. */
+    case LAST_STEP:
         return outElements;
     /* Per sample: the Q/K/V projection T D 3D, the scores Q K^T and the context P V 2 T T D over
      * all heads, the out projection T D D. */
@@ -635,6 +649,8 @@ static const char *scaleTransparentName(layerType_t type) {
         return "Flatten";
     case SELECT_TOKEN:
         return "SelectToken";
+    case LAST_STEP:
+        return "LastStep";
     default:
         return NULL;
     }

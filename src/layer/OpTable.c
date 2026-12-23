@@ -24,14 +24,15 @@
 #include "Scratch.h"
 #include "Softmax.h"
 
-/* The one forward rank rule: every layer keeps its input rank except Flatten and
- * SelectToken, which yield rank 2. Dispatches through layerFunctions[] at call time, never
+/* The one forward rank rule: every layer keeps its input rank except Flatten, SelectToken and
+ * LastStep, which yield rank 2. Dispatches through layerFunctions[] at call time, never
  * a copied pointer, because tests patch that table and the patch must reach
  * every driver. */
 static void opUnaryShape(layer_t *layer, const shape_t *const *in, uint8_t k, shape_t *out) {
     (void)k;
-    out->numberOfDimensions =
-        (layer->type == FLATTEN || layer->type == SELECT_TOKEN) ? 2u : in[0]->numberOfDimensions;
+    bool rankTwo =
+        layer->type == FLATTEN || layer->type == SELECT_TOKEN || layer->type == LAST_STEP;
+    out->numberOfDimensions = rankTwo ? 2u : in[0]->numberOfDimensions;
     /* Safe cast: calcOutputShapeFn_t predates const and no implementation
      * writes its input shape. */
     layerFunctions[layer->type].calcOutputShape(layer, (shape_t *)in[0], out);
@@ -145,6 +146,9 @@ const opFunctions_t opFunctions[] = {
     /* SelectToken scatters dy into a zeroed dx shaped by dx itself. Not TRANSPARENT: dx is not
      * a copy of dy (T' times its elements). */
     [SELECT_TOKEN] = UNARY_NO_SCRATCH(OP_READS_NEVER),
+    /* LastStep writes dy into time step T - 1 of a zeroed dx shaped by dx itself. Not
+     * TRANSPARENT: dx is not a copy of dy (T times its elements) and takes propLossQ. */
+    [LAST_STEP] = UNARY_NO_SCRATCH(OP_READS_NEVER),
     /* dWqkv = x^T dQkv reads the input, frozen or not; the rest comes from the saved state. */
     [MULTI_HEAD_ATTENTION] =
         UNARY(OP_READS_ALWAYS, mhaForwardScratchBytes, mhaBackwardScratchBytes, OP_MEASURE_FORWARD),
@@ -197,6 +201,7 @@ static const char *const opTypeNames[] = {
     [CLS_POS_EMBED] = "ClsPosEmbed",
     [SELECT_TOKEN] = "SelectToken",
     [MULTI_HEAD_ATTENTION] = "MultiHeadAttention",
+    [LAST_STEP] = "LastStep",
 };
 
 _Static_assert(sizeof opTypeNames / sizeof opTypeNames[0] == LAYER_TYPE_COUNT,

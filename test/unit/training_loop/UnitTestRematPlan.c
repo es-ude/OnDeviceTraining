@@ -24,6 +24,7 @@
 #include "FlattenApi.h"
 #include "GlobalPool2dApi.h"
 #include "GroupNorm.h"
+#include "LastStepApi.h"
 #include "Layer.h"
 #include "LayerConfigAccess.h"
 #include "LayerNorm.h"
@@ -1092,6 +1093,46 @@ void testTableInitExitsOnAReluOutputNarrowerThanItsInput(void) {
         "qMaxBits 8, narrower than its source wire's 16",
         rematWireTableInit(&t, &MODEL_CHAIN(model, 1), defaultLossConfig(MSE), x));
     freeModel(model, 1);
+}
+
+/* The declared-width contract's backward half for LastStep: unlike the dxCopiesDy layers its dx
+ * takes its own propLossQ, so dx (GRAD 1, 8 bits) can be declared narrower than the dy codes it
+ * copies (GRAD 2, the Linear's 16-bit dx). x [1, 2, 4] -> Conv1d(2 -> 3, k 1, SYM_INT32 16) ->
+ * LastStep -> Linear(3 -> 2) under MSE; the trainable Conv1d makes LastStep run its backward.
+ * Its forward pair (16 -> 16) passes. */
+void testTableInitExitsOnALastStepDxNarrowerThanItsDy(void) {
+    symInt32QConfig_t wideQc;
+    initSymInt32QConfigWithQMaxBits(HALF_AWAY, &wideQc, 16);
+    quantization_t wideQ = {.type = SYM_INT32, .qConfig = &wideQc};
+    symInt32QConfig_t narrowQc;
+    initSymInt32QConfigWithQMaxBits(HALF_AWAY, &narrowQc, 8);
+    quantization_t narrowQ = {.type = SYM_INT32, .qConfig = &narrowQc};
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, &wideQ);
+    lq.weightStorage = &g_floatQ;
+    lq.biasStorage = &g_floatQ;
+    const rngKey_t k0 = rngFold(rngKeyFromSeed(1u), RNG_TAG_INIT, 0u);
+    const rngKey_t k2 = rngFold(rngKeyFromSeed(1u), RNG_TAG_INIT, 2u);
+    layer_t *model[3];
+    model[0] = conv1dLayerInit(
+        &(conv1dInit_t){.inChannels = 2, .outChannels = 3, .kernelSize = 1, .weightInit.key = &k0},
+        &lq);
+    model[1] = lastStepLayerInit(&(layerQuant_t){.outputQ = &wideQ, .propLossQ = &narrowQ});
+    layerQuantInitUniform(&lq, &g_floatQ);
+    lq.propLossQ = &wideQ;
+    model[2] = linearLayerInit(
+        &(linearInit_t){.inFeatures = 3, .outFeatures = 2, .weightInit.key = &k2}, &lq);
+    inputLike_t in;
+    tensor_t *x = makeInput(&in, (size_t[]){1, 2, 4}, 3, &g_floatQ);
+    rematWireTable_t *t = NULL;
+    ASSERT_EXITS_WITH_OUTPUT(
+        1,
+        "layer 1 (LastStep) backward: its destination wire is declared SYM_INT32 qMaxBits 8, "
+        "narrower than its source wire's 16",
+        rematWireTableInit(&t, &MODEL_CHAIN(model, 3), defaultLossConfig(MSE), x));
+    freeConv1dLayer(model[0]);
+    freeLastStepLayer(model[1]);
+    freeLinearLayer(model[2]);
 }
 
 /* The declared-width contract (see the Relu test above), its "once" half, as wanted behaviour:
@@ -6979,6 +7020,7 @@ int main(void) {
     RUN_TEST(testTableTotalBytesForPackedWiresMatchLiteral);
     RUN_TEST(testTableInitExitsOnAZeroByteWire);
     RUN_TEST(testTableInitExitsOnAReluOutputNarrowerThanItsInput);
+    RUN_TEST(testTableInitExitsOnALastStepDxNarrowerThanItsDy);
     RUN_TEST(testAWidthNarrowedAfterSetupIsTrustedAsTheCallersResponsibility);
     RUN_TEST(testTableInitAcceptsAPackedBorrowedInputAndSizesItExactly);
     RUN_TEST(testTableInitExitsOnAnUnknownInputQtype);

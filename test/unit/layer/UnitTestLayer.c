@@ -71,7 +71,7 @@ void testLayerParametersFalseForParamFreeLayers(void) {
     const layerType_t paramFree[] = {
         RELU,         MAXPOOL1D,          AVGPOOL1D, SOFTMAX, FLATTEN,
         QUANTIZATION, ADAPTIVE_AVGPOOL1D, DROPOUT,   RELU6,   GLOBAL_AVGPOOL2D,
-        GELU,         SELECT_TOKEN};
+        GELU,         SELECT_TOKEN,       LAST_STEP};
     parameter_t sentinel;
     for (size_t i = 0; i < sizeof(paramFree) / sizeof(paramFree[0]); i++) {
         layer_t layer = {.type = paramFree[i], .config = NULL};

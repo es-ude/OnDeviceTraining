@@ -38,7 +38,7 @@ end to end, plus BFP native forward+backward; packed SYM/ASYM serve as param (GE
 family, requantize route), grad and optimizer-state storage. BOOL storage (masks
 only) and grouped grad/optimizer-state templates (SYM/ASYM/BFP) are unsupported.
 
-## Layers (`layerType_t`, 22 total)
+## Layers (`layerType_t`, 23 total)
 
 | Layer | Trainable | FLOAT32 arith | SYM_INT32 arith | BFP arith | Quant params | Quant grads | (De)serialize |
 |---|:--:|:--:|:--:|:--:|:--:|:--:|:--:|
@@ -55,6 +55,7 @@ only) and grouped grad/optimizer-state templates (SYM/ASYM/BFP) are unsupported.
 | `GELU` | – | ✓ (exact erf form, not tanh) | – not yet (fails fast) | – not yet (fails fast) | n/a | n/a | ✓ |
 | `CLS_POS_EMBED` | ✓ (class token + position table, `PARAM_ROLE_EMBEDDING`) | ✓ ([N, D, T] → [N, T + 1, D]; trunc-normal init) | – not yet (fails fast) | – not yet (fails fast) | ~ requantize path (untested) | ~ the shared funnel ACC (untested) | ✓ |
 | `SELECT_TOKEN` | – | ✓ scale-transparent copy ([N, T', D] → [N, D], row `tokenIndex`; dx scattered into zeros) | – not yet (fails fast) | – not yet (fails fast) | n/a | n/a | ✓ |
+| `LAST_STEP` | – | ✓ scale-transparent copy outside the funnel ([N, C, T] → [N, C], time step T − 1; dx written into zeros) | ✓ scale-transparent code copy (SYM_INT32, packed SYM, ASYM, per tensor: scale and zero point carried, dx filled with the zero code; table init checks the width both ways) | ✓ integer re-block, outside the funnel (fresh exponents per destination group, the destination's rounding; the wires' groupings and widths may differ) | n/a | n/a | ✓ |
 | `MULTI_HEAD_ATTENTION` | ✓ (fused `wQkv` [D, 3D], `wOut` [D, D], both y = x · W; optional Q/K/V and out biases) | ✓ ([N, T, D], softmax(Q Kᵀ / √dh) V per head, no mask; saved state in factory buffers sized for `maxRows`; store or recompute probs; `REMAT_PLAN_STORE_ALL` or `REMAT_PLAN_LIVENESS`, not the recomputing plans) | – not yet (fails fast) | – not yet (fails fast) | ~ requantize path (untested) | ~ the shared funnel ACC (untested) | ✓ |
 | `FLATTEN` | – | ✓ | ✓ scale-transparent (packed SYM, ASYM: byte copy, equal dtype and width) | ✓ packed-transparent | n/a | n/a | ✓ |
 | `DROPOUT` | – | ✓ | ✓ scale-transparent (packed SYM, ASYM: dropped = zero point) | ~ float bridge (BFP D4) | n/a | n/a | ✓ |
@@ -122,10 +123,13 @@ Notes on the qualified cells:
   §5; norms §5.8). *packed-transparent* (Relu/Flatten) carries the per-group exponents
   verbatim outside the funnel by design (§5.7 — Relu's codes are clamped/masked, the
   GRID is what is transparent). *float bridge* = dequant → float compute →
-  fresh-exponent repack (Dropout, BFP D4). Softmax is native on BOTH sides since epic
-  PR6 (§5.9): an INTEGER forward pipeline (I-BERT i-exp on a fixed `2^-14` work
-  grid, fed by a block-alignment shift) plus one funnel backward op that
-  recomputes the forward from the logits; `softmaxSetBfpExpShiftRounding` picks
+  fresh-exponent repack (Dropout, BFP D4). *integer re-block, outside the funnel*
+  (LastStep) shifts each picked code, in integers, onto a fresh exponent per
+  destination group (§5.7 "LastStep re-block", the BFP D8 deviation). Softmax is
+  native on BOTH sides since epic PR6 (§5.9): an INTEGER forward pipeline (I-BERT
+  i-exp on a fixed `2^-14` work grid, fed by a block-alignment shift) plus one
+  funnel backward op that recomputes the forward from the logits;
+  `softmaxSetBfpExpShiftRounding` picks
   the rounding of the integer shift sites (TRUNC default, orthogonal to
   `roundingMode_t`, not serialized). Both BFP arms take a single row only (`[N]` or
   `[1, N]`; more rows fail fast, #152, §5.9 R-S7). Its FLOAT32/SYM backward arms run
@@ -491,7 +495,7 @@ Notes on the qualified cells:
 
 ## Serialization (`src/serial/`)
 
-- **Layers** — all 22 `layerType_t` have matching `serialize` + `deserialize` arms,
+- **Layers** — all 23 `layerType_t` have matching `serialize` + `deserialize` arms,
   each round-trip tested under `test/unit/serial/`.
 - **Dtypes** — all 7 `qtype_t` qconfigs serialize/deserialize symmetrically (INT32/
   FLOAT32/BOOL = type byte only; SYM_INT32 carries scale + rounding + bits; SYM, ASYM,
@@ -590,7 +594,10 @@ Notes on the qualified cells:
   recomputeProbs`, `parameter wQkv`, optional `bQkv`, `parameter wOut`, optional `bOut`, the
   four GEMM-family arithmetic slots and `quantization outputQ, propLossQ`; the three geometry
   fields must equal the skeleton's (they size its buffers), and the reader re-checks the rest
-  with `mhaValidateConfig`. v10 files fail at the version check (no shim).
+  with `mhaValidateConfig`. The LAST_STEP record (tag 22, also new in v11): `quantization
+  outputQ, propLossQ` only (no arithmetic slots and no geometry: the layer is a copy outside the
+  funnel); the input rank is checked at shape time. v10 files fail at the version check (no
+  shim).
 - **Contract** — deserialize **fills a pre-constructed model in place** (no
   model/tensor allocation in the serial path — only a qconfig's group arrays,
   `scales[]`/`zeroPoints[]`/`exponents[]`, are freed and re-reserved on a

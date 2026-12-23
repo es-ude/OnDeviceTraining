@@ -15,6 +15,7 @@
 #include "Gelu.h"
 #include "GlobalAvgPool2d.h"
 #include "GroupNorm.h"
+#include "LastStep.h"
 #include "Layer.h"
 #include "LayerNorm.h"
 #include "Linear.h"
@@ -85,7 +86,8 @@ layerFunctions_t layerFunctions[] = {
     [GELU] = {geluForward, geluBackward, reluCalcOutputShape},
     [CLS_POS_EMBED] = {clsPosEmbedForward, clsPosEmbedBackward, clsPosEmbedCalcOutputShape},
     [SELECT_TOKEN] = {selectTokenForward, selectTokenBackward, selectTokenCalcOutputShape},
-    [MULTI_HEAD_ATTENTION] = {mhaForward, mhaBackward, mhaCalcOutputShape}};
+    [MULTI_HEAD_ATTENTION] = {mhaForward, mhaBackward, mhaCalcOutputShape},
+    [LAST_STEP] = {lastStepForward, lastStepBackward, lastStepCalcOutputShape}};
 
 _Static_assert(sizeof layerFunctions / sizeof layerFunctions[0] == LAYER_TYPE_COUNT,
                "one layerFunctions row per layerType_t member: LAYER_TYPE_COUNT must follow the "

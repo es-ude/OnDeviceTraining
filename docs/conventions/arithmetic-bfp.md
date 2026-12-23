@@ -15,11 +15,11 @@ per-tensor-only BFP grad/optimizer-state storage knob (`src/userApi/tensor/Tenso
 `src/userApi/continual_learning/PpcaReplayApi.c`). Since epic PR4 it also
 covers the weight-less layers — the native `ARITH_BFP` arms in
 `src/layer/{MaxPool1d,AvgPool1d,AdaptiveAvgPool1d}.c`, the packed-domain
-(outside-funnel) BFP paths in `src/layer/{Relu,Flatten,Dropout}.c`, and the
-BFP fake-quant arms in `src/loss_functions/{MSE,CrossEntropy}.c` — all
-documented in §5.7. Since epic PR5 it also covers the norm layers — the
-native `ARITH_BFP` arms (forward + `dgamma`/`dbeta`/`dx`) in
-`src/layer/{LayerNorm,GroupNorm}.c`, the BFP stats reducers
+(outside-funnel) BFP paths in `src/layer/{Relu,Flatten,Dropout}.c` (and,
+added later, `LastStep.c`'s integer re-block), and the BFP fake-quant arms in
+`src/loss_functions/{MSE,CrossEntropy}.c` — all documented in §5.7. Since epic
+PR5 it also covers the norm layers — the native `ARITH_BFP` arms (forward +
+`dgamma`/`dbeta`/`dx`) in `src/layer/{LayerNorm,GroupNorm}.c`, the BFP stats reducers
 `meanOverTrailingAxesBfp`/`varianceBiasedOverTrailingAxesBfp` in
 `src/arithmetic/Reduce.c`, and the factory coherence rules in
 `src/userApi/layer/{LayerNormApi,GroupNormApi}.c` — all documented in §5.8.
@@ -788,6 +788,32 @@ requantize with the DESTINATION config's own storage rounding (#282). This
 fresh derive is not double quantization — the multiply changed the values.
 Eval mode is a verbatim copy. `p = 0.5` is exact and needs no special case.
 
+**LastStep re-block (deviation from D8).** `LAST_STEP` picks time step `T − 1`
+of `[N, C, T]`: its forward moves values out of groups laid along `T` into
+groups laid over `C` (the `[N, C]` output), and its backward moves the `[N, C]`
+dy into the last step of a `[N, C, T]` dx whose groups lie along `T` again. A
+destination group mixes picks from different source groups, so no source
+exponent can be carried and each destination group derives a fresh one from the
+picks that land in it. D8 forbids re-blocking an operand whose grid is
+unchanged; here the grid itself changes, so this is a necessary re-block, not a
+second quantization. A value keeps its bits wherever its destination group's
+exponent can hold them and loses low bits only where a coarser shared exponent
+cannot, e.g. `37 · 2^-3 = 4.625` landing in a group of exponent 0 becomes 5.
+The re-block is integer-only: §13's rule with one source exponent per PICK
+instead of one per group. Each destination group's stored exponent is the
+largest that `deriveBfpRawStoredExponent` gives a nonzero pick landing in it
+(the zero state when none does), and each pick shifts from its source exponent
+onto its group's, rounded by the DESTINATION template's `roundingMode` through
+`bfpQrRound` (§15; for shifts below 32 bits the same decision as §13's
+re-block from the same draw).
+Under SR it takes one draw per pick, in pick order, from the layer's
+`(FORWARD | BACKWARD, CONVERT)` stream and none for the zero fill. Each wire
+keeps its own mantissa and exponent widths; a left shift in the exponent-cap
+regime saturates at the sign's bound (D6). Like Dropout's bridge it runs
+outside the funnel: LastStep has no arithmetic slot, and its own two passes are
+the conversion. The gate is a dtype-class pair check (FLOAT32, the SYM class or
+BFP on both wires); two BFP wires need no shared geometry.
+
 **Losses (R-P6).** Fake-quant only: `case BFP:` joins the existing
 dtype-generic helpers, whose `convertTensor` calls already own
 `conversionMatrix[BFP][FLOAT32]` (read) and `conversionMatrix[FLOAT32][BFP]`
@@ -801,15 +827,16 @@ Flatten and Dropout are scale-transparent or bridge-local, so they read and
 write the PACKED payload and the exponent array DIRECTLY, by design: for Relu
 and Flatten because a funnel round-trip would re-quantize unchanged values
 (above), and for Dropout because its own two-pass bridge is the conversion.
+LastStep joined them later for the same reason as Dropout (its integer re-block,
+above).
 Pools and losses take the opposite route — pools run INSIDE `executeOp` on the
 unpacked-BFP scratch under the anchor rule above, and the losses go through
 `convertTensor`, i.e. both stay on documented arms. Softmax's BACKWARD is the
-FOURTH outside-funnel site (`Softmax.c`'s own wording) — its FLOAT32 and SYM
-arms raw-cast all three wires to `float*`/`int32*` — but they handle no BFP at
-all: each rejects a BFP wire on any of the three (per-arm
-`bfpRequireNoBfpWire`, §5.9 R-S5), so they walk no packed payload. Since PR6
-the `ARITH_BFP` backward arm runs INSIDE the funnel like the pools, and so
-does the native BFP forward (§5.9).
+FIFTH outside-funnel site — its FLOAT32 and SYM arms raw-cast all three wires
+to `float*`/`int32*` — but they handle no BFP at all: each rejects a BFP wire
+on any of the three (per-arm `bfpRequireNoBfpWire`, §5.9 R-S5), so they walk no
+packed payload. Since PR6 the `ARITH_BFP` backward arm runs INSIDE the funnel
+like the pools, and so does the native BFP forward (§5.9).
 
 Consequence for reviewers — the COMPLETE inventory of code that may walk packed
 BFP bytes, so that the rule applied literally does not flag correct code:
@@ -823,16 +850,17 @@ BFP bytes, so that the rule applied literally does not flag correct code:
    consumes;
 3. `gteBfpZero` in `src/arithmetic/Comparison.c` — **Relu's FORWARD packed walk
    lives there**, not in `Relu.c`, which only calls it;
-4. the three outside-funnel layers themselves: `Relu.c`'s backward sign mask
+4. the outside-funnel layers themselves: `Relu.c`'s backward sign mask
    and its ReLU6 forward clamp and backward mask (per-block ceilings),
-   `Dropout.c`'s two-pass bridge, and `Flatten.c`'s whole-payload `memcpy`.
+   `Dropout.c`'s two-pass bridge, `Flatten.c`'s whole-payload `memcpy`, and
+   `LastStep.c`'s integer re-block of the picked codes.
 
 Anywhere else, a raw `->data` walk over BFP bytes is a bug. Test fixtures are
 the one non-`src/` exception, and they go through
 `byteConversion`/`unpackSignExtend` rather than indexing raw.
 
 Because the funnel's prologue is not there to reject a mismatched wire, each
-of the three layers carries its own gate, and they are NOT the same shape.
+of the four layers carries its own gate, and they are NOT the same shape.
 Relu and Dropout have an `arithmetic_t` slot, so they guard PER ARM
 (`reluRequireWireTypes`, `dropoutRequireWires`): every wire must be stored in
 the arm's exact dtype, because the FLOAT32/SYM arms raw-cast to `float*` /
@@ -841,7 +869,9 @@ arithmetic slot at all (`layerForwardMath` returns the `NO_ARITHMETIC`
 constant) and therefore no arms to guard: its gate is a pair check —
 a BFP wire on one side demands a BFP wire on the other, and the two must then
 share the same element count and `{numGroups, groupSize, mantissaBits,
-exponentBits}`.
+exponentBits}`. LastStep has no arithmetic slot either; its gate is the
+dtype-class pair check of its re-block (above): FLOAT32, the SYM class or BFP
+on both wires, and two BFP wires need no shared geometry.
 
 ### 5.8 Norm layers (epic PR5) — LayerNorm/GroupNorm contract + error analysis
 
@@ -1224,7 +1254,7 @@ funnel-routed, so **the §5.7 packed-walk reviewer inventory does NOT grow**:
 the kernels consume the funnel's unpacked-BFP scratch (borrowed or staged,
 §5.3) and produce through the OUT_WRITE epilogue; a raw `->data` walk over
 PACKED BFP bytes in `Softmax.c` is still a bug. §5.7's "Softmax's BACKWARD is
-the FOURTH outside-funnel site" now describes its FLOAT32/SYM arms only —
+the FIFTH outside-funnel site" now describes its FLOAT32/SYM arms only —
 those raw-cast their wires and therefore reject BFP storage outright (R-S5).
 End-to-end evidence: `unitTestUniformBfpSoftmaxMseTrains`
 (`test/unit/userAPI/UnitTestMultiLayerTraining.c`) is the model that actually
@@ -1802,7 +1832,7 @@ in the repository are listed.
 | D5 | Wires are fully blocked; the wire-block size is independent of the weight-block size; per-tensor (`numGroups = 1`) is the degenerate sweep point. | §5.5, wire allocators |
 | D6 | Exponent saturation, not abort: the shared exponent clamps to its representable range; at the top mantissas saturate to the grid `[-2^(m-1), qMax]`, at the bottom they flush toward zero. Deliberate deviation from the `#227` abort discipline — saturation is what the `exponentBits` sweep axis measures. Doc aligned to the shipped clamp 2026-10-31 (positive cap `qMax`, negative floor `-2^(m-1)`; clamp code unchanged). | §1, §2; `deriveBfpStoredExponent`, BFP cells of `TensorConversion.c` |
 | D7 | The raw intermediate under `ARITH_BFP` is FLOAT32: kernels MAC mantissa products in `int32` within a block, fold each block partial with an exact `·2^(Ea+Eb)` float multiply, and accumulate in float32 across blocks. No `int64`. **Amended 2026-11-04 (integer-only forward, §13):** a forward op that sets `opSpec_t.bfpRawOut` emits `BFP_RAW` instead (int32 mantissas + one unbiased int16 exponent per TARGET group) and the OUT_WRITE epilogue re-blocks in integers; ops without the flag — every backward op — keep the FLOAT32 raw. | §5.3, §13; every BFP kernel, `ExecuteOp.c`'s BFP arms, `reblockBfpRawTensor` |
-| D8 | Op-local blocking: compute blocking belongs to the op, storage blocking to the tensor. Amended 2026-09-02 (PR3): an already BFP-stored operand is never re-blocked — op-local blocking realizes as the exact fold-segmentation contract (fold whenever either operand's group changes); fresh blocking happens only on the FLOAT32-staging path. | §5.3, §9; GEMM kernels, pools, Relu/Dropout |
+| D8 | Op-local blocking: compute blocking belongs to the op, storage blocking to the tensor. Amended 2026-09-02 (PR3): an already BFP-stored operand is never re-blocked — op-local blocking realizes as the exact fold-segmentation contract (fold whenever either operand's group changes); fresh blocking happens only on the FLOAT32-staging path. Deviation: LastStep re-blocks, since its pick changes the grid (§5.7 "LastStep re-block"). | §5.3, §5.7, §9; GEMM kernels, pools, Relu/Dropout, `LastStep.c` |
 | D9 | Every ConvT1d op under `ARITH_BFP` is gather-formulated (output-centric: each output is a dot product over its contributors), restoring the int32 block-partial contract; the SYM scatter core stays SYM-only. Amended 2026-11-05 (§14, experiment): the Conv1d dx (a ConvT1d op) scatters on integer accumulators instead. | §6, §14; `convTranspose1dKernelBfpGather`, `convTranspose1dTapsAt` |
 | D12 | Sequencing: the epic starts after group-quant PR3; group-quant PR4 (ASYM groups) runs in parallel with a single coordinated ODTS version bump (v5); the group-quant HAR sweep is the vehicle the BFP sweep extends. | `Serialize.c` (v5) |
 | deviations register 5 | Dropout handles mantissas through a float bridge (non-native by decision, D4). | §5.7 "Dropout bridge" |

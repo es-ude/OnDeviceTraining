@@ -7,6 +7,7 @@
 #include "ClsPosEmbedApi.h"
 #include "Conv1d.h"
 #include "Conv1dApi.h"
+#include "LastStepApi.h"
 #include "LayerNormApi.h"
 #include "LayerQuant.h"
 #include "Linear.h"
@@ -154,6 +155,24 @@ void testParameterWalkGivesEmbeddingRoleToClsAndPos(void) {
     freeReluLayer(layers[0]);
 }
 
+/* LastStep has no parameters: the walk passes it and goes on to the head behind it. */
+void testWalkPassesALastStepLayer(void) {
+    const rngKey_t key = rngKeyFromSeed(7u);
+    layer_t *layers[] = {
+        lastStepLayerInit(&g_lq),
+        linearLayerInit(&(linearInit_t){.inFeatures = 4, .outFeatures = 2, .weightInit.key = &key},
+                        &g_lq)};
+    visitLog_t log = {0};
+
+    forEachTrainableParameter(&MODEL_CHAIN(layers, 2), recordVisit, &log);
+
+    TEST_ASSERT_EQUAL_size_t(2, log.count);
+    TEST_ASSERT_EQUAL_size_t(1, log.refs[0].layerIndex);
+    TEST_ASSERT_EQUAL_size_t(1, log.refs[1].layerIndex);
+    freeLinearLayer(layers[1]);
+    freeLastStepLayer(layers[0]);
+}
+
 int main(void) {
     g_q = quantizationInitFloat();
     layerQuantInitUniform(&g_lq, g_q);
@@ -161,5 +180,6 @@ int main(void) {
     RUN_TEST(testWalkVisitsInOptimizerOrderWithRoles);
     RUN_TEST(testWalkCountMatchesCalcTotalNumberOfStates);
     RUN_TEST(testParameterWalkGivesEmbeddingRoleToClsAndPos);
+    RUN_TEST(testWalkPassesALastStepLayer);
     return UNITY_END();
 }

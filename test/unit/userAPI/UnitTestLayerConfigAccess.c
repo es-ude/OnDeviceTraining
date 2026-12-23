@@ -21,6 +21,8 @@
 #include "FlattenApi.h"
 #include "GroupNorm.h"
 #include "GroupNormApi.h"
+#include "LastStep.h"
+#include "LastStepApi.h"
 #include "Layer.h"
 #include "LayerConfigAccess.h"
 #include "LayerNorm.h"
@@ -728,6 +730,7 @@ void testLayerBackwardReadsInputTruthTable(void) {
     assertReadsInput(false, GLOBAL_AVGPOOL2D, NULL, "GLOBAL_AVGPOOL2D");
     assertReadsInput(false, CLS_POS_EMBED, NULL, "CLS_POS_EMBED");
     assertReadsInput(false, SELECT_TOKEN, NULL, "SELECT_TOKEN");
+    assertReadsInput(false, LAST_STEP, NULL, "LAST_STEP");
     assertReadsInput(false, FLATTEN, NULL, "FLATTEN");
     assertReadsInput(false, QUANTIZATION, NULL, "QUANTIZATION");
     assertReadsInput(false, DROPOUT, NULL, "DROPOUT");
@@ -773,6 +776,7 @@ void testLayerForwardUpdatesStateTruthTable(void) {
     assertUpdatesState(false, GELU, NULL, "GELU");
     assertUpdatesState(false, CLS_POS_EMBED, NULL, "CLS_POS_EMBED");
     assertUpdatesState(false, SELECT_TOKEN, NULL, "SELECT_TOKEN");
+    assertUpdatesState(false, LAST_STEP, NULL, "LAST_STEP");
     /* A second forward on the same input rewrites the saved qkv, probs and context with the same
      * values. */
     assertUpdatesState(false, MULTI_HEAD_ATTENTION, NULL, "MULTI_HEAD_ATTENTION");
@@ -849,6 +853,8 @@ void testLayerForwardCostTruthTable(void) {
                                      "CLS_POS_EMBED");
     /* One copy per output element: N D. */
     TEST_ASSERT_EQUAL_size_t_MESSAGE(6u, forwardCostOf(SELECT_TOKEN, NULL, 7u, 6u), "SELECT_TOKEN");
+    /* One copy per output element: N C. */
+    TEST_ASSERT_EQUAL_size_t_MESSAGE(6u, forwardCostOf(LAST_STEP, NULL, 7u, 6u), "LAST_STEP");
     /* D = 4, T = 3, 24 input elements = R = 6 rows of N = 2 samples: the Q/K/V projection R D 3D
      * = 288, the scores and the context 2 T T D per sample = 144, the out projection R D D = 96. */
     mhaConfig_t mha = {.numHeads = 2, .embedDim = 4, .seqLen = 3};
@@ -1118,6 +1124,44 @@ void testRequireTransparentCopyWidthNamesSelectToken(void) {
     freeQuantization(wide);
 }
 
+/* LastStep has no arithmetic slots: its forward math is the float bridge, and the FLOAT32 gate
+ * checks only its two wire configs. */
+void testLastStepAccessorsMatchConfig(void) {
+    quantization_t *q = quantizationInitFloat();
+    quantization_t *symQ = quantizationInitSymInt32(HALF_AWAY);
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, q);
+    lq.propLossQ = symQ;
+    layer_t *layer = lastStepLayerInit(&lq);
+
+    lastStepConfig_t *cfg = layer->config->lastStep;
+    TEST_ASSERT_EQUAL_PTR(cfg->outputQ, layerOutputQ(layer));
+    TEST_ASSERT_EQUAL_PTR(cfg->propLossQ, backwardWireQ(layer));
+    assertUniformArithmetic(layerForwardMath(layer));
+    TEST_ASSERT_NULL(layerForwardNonFloat32Field(layer));
+    TEST_ASSERT_EQUAL_STRING("propLossQ", layerNonFloat32Field(layer));
+
+    freeLastStepLayer(layer);
+    freeQuantization(symQ);
+    freeQuantization(q);
+}
+
+/* LastStep copies one time step's codes verbatim, so a narrower SYM_INT32 destination dies and
+ * the message names the layer. */
+void testRequireTransparentCopyWidthNamesLastStep(void) {
+    quantization_t *wide = quantizationInitSymInt32(HALF_AWAY);
+    quantization_t *narrow = quantizationInitSymInt32(HALF_AWAY);
+    ((symInt32QConfig_t *)wide->qConfig)->qMaxBits = 16;
+    ((symInt32QConfig_t *)narrow->qConfig)->qMaxBits = 8;
+    layer_t layer = {.type = LAST_STEP, .config = NULL};
+    ASSERT_EXITS_WITH_OUTPUT(1,
+                             "layer 0 (LastStep) forward: its destination wire is declared "
+                             "SYM_INT32 qMaxBits 8, narrower than its source wire's 16",
+                             requireTransparentCopyWidth(&layer, 0, "forward", wide, narrow));
+    freeQuantization(narrow);
+    freeQuantization(wide);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testLinearAccessorsMatchConfig);
@@ -1126,6 +1170,8 @@ int main(void) {
     RUN_TEST(testRequireTransparentCopyWidthNamesRelu6);
     RUN_TEST(testSelectTokenAccessorsMatchConfig);
     RUN_TEST(testRequireTransparentCopyWidthNamesSelectToken);
+    RUN_TEST(testLastStepAccessorsMatchConfig);
+    RUN_TEST(testRequireTransparentCopyWidthNamesLastStep);
     RUN_TEST(testConv1dAccessorsMatchConfig);
     RUN_TEST(testConv1dTransposedAccessorsMatchConfig);
     RUN_TEST(testMaxPool1dAccessorsMatchConfig);

@@ -689,6 +689,7 @@ add_elastic_ai_unit_test(
         QuantLayerApi
         FlattenApi
         SelectTokenApi
+        LastStepApi
         LayerCommon
         LayerQuant
         QuantizationApi

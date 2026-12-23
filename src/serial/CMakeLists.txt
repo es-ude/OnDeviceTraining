@@ -25,6 +25,7 @@ target_link_libraries(Serialize PRIVATE
         ClsPosEmbed
         SelectToken
         MultiHeadAttention
+        LastStep
         AddLayer
         AvgPool1d
         BatchNorm1d
@@ -62,6 +63,7 @@ target_link_libraries(Deserialize PRIVATE
         ClsPosEmbed
         SelectToken
         MultiHeadAttention
+        LastStep
         AddLayer
         AvgPool1d
         BatchNorm1d

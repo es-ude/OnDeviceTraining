@@ -164,6 +164,7 @@ add_elastic_ai_unit_test(
         LayerNormApi
         ClsPosEmbedApi
         ReluApi
+        LastStepApi
         LayerQuant
         LayerCommon
         QuantizationApi

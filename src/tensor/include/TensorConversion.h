@@ -94,9 +94,17 @@ void requantBfpTensor(tensor_t *inputTensor, tensor_t *outputTensor, rngStream_t
    a caller's pass 1) saturates at the cap: the block's mantissas then clamp
    to the code range under the largest FINITE scale, instead of frexpf's
    unspecified result leaking an arbitrary exponent. Op-local re-blocking
-   never happens (docs/conventions/arithmetic-bfp.md §9). */
+   never happens (docs/conventions/arithmetic-bfp.md §9), except LastStep's
+   integer re-block (the BFP D8 deviation, §5.7), whose pick changes the grid. */
 void deriveBfpStoredExponent(float absMax, float qMax, int32_t bias, uint8_t maxStored,
                              uint8_t *storedOut);
+/* deriveBfpStoredExponent's rule in integer form, for the integer re-blocks (no float): the
+   smallest E with absMax * 2^rawE <= qMax * 2^E (qMax = 2^(mantissaBits-1) - 1), as a stored
+   exponent E + bias clamped to [0, cap]; absMax == 0 is the zero state (bias). The caller passes
+   the float authority's cap, min(2^exponentBits - 1, bias + 127). The emit shift
+   stored - bias - rawE differs from the unclamped one exactly when a clamp fired. */
+uint8_t deriveBfpRawStoredExponent(uint32_t absMax, int rawE, uint8_t mantissaBits, int32_t bias,
+                                   int cap);
 /* Quantize a float buffer into UNPACKED int32 BFP mantissa codes (no payload
    packing). Two passes per group: absmax -> deriveBfpStoredExponent into
    outQC->exponents[g], then round/clamp codes. outQC supplies

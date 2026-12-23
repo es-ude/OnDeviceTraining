@@ -346,16 +346,23 @@ static void requireCompatibleMergeWires(const rematWireFact_t *facts, size_t num
 }
 
 /* Once per init, on the templates: a scale-transparent layer copies the codes of the wire it reads
- * into the wire it writes. Forward, node j reads ACT in_0(j) and writes ACT j+1. Its backward dx
- * carries its dy's config (remat D63), so that pair needs no check. Reads the wiring from the
- * table's copy, so that copy must be filled first. */
+ * into the wire it writes. Forward, node j reads ACT in_0(j) and writes ACT j+1. The backward dx
+ * of Relu, Relu6, Dropout and Flatten carries its dy's config (remat D63), so that pair needs no
+ * check; LastStep's dx takes its own propLossQ, so its backward pair (dy -> dx) is checked too.
+ * Reads the wiring from the table's copy, so that copy must be filled first. */
 static void requireTransparentCopyWidths(const rematWireFact_t *facts, const model_t *m,
                                          const rematWireTable_t *t) {
     for (size_t j = 0; j < m->numLayers; j++) {
+        const layer_t *layer = m->layers[j];
         uint16_t ids[MODEL_MAX_ARITY];
         (void)rematNodeInputs(t, j, ids);
-        requireTransparentCopyWidth(m->layers[j], j, "forward", facts[ids[0]].tmpl,
-                                    facts[j + 1u].tmpl);
+        requireTransparentCopyWidth(layer, j, "forward", facts[ids[0]].tmpl, facts[j + 1u].tmpl);
+        uint16_t dy = t->gradIdOf[j + 1u];
+        uint16_t dx = t->dxWire[j * MODEL_MAX_ARITY];
+        if (layer->type == LAST_STEP && t->runsBackward[j] && dy != REMAT_NONE &&
+            dx != REMAT_NONE) {
+            requireTransparentCopyWidth(layer, j, "backward", facts[dy].tmpl, facts[dx].tmpl);
+        }
     }
 }
 

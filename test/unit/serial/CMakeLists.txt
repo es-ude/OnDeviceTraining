@@ -121,6 +121,8 @@ add_elastic_ai_unit_test(
         ClsPosEmbedApi
         SelectToken
         SelectTokenApi
+        LastStep
+        LastStepApi
         MultiHeadAttention
         MultiHeadAttentionApi
         Dropout

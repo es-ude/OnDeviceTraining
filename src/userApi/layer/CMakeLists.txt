@@ -214,6 +214,19 @@ target_link_libraries(SelectTokenApi PRIVATE
         TensorApi
 )
 
+add_library(LastStepApi LastStepApi.c)
+target_include_directories(LastStepApi PUBLIC include)
+target_link_libraries(LastStepApi PRIVATE
+        Common
+        LastStep
+        Layer
+        LayerQuant
+        Quantization
+        StorageApi
+        Tensor
+        TensorApi
+)
+
 add_library(GeluApi GeluApi.c)
 target_include_directories(GeluApi PUBLIC include)
 target_link_libraries(GeluApi PRIVATE

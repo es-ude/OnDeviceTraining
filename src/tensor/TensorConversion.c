@@ -1449,17 +1449,11 @@ void requantBfpTensor(tensor_t *inputTensor, tensor_t *outputTensor, rngStream_t
 
 /* ---- Integer-only BFP forward: BFP_RAW -> BFP re-block, BFP_RAW -> FLOAT32 ---- */
 
-/* deriveBfpStoredExponent's rule in integer form: the smallest E with
- * absMax <= qMax * 2^E for a uint32 absmax under the raw exponent rawE. With
- * b = bfpBitLength32(absMax), s = b - (m - 1) gives absMax < 2^(m-1) * 2^s; since
- * qMax = 2^(m-1) - 1 is one below a power of two, the top of each octave
- * (absMax > qMax << s, s >= 1) needs one more; for s <= 0 that never
- * happens. Then the exponent-saturation clamp to [0, cap]. *shiftOut = stored - bias -
- * rawE is the right shift (negative: left) from raw mantissa to stored code
- * The emit shift stored - bias - rawE differs from s exactly when a clamp
- * fired. */
-static uint8_t deriveBfpRawStoredExponent(uint32_t absMax, int rawE, uint8_t mantissaBits,
-                                          int32_t bias, int cap) {
+/* Contract in TensorConversion.h. With b = bfpBitLength32(absMax), s = b - (m - 1) gives
+ * absMax < 2^(m-1) * 2^s; since qMax = 2^(m-1) - 1 is one below a power of two, the top of each
+ * octave (absMax > qMax << s, s >= 1) needs one more; for s <= 0 that never happens. */
+uint8_t deriveBfpRawStoredExponent(uint32_t absMax, int rawE, uint8_t mantissaBits, int32_t bias,
+                                   int cap) {
     if (absMax == 0) {
         return (uint8_t)bias; /* zero state, as the float authority */
     }

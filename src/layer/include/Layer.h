@@ -25,6 +25,7 @@ typedef struct geluConfig geluConfig_t;
 typedef struct clsPosEmbedConfig clsPosEmbedConfig_t;
 typedef struct selectTokenConfig selectTokenConfig_t;
 typedef struct mhaConfig mhaConfig_t;
+typedef struct lastStepConfig lastStepConfig_t;
 typedef struct quantizationConfig quantizationConfig_t;
 
 /* WIRE FORMAT -- append-only. The serialized layer record's uint8 tag is this
@@ -55,13 +56,14 @@ typedef enum layerType {
     GELU,
     CLS_POS_EMBED,
     SELECT_TOKEN,
-    MULTI_HEAD_ATTENTION
+    MULTI_HEAD_ATTENTION,
+    LAST_STEP
 } layerType_t;
 
 /* The member count, outside the enum so exhaustive layer-type switches need no sentinel arm.
  * It bounds every table indexed by type: the tables' size asserts (Layer.c, OpTable.c) fail
  * when a row is added but this still names the old last member. */
-#define LAYER_TYPE_COUNT (MULTI_HEAD_ATTENTION + 1)
+#define LAYER_TYPE_COUNT (LAST_STEP + 1)
 
 /* How a step touches one operand wire. WRITE opens a wire (a node's dx at its buffer's first
  * contribution); ACC adds into an already open one. READ also marks a slot that writes nothing. */
@@ -88,6 +90,7 @@ typedef union layerConfig {
     clsPosEmbedConfig_t *clsPosEmbed;
     selectTokenConfig_t *selectToken;
     mhaConfig_t *mha;
+    lastStepConfig_t *lastStep;
 } layerConfig_t;
 
 typedef struct layer {

@@ -65,6 +65,7 @@ layerLoadTargets_t layerLoadTargets(layer_t *layer) {
     case MULTI_HEAD_ATTENTION:
     case GELU:
     case SELECT_TOKEN:
+    case LAST_STEP:
     case DROPOUT:
     case QUANTIZATION:
     case ADD:

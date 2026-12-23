@@ -17,6 +17,7 @@
 #include "GlobalAvgPool2d.h"
 #include "GroupNorm.h"
 #include "Kernel.h"
+#include "LastStep.h"
 #include "Layer.h"
 #include "LayerNorm.h"
 #include "Linear.h"
@@ -365,6 +366,13 @@ static void serializeLayer(layer_t *layer, FILE *f) {
         serializeArithmetic(&c->weightGradMath, f);
         serializeArithmetic(&c->biasGradMath, f);
         serializeArithmetic(&c->propLossMath, f);
+        serializeQuantization(c->outputQ, f);
+        serializeQuantization(c->propLossQ, f);
+        break;
+    }
+    case LAST_STEP: {
+        /* No arithmetic slots and no geometry: the two wire configs only. */
+        lastStepConfig_t *c = layer->config->lastStep;
         serializeQuantization(c->outputQ, f);
         serializeQuantization(c->propLossQ, f);
         break;

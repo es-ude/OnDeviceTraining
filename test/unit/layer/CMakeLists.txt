@@ -585,6 +585,29 @@ add_elastic_ai_unit_test(
 
 add_elastic_ai_unit_test(
         LIB_UNDER_TEST
+        LastStep
+        MORE_LIBS
+        odt_test_scale
+        odt_test_packed_wire
+        CommonLayerLibs
+        DyadicScale
+        LastStepApi
+        LayerExec
+        LayerQuant
+        Quantization
+        QuantizationApi
+        RNG
+        Tensor
+        TensorApi
+        TensorConversion
+        StorageApi
+        Common
+        odt_test_death
+        odt_test_keyed_draw
+)
+
+add_elastic_ai_unit_test(
+        LIB_UNDER_TEST
         Dropout
         MORE_LIBS
         odt_test_scale
@@ -958,6 +981,7 @@ target_link_libraries(UnitTestLayerScratchPoolNorm PRIVATE
         FlattenApi
         DropoutApi
         SelectTokenApi
+        LastStepApi
         Scratch
         StorageApi
         LayerQuant

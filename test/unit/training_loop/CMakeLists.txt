@@ -57,6 +57,7 @@ add_elastic_ai_unit_test(
         Conv2dApi
         GlobalPool2dApi
         DropoutApi
+        LastStepApi
         CalculateGradsSequential
         TrainingLoopApi
         DataLoader

@@ -12,6 +12,7 @@
 #include "GlobalPool2dApi.h"
 #include "GroupNorm.h"
 #include "GroupNormApi.h"
+#include "LastStepApi.h"
 #include "LayerNorm.h"
 #include "LayerNormApi.h"
 #include "LayerQuant.h"
@@ -773,8 +774,8 @@ void testGlobalAvgPool2dInPlaceSizesTheSameBeforeItsDataIsBound(void) {
     freeQuantization(q);
 }
 
-/* ---- the layers that take nothing from a region: ReLU, ReLU6, Flatten, Dropout, SelectToken ----
- */
+/* ---- the layers that take nothing from a region: ReLU, ReLU6, Flatten, Dropout, SelectToken,
+ * LastStep ---- */
 
 static const size_t TRANSPARENT_DIMS = 3; /* [B, 4, 6] */
 
@@ -854,6 +855,21 @@ static void selectTokenRelease(scFixture_t *f) {
     freeSelectTokenLayer(f->layer);
 }
 
+/* [B, C, T] -> [B, C] on every arm. Under BFP-m8g16 group size 16 divides neither the [B, 4]
+ * output and dy (4 or 12 elements) nor the [B, 4, 6] input and dx (24 or 72), so scWireQ
+ * declares each BFP wire per tensor (one group), as train_c_bfp.c declares its head wires. */
+static void lastStepBuild(const scratchCase_t *c, scFixture_t *f) {
+    layerQuant_t lq;
+    poolLayerQuant(c, f, &lq);
+    f->layer = lastStepLayerInit(&lq);
+    transparentWires(c, f);
+}
+
+static void lastStepRelease(scFixture_t *f) {
+    scFreeWires(f);
+    freeLastStepLayer(f->layer);
+}
+
 static const scFamily_t transparentFamilies[] = {
     {.name = "ReLU", .supports = reluSupports, .build = reluBuild, .release = reluRelease},
     {.name = "ReLU6", .supports = reluSupports, .build = relu6Build, .release = reluRelease},
@@ -863,15 +879,16 @@ static const scFamily_t transparentFamilies[] = {
      .supports = selectTokenSupports,
      .build = selectTokenBuild,
      .release = selectTokenRelease},
+    {.name = "LastStep", .supports = everyArm, .build = lastStepBuild, .release = lastStepRelease},
 };
 
-/* The arm of each transparent family's empty-region case: BFP runs Dropout's float bridge and
- * the BFP code copies; SelectToken takes FLOAT32 only. */
 /* Each transparent family's case-count floor. */
-static const size_t TRANSPARENT_FLOOR[] = {18, 18, 21, 21, 4};
+static const size_t TRANSPARENT_FLOOR[] = {18, 18, 21, 21, 4, 24};
 
-static const char *const EMPTY_REGION_ARM[] = {"BFP-m8g16", "BFP-m8g16", "BFP-m8g16", "BFP-m8g16",
-                                               "F32"};
+/* The arm of each transparent family's empty-region case: BFP runs Dropout's float bridge, the
+ * BFP code copies and LastStep's re-blocking; SelectToken takes FLOAT32 only. */
+static const char *const EMPTY_REGION_ARM[] = {"BFP-m8g16", "BFP-m8g16", "BFP-m8g16",
+                                               "BFP-m8g16", "F32",       "BFP-m8g16"};
 
 /* Forward and backward of one training case run on a region with no memory: any take exits. */
 static void runOnAnEmptyRegion(const scFamily_t *fam, const scArm_t *arm) {

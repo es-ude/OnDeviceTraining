@@ -23,6 +23,7 @@
 #include "GlobalAvgPool2d.h"
 #include "GroupNorm.h"
 #include "Kernel.h"
+#include "LastStep.h"
 #include "LayerNorm.h"
 #include "Linear.h"
 #include "MaxPool1d.h"
@@ -783,6 +784,12 @@ static void deserializeLayer(layer_t *layer, FILE *f) {
         deserializeQuantization(c->outputQ, f, 0);
         deserializeQuantization(c->propLossQ, f, 0);
         mhaValidateConfig(c, "deserializeModel: MULTI_HEAD_ATTENTION");
+        break;
+    }
+    case LAST_STEP: {
+        lastStepConfig_t *c = layer->config->lastStep;
+        deserializeQuantization(c->outputQ, f, 0);
+        deserializeQuantization(c->propLossQ, f, 0);
         break;
     }
     case DROPOUT: {

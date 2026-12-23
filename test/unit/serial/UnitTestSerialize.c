@@ -33,6 +33,8 @@
 #include "GroupNormApi.h"
 #include "InferenceApi.h"
 #include "Kernel.h"
+#include "LastStep.h"
+#include "LastStepApi.h"
 #include "Layer.h"
 #include "LayerNorm.h"
 #include "LayerNormApi.h"
@@ -100,7 +102,8 @@ _Static_assert(SELECT_TOKEN == 20,
                "layerType_t wire tag: SELECT_TOKEN must stay 20 (append-only enum)");
 _Static_assert(MULTI_HEAD_ATTENTION == 21,
                "layerType_t wire tag: MULTI_HEAD_ATTENTION must stay 21 (append-only enum)");
-_Static_assert(LAYER_TYPE_COUNT == 22,
+_Static_assert(LAST_STEP == 22, "layerType_t wire tag: LAST_STEP must stay 22 (append-only enum)");
+_Static_assert(LAYER_TYPE_COUNT == 23,
                "new layerType_t member: append it after the last one, move LAYER_TYPE_COUNT to "
                "it and add its wire-tag pin above");
 
@@ -4127,6 +4130,85 @@ void testMhaRecordGoldenBytes(void) {
     freeQuantization(floatQ);
 }
 
+/* A FLOAT32 outputQ and an 8-bit SYM_INT32 propLossQ: the two configs differ, so a swapped
+ * order shows. */
+static layer_t *makeLastStepGoldenLayer(quantization_t *floatQ, quantization_t *symQ) {
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, floatQ);
+    lq.propLossQ = symQ;
+    return lastStepLayerInit(&lq);
+}
+
+/* The LAST_STEP record (tag 22): outputQ, then propLossQ (the layer has no arithmetic slots and
+ * no geometry). */
+void testLastStepRecordGoldenBytes(void) {
+    quantization_t *floatQ = quantizationInitFloat();
+    quantization_t *symQ = quantizationInitSymInt32WithBits(HALF_AWAY, 8);
+    layer_t *layer = makeLastStepGoldenLayer(floatQ, symQ);
+    uint8_t got[64];
+    size_t length =
+        serializeModelToBuffer(&MODEL_CHAIN(((layer_t *[]){layer}), 1), got, sizeof(got));
+
+    static const uint8_t expected[] = {/* magic */ 'O',
+                                       'D',
+                                       'T',
+                                       'S',
+                                       /* version u32 LE */ 0x0B,
+                                       0x00,
+                                       0x00,
+                                       0x00,
+                                       /* layerCount u32 LE */ 0x01,
+                                       0x00,
+                                       0x00,
+                                       0x00,
+                                       /* wiring: chain */ 0x00,
+                                       /* tag LAST_STEP */ 0x16,
+                                       /* outputQ: FLOAT32 */ 0x01,
+                                       /* propLossQ: SYM_INT32 */ 0x02};
+    TEST_ASSERT_TRUE(length > sizeof(expected));
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(expected, got, sizeof(expected));
+
+    freeLastStepLayer(layer);
+    freeQuantization(symQ);
+    freeQuantization(floatQ);
+}
+
+/* The golden record read back: the skeleton's propLossQ starts at 12 bits, so the 8 must come
+ * from the file. */
+void testLastStepRecordRoundTrips(void) {
+    quantization_t *floatQ = quantizationInitFloat();
+    quantization_t *symQ = quantizationInitSymInt32WithBits(HALF_AWAY, 8);
+    quantization_t *skeletonSymQ = quantizationInitSymInt32WithBits(HALF_AWAY, 12);
+    layer_t *serialLayer = makeLastStepGoldenLayer(floatQ, symQ);
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, floatQ);
+    lq.propLossQ = skeletonSymQ;
+    layer_t *deserialLayer = lastStepLayerInitOwning(&lq);
+
+    FILE *f = fopen(FILE_PATH, "wb");
+    serializeModel(&MODEL_CHAIN(((layer_t *[]){serialLayer}), 1), f);
+    fclose(f);
+    f = fopen(FILE_PATH, "rb");
+    deserializeModel(&MODEL_CHAIN(((layer_t *[]){deserialLayer}), 1), f);
+    fclose(f);
+    layerType_t gotType = deserialLayer->type;
+    qtype_t gotOutputQ = deserialLayer->config->lastStep->outputQ->type;
+    const quantization_t *gotPropLossQ = deserialLayer->config->lastStep->propLossQ;
+    qtype_t gotPropLossType = gotPropLossQ->type;
+    uint8_t gotPropLossBits = ((const symInt32QConfig_t *)gotPropLossQ->qConfig)->qMaxBits;
+
+    freeLastStepLayer(deserialLayer);
+    freeLastStepLayer(serialLayer);
+    freeQuantization(skeletonSymQ);
+    freeQuantization(symQ);
+    freeQuantization(floatQ);
+
+    TEST_ASSERT_EQUAL(LAST_STEP, gotType);
+    TEST_ASSERT_EQUAL(FLOAT32, gotOutputQ);
+    TEST_ASSERT_EQUAL(SYM_INT32, gotPropLossType);
+    TEST_ASSERT_EQUAL_UINT8(8, gotPropLossBits);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testRoundTripLinear);
@@ -4190,5 +4272,7 @@ int main(void) {
     RUN_TEST(testSelectTokenRecordGoldenBytes);
     RUN_TEST(testMhaRoundTripsHeadsBiasesAndRecomputeFlag);
     RUN_TEST(testMhaRecordGoldenBytes);
+    RUN_TEST(testLastStepRecordGoldenBytes);
+    RUN_TEST(testLastStepRecordRoundTrips);
     return UNITY_END();
 }

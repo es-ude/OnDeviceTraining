@@ -167,6 +167,12 @@ void testUnaryShapePresetsRankTwoForSelectToken(void) {
     TEST_ASSERT_EQUAL_size_t(2, g_rankSeen);
 }
 
+/* [N, C, T] -> [N, C]: LastStep drops the time axis. */
+void testUnaryShapePresetsRankTwoForLastStep(void) {
+    callShapeThroughASpy(LAST_STEP, 3);
+    TEST_ASSERT_EQUAL_size_t(2, g_rankSeen);
+}
+
 /* x feeds only Conv2d's weight grad, as for the 1D GEMM family; a wrong NEVER would let the
  * remat plan free an input a trainable Conv2d backward still reads. */
 void testOpTableConv2dReadsInputsIfTrainable(void) {
@@ -211,6 +217,33 @@ void testOpTableSelectTokenReadsInputsNever(void) {
     TEST_ASSERT_FALSE(opFunctions[SELECT_TOKEN].dxCopiesDy);
 }
 
+/* dx is dy written into time step T - 1 of a zeroed buffer, its geometry from dx's own shape: the
+ * forward input is never read, so the remat plan may free it. dx is not a copy of dy (T times its
+ * elements), and the walk runs no funnel op, so neither direction is measurable. */
+void testOpTableLastStepReadsInputsNeverAndIsNotMeasurable(void) {
+    TEST_ASSERT_EQUAL_UINT8(OP_READS_NEVER, opFunctions[LAST_STEP].readsInputs);
+    TEST_ASSERT_EQUAL_UINT8(1u, opFunctions[LAST_STEP].arity);
+    TEST_ASSERT_FALSE(opFunctions[LAST_STEP].dxCopiesDy);
+    TEST_ASSERT_EQUAL_UINT8(0u, opFunctions[LAST_STEP].measurable);
+}
+
+/* The TCN head's shape: 32 channels of 128 steps per sample become 32 features. */
+void testOpTableLastStepShapeDropsTheTimeAxis(void) {
+    layer_t layer = {.type = LAST_STEP, .config = NULL};
+    size_t inDims[3] = {5, 32, 128}, inOrder[3] = {0, 1, 2}, d[3], o[3];
+    shape_t inShape = {.numberOfDimensions = 3, .dimensions = inDims, .orderOfDimensions = inOrder};
+    shape_t out = {.numberOfDimensions = 0, .dimensions = d, .orderOfDimensions = o};
+    const shape_t *in[1] = {&inShape};
+
+    opFunctions[LAST_STEP].shape(&layer, in, 1, &out);
+
+    TEST_ASSERT_EQUAL_size_t(2, out.numberOfDimensions);
+    TEST_ASSERT_EQUAL_size_t(5, d[0]);
+    TEST_ASSERT_EQUAL_size_t(32, d[1]);
+    TEST_ASSERT_EQUAL_size_t(0, o[0]);
+    TEST_ASSERT_EQUAL_size_t(1, o[1]);
+}
+
 /* dWqkv = x^T dQkv reads the forward input, frozen or not: the remat plan must keep it. */
 void testOpTableMhaReadsInputsAlways(void) {
     TEST_ASSERT_EQUAL_UINT8(OP_READS_ALWAYS, opFunctions[MULTI_HEAD_ATTENTION].readsInputs);
@@ -226,12 +259,15 @@ int main(void) {
     RUN_TEST(testUnaryShapePresetsTheInputRank);
     RUN_TEST(testUnaryShapePresetsRankTwoForFlatten);
     RUN_TEST(testUnaryShapePresetsRankTwoForSelectToken);
+    RUN_TEST(testUnaryShapePresetsRankTwoForLastStep);
     RUN_TEST(testOpTableConv2dReadsInputsIfTrainable);
     RUN_TEST(testOpTableRelu6ReadsInputsAlways);
     RUN_TEST(testOpTableGlobalAvgPool2dReadsInputsNever);
     RUN_TEST(testOpTableGeluReadsInputsAlways);
     RUN_TEST(testOpTableClsPosEmbedReadsInputsNever);
     RUN_TEST(testOpTableSelectTokenReadsInputsNever);
+    RUN_TEST(testOpTableLastStepReadsInputsNeverAndIsNotMeasurable);
+    RUN_TEST(testOpTableLastStepShapeDropsTheTimeAxis);
     RUN_TEST(testOpTableMhaReadsInputsAlways);
     return UNITY_END();
 }

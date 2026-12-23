@@ -169,6 +169,21 @@ target_link_libraries(SelectToken PRIVATE
         Tensor
 )
 
+add_library(LastStep LastStep.c)
+target_include_directories(LastStep PUBLIC include)
+target_link_libraries(LastStep PRIVATE
+        Arithmetic
+        Common
+        DTypes
+        DyadicScale
+        LayerExec
+        Quantization
+        RNG
+        Rounding
+        Tensor
+        TensorConversion
+)
+
 add_library(MultiHeadAttention MultiHeadAttention.c)
 target_include_directories(MultiHeadAttention PUBLIC include)
 target_link_libraries(MultiHeadAttention PRIVATE
@@ -305,6 +320,7 @@ target_link_libraries(Layer PRIVATE
         ClsPosEmbed
         SelectToken
         MultiHeadAttention
+        LastStep
         Softmax
         Flatten
         QuantizationLayer
@@ -480,6 +496,7 @@ target_link_libraries(CommonLayerLibs INTERFACE
         ClsPosEmbed
         SelectToken
         MultiHeadAttention
+        LastStep
         Softmax
         Flatten
         QuantizationLayer

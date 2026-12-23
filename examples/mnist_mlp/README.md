@@ -29,7 +29,7 @@ uv run python examples/_shared/compare_predictions.py \
   --pytorch examples/mnist_mlp/outputs/pytorch_predictions.npy \
   --c examples/mnist_mlp/outputs/c_predictions.npy --dtype int32
 
-# …or the train-from-scratch demo + plots (~75 min on full MNIST — slow; bit-parity above is the fast gate)
+# …or the train-from-scratch demo + plots (slow on full MNIST; bit-parity above is the fast gate)
 ./build/examples/examples/mnist_mlp/train_c_mnist_mlp
 uv run python examples/mnist_mlp/compare.py
 ```

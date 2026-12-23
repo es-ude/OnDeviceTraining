@@ -20,7 +20,7 @@ One binary, two verification modes:
 # 1. Prepare data (downloads ~58 MB the first time; cached under data/raw/)
 uv run python examples/har_classifier/prepare_data.py
 
-# 2. Train the PyTorch reference + export weights (~30s on CPU)
+# 2. Train the PyTorch reference + export weights
 uv run python examples/har_classifier/train_pytorch.py
 
 # 3. Build the C trainer
@@ -73,35 +73,9 @@ match exactly. Training knobs: `SEED`, `EPOCHS`, `SKIP`, `REMAT_STORAGE`,
 `REMAT_PLAN`, `LOG_PATH`. A `SKIP=0` run writes `c_residual_chain_*` outputs so it
 never overwrites the parity files.
 
-### Memory with and without the skip
-
-Only `store_all` and `liveness` are valid `REMAT_PLAN`s for a graph model.
-Numbers (bytes) come from `DRY_PLAN=1 REMAT_STORAGE=arena REMAT_PLAN=<plan>
-SKIP=<0|1> ./build/examples/examples/har_classifier/train_c_har_residual`:
-
-| Plan | Row | With skip | Without skip | Delta |
-|---|---|---:|---:|---:|
-| `store_all` | `wires_peak_b` | 57520 | 53424 | +4096 |
-| `store_all` | `activations_peak_b` | 41136 | 37040 | +4096 |
-| `store_all` | `arena_b` | 57520 | 53424 | +4096 |
-| `liveness` | `wires_peak_b` | 32768 | 32768 | +0 |
-| `liveness` | `activations_peak_b` | 28736 | 28736 | +0 |
-| `liveness` | `arena_b` | 32768 | 32768 | +0 |
-
-- The skip adds 4096 B of `wires_peak_b` under `store_all` and nothing under
-  `liveness`, where the peak sits elsewhere in the net. `store_all` keeps every
-  activation for the whole step, so its `activations_peak_b` is the sum of all node
-  outputs (37040 B for the chain). The skip adds one node, the `ADD`, whose
-  [16, 64] FLOAT32 output is exactly the extra 16 x 64 x 4 = 4096 B. The first pool's
-  output is kept in both topologies (the conv after it reads it for its weight
-  gradient), so the skip does not add it.
-- Gradient fan-out uses one partial buffer: at most one is live, for two steps, of
-  the skip wire's gradient size, 16 x 64 x 4 = 4096 B at micro-batch 1. Giving each
-  contribution its own buffer plus a sum would need (k+1) x that at the sum, 3 x 4096 B
-  for k = 2. This bound is not the +4096 B delta above: the partial buffer adds
-  0 B to either peak (the `wires_peak_b` and `activations_peak_b` deltas are equal).
-- A pinned unit-test fixture shows the same effect in small: the skip costs +16 B
-  (`liveness`) / +32 B (`store_all`) and the partial buffer adds 0 B at the peak.
+Only `store_all` and `liveness` are valid `REMAT_PLAN`s for a graph model. Gradient
+fan-out at the skip uses one partial buffer of the skip wire's gradient size, not one
+buffer per contribution plus a sum.
 
 ## Parity tolerance (train-from-scratch demo)
 
@@ -110,8 +84,8 @@ SKIP=<0|1> ./build/examples/examples/har_classifier/train_c_har_residual`:
 | test_acc  | ±2.5 pp absolute |
 | test_loss | ±0.15 nats absolute |
 
-The demo's two implementations use independent random init; the loss tolerance
-is empirically calibrated. Bit-parity mode requires exact equality instead.
+The demo's two implementations use independent random init. Bit-parity mode
+requires exact equality instead.
 See `examples/_shared/DETERMINISM.md` for the full determinism contract.
 
 ## Float32 trainer knobs: LR / batch-size schedules and per-epoch reshuffle
@@ -128,8 +102,8 @@ old shuffle-once baseline.
 | `BATCH_SIZE` | 64 | the train loader's initial batch (`config.batch` in the log) |
 | `LR_SCHEDULE` | `none` | `none` \| `step` \| `exp` — torch StepLR / ExponentialLR (`LrScheduler`, #327): LR × `GAMMA` |
 | `BS_SCHEDULE` | `none` | `none` \| `step` \| `exp` — the batch analogue (`BsScheduler`): batch ÷ `GAMMA`, `clamp(round(·), 1, MAX_BATCH_SIZE)` |
-| `BS_LR_COMPENSATION` | 0 | 1 = the batch scheduler also writes `lr = LR · applied / exact` (the "BC" arm); combining it with `LR_SCHEDULE != none` is rejected up front, before the log file is opened (two LR writers; `trainingRun`'s guard is the backstop) |
-| `GAMMA` | 1.0 | shared by both schedules so the arms are matched at the same γ; 1.0 = no-op |
+| `BS_LR_COMPENSATION` | 0 | 1 = the batch scheduler also writes `lr = LR · applied / exact`; combining it with `LR_SCHEDULE != none` is rejected up front, before the log file is opened (two LR writers; `trainingRun`'s guard is the backstop) |
+| `GAMMA` | 1.0 | shared by both schedules; 1.0 = no-op |
 | `STEP_SIZE` | 1 | step schedules only |
 | `MAX_BATCH_SIZE` | train size / 10 = 661 | cap of the batch scheduler; must not exceed the train-set size (6617 samples) — a larger cap would let a growing schedule drive the batch past the dataset (zero batches per epoch), so it is rejected up front |
 | `RESHUFFLE` | 1 | per-epoch reshuffle of the train loader (#381) |
@@ -145,13 +119,13 @@ The run log (`examples/_shared/log_schema.py`) records every knob under
 `__VERSION__`, because FMA contraction and libm differ across compilers — see
 `docs/conventions/toolchain-parity.md`), and per epoch the values the epoch
 actually trained with: `lr`, `batch_size`, `parameter_updates`
-(`= train size // batch_size`). Arms at a glance:
+(`= train size // batch_size`). Examples:
 
 ```bash
 B=./build/examples/examples/har_classifier/train_c_har_classifier
-LR_SCHEDULE=exp GAMMA=0.97 $B                                   # LS: LR x 0.97 per epoch
-BS_SCHEDULE=exp GAMMA=0.97 BATCH_SIZE=1 $B                      # BS: batch / 0.97 per epoch, LR constant
-BS_SCHEDULE=exp GAMMA=0.97 BATCH_SIZE=1 BS_LR_COMPENSATION=1 $B  # BC: as BS, LR corrected for rounding/cap
+LR_SCHEDULE=exp GAMMA=0.97 $B                                   # LR x 0.97 per epoch
+BS_SCHEDULE=exp GAMMA=0.97 BATCH_SIZE=1 $B                      # batch / 0.97 per epoch, LR constant
+BS_SCHEDULE=exp GAMMA=0.97 BATCH_SIZE=1 BS_LR_COMPENSATION=1 $B  # as above, LR corrected for rounding/cap
 ```
 
 ### Best-val-loss snapshot and divergence
@@ -175,8 +149,7 @@ exactly as before; the snapshot is only evaluated, never kept. The run log's
 | `test_loss_at_best_val` | test-set loss evaluated on the snapshotted (best-val) parameters, or `null` |
 | `test_acc_at_best_val` | test-set accuracy evaluated on the snapshotted parameters, or `null` |
 
-A diverging run (e.g. `BATCH_SIZE=1 LR=0.01` at the default develop LR, known
-to diverge for a few seeds) no longer aborts (`#446`): it ends gracefully
+A diverging run does not abort: it ends gracefully
 after the epoch that produced the non-finite loss, exits 0, and writes
 `diverged: 1` with `epochs_completed` (and the `epochs` array) shorter than
 the requested `EPOCHS` unless the divergence happened in the last epoch.
@@ -190,29 +163,20 @@ printed only when at least one epoch produced a finite validation loss (i.e.
 a snapshot exists — divergence in epoch 0 leaves no snapshot, and the five
 `best_val_*` / `*_at_best_val` fields are `null`).
 
-## Packed-SYM weight-quantization memory study
+## Packed-SYM weight trainer
 
 A second trainer, `train_c_har_classifier_sym` (source `train_c_sym.c`), trains
 the *same* model with weights + biases stored **packed sub-byte SYM@x** while the
-whole backward pass, gradients, and optimizer momentum stay FLOAT32. It quantifies
-the on-device memory cost/benefit of weight quantization across widths, against the
-FLOAT32 trainer as the reference.
+whole backward pass, gradients, and optimizer momentum stay FLOAT32.
 
-> **Reshuffle asymmetry (read before comparing arms).** Only the float trainer
-> reshuffles per epoch by default (`RESHUFFLE=1`, see the knobs section above);
-> `train_c_sym.c` and the AdamW trainer still shuffle once. A stored FLOAT32
-> reference therefore no longer reproduces under plain defaults, and
-> `compare_memory.py`'s "keeps up with FLOAT32" gate (`ACC_TOL = 0.01`) would
-> compare a reshuffling float arm against non-reshuffling SYM arms. Regenerate
-> the float reference with `RESHUFFLE=0`, or re-run all arms once the SYM
-> trainers opt in. Making the per-epoch reshuffle the framework-wide default is
-> a deferred follow-up (design Part C item 1), so this asymmetry is temporary.
+> **Reshuffle.** Only the float trainer reshuffles per epoch by default
+> (`RESHUFFLE=1`, see the knobs section above); `train_c_sym.c` and the AdamW
+> trainer shuffle once.
 
 Key design points (see `docs/CONVENTIONS.md` and the source comments):
 
-- **Weights + biases** are packed `SYM@x` (`ceil(x·N/8)` bytes → @12 = 62.5%,
-  @8 = 75%, @4 = 87.5% smaller than FLOAT32's `4N`). Everything else — gradients,
-  momentum, activation wires — is FLOAT32.
+- **Weights + biases** are packed `SYM@x` (`ceil(x·N/8)` bytes against FLOAT32's
+  `4N`). Everything else — gradients, momentum, activation wires — is FLOAT32.
 - **Momentum is FLOAT32**, decoupled from the packed-SYM params via the optimizer's
   own-config knob (`sgdMCreateOptim(..., momentumQuant)`). A packed-SYM momentum
   would re-quantize the velocity to the same coarse levels as the weights.
@@ -221,10 +185,9 @@ Key design points (see `docs/CONVENTIONS.md` and the source comments):
   (the #279 dead-zone escape). Since #279 this is the **framework default**: the
   optimizer factories set seeded-SR write-back rounding (optimizer-owned, param
   storage qConfigs stay deterministic `HALF_AWAY`). `SYM_ROUNDING=det` opts out via
-  `optimizerSetWriteBackRounding` to A/B the dead-zone claim — confirmed by the
-  ≥10-seed sweep (SR recovers 96–97% of the dead-zone gap; see #279).
+  `optimizerSetWriteBackRounding`.
 
-### Cosine LR schedule vs. the SYM dead zone (#327)
+### Cosine LR schedule on the SYM trainer (#327)
 
 `LR_SCHEDULE=cosine` (with optional `LR_MIN`, default 0) runs the SYM binary
 under `CosineAnnealingLR(T_max = EPOCHS)`: fast start near the int32-overflow
@@ -236,56 +199,17 @@ contrast is the point of the demo, not a defect. The PyTorch twin mirrors the
 schedule via its `SCHEDULER`/`LR_MIN` module constants. Per-epoch LR lands in
 the run log (`epochs[].lr`).
 
-Sweep results (10 seeds, `run_matrix.py --configs sym8 sym8cos sym4 sym4cos`):
-
-| config  | test_acc (mean±sd) | min    | max    | test_loss (mean±sd) | n  |
-|---------|---------------------|--------|--------|----------------------|----|
-| sym8    | 0.9026 ± 0.0074     | 0.8856 | 0.9104 | 0.3726 ± 0.0954      | 10 |
-| sym8cos | 0.8996 ± 0.0076     | 0.8907 | 0.9148 | 0.3258 ± 0.0869      | 10 |
-| sym4    | 0.8761 ± 0.0210     | 0.8388 | 0.9046 | 0.6111 ± 0.1671      | 10 |
-| sym4cos | 0.8928 ± 0.0114     | 0.8758 | 0.9080 | 0.4212 ± 0.1001      | 10 |
-
-At 8-bit, cosine vs. constant LR is a wash (Δmean=0.0030, well within 1 sd of
-either); at 4-bit cosine's mean is higher (0.8928 vs 0.8761, Δ=0.0167) and
-comparable in magnitude to sym4's own sd (0.0210) — not clearly outside noise
-on 10 seeds — but cosine also cuts the run-to-run spread roughly in half (sd
-0.0114 vs 0.0210), a variance-reduction pattern absent at 8-bit.
-
-### SGD vs AdamW (#328)
+### AdamW trainer (#328)
 
 `train_c_adamw.c` (target `train_c_har_classifier_adamw`) trains the same
 model/data as `train_c.c` with `adamWCreateOptim` — decoupled weight decay
 (`torch.optim.AdamW` single-tensor sequence, op-for-op) at the PyTorch
 defaults: betas 0.9/0.999, eps 1e-8, weight decay 0.01, constant LR 0.001.
-This is a defaults-vs-defaults comparison: the SGD demo runs lr 0.01 with
-momentum 0.9 and **no** weight decay, the AdamW demo runs lr 0.001 with
-decoupled wd 0.01 — the arms differ in both step size and regularization by
-design. The PyTorch twin mirrors the arm via its `OPTIMIZER` module constant
-(set `LR = 0.001` alongside `OPTIMIZER = "adamw"`).
-
-Sweep results (10 seeds, 20 epochs, `run_matrix.py --configs float adamw`):
-
-| config | test_acc (mean±sd) | min    | max    | test_loss (mean±sd) | n  |
-|--------|---------------------|--------|--------|----------------------|----|
-| float  | 0.8953 ± 0.0050     | 0.8870 | 0.9033 | 0.3280 ± 0.0571      | 10 |
-| adamw  | 0.8988 ± 0.0038     | 0.8938 | 0.9053 | 0.4177 ± 0.0547      | 10 |
-
-Accuracy is a wash (Δmean = 0.0035, within 1 sd of either arm; AdamW's spread
-is slightly tighter). AdamW's final cross-entropy is consistently higher
-(0.42 vs 0.33) at these defaults — the demo demonstrates the optimizer's
-mechanics and cost, it does not claim a convergence win on this task.
-
-Memory cost (darwin `examples_memprofile` RunLogs, this tree): optimizer
-state is exactly 2× SGD-momentum's — 81 712 B analytic (m + v, two FLOAT32
-buffers per parameter) vs 40 856 B (one momentum buffer); 83 848 B vs
-42 076 B measured including the per-parameter `states_t` shells. Stack peak
-is identical (27 784 B for both binaries — moment buffers live on the heap,
-not the training-step stack; the absolute value is toolchain-dependent, the
-SGD-vs-AdamW identity is not).
-On the Linux CI runner (warn-only watermark REPORT job, PR #363) the same
-identity holds: 31 920 B stack peak for both the SGD and AdamW binaries —
-which is also why the AdamW binary shares the `float` watermark budget
-bucket rather than getting its own key.
+The SGD demo runs lr 0.01 with momentum 0.9 and **no** weight decay; the AdamW
+demo runs lr 0.001 with decoupled wd 0.01. The PyTorch twin mirrors it via its
+`OPTIMIZER` module constant (set `LR = 0.001` alongside `OPTIMIZER = "adamw"`).
+AdamW keeps two FLOAT32 state buffers per parameter (m, v), SGD with momentum
+one; both live on the heap, not the training-step stack.
 
 ### Pretrain -> freeze -> finetune (#380)
 
@@ -305,34 +229,24 @@ Env-overridable like the rest of the file's config: `STAGE1_EPOCHS`,
 `STAGE2_EPOCHS` (default 20 each), plus the usual `LR`/`MOMENTUM`/`SEED`/
 `LOG_PATH`.
 
-Three memory metrics tell the freezing story — run the binary and read the
+Three memory metrics show what freezing changes — run the binary and read the
 `FREEZE`-prefixed stdout lines:
 
 - **`optstate_analytic_*_b` / `grads_*_b`** (full vs. frozen): the optimizer's
   momentum buffers and gradient buffers shrink from all four param layers to
-  the head alone — 40 856 B -> 1 560 B (~96% smaller). Analytic: formula-derived
-  from topology + dtype, so the figure is fixed regardless of how many epochs
-  either stage runs. `params_*_b` does **not** shrink (40 856 B either way,
-  same analytic basis) — freezing stops a layer from *training*, it doesn't
-  evict its weights from memory; the conv backbone stays resident for
-  inference.
-- **`dx_peak_stage{1,2}_b`** (the headline number): PR2's backward truncation
-  means stage 2 never computes or allocates a gradient wire below the head —
-  there is no dx ping-pong at all, just the single CE+Softmax lossGrad seed.
-  Analytic: 16 384 B (stage 1) -> 24 B (stage 2), a ~683x collapse —
-  formula-derived from topology/dtype, not a per-run measurement.
+  the head alone. Analytic: formula-derived from topology + dtype, so the figure
+  is fixed regardless of how many epochs either stage runs. `params_*_b` does
+  **not** shrink — freezing stops a layer from *training*, it doesn't evict its
+  weights from memory; the conv backbone stays resident for inference.
+- **`dx_peak_stage{1,2}_b`**: backward truncation means stage 2 never computes
+  or allocates a gradient wire below the head — there is no dx ping-pong at all,
+  just the single CE+Softmax lossGrad seed. Analytic: formula-derived from
+  topology/dtype, not a per-run measurement.
 - **`stack_peak_b`** (watermarked in CI): stage 2's training step skips the
-  conv layers' backward entirely (no weight-grad conversion scratch), so its
-  stack high-water sits an order of magnitude below the plain/AdamW `float`
-  binaries' budget. Measured: 4 016 B vs. their 27 768 B (darwin;
-  `check_stack_watermark.py`'s dedicated `finetune` bucket, not a re-key of
-  `float`).
+  conv layers' backward entirely (no weight-grad conversion scratch);
+  `check_stack_watermark.py` has a dedicated `finetune` bucket for it.
 
-A 3-epoch/3-epoch smoke run (`STAGE1_EPOCHS=3 STAGE2_EPOCHS=3 SEED=1`):
-stage-1 test_acc 0.6871, stage-2 test_acc 0.7170 — the head continues
-improving on the same data after the backbone freezes, as expected.
-
-### Full-SYM wires — the #206 acceptance run
+### Full-SYM wires (#206)
 
 `SYM_WIRES=1` switches `train_c_sym.c` from FLOAT32 activation/dx wires to the
 full-SYM configuration: SYM_INT32 (int12) activation **and** dx wires, native
@@ -340,24 +254,7 @@ SYM dx compute on every layer (conv/linear/pools/ReLU), the softmax funnel
 requantizing its output to SYM, the fake-quant CrossEntropy arms (#206)
 consuming the SYM head, and the SYM-aware metrics argmax. Trainable-param
 storage stays packed SYM@`SYM_BITS`, param **gradients stay FLOAT32** (#261);
-write-back rounding is the ratified seeded-SR default (#279).
-
-Sweep result (10 seeds, 40 epochs, `run_matrix.py --configs sym8w`,
-`logs_206_fullsym/`; the float twin reuses the #279-sweep runs — the FLOAT32
-path is numerically unchanged since, guarded by the bit-parity CI gate):
-
-| config | test_acc (mean±sd) | min    | max    | n  |
-|--------|---------------------|--------|--------|----|
-| float  | 0.9065 ± 0.0111     | 0.8799 | 0.9203 | 10 |
-| sym8w  | 0.9076 ± 0.0104     | 0.8901 | 0.9270 | 10 |
-
-**Measured degradation: none** (Δmean = +0.0011, well within 1 sd of either
-arm). The #206 acceptance criterion braced for a drop citing Deutel et al.
-(arXiv:2407.10734) — but the paper's reported degradation is tied to 8-bit
-**gradient** range, and this configuration deliberately keeps gradients
-FLOAT32, so parity here is consistent with the paper rather than contradicting
-it. Quantizing the gradient path is the open research axis (#218), not this
-run.
+write-back rounding is the seeded-SR default (#279).
 
 ### Group-granular quantization (#300)
 
@@ -399,33 +296,14 @@ granularity under both `g64` and `g32` while the other three layers get their
 requested group size — a property of the topology, not a bug; always read
 `groups_resolved` rather than inferring group shapes from a config name.
 
-**`run_matrix.py` arms** (`sym{4,6}pc`/`g64`/`g32`, `asym{4,6}`/`pc`/`g64`/`g32`
-— 14 total, at the two coarse widths where the accuracy-per-byte frontier is
-most interesting): see the `CONFIGS` dict's own header comment in
-`run_matrix.py` for the exact per-arm env. Aggregate with the same
-`compare_memory.py` used by the rest of this sweep.
-
-**The #300 epic-acceptance sweep** (run offline, NOT in CI — same
-regime as the full study above):
-
-```bash
-uv run examples/har_classifier/run_matrix.py \
-  --configs sym4 sym4pc sym4g64 sym4g32 asym4 asym4pc asym4g64 asym4g32 \
-            sym6 sym6pc sym6g64 sym6g32 asym6 asym6pc asym6g64 asym6g32 \
-  --seeds 1 2 3 4 5 6 7 8 9 10 --logs examples/har_classifier/logs_300_groups
-```
-
-16 arms × 10 seeds = 160 runs (~2× the full-study wall clock; `--jobs 8` and
-`--resume` apply). Honest-aggregation rules are unchanged (multi-seed
-aggregate only, ≥10 seeds for shippable claims, convergence failures are
-recorded findings) with ONE addition for the frontier: the per-arm weight
-footprint is `params_b + group_overhead_b` — the per-group scale/zero-point
-metadata is real on-device memory and the whole point of the finer-granularity
-arms is paying it for accuracy, so the frontier is reported against the SUM,
-never `params_b` alone (the group metadata overhead is included and
-honestly reported). Note `compare_memory.py` reports `params_b` only — add each arm's
-constant `config.group_overhead_b` from any of its logs by hand. `groups_resolved` in each log is the ground truth for what a
-config name actually ran (see the fallback table above).
+**`run_matrix.py` configs** for this axis (`sym{4,6}pc`/`g64`/`g32`,
+`asym{4,6}`/`pc`/`g64`/`g32`): see the `CONFIGS` dict's own header comment in
+`run_matrix.py` for the exact per-config env. A config's weight footprint is
+`params_b + group_overhead_b`: the per-group scale/zero-point metadata is real
+on-device memory. `compare_memory.py` reports `params_b` only; each config's
+constant `config.group_overhead_b` is in any of its logs. `groups_resolved` in
+each log is the ground truth for what a config name actually ran (see the
+fallback table above).
 
 **ODTS v5 round-trip demo** (`ODTS_ROUNDTRIP=1`, default off): after the final
 test eval, `train_c_sym.c` serializes the trained model to
@@ -463,9 +341,10 @@ per-tensor on the 6-element head wires), `BFP_MATH=native|fq`, `BFP_GRADS=0|1`,
 `BFP_STATE=0|1` (needs GRADS=1), `BFP_ROUNDING=sr|det`; plus `LR/MOMENTUM/EPOCHS/SEED/
 LR_SCHEDULE/LR_MIN/LOG_PATH`. `MOMENTUM` must be finite and > 0 — rejected at
 the env gate (exit 1); behind it the STATE gate expects the optimizer's eight momentum
-buffers to exist (`MOMENTUM=0` would allocate none).
+buffers to exist (`MOMENTUM=0` would allocate none). `LOG_CODE_MOVEMENT=1` (the SYM
+trainer's instrumentation, inherited) adds `codes_changed_frac` to each epoch's log.
 
-**Model head** (`BFP_HEAD`, ruling R2). The head is the Softmax forward plus CrossEntropy's
+**Model head** (`BFP_HEAD`). The head is the Softmax forward plus CrossEntropy's
 combined gradient `p − y` (the Softmax backward is skipped under CE). It is an explicit
 choice — the trainer refuses to start without it:
 - `float`: the logits are dequantized, the Softmax forward, the CE value and `p − y` run in
@@ -474,16 +353,15 @@ choice — the trainer refuses to start without it:
   the label on `p`'s grid in int32, then one integer re-block onto the loss-grad wire): no
   float on the gradient path. Needs BFP wires (`BFP_WIRE_BLOCK=float` + `bfp` is an error).
 The loss VALUE (logged, divergence check) is float on both heads — monitoring only, off the
-gradient path. The numerics before the ruling (integer Softmax, float CE) are neither head:
-`bfp` is the closer one for the Softmax forward, `float` for `p − y`.
+gradient path.
 
 **Config names encode every knob** (`--resume`-safe):
 `bfp_wb{t|pc|N}_ab{f|t|N}_m{M}_e{E}_x{nat|fq}_g{0|1}_s{0|1}_r{sr|det}_l{const|cos}_h{flt|bfp}`.
 
-**The arm ladder.** `abf` (FLOAT32 wires) is NOT a float arm: the GEMM math still runs
+**What the configs change.** `abf` (FLOAT32 wires) is NOT a float config: the GEMM math still runs
 `ARITH_BFP` and stages each float operand per-tensor at the weight widths. `xfq` pins the
 four GEMM math slots to FLOAT32 (the head is `BFP_HEAD`'s) while Relu/pools keep their BFP arms
-— it is the GEMM fake-quant reference curve, not a whole-model fake-quant twin (the pools'
+— it is a GEMM fake-quant reference, not a whole-model fake-quant twin (the pools'
 FLOAT32 arms reject packed wires). `g1` / `g1s1` store grads / momentum as per-tensor BFP.
 
 **The full-integer path (`bfp8full`).** `bfp8full_hflt` and `bfp8full_hbfp` are bfp8 (m8 e8,
@@ -524,8 +402,7 @@ and 64 MiB per tensor, both before anything is allocated, and every stored expon
 its exponent width. A run of this path exits 1 if
 the files are missing, and the FULL gate's data check exits 2 if a sample is not in exactly
 `input.out`'s format or a label is not an exact BFP one-hot. Normalization is unchanged (raw
-UCI signals, as for every other config). bfp8 sizes: `train_x.odta` is 8.3 MB (1152 B of
-codes + 72 B of exponents per sample, plus record headers) vs 30.5 MB for `train_x.npy`.
+UCI signals, as for every other config).
 
 ```
 uv run examples/har_classifier/run_matrix.py --build-subdir examples \
@@ -555,30 +432,7 @@ inference, evaluation never draws from the RNG); under `sr` the dx packs
 (`propLossMath`), grad/state packs and the optimizer write-back use SR_HALF_AWAY; `det`
 is HALF_AWAY everywhere. The CrossEntropy loss-grad pack (`p − y`, 6 elements) writes the
 Softmax's dx wire (its `propLossQ`), whose template the trainer builds with the same
-training-side mode: SR under `sr` on both heads (before the ruling it cloned softmax.out's
-HALF_AWAY config and was the one deterministic dx seam).
-
-**Finding (stage-1 smoke, 1 epoch, seed 1) — recorded, not fully diagnosed.** The
-`bfp_wb32_ab16_m6_e8_xnat_g0_s0_rdet_lconst` (a pre-`BFP_HEAD` name: integer Softmax, float CE) arm (deterministic rounding, otherwise
-identical to the anchor) did not learn: `train_loss=1.789` (≈ ln 6) and `test_acc=0.014`
-— well below both the test set's 14% minimum class frequency and the same seed's
-untrained `initial_val_acc≈0.128`, so this is neither a uniform/constant output (that
-would score ≥14%) nor simple stasis near init. The `sr` arm at the same widths learns
-normally (`test_acc≈0.386`). **Hypothesis (UNVERIFIED):** the #279 dead zone at full
-strength — at m=6 every `lr·grad` step may be sub-ULP of the per-group weight grid, so
-HALF_AWAY write-back rounds every update away while `sr`'s stochastic write-back escapes
-it in expectation. A pure dead zone predicts stasis near init, not the observed active
-divergence BELOW it, so the hypothesis as stated does not fully explain the number; the
-mechanism has not been established, and this is an open question, not a conclusion.
-Diagnostic for a follow-up: `LOG_CODE_MOVEMENT=1 BFP_ROUNDING=det … train_c_har_classifier_bfp`
-(the #279 SYM instrumentation, inherited by the BFP trainer) — inspect `codes_changed_frac`
-in the log. **This det-arm number is suspect until that diagnostic has run.** Concretely:
-`LOG_CODE_MOVEMENT=1 EPOCHS=2 BFP_ROUNDING=det … train_c_har_classifier_bfp` —
-`codes_changed_frac == 0.0` together with accuracy far from `initial_val_acc` points at an
-eval/first-encode tooling bug rather than the kernel; `codes_changed_frac > 0` with
-below-chance accuracy points at biased drift instead. A second, localizing run —
-`BFP_ROUNDING=det BFP_WIRE_BLOCK=float EPOCHS=1 … train_c_har_classifier_bfp` — removes the
-dx-pack seam and narrows the search further.
+training-side mode: SR under `sr` on both heads.
 
 **Headroom.** Native BFP kernels accumulate int32 block partials; a config is rejected
 before data load when `min(block, K) > INT32_MAX >> (2m−2)` for any HAR reduction
@@ -589,48 +443,8 @@ already from m=13 (conv1's weightGrad reduction L=128 exceeds the m=13 limit of 
 **Memory.** The `memory` block now carries eleven categories: payload (`params_b`,
 `grads_b`, `optstate_analytic_b`, `activations_b`, `io_b`, `pool_backward_b`,
 `dx_peak_b`) and metadata (`group_overhead_b`, `grad_overhead_b`,
-`optstate_overhead_b`, `wire_overhead_b`); `mcu_total_b` is their sum IN THE C
-HARNESS since PR7 (SYM logs' totals grew by their group metadata that was previously
-only reported under `config`). Accuracy-per-byte = accuracy / (payload + ALL metadata).
-For the anchor config (`bfp_wb32_ab16_m6_e8_xnat_g0_s0_rsr_lconst`, pre-`BFP_HEAD`), the stage-1 smoke
-reported `activations_b`=10858, `wire_overhead_b`=1162, `group_overhead_b`=304.
-
-**Stage-1 matrix and run:**
-```bash
-cmake --preset examples_memprofile && cmake --build --preset examples_memprofile --target train_c_har_classifier train_c_har_classifier_sym train_c_har_classifier_bfp
-uv run examples/har_classifier/run_matrix.py \
-  --configs float sym6g32 \
-            bfp_wb32_ab16_m6_e8_xnat_g0_s0_rsr_lconst_hbfp bfp_wb32_ab16_m6_e8_xnat_g0_s0_rsr_lconst_hflt \
-            bfp_wbt_ab16_m6_e8_xnat_g0_s0_rsr_lconst_hbfp \
-            bfp_wbpc_ab16_m6_e8_xnat_g0_s0_rsr_lconst_hbfp bfp_wb8_ab16_m6_e8_xnat_g0_s0_rsr_lconst_hbfp \
-            bfp_wb32_abf_m6_e8_xnat_g0_s0_rsr_lconst_hflt bfp_wb32_abt_m6_e8_xnat_g0_s0_rsr_lconst_hbfp \
-            bfp_wb32_ab32_m6_e8_xnat_g0_s0_rsr_lconst_hbfp bfp_wb32_ab16_m4_e8_xnat_g0_s0_rsr_lconst_hbfp \
-            bfp_wb32_ab16_m8_e8_xnat_g0_s0_rsr_lconst_hbfp bfp_wb32_ab16_m6_e4_xnat_g0_s0_rsr_lconst_hbfp \
-            bfp_wb32_ab16_m6_e8_xnat_g0_s0_rdet_lconst_hbfp bfp_wb32_ab16_m6_e8_xfq_g0_s0_rsr_lconst_hbfp \
-            bfp_wb32_ab16_m6_e8_xnat_g1_s0_rsr_lconst_hbfp bfp_wb32_ab16_m6_e8_xnat_g1_s1_rsr_lconst_hbfp \
-  --seeds 1 2 3 4 5 6 7 8 9 10 --epochs 50 --jobs 8 --logs examples/har_classifier/logs_bfp
-uv run examples/har_classifier/compare_memory.py --logs examples/har_classifier/logs_bfp
-```
-Runtime: measured, not estimated — but measured unoptimized. These numbers come from the
-`examples_memprofile` preset, whose `CMakeCache.txt` has `CMAKE_BUILD_TYPE=` (empty: the
-preset sets only `BUILD_EXAMPLES`/`ODT_MEM_PROFILE`, no optimization flag, i.e. -O0),
-not the `-O2` the campaign discipline calls for. The stage-1 smoke (1 epoch,
-seed 1, 16 configs under `--jobs 4`) put the anchor
-(`bfp_wb32_ab16_m6_e8_xnat_g0_s0_rsr_lconst`, pre-`BFP_HEAD`) at 273.6 s/epoch under that 4-way load
-against `sym6g32`'s 86.4 s — ≈3.2× under the same 4-way load (273.6 s vs 86.4 s); the
-anchor's solo time was 223.8 s/epoch. A 50-epoch run at these -O0 rates is therefore ≈3 h
-per (config, seed); the full 16-config × 10-seed stage-1 matrix is ≈60 h wall at
-`--jobs 8`. Treat all of the above as an **upper bound**: the one-epoch `-O2`
-probe (build with
-`cmake --preset examples_memprofile -DCMAKE_C_FLAGS="-O2 -ffp-contract=fast"` then
-`cmake --build --preset examples_memprofile --target train_c_har_classifier train_c_har_classifier_sym train_c_har_classifier_bfp`
-— `-DCMAKE_C_FLAGS` REPLACES rather than extends the `host` preset's flags, so
-`-ffp-contract=fast` must be repeated or the campaign build silently drops the CI/unit-test
-numerics contract; do NOT use `CMAKE_BUILD_TYPE` instead, since `Release`/`RelWithDebInfo`
-also add `-DNDEBUG`)
-supersedes both these absolute times and the BFP:SYM ratio once run; do not plan the real
-campaign's wall-clock budget off the numbers above. The stack-watermark `bfp` bucket is
-uncalibrated (report-only) until its own PR.
+`optstate_overhead_b`, `wire_overhead_b`); `mcu_total_b` is their sum in the C
+harness.
 
 ### Continual learning with PPCA replay (#326)
 
@@ -672,7 +486,7 @@ lower-triangular `accuracy_matrix` (`R[t][j]` = accuracy on domain j after train
 domain t) and a `replay` block with the per-class replay footprint; the binary exits 1 if
 the PPCA bytes per class after the final domain differ from those after domain 0.
 `compare_continual.py` computes ACC/BWT from one log, or mean ± std per replay setting from a
-directory of logs; `plot_continual.py` renders the study figures from per-arm log
+directory of logs; `plot_continual.py` renders figures from per-setting log
 directories (layout in its docstring). CI runs a 2-domain, 1-epoch machinery smoke of this
 binary (`c-bit-parity`), not an accuracy or BWT gate.
 
@@ -701,9 +515,7 @@ B=./build/examples/examples/har_classifier/train_c_har_classifier
 REMAT_STORAGE=arena DRY_PLAN=1 $B
 # DRY_PLAN example=har_classifier storage=arena plan=liveness steps=25 wires_peak_b=49152 activations_peak_b=41216 arena_b=49152 arena_pad_b=0 arena_gap_b=0 wire_metadata_b=7400 refwd_steps=0 forward_cost=502150 recompute_cost=0
 REMAT_STORAGE=arena REMAT_PLAN=retain:3,7 DRY_PLAN=1 $B
-# DRY_PLAN example=har_classifier storage=arena plan=retain:3,7,12 steps=32 wires_peak_b=32768 activations_peak_b=24576 arena_b=32768 arena_pad_b=0 arena_gap_b=0 wire_metadata_b=7568 refwd_steps=7 forward_cost=502150 recompute_cost=301056
 REMAT_STORAGE=arena REMAT_PLAN=liveness+inplace DRY_PLAN=1 $B
-# DRY_PLAN example=har_classifier storage=arena plan=liveness+inplace steps=25 wires_peak_b=41216 activations_peak_b=41216 arena_b=41216 arena_pad_b=0 arena_gap_b=0 wire_metadata_b=7360 refwd_steps=0 forward_cost=502150 recompute_cost=0
 REMAT_STORAGE=arena REMAT_PLAN=liveness EPOCHS=1 $B
 ```
 
@@ -725,10 +537,10 @@ plan).
 ReLU, Dropout or Flatten layer write its gradient into the bytes of the gradient it
 reads, when both have one dtype (FLOAT32 or SYM_INT32) and the same size; a BFP
 gradient never shares. The gradients are the same bytes as without it. On HAR the
-three ReLUs and the Flatten share, so `liveness+inplace` needs 41216 B of training
-buffers instead of 49152, and its arena block is 41216 B too; its `wire_metadata_b` is
-smaller, because the plan holds fewer buffer lifetimes, although it keeps one more
-byte per buffer to mark which ones share.
+three ReLUs and the Flatten share, so `liveness+inplace` holds fewer training
+buffers than `liveness`; its `wire_metadata_b` is smaller too, because the plan holds
+fewer buffer lifetimes, although it keeps one more byte per buffer to mark which ones
+share.
 
 `wires_peak_b` is the plan's peak of live training buffers (input excluded),
 `activations_peak_b` the same for activations alone, `arena_b` the resident block
@@ -780,20 +592,19 @@ uv run -m odt.planner solve har.problem.json --m 1 --budget 32768
 # # problem fnv1a64=26b4a7babc5f10bf
 # REMAT_PLAN=retain:4,6,7,10,12+inplace REMAT_BUDGET_B=32768
 REMAT_STORAGE=arena REMAT_PLAN=retain:4,6,7,10,12+inplace REMAT_BUDGET_B=32768 DRY_PLAN=1 $B
-# DRY_PLAN example=har_classifier storage=arena plan=retain:4,6,7,10,12+inplace steps=28 wires_peak_b=28928 activations_peak_b=28928 arena_b=28928 arena_pad_b=0 arena_gap_b=0 wire_metadata_b=7432 refwd_steps=3 forward_cost=502150 recompute_cost=133120
 REMAT_STORAGE=arena REMAT_PLAN=retain:3,7 REMAT_BUDGET_B=32767 $B
 # (stderr, exit 1, before any training) ERROR: remat arena 32768 B exceeds REMAT_BUDGET_B=32767 B
 ```
 
 A plan is a list of positions: it fits the model it was made for, and the hash
 comment shows which model that was. `uv run -m odt.planner frontier har.problem.json
---m 1` prints every budget at which the best plan changes (HAR: eight points, from
-41216 B down to 24576 B; a smaller budget fits no plan). `uv run
+--m 1` prints every budget at which the best plan changes; a budget below the
+smallest fits no plan. `uv run
 examples/_shared/remat_frontier.py --example har_classifier --out har_frontier.csv`
 writes that frontier as a CSV whose every row C measured, and `uv run
 examples/_shared/remat_conformance.py --work <a new directory> --jobs 8` trains every
 frontier plan of HAR and mnist_cnn on the first 512 samples of each split and compares
-it with STORE_ALL (a local check, about a minute with eight runs at a time). In an
+it with STORE_ALL (a local check). In an
 environment that does not install the project, prefix the planner command with
 `PYTHONPATH=python`.
 
@@ -822,41 +633,35 @@ carries per-category analytic bytes, instrumented heap/stack/RSS peaks, and the 
 gap** (`heap_peak − mcu_total`, ≈ the host-resident dataset the MCU would
 stream — recorded, never massaged).
 
-### Offline sweep + honest aggregation
+`examples_memprofile` sets no optimization flag (empty `CMAKE_BUILD_TYPE`, i.e. -O0).
+`examples_release_memprofile` is the same with `CMAKE_BUILD_TYPE=Release`, which also
+defines `NDEBUG`. To optimize without `NDEBUG`, configure with
+`cmake --preset examples_memprofile -DCMAKE_C_FLAGS="-O2 -ffp-contract=fast"`:
+`-DCMAKE_C_FLAGS` replaces rather than extends the `host` preset's flags, so
+`-ffp-contract=fast` must be repeated or the build drops the CI/unit-test numerics
+contract.
+
+### Offline sweep and aggregation
 
 ```bash
-# Full study: {float, sym@12, sym@10, sym@8, sym@6, sym@4, sym@8cos, sym@4cos,
-# adamw, sym@8det, sym@6det, sym@4det} × seed 1..10 = 120 runs.
-# LONG (~60+ h offline; NOT wired into CI). Use --configs/--seeds/--epochs to smoke.
-uv run examples/har_classifier/run_matrix.py                 # full
+# run_matrix.py trains the configs of its CONFIGS dict over seeds (offline, not in CI).
+# --configs/--seeds/--epochs pick a subset; --jobs and --resume apply.
+uv run examples/har_classifier/run_matrix.py                 # every config
 uv run examples/har_classifier/run_matrix.py --configs float sym8 --seeds 1 2 --epochs 2  # smoke
 
-# Aggregate 10-seed mean±std + comparison table + 3 pictograms.
+# Aggregate mean±std + comparison table + pictograms.
 uv run examples/har_classifier/compare_memory.py --plots
 ```
 
-**Read the numbers honestly.** The training loop streams the macro-batch one sample
-at a time (**micro-batch B=1**; gradients accumulate at the optimizer), so the
-concurrent activation peak is *one sample's* worth — not 64×. That makes the on-device
-footprint roughly balanced: at FLOAT32 (~181 KB total) params, grads, and momentum are
-each ~22% and activations ~31%. At SYM@8 the weight *category* shrinks **75%** (40 KB →
-10 KB), which translates to a **material ~17% drop in total on-device training RAM**
-(~181 KB → ~151 KB; ~19% at SYM@4). These totals are the **heap** categories only:
-`mcu_total_b` excludes the training-step **stack** high-water (`stack_peak_b`, reported
-separately, ≈27 KB float / ≈52 KB sym after the #296 packed-repack scratch). Including
-the stack, the SYM totals still come out ahead (SYM@8 ≈202 KiB vs FLOAT32 ≈208 KiB of
-provisioned RAM), so the stack **confirms** the SYM win rather than erasing it — this
-reverses the pre-#296 picture; see `check_stack_watermark.py` for the current numbers.
-As of #321 `mcu_total_b` also counts the backward-only on-device state the earlier
-figures omitted — the persistent MaxPool argmax buffers (~8 KB, `pool_backward_b`) and
-the transient dx ping-pong peak (~16 KB, `dx_peak_b`) — so the absolute totals above are
-~25 KB higher than quoted; that delta is uniform across configs, so the relative SYM win
-is unchanged. Regenerate the exact figures from a fresh sweep.
-`compare_memory.py` reports the weight-category drop and the total-footprint drop
-**separately** — they answer different questions. The
-next wins are grads and momentum (each another ~22%), reachable via the optimizer's
-per-config quant knob. Headline claims come **only** from the ≥10-seed aggregate; a
-`--min-seeds` guard warns loudly on smoke-sized runs.
+The training loop streams the macro-batch one sample at a time (**micro-batch B=1**;
+gradients accumulate at the optimizer), so the concurrent activation peak is *one
+sample's* worth, not the batch's. `mcu_total_b` sums the **heap** categories only; the
+training-step **stack** high-water (`stack_peak_b`) is reported separately
+(`check_stack_watermark.py`). `mcu_total_b` includes the backward-only on-device state:
+the persistent MaxPool argmax buffers (`pool_backward_b`) and the transient dx ping-pong
+peak (`dx_peak_b`). `compare_memory.py` reports the weight-category drop and the
+total-footprint drop **separately** — they answer different questions — and its
+`--min-seeds` guard warns on runs with fewer seeds.
 
 Sweep artifacts (`logs/`, `outputs/memory_summary.json`, `plots/har_mem_*.png`) are
 gitignored like every other example's results — regenerate them locally.

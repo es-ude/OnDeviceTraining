@@ -268,8 +268,7 @@ Notes on the qualified cells:
   `ARITH_BFP` ADD with a non-BFP input.
 - **Example** — `examples/har_classifier/train_c_residual.c`
   (`train_c_har_residual`): HAR with one skip connection, bit-parity checked against
-  PyTorch in CI; its memory numbers are in `examples/har_classifier/README.md`. Every
-  frontier plan of it trains like STORE_ALL (`remat_conformance.py --example
+  PyTorch in CI. Every frontier plan of it trains like STORE_ALL (`remat_conformance.py --example
   har_residual`); `kws_tcresnet8` (TC-ResNet8, three residual blocks with BatchNorm1d)
   and `har_tcn` (a dilated TCN, five residual levels) plan and train under recompute too;
   `kws_kwt` (KWT-1, two residual ADDs per transformer block) trains under LIVENESS.

@@ -15,32 +15,6 @@ One binary, two modes — **bit-parity** (`BIT_PARITY=1`, the exact CI gate) and
 explanation and the `KWS_CLASSES` knob; commands are identical with `kws_raw`
 substituted.
 
-## Why per-conv LayerNorm + a longer schedule
-
-Raw waveforms are far harder to train than MFCC features: at the `kws_mfcc`
-settings (lr=0.001) the raw model just trains *very* slowly and looks stuck at
-random init within 15–20 epochs, which would make the bit-parity gate degenerate
-(a one-class reference). The fix uses **LayerNorm**, the framework's only
-bit-parity-covered normalizer (BatchNorm1d exists since #460 but has no
-bit-parity example), at **lr=0.005, 50 epochs**.
-
-A 10-seed sweep (3 placements × 3 learning rates × 10 seeds × 50 epochs) settled
-*where* the LayerNorm goes:
-
-| placement | mean ± std test_acc | seeds converged |
-|---|---|---|
-| no LayerNorm | 0.70 ± 0.02 | 10/10 |
-| LayerNorm(64) after pooling | **0.47 ± 0.25** | **~6/10** |
-| **per-conv `LayerNorm([C,L])`** | **0.72 ± 0.01** | **10/10** |
-
-A single LayerNorm *after* global pooling is the **worst** option — it amplifies a
-bad init and collapses on ~40 % of seeds. Per-conv LayerNorm (one over each conv's
-full `[C, L]` feature map, pre-ReLU) normalises *inside* the stack and converges
-reliably (`0.72 ± 0.01`, every seed, all six classes), so the gate genuinely
-exercises the `AvgPool1d[1,16000]` + Conv + LayerNorm arithmetic (C reproduces
-PyTorch's predictions int32-exactly). Even plain no-LayerNorm trains fine given 50
-epochs — the model was never un-trainable, just slow.
-
 ## Run it (6-class)
 
 ```bash

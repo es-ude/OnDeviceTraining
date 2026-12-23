@@ -96,11 +96,10 @@ void gemmFloat32Scalar4x4(gemmOperand_t a, gemmOperand_t b, float *c, size_t ldc
 /* Packed panels, the lane broadcast and the vector tile are tuned and measured on 64-bit hosts
  * only. Every other target (MCUs: no SIMD, small RAM, no scratch) runs the 4 x 4 scalar tile or
  * the direct loop. The tile wins where its 16 accumulators fit in FP registers; without an FPU
- * each multiply-add is a library call and the tile gains next to nothing (rig numbers in
- * examples/matmul_bench/README.md). So the default is the tile on an M-profile core with a
- * single-precision FPU (__ARM_FP bit 2: M4F, M33, M7 built with an FPU; never M0+ or M3, and not
- * a soft-float build of an FPU core), else the direct loop. ODT_GEMM_TILE=1 or =0 forces either
- * one, for an A/B on the rig. */
+ * each multiply-add is a library call and the tile gains next to nothing. So the default is the
+ * tile on an M-profile core with a single-precision FPU (__ARM_FP bit 2: M4F, M33, M7 built with
+ * an FPU; never M0+ or M3, and not a soft-float build of an FPU core), else the direct loop.
+ * ODT_GEMM_TILE=1 or =0 forces either one, for an A/B on the rig. */
 #if !defined(ODT_GEMM_TILE)
 #if defined(__arm__) && defined(__ARM_ARCH_PROFILE) && __ARM_ARCH_PROFILE == 'M' &&                \
     defined(__ARM_FP) && (__ARM_FP & 0x4)

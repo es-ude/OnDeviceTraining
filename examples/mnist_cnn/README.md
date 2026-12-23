@@ -26,7 +26,7 @@ uv run python examples/_shared/compare_predictions.py \
   --pytorch examples/mnist_cnn/outputs/pytorch_predictions.npy \
   --c examples/mnist_cnn/outputs/c_predictions.npy --dtype int32
 
-# …or the train-from-scratch demo (~75 min on full MNIST — slow; bit-parity is the fast gate)
+# …or the train-from-scratch demo (slow on full MNIST; bit-parity is the fast gate)
 ./build/examples/examples/mnist_cnn/train_c_mnist_cnn
 uv run python examples/mnist_cnn/compare.py
 ```
@@ -49,8 +49,7 @@ Bit-parity mode requires exact equality; the train-from-scratch tolerances match
 `+inplace`) and
 `DRY_PLAN=1` choose the training call's memory scheme at start-up, as in
 `har_classifier/README.md`; `DUMP_PROBLEM=1` writes the model as a planner problem and
-`REMAT_BUDGET_B=<bytes>` stops a run whose arena is larger, as there too (mnist_cnn's
-frontier: 100352, 87808, 75264 and 62720 B, all with `+inplace`). This example has no
+`REMAT_BUDGET_B=<bytes>` stops a run whose arena is larger, as there too. This example has no
 memory-profiling build; its plan's numbers are in the `DRY_PLAN` line, and the run
 log's `config` records the choice:
 

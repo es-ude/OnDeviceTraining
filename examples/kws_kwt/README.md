@@ -47,7 +47,7 @@ reference's normaliser is the identity too (below).
 | `KWT_SPECAUG` | unset | a directory holding `masks_seed<KWT_SEED>.npy`, the SpecAugment stream of `examples/_shared/spec_augment.py`; a missing file, or one of another split size or with fewer epochs than the run, stops the program before training |
 | `KWT_DEVICE` | `cuda` if present | twin only: `cuda` or `cpu`. FLOAT32 throughout (TF32 off) |
 | `KWT_RECOMPUTE_PROBS` | 0 | C only: 1 makes every attention layer recompute its probability matrix in the backward instead of storing it (memory knob; logged as `recompute_probs`) |
-| `KWT_SAME_START` | unset | C only: a directory written by `train_pytorch.py --export-init`; runs the same-start mode below instead of training. Needs `KWT_SPECAUG`: the check covers the mask path the sweep trains on |
+| `KWT_SAME_START` | unset | C only: a directory written by `train_pytorch.py --export-init`; runs the same-start mode below instead of training. Needs `KWT_SPECAUG`: the check covers the mask path training uses |
 | `KWT_SAME_START_STEPS` | 100, or all of epoch 0 when shorter (72 on data A) | C only, same-start: the updates to run, 1 to 100 and at most epoch 0's |
 | `KWT_SAME_START_TRACE` | 0 | C only, same-start with `KWT_SAME_START_STEPS=1`: 1 runs the update's first micro-batch through `tracedGrads` and writes its checkpoints |
 
@@ -83,7 +83,7 @@ reference's normaliser is the identity too (below).
   step 0 only evaluates, and the first update runs at `training_step = 1`
   (`train/train.py:171-197`), so its LR is lr / warmup. Adam's own counter (`iterations`,
   0 at the first update, `adam.py:137`) drives only the bias correction. The twin and the C side
-  run update 0 at LR 0 (the plan's ruling); deviation list.
+  run update 0 at LR 0; deviation list.
 - **Warm-up length.** `warmup_steps = int(num_train / batch_size · warmup_epochs)`
   (`train/train.py:167`), which is 721 on data A; here 10 × 72 = 720 whole batches.
 - **Dropout.** The flag defaults to 0.1 (`kws_transformer.py:66-71`); the reference's KWT-1 run
@@ -102,8 +102,6 @@ reference's normaliser is the identity too (below).
 
 ## Deviations from the paper and the reference
 
-Any accuracy from this example is quoted with these:
-
 - Data A: our split, synthetic silence, unknown subsampled to one class's size, torchaudio MFCC
   (the reference: its own split and a TF MFCC front end on 80 mel bins).
 - SpecAugment only, as a precomputed per-sample stream; no time shift, resampling or background
@@ -112,7 +110,6 @@ Any accuracy from this example is quoted with these:
 - Update 0 runs at LR 0; the reference's first update runs at lr / warmup (one-step shift of the
   whole schedule).
 - AdamW eps 1e-7 in the torch form (added to sqrt(v̂)), not Keras's epsilon-hat form.
-- Final-step accuracy, mean ± std over 10 seeds (the paper: mean of 3).
 - No distillation.
 
 ## Same-start export
@@ -167,7 +164,7 @@ epoch 0 at the constant LR 1e-3 (no warm-up, whose update 0 runs at LR 0), with 
 
 `same_start.py` exports the twin's initial parameters, the C program loads them, and both train
 the first updates of epoch 0 in the same keyed sample order with the same SpecAugment masks
-(epoch 0's rows of `masks_seed<seed>.npy`), micro-batch 64 (the sweep's) and the constant LR 1e-3.
+(epoch 0's rows of `masks_seed<seed>.npy`), micro-batch 64 and the constant LR 1e-3.
 The twin runs on the CPU, one thread. Results go to `logs/same_start_s<seed>/same_start.json`.
 
 ```
@@ -175,50 +172,28 @@ uv run examples/kws_kwt/same_start.py --data-dir examples/kws_mfcc/data/12class_
     --specaug <mask dir> --seed 0 [--c-binary PATH] [--out DIR]
 ```
 
-The mask files exist for seeds 0-9 only. It exits 0 only when all four checks pass (the
-TC-ResNet8 rule, adapted to AdamW):
+The mask files exist for seeds 0-9 only. It exits 0 only when all its checks pass (the limits
+are in `same_start.py`). It compares:
 
-1. **Step-1 loss:** C within a relative 1e-4 of PyTorch float32.
+1. **Step-1 loss:** C against PyTorch float32.
 2. **State after one update:** the parameters and AdamW's first and second moments (`param`,
    `adam_m`, `adam_v`, 138 tensors each, in the C layouts: the moments of wQkv are fused like the
-   weight), each compared with a float64 run of the twin (t64). Per kind, d(X) = max over tensors
-   of max|X − t64| / max|t64|; C passes if d(C) ≤ 10 × max(d(t32), 1e-6). Adam's first update
-   moves every parameter by about ±LR whatever the gradient, so `param` alone says little; the
-   moments carry the gradients. Each kind reports the C tensor that sets d(C).
+   weight), each against a float64 run of the twin. Adam's first update moves every parameter by
+   about ±LR whatever the gradient, so `param` alone says little; the moments carry the
+   gradients. Each kind reports the C tensor that sets its distance.
 3. **Traced = untraced:** a second C run sends the update's first micro-batch through
    `tracedGrads` (`KWT_SAME_START_TRACE=1`). Its state, step loss and eval output must be
    bit-equal to the untraced run's, which is the path training takes and the one checks 1, 2 and
    4 read.
-4. **Eval argmax:** after the update, C and PyTorch float32 agree on ≥ 199 of the first 200
-   validation samples (unmasked).
+4. **Eval argmax:** after the update, C against PyTorch float32 on the first 200 validation
+   samples (unmasked).
 
 KWT has GELU and no ReLU, so there are no on/off decisions to force, unlike the TC-ResNet8
-check. The loss curve is printed and saved with the first step where the two sides differ by
-more than 1e-4, but it never fails the check. It covers the first 100 updates or, when epoch 0
-is shorter, all of epoch 0: 72 updates on data A, since neither side runs a same-start past
-epoch 0.
+check. The loss curve is printed and saved with the first step where the two sides part, but it
+never fails the check. It covers the first 100 updates or, when epoch 0 is shorter, all of
+epoch 0: 72 updates on data A, since neither side runs a same-start past epoch 0.
 
 `python/tests/test_kwt_c_program.py` runs the C binary on a tiny fixture: `c.json` follows
 `examples/_shared/log_schema.py`, same-start refuses to run without masks, and a traced and an
 untraced update write bit-equal outputs in the twin's layout. It is skipped when the examples
 are not built.
-
-## Anchor rungs (twin, GPU)
-
-Each rung changes one thing, so the gap to the paper's 97.72 % splits into causes. Final-step test
-accuracy [%], mean ± std (ddof 1) over seeds 0-9, 23,040 updates each.
-
-| rung | what | test accuracy | min / max |
-|---|---|---|---|
-| R0 | data A, no augmentation | 93.94 ± 0.35 | 93.27 / 94.44 |
-| R1 | data A + the SpecAugment stream (the C recipe) | 97.39 ± 0.24 | 96.91 / 97.85 |
-| paper | the reference's data and full augmentation, mean of 3 | 97.72 | |
-
-Built from commit `c45e4464` (`feat(examples): KWT-1 PyTorch twin`); torch 2.11.0+cu130 on an
-RTX 4080 SUPER, FLOAT32 (TF32 off), micro-batch 512, one run at a time (≈ 15.2 min per run; three
-side by side were slower per run-epoch). R1 is 0.33 pp below the paper, within the deviations
-above, so the full-augmentation rungs (R2: data A's waveforms + the paper's online augmentation;
-R3: the reference's own split and front end) were not run.
-
-Without augmentation the transformer trails the TC-ResNet8 twin on the same data (96.30 ± 0.19, A / full,
-`examples/kws_tcresnet8/README.md`) by 2.4 pp; SpecAugment closes that and more (+3.45 pp).

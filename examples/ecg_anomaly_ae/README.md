@@ -23,7 +23,7 @@ One binary, two verification modes:
 # 1. Prepare data (downloads ~10 MB the first time; cached under data/raw/)
 uv run python examples/ecg_anomaly_ae/prepare_data.py
 
-# 2. Train the PyTorch reference + export weights (~4 minutes on CPU)
+# 2. Train the PyTorch reference + export weights
 uv run python examples/ecg_anomaly_ae/train_pytorch.py
 
 # 3. Build the C trainer
@@ -37,7 +37,7 @@ uv run python examples/_shared/compare_predictions.py \
   --c examples/ecg_anomaly_ae/outputs/c_reconstructions.npy \
   --dtype float32 --rtol 1e-4 --atol 1e-5
 
-# 4b. …or the train-from-scratch demo + plots (~5s on this small dataset)
+# 4b. …or the train-from-scratch demo + plots (fast on this small dataset)
 ./build/examples/examples/ecg_anomaly_ae/train_c_ecg_anomaly_ae
 uv run python examples/ecg_anomaly_ae/compare.py
 ```
@@ -73,22 +73,15 @@ padding is K=2, S=2, op=0. The PyTorch model uses the same K=2 layout for parity
 - Batch size: 32 (training); 1 (val/test microbatch)
 - Epochs: 200
 
-The original plan projected 50 epochs, but the K=2 substitution slows
-convergence enough that 50 epochs leave the model mid-descent. 200 epochs
-provides a safety margin past the originally expected `test_mse ≈ 0.05`.
-
 ## Parity tolerance (train-from-scratch demo)
 
 | Metric | Tolerance | Notes |
 |---|---|---|
-| test_mse | ±20 % relative | ECG-specific override of the examples' default ±10 %; the K=2 substitution + independent random init produce a small test-set gap on out-of-distribution anomaly samples while train/val parity holds within ~7 % |
+| test_mse | ±20 % relative | ECG-specific override of the examples' default ±10 % |
 | anomaly AUC | ±3 pp absolute | Examples' default |
 
 These tolerances are **informational** — `compare.py` reports them and writes
-plots but does not fail. The two implementations use independent random init, and
-this tiny AE amplifies a slight C-vs-PyTorch *training-dynamics* difference
-(bit-parity tests inference only) into different optima, which can push the
-anomaly AUC/MSE outside tolerance. The **exact gate is bit-parity mode** (load
-PyTorch weights → matching reconstructions, run in CI). The training divergence is
-a known open finding under separate investigation. See
-`examples/_shared/DETERMINISM.md`.
+plots but does not fail. The two implementations use independent random init
+(bit-parity tests inference only), so the trained models can land in different
+optima. The **exact gate is bit-parity mode** (load PyTorch weights → matching
+reconstructions, run in CI). See `examples/_shared/DETERMINISM.md`.

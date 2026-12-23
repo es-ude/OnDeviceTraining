@@ -26,7 +26,12 @@ target_link_libraries(har_mem_instrument PUBLIC
         RematScheduler
 )
 
+# The data-split knobs (NO_VAL, HAR_DATA_DIR) of the HAR SGD trainers; libc only.
+add_library(har_env STATIC har_env.c)
+target_include_directories(har_env PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
 add_executable(train_c_har_classifier train_c.c)
+target_link_libraries(train_c_har_classifier PRIVATE har_env)
 
 target_link_libraries(train_c_har_classifier PRIVATE
         Scratch
@@ -305,6 +310,7 @@ target_link_libraries(train_c_continual PRIVATE
 )
 
 add_executable(train_c_har_classifier_sym train_c_sym.c)
+target_link_libraries(train_c_har_classifier_sym PRIVATE har_env)
 
 target_link_libraries(train_c_har_classifier_sym PRIVATE
         DataLoaderApi
@@ -377,6 +383,7 @@ target_link_libraries(train_c_har_classifier_sym PRIVATE
 )
 
 add_executable(train_c_har_classifier_bfp train_c_bfp.c)
+target_link_libraries(train_c_har_classifier_bfp PRIVATE har_env)
 
 target_link_libraries(train_c_har_classifier_bfp PRIVATE
         DataLoaderApi

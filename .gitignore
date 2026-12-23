@@ -145,6 +145,7 @@ test/differential/out/
 # examples — runtime artifacts
 examples/*/data/raw/
 examples/*/data/*.npy
+examples/*/data_noval/
 examples/*/logs/
 examples/*/logs_*/
 examples/*/outputs/

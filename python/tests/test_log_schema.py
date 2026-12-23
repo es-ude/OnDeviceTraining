@@ -3,7 +3,7 @@ import json
 import math
 import sys
 from pathlib import Path
-from typing import get_type_hints
+from typing import get_args, get_type_hints
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT))
@@ -283,3 +283,48 @@ def test_the_har_tcn_keys_are_declared_optional():
     hints = get_type_hints(TrainConfig)
     assert (hints["norm"], hints["arm"], hints["dropout"]) == (str, str, float)
     assert get_type_hints(MemoryLog)["scratch_b"] is int
+
+
+def _hint_accepts(hint, value) -> bool:
+    """isinstance against a plain or union type hint (no validator exists: the hints ARE the
+    contract the C emitters follow)."""
+    members = get_args(hint) or (hint,)
+    return isinstance(value, members)
+
+
+def test_epoch_log_accepts_null_val_metrics(tmp_path):
+    """A NO_VAL run evaluates nothing per epoch and writes val_loss/val_acc as null; the type must
+    stay float | None, not Any, so a string there is still outside the contract."""
+    hints = get_type_hints(EpochLog)
+    for key in ("val_loss", "val_acc"):
+        assert _hint_accepts(hints[key], None), key
+        assert _hint_accepts(hints[key], 0.5), key
+        assert not _hint_accepts(hints[key], "0.5"), key
+    log = {"impl": "c", "example": "har_classifier",
+           "config": {"epochs": 1, "batch": 64, "lr": 0.01, "seed": 42, "no_val": 1},
+           "epochs": [{"epoch": 0, "step_losses": [], "train_loss": 1.2, "val_loss": None,
+                       "val_acc": None, "wall_s": 1.0}],
+           "final": {"test_loss": 0.5, "test_acc": 0.5, "test_auc": None}}
+    path = tmp_path / "noval.json"
+    path.write_text(json.dumps(log))
+    assert load_log(path)["epochs"][0]["val_loss"] is None
+
+
+def test_train_config_split_keys_optional(tmp_path):
+    """The HAR SGD trainers echo the split sizes (and the packed/fold knobs) in config; logs
+    written before them lack the keys and must still load."""
+    keys = {"train_rows", "steps_per_epoch", "test_rows", "no_val", "mfold", "pack_dtype",
+            "sym_bits", "pack_a", "pack_g", "pack_s", "sym_rounding"}
+    assert keys <= TrainConfig.__optional_keys__
+    hints = get_type_hints(TrainConfig)
+    assert {k: hints[k] for k in ("train_rows", "steps_per_epoch", "test_rows", "no_val")} == {
+        "train_rows": int, "steps_per_epoch": int, "test_rows": int, "no_val": int}
+    assert "codes_changed_frac" in EpochLog.__optional_keys__
+    base = {"epochs": 1, "batch": 64, "lr": 0.01, "seed": 42}
+    for config in (base, {**base, "train_rows": 7352, "steps_per_epoch": 114, "test_rows": 2947,
+                          "no_val": 1}):
+        log = {"impl": "c", "example": "har_classifier", "config": config, "epochs": [],
+               "final": {"test_loss": 0.5, "test_acc": 0.5, "test_auc": None}}
+        path = tmp_path / "split.json"
+        dump_log(path, log)
+        assert load_log(path)["config"] == config

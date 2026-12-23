@@ -39,6 +39,7 @@
 #include "TensorApi.h"
 #include "TrainingLoopApi.h"
 
+#include "har_env.h"
 #include "mem_instrument.h"
 #include "npy_writer.h"
 #include "remat_select.h"
@@ -80,6 +81,7 @@ static float g_gamma = 1.0f;              /* GAMMA: shared by both schedules; 1.
 static int g_stepSize = 1;                /* STEP_SIZE: step schedules only */
 static int g_maxBatchSize = 0;            /* MAX_BATCH_SIZE: resolved after the data load */
 static int g_reshuffle = 1;               /* RESHUFFLE: per-epoch reshuffle of the train loader */
+static bool g_noVal = false;              /* NO_VAL: no val split, no per-epoch evaluation */
 
 static float envFloat(const char *name, float dflt) {
     const char *v = getenv(name);
@@ -139,20 +141,29 @@ static tensorArray_t *buildOneHotLabels(tensorArray_t *intLabels) {
     return out;
 }
 
+/* Under NO_VAL the val files are never opened and g_valDataset stays empty. */
 static void initDataSets(void) {
-    /* Data path: reuse legacy directory; v2 doesn't duplicate the data. */
-    tensorArray_t *trainItems = npyLoad("examples/har_classifier/data/train_x.npy");
-    tensorArray_t *trainLabelsRaw = npyLoad("examples/har_classifier/data/train_y.npy");
+    char path[1024];
+    harSplitPath(path, sizeof(path), "train", "x");
+    tensorArray_t *trainItems = npyLoad(path);
+    harSplitPath(path, sizeof(path), "train", "y");
+    tensorArray_t *trainLabelsRaw = npyLoad(path);
     g_trainDataset.items = trainItems;
     g_trainDataset.labels = buildOneHotLabels(trainLabelsRaw);
 
-    tensorArray_t *valItems = npyLoad("examples/har_classifier/data/val_x.npy");
-    tensorArray_t *valLabelsRaw = npyLoad("examples/har_classifier/data/val_y.npy");
-    g_valDataset.items = valItems;
-    g_valDataset.labels = buildOneHotLabels(valLabelsRaw);
+    if (!g_noVal) {
+        harSplitPath(path, sizeof(path), "val", "x");
+        tensorArray_t *valItems = npyLoad(path);
+        harSplitPath(path, sizeof(path), "val", "y");
+        tensorArray_t *valLabelsRaw = npyLoad(path);
+        g_valDataset.items = valItems;
+        g_valDataset.labels = buildOneHotLabels(valLabelsRaw);
+    }
 
-    tensorArray_t *testItems = npyLoad("examples/har_classifier/data/test_x.npy");
-    tensorArray_t *testLabelsRaw = npyLoad("examples/har_classifier/data/test_y.npy");
+    harSplitPath(path, sizeof(path), "test", "x");
+    tensorArray_t *testItems = npyLoad(path);
+    harSplitPath(path, sizeof(path), "test", "y");
+    tensorArray_t *testLabelsRaw = npyLoad(path);
     g_testDataset.items = testItems;
     g_testDataset.labels = buildOneHotLabels(testLabelsRaw);
 }
@@ -336,20 +347,32 @@ static void epochCallback(epochInfo_t info, epochStats_t evalStats) {
     if (!g_first_epoch) {
         fprintf(g_log_file, ",\n");
     }
+    /* Keyed on NO_VAL, never on NaN: a diverged run with a val split keeps logging its nan. */
+    fprintf(g_log_file, "    {\"epoch\": %zu, \"step_losses\": [], \"train_loss\": %.6f, ",
+            info.epoch, (double)info.trainLoss);
+    if (g_noVal) {
+        fprintf(g_log_file, "\"val_loss\": null, \"val_acc\": null, ");
+    } else {
+        fprintf(g_log_file, "\"val_loss\": %.6f, \"val_acc\": %.6f, ", (double)evalStats.loss,
+                (double)evalStats.accuracy);
+    }
     fprintf(g_log_file,
-            "    {\"epoch\": %zu, \"step_losses\": [], \"train_loss\": %.6f, "
-            "\"val_loss\": %.6f, \"val_acc\": %.6f, \"wall_s\": %.4f, "
-            "\"lr\": %.9g, \"batch_size\": %zu, \"parameter_updates\": %zu}",
-            info.epoch, (double)info.trainLoss, (double)evalStats.loss, (double)evalStats.accuracy,
+            "\"wall_s\": %.4f, \"lr\": %.9g, \"batch_size\": %zu, \"parameter_updates\": %zu}",
             wall_s, (double)info.learningRate, info.batchSize, info.parameterUpdates);
     fflush(g_log_file);
     g_first_epoch = 0;
 
-    fprintf(stdout, "epoch %zu: train_loss=%.4f val_loss=%.4f val_acc=%.4f wall_s=%.2f\n",
-            info.epoch, (double)info.trainLoss, (double)evalStats.loss, (double)evalStats.accuracy,
-            wall_s);
+    if (g_noVal) {
+        fprintf(stdout, "epoch %zu: train_loss=%.4f wall_s=%.2f\n", info.epoch,
+                (double)info.trainLoss, wall_s);
+    } else {
+        fprintf(stdout, "epoch %zu: train_loss=%.4f val_loss=%.4f val_acc=%.4f wall_s=%.2f\n",
+                info.epoch, (double)info.trainLoss, (double)evalStats.loss,
+                (double)evalStats.accuracy, wall_s);
+    }
     fflush(stdout);
 
+    /* Under NO_VAL the eval loss is NaN, so isfinite keeps the snapshot (and best_val_*) off. */
     if (g_snapshotOptim != NULL && isfinite(evalStats.loss) && evalStats.loss < g_bestValLoss) {
         paramsCopy(g_snapshotOptim, g_snapshotArena, SNAPSHOT_ARENA_FLOATS, /*toArena*/ 1);
         g_bestValLoss = evalStats.loss;
@@ -373,6 +396,7 @@ static int ensureDir(const char *p) {
 }
 
 int main(void) {
+    g_noVal = harNoVal();
     if (ensureDir("examples/har_classifier/logs") != 0) {
         return 1;
     }
@@ -535,13 +559,27 @@ int main(void) {
                 return 0;
             }
         }
+        /* Training branch only: DUMP_PROBLEM's stdout is the problem JSON a script stores,
+         * so the machine-read CONFIG line must not reach it (nor the BIT_PARITY branch). */
+        const size_t trainRows = getTrainSize();
+        const size_t stepsPerEpoch = trainRows / (size_t)g_batchSize; /* dropLast */
+        const size_t testRows = getTestSize();
+        fprintf(stdout,
+                "CONFIG lr=%.6f momentum=%.6f batch_size=%d reshuffle=%d epochs=%d seed=%u "
+                "train_rows=%zu steps_per_epoch=%zu test_rows=%zu",
+                (double)g_lr, (double)g_momentum, g_batchSize, g_reshuffle != 0, g_epochs, g_seed,
+                trainRows, stepsPerEpoch, testRows);
+        fprintf(stdout, "\n"); /* keys set only by an optional knob go before this newline */
+        fflush(stdout);
+
         dataLoader_t *trainLoader =
             dataLoaderInit(getTrainSample, getTrainSize, (uint16_t)g_batchSize, NULL, NULL,
                            /*shuffle*/ true, /*dropLast*/ true);
         dataLoaderSetReshufflePerEpoch(trainLoader, g_reshuffle != 0);
-        dataLoader_t *valLoader = dataLoaderInit(getValSample, getValSize, 1, NULL, NULL,
-                                                 /*shuffle*/ false,
-                                                 /*dropLast*/ true);
+        dataLoader_t *valLoader = g_noVal ? NULL
+                                          : dataLoaderInit(getValSample, getValSize, 1, NULL, NULL,
+                                                           /*shuffle*/ false,
+                                                           /*dropLast*/ true);
 
 #ifdef ODT_MEM_PROFILE
         markBeforeOpt = memProfileMark();
@@ -608,10 +646,12 @@ int main(void) {
                 "\"momentum\": %.6f, \"seed\": %u, "
                 "\"lr_schedule\": \"%s\", \"bs_schedule\": \"%s\", \"bs_lr_compensation\": %d, "
                 "\"gamma\": %#.9g, \"step_size\": %d, \"max_batch_size\": %d, "
-                "\"reshuffle\": %d",
+                "\"reshuffle\": %d, \"train_rows\": %zu, \"steps_per_epoch\": %zu, "
+                "\"test_rows\": %zu, \"no_val\": %d",
                 g_epochs, g_batchSize, (double)g_lr, (double)g_momentum, g_seed, g_lrSchedule,
                 g_bsSchedule, (options.bsScheduler != NULL && g_bsLrCompensation != 0),
-                (double)g_gamma, g_stepSize, g_maxBatchSize, g_reshuffle != 0);
+                (double)g_gamma, g_stepSize, g_maxBatchSize, g_reshuffle != 0, trainRows,
+                stepsPerEpoch, testRows, g_noVal ? 1 : 0);
         rematSelectPrintConfigKeys(g_log_file, &rematSel);
         fprintf(g_log_file, ", \"toolchain\": \"");
         fputsJsonEscaped(g_log_file, __VERSION__);

@@ -45,7 +45,8 @@
  * BFP_WEIGHT_BLOCK BFP_WIRE_BLOCK BFP_MATH BFP_GRADS BFP_STATE BFP_ROUNDING
  * (examples/_shared/param_gate.h)
  * + LR MOMENTUM EPOCHS SEED LR_SCHEDULE LR_MIN LOG_PATH
- * LOG_CODE_MOVEMENT (inherited). The SYM-only knobs are ignored with a WARN. */
+ * LOG_CODE_MOVEMENT (inherited) + NO_VAL HAR_DATA_DIR (har_env.h). The SYM-only
+ * knobs are ignored with a WARN. */
 
 #include <errno.h>
 #include <math.h>
@@ -97,6 +98,7 @@
 #include "TrainingLoopApi.h"
 
 #include "bfp_dataset.h"
+#include "har_env.h"
 #include "mem_instrument.h"
 #include "param_gate.h"
 
@@ -141,6 +143,7 @@ static unsigned g_seed = 1;
 static int g_useCosine = 0;         /* LR_SCHEDULE=cosine */
 static float g_lrMin = 0.0f;        /* LR_MIN (cosine floor) */
 static optimizer_t *g_optim = NULL; /* for per-epoch LR logging in epochCallback */
+static bool g_noVal = false;        /* NO_VAL: no val split, no per-epoch evaluation */
 
 static bfpSweepConfig_t g_cfg;
 
@@ -367,18 +370,29 @@ static tensorArray_t *buildOneHotLabels(tensorArray_t *intLabels) {
  * this run's format. Every other config reads the float .npy files. */
 static bool fullIntegerPath(void);
 
-#define HAR_DATA_DIR "examples/har_classifier/data"
 static const char *const kSplits[3] = {"train", "val", "test"};
 
+/* A long HAR_DATA_DIR stops here instead of opening a shortened path. */
+static void requirePathFits(int written, size_t cap, const char *what) {
+    if (written < 0 || (size_t)written >= cap) {
+        fprintf(stderr, "ERROR: HAR_DATA_DIR=%s: the path of %s is too long (%zu bytes max)\n",
+                harDataDir(), what, cap - 1);
+        exit(1);
+    }
+}
+
 static void bfpDataDir(char *buf, size_t len) {
-    snprintf(buf, len, HAR_DATA_DIR "/bfp_m%u_e%u_w%s", (unsigned)g_cfg.mantissaBits,
-             (unsigned)g_cfg.exponentBits, g_cfg.wireBlockStr);
+    requirePathFits(snprintf(buf, len, "%s/bfp_m%u_e%u_w%s", harDataDir(),
+                             (unsigned)g_cfg.mantissaBits, (unsigned)g_cfg.exponentBits,
+                             g_cfg.wireBlockStr),
+                    len, "the pre-converted BFP data dir");
 }
 
 static void bfpDataPath(char *buf, size_t len, const char *split, const char *xy) {
-    char dir[160];
+    char dir[1024];
     bfpDataDir(dir, sizeof(dir));
-    snprintf(buf, len, "%s/%s_%s.odta", dir, split, xy);
+    requirePathFits(snprintf(buf, len, "%s/%s_%s.odta", dir, split, xy), len,
+                    "a pre-converted BFP split");
 }
 
 static quantization_t *bfpLabelTemplate(void) {
@@ -392,7 +406,7 @@ static int writeBfpData(void) {
                         "BFP_GRADS=1 BFP_STATE=1) trains on pre-converted data\n");
         return 1;
     }
-    char dir[160];
+    char dir[1024];
     bfpDataDir(dir, sizeof(dir));
     if (mkdir(dir, 0755) != 0 && errno != EEXIST) {
         fprintf(stderr, "--write-bfp-data: cannot create %s\n", dir);
@@ -400,10 +414,14 @@ static int writeBfpData(void) {
     }
     quantization_t *labelQ = bfpLabelTemplate();
     for (size_t s = 0; s < 3; s++) {
-        char path[256];
-        snprintf(path, sizeof(path), HAR_DATA_DIR "/%s_x.npy", kSplits[s]);
+        /* NO_VAL writes no val_*.odta; a stale one from an earlier write is never read. */
+        if (g_noVal && strcmp(kSplits[s], "val") == 0) {
+            continue;
+        }
+        char path[1024];
+        harSplitPath(path, sizeof(path), kSplits[s], "x");
         tensorArray_t *items = npyLoad(path);
-        snprintf(path, sizeof(path), HAR_DATA_DIR "/%s_y.npy", kSplits[s]);
+        harSplitPath(path, sizeof(path), kSplits[s], "y");
         tensorArray_t *classes = npyLoad(path);
         tensorArray_t *bfpItems = bfpDatasetConvert(items, g_inQ);
         tensorArray_t *bfpLabels = bfpDatasetOneHotLabels(classes, NUM_CLASSES, labelQ);
@@ -423,7 +441,7 @@ static int writeBfpData(void) {
 }
 
 static tensorArray_t *readBfpSplit(const char *split, const char *xy) {
-    char path[256];
+    char path[1024];
     bfpDataPath(path, sizeof(path), split, xy);
     FILE *probe = fopen(path, "rb");
     if (probe == NULL) {
@@ -437,34 +455,50 @@ static tensorArray_t *readBfpSplit(const char *split, const char *xy) {
     return tensorArrayReadFile(path);
 }
 
+/* Under NO_VAL no val file (npy or odta) is opened and g_valDataset stays empty. */
 static void initDataSets(void) {
     if (fullIntegerPath()) {
         g_trainDataset.items = readBfpSplit("train", "x");
         g_trainDataset.labels = readBfpSplit("train", "y");
-        g_valDataset.items = readBfpSplit("val", "x");
-        g_valDataset.labels = readBfpSplit("val", "y");
+        if (!g_noVal) {
+            g_valDataset.items = readBfpSplit("val", "x");
+            g_valDataset.labels = readBfpSplit("val", "y");
+        }
         g_testDataset.items = readBfpSplit("test", "x");
         g_testDataset.labels = readBfpSplit("test", "y");
         return;
     }
-    tensorArray_t *trainItems = npyLoad("examples/har_classifier/data/train_x.npy");
-    tensorArray_t *trainLabelsRaw = npyLoad("examples/har_classifier/data/train_y.npy");
+    char path[1024];
+    harSplitPath(path, sizeof(path), "train", "x");
+    tensorArray_t *trainItems = npyLoad(path);
+    harSplitPath(path, sizeof(path), "train", "y");
+    tensorArray_t *trainLabelsRaw = npyLoad(path);
     g_trainDataset.items = trainItems;
     g_trainDataset.labels = buildOneHotLabels(trainLabelsRaw);
 
-    tensorArray_t *valItems = npyLoad("examples/har_classifier/data/val_x.npy");
-    tensorArray_t *valLabelsRaw = npyLoad("examples/har_classifier/data/val_y.npy");
-    g_valDataset.items = valItems;
-    g_valDataset.labels = buildOneHotLabels(valLabelsRaw);
+    if (!g_noVal) {
+        harSplitPath(path, sizeof(path), "val", "x");
+        tensorArray_t *valItems = npyLoad(path);
+        harSplitPath(path, sizeof(path), "val", "y");
+        tensorArray_t *valLabelsRaw = npyLoad(path);
+        g_valDataset.items = valItems;
+        g_valDataset.labels = buildOneHotLabels(valLabelsRaw);
+    }
 
-    tensorArray_t *testItems = npyLoad("examples/har_classifier/data/test_x.npy");
-    tensorArray_t *testLabelsRaw = npyLoad("examples/har_classifier/data/test_y.npy");
+    harSplitPath(path, sizeof(path), "test", "x");
+    tensorArray_t *testItems = npyLoad(path);
+    harSplitPath(path, sizeof(path), "test", "y");
+    tensorArray_t *testLabelsRaw = npyLoad(path);
     g_testDataset.items = testItems;
     g_testDataset.labels = buildOneHotLabels(testLabelsRaw);
 }
 
 static sample_t *getTrainSample(size_t id) {
     return npyGetSample(&g_trainDataset, id);
+}
+/* The initial-loss gate's set under NO_VAL: train batch 0 in file order (never the test split). */
+static size_t getTrainBatch0Size(void) {
+    return g_trainDataset.items->size < BATCH ? g_trainDataset.items->size : BATCH;
 }
 static sample_t *getValSample(size_t id) {
     return npyGetSample(&g_valDataset, id);
@@ -844,7 +878,9 @@ static void fullGateSplit(fullGateCtx_t *g, const char *split, const dataset_t *
 static int fullGateDataset(void) {
     fullGateCtx_t g = {.count = 0, .fails = 0};
     fullGateSplit(&g, "train", &g_trainDataset);
-    fullGateSplit(&g, "val", &g_valDataset);
+    if (!g_noVal) {
+        fullGateSplit(&g, "val", &g_valDataset);
+    }
     fullGateSplit(&g, "test", &g_testDataset);
     return fullGateReport(&g, "pre-converted data (samples BFP in input.out's format, labels exact "
                               "BFP one-hots)");
@@ -1026,11 +1062,16 @@ static void epochCallback(epochInfo_t info, epochStats_t evalStats) {
         if (!g_first_epoch) {
             fprintf(g_log_file, ",\n");
         }
-        fprintf(g_log_file,
-                "    {\"epoch\": %zu, \"step_losses\": [], \"train_loss\": %.6f, "
-                "\"val_loss\": %.6f, \"val_acc\": %.6f, \"wall_s\": %.4f, \"lr\": %.8f",
-                info.epoch, (double)info.trainLoss, (double)evalStats.loss,
-                (double)evalStats.accuracy, wall_s,
+        /* Keyed on NO_VAL, never on NaN: a diverged run with a val split keeps logging its nan. */
+        fprintf(g_log_file, "    {\"epoch\": %zu, \"step_losses\": [], \"train_loss\": %.6f, ",
+                info.epoch, (double)info.trainLoss);
+        if (g_noVal) {
+            fprintf(g_log_file, "\"val_loss\": null, \"val_acc\": null, ");
+        } else {
+            fprintf(g_log_file, "\"val_loss\": %.6f, \"val_acc\": %.6f, ", (double)evalStats.loss,
+                    (double)evalStats.accuracy);
+        }
+        fprintf(g_log_file, "\"wall_s\": %.4f, \"lr\": %.8f", wall_s,
                 (double)optimizerFunctions[g_optim->type].getLr(g_optim));
         if (g_trackMovement) {
             fprintf(g_log_file, ", \"codes_changed_frac\": %.6f", codeMovementFraction());
@@ -1040,9 +1081,14 @@ static void epochCallback(epochInfo_t info, epochStats_t evalStats) {
     }
     g_first_epoch = 0;
 
-    fprintf(stdout, "epoch %zu: train_loss=%.4f val_loss=%.4f val_acc=%.4f wall_s=%.2f\n",
-            info.epoch, (double)info.trainLoss, (double)evalStats.loss, (double)evalStats.accuracy,
-            wall_s);
+    if (g_noVal) {
+        fprintf(stdout, "epoch %zu: train_loss=%.4f wall_s=%.2f\n", info.epoch,
+                (double)info.trainLoss, wall_s);
+    } else {
+        fprintf(stdout, "epoch %zu: train_loss=%.4f val_loss=%.4f val_acc=%.4f wall_s=%.2f\n",
+                info.epoch, (double)info.trainLoss, (double)evalStats.loss,
+                (double)evalStats.accuracy, wall_s);
+    }
     fflush(stdout);
 
     clock_gettime(CLOCK_MONOTONIC, &g_epoch_t0);
@@ -1233,6 +1279,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "usage: %s [--write-bfp-data]\n", argv[0]);
         exit(1);
     }
+    g_noVal = harNoVal();
     const char *cfgErr = bfpSweepConfigFromEnv(&g_cfg);
     if (cfgErr != NULL) {
         fprintf(stderr, "%s\n", cfgErr);
@@ -1284,14 +1331,6 @@ int main(int argc, char **argv) {
     const char *roundingStr = trainingSideRoundingName();
     const char *headStr = (g_cfg.head == BFP_HEAD_BFP) ? "bfp" : "float";
 
-    fprintf(stdout,
-            "CONFIG mantissa_bits=%u exponent_bits=%u weight_block=%s wire_block=%s bfp_math=%s "
-            "bfp_grads=%d bfp_state=%d bfp_rounding=%s bfp_head=%s lr=%.5f momentum=%.3f "
-            "epochs=%d seed=%u\n",
-            g_cfg.mantissaBits, g_cfg.exponentBits, g_cfg.weightBlockStr, g_cfg.wireBlockStr,
-            mathStr, (int)g_cfg.bfpGrads, (int)g_cfg.bfpState, roundingStr, headStr, (double)g_lr,
-            (double)g_momentum, g_epochs, g_seed);
-
 #ifdef ODT_MEM_PROFILE
     /* Reset the heap counter to 0 BEFORE the first allocation so dataset_b is
      * counted from a clean baseline; env reads / printf above allocate nothing
@@ -1312,6 +1351,20 @@ int main(int argc, char **argv) {
 #ifdef ODT_MEM_PROFILE
     size_t markDataset = memProfileMark(); /* dataset_b */
 #endif
+
+    /* After the data load: the split sizes are part of the machine-read line. --write-bfp-data
+     * returned above: it trains nothing, so it prints no CONFIG. */
+    const size_t trainRows = getTrainSize();
+    const size_t stepsPerEpoch = trainRows / BATCH; /* dropLast */
+    const size_t testRows = getTestSize();
+    fprintf(stdout,
+            "CONFIG mantissa_bits=%u exponent_bits=%u weight_block=%s wire_block=%s bfp_math=%s "
+            "bfp_grads=%d bfp_state=%d bfp_rounding=%s bfp_head=%s lr=%.6f momentum=%.6f "
+            "epochs=%d seed=%u train_rows=%zu steps_per_epoch=%zu test_rows=%zu\n",
+            g_cfg.mantissaBits, g_cfg.exponentBits, g_cfg.weightBlockStr, g_cfg.wireBlockStr,
+            mathStr, (int)g_cfg.bfpGrads, (int)g_cfg.bfpState, roundingStr, headStr, (double)g_lr,
+            (double)g_momentum, g_epochs, g_seed, trainRows, stepsPerEpoch, testRows);
+
     if (fullIntegerPath() && fullGateDataset() != 0) {
         return 2;
     }
@@ -1348,21 +1401,28 @@ int main(int argc, char **argv) {
 
     dataLoader_t *trainLoader = dataLoaderInit(getTrainSample, getTrainSize, BATCH, NULL, NULL,
                                                /*shuffle*/ true, /*dropLast*/ true);
-    dataLoader_t *valLoader = dataLoaderInit(getValSample, getValSize, 1, NULL, NULL,
-                                             /*shuffle*/ false, /*dropLast*/ true);
+    dataLoader_t *valLoader = g_noVal ? NULL
+                                      : dataLoaderInit(getValSample, getValSize, 1, NULL, NULL,
+                                                       /*shuffle*/ false, /*dropLast*/ true);
     dataLoader_t *testLoader = dataLoaderInit(getTestSample, getTestSize, 1, NULL, NULL,
                                               /*shuffle*/ false, /*dropLast*/ true);
 
     /* ---- Gate: sane initial loss (~ln(6)=1.7918 for 6-class near-uniform) -- */
+    /* Without a val split the gate reads train batch 0; the test split stays untouched. */
+    dataLoader_t *gateLoader =
+        g_noVal ? dataLoaderInit(getTrainSample, getTrainBatch0Size, 1, NULL, NULL,
+                                 /*shuffle*/ false, /*dropLast*/ true)
+                : valLoader;
+    const char *gateName = g_noVal ? "initial_train_batch0" : "initial_val";
     epochStats_t initStats =
-        evaluationEpochWithMetrics(&MODEL_CHAIN(model, g_modelSize), CROSS_ENTROPY, valLoader,
+        evaluationEpochWithMetrics(&MODEL_CHAIN(model, g_modelSize), CROSS_ENTROPY, gateLoader,
                                    inferenceWithLoss, REDUCTION_MEAN, 0);
-    fprintf(stdout, "initial_val_loss=%.6f initial_val_acc=%.6f (expected ~%.4f)\n",
-            (double)initStats.loss, (double)initStats.accuracy, log(6.0));
+    fprintf(stdout, "%s_loss=%.6f %s_acc=%.6f (expected ~%.4f)\n", gateName, (double)initStats.loss,
+            gateName, (double)initStats.accuracy, log(6.0));
     fflush(stdout);
     if (!(fabs((double)initStats.loss - log(6.0)) < 0.25)) {
-        fprintf(stderr, "GATE FAIL: initial val loss %.6f not near ln(6)=%.4f\n",
-                (double)initStats.loss, log(6.0));
+        fprintf(stderr, "GATE FAIL: initial %s loss %.6f not near ln(6)=%.4f\n",
+                g_noVal ? "train batch 0" : "val", (double)initStats.loss, log(6.0));
         return 2;
     }
 
@@ -1426,14 +1486,17 @@ int main(int argc, char **argv) {
                     "\"weight_block\": \"%s\", \"wire_block\": \"%s\", \"bfp_math\": \"%s\", "
                     "\"bfp_grads\": %d, \"bfp_state\": %d, \"bfp_rounding\": \"%s\", "
                     "\"bfp_head\": \"%s\", "
+                    "\"train_rows\": %zu, \"steps_per_epoch\": %zu, \"test_rows\": %zu, "
+                    "\"no_val\": %d, "
                     "\"groups_resolved\": {\"conv1\": [%zu, %zu], \"conv2\": [%zu, %zu], "
                     "\"conv3\": [%zu, %zu], \"linear\": [%zu, %zu]}, ",
                     g_epochs, BATCH, (double)g_lr, (double)g_momentum, g_seed,
                     g_useCosine ? "cosine" : "none", (double)g_lrMin, g_cfg.mantissaBits,
                     g_cfg.exponentBits, g_cfg.weightBlockStr, g_cfg.wireBlockStr, mathStr,
-                    (int)g_cfg.bfpGrads, (int)g_cfg.bfpState, roundingStr, headStr,
-                    groupInfo.conv1.numGroups, groupInfo.conv1.groupSize, groupInfo.conv2.numGroups,
-                    groupInfo.conv2.groupSize, groupInfo.conv3.numGroups, groupInfo.conv3.groupSize,
+                    (int)g_cfg.bfpGrads, (int)g_cfg.bfpState, roundingStr, headStr, trainRows,
+                    stepsPerEpoch, testRows, g_noVal ? 1 : 0, groupInfo.conv1.numGroups,
+                    groupInfo.conv1.groupSize, groupInfo.conv2.numGroups, groupInfo.conv2.groupSize,
+                    groupInfo.conv3.numGroups, groupInfo.conv3.groupSize,
                     groupInfo.linear.numGroups, groupInfo.linear.groupSize);
             if (g_cfg.wireMode != WIRE_BLOCK_FLOAT) {
                 fputs("\"wires_resolved\": ", g_log_file);

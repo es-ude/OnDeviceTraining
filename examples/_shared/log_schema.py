@@ -100,14 +100,35 @@ class TrainConfig(TypedDict):
     dataset: NotRequired[str]  # "flowers" | "pets"
     warmup_epochs: NotRequired[int]
 
+    # HAR SGD trainers (train_c, train_c_sym, train_c_bfp): the split the run trained on.
+    # steps_per_epoch = train_rows // batch (the train loader drops the last partial batch);
+    # no_val 1 = NO_VAL: no val split, every epoch's val_loss/val_acc is null
+    train_rows: NotRequired[int]
+    steps_per_epoch: NotRequired[int]
+    test_rows: NotRequired[int]
+    no_val: NotRequired[int]
+    # HAR packed / momentum-folding knobs: MFOLD ("off" | "b"), the packed trainer's PACK_DTYPE
+    # ("sym" | "asym"), SYM_BITS, PACK_A / PACK_G / PACK_S (0/1) and SYM_ROUNDING
+    # ("sr" | "det" | "half_even")
+    mfold: NotRequired[str]
+    pack_dtype: NotRequired[str]
+    sym_bits: NotRequired[int]
+    pack_a: NotRequired[int]
+    pack_g: NotRequired[int]
+    pack_s: NotRequired[int]
+    sym_rounding: NotRequired[str]
+
 
 class EpochLog(TypedDict):
     epoch: int
     step_losses: list[float]
     train_loss: float
-    val_loss: float
+    val_loss: float | None  # None: a run without a val split (config.no_val == 1)
     val_acc: float | None
     wall_s: float
+    # LOG_CODE_MOVEMENT=1: fraction of packed weight bytes that changed this epoch, -1.0 on the
+    # first measurement (nothing to compare against yet)
+    codes_changed_frac: NotRequired[float]
     lr: NotRequired[float]  # LR this epoch trained with (#327)
     batch_size: NotRequired[int]  # train batch this epoch trained with (epochInfo_t)
     parameter_updates: NotRequired[int]  # optimizer steps this epoch = datasetSize // batch_size

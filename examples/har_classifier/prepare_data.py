@@ -1,15 +1,25 @@
 """Prepare the UCI HAR Dataset.
 
-Output (under examples/har_classifier/data/):
+Output (under examples/har_classifier/data/, or --out-dir):
   train_x.npy  shape [N_train, 9, 128] float32
   train_y.npy  shape [N_train]         int32  values 0..5
   val_x.npy, val_y.npy   (a random 10% of train, seeded by SPLIT_SEED -- not by subject)
   test_x.npy, test_y.npy
 
+--no-val writes the split for runs that need every official train subject and no
+validation monitor (trainers run with NO_VAL=1 HAR_DATA_DIR=<out-dir>): train is the
+whole official train partition in file order, test the official test partition
+unchanged, and no val_*.npy. Its default out-dir is examples/har_classifier/data_noval/,
+so the default split above is never overwritten. It refuses an out-dir that already
+holds val_*.npy: a run without NO_VAL would silently evaluate on that stale split.
+
+The raw download always stays under examples/har_classifier/data/raw/.
+
 Channels: body_acc_{x,y,z}, body_gyro_{x,y,z}, total_acc_{x,y,z}.
 """
 from __future__ import annotations
 
+import argparse
 import sys
 import urllib.request
 import zipfile
@@ -64,12 +74,41 @@ def _load_partition(partition: str) -> tuple[np.ndarray, np.ndarray]:
     return x, y
 
 
-def main() -> None:
+def out_dir_for(no_val: bool, out_dir: Path | None) -> Path:
+    if out_dir is not None:
+        return out_dir
+    return HERE / "data_noval" if no_val else DATA_DIR
+
+
+def main(argv: list[str] | None = None) -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
+    ap.add_argument("--no-val", action="store_true",
+                    help="write the full official train partition and no val split")
+    ap.add_argument("--out-dir", type=Path, default=None,
+                    help="output directory (default: data/, or data_noval/ with --no-val)")
+    args = ap.parse_args(argv)
+    out_dir = out_dir_for(args.no_val, args.out_dir)
+
+    if args.no_val:
+        stale = [p.name for p in (out_dir / "val_x.npy", out_dir / "val_y.npy") if p.exists()]
+        if stale:
+            sys.exit(f"prepare_data: {out_dir} already holds {', '.join(stale)}; a run without "
+                     f"NO_VAL would evaluate on it next to the no-val train split. Remove it or "
+                     f"choose another --out-dir.")
+
     _download_if_missing()
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
 
     train_x, train_y = _load_partition("train")
     test_x, test_y = _load_partition("test")
+
+    if args.no_val:
+        np.save(out_dir / "train_x.npy", train_x)
+        np.save(out_dir / "train_y.npy", train_y)
+        np.save(out_dir / "test_x.npy", test_x)
+        np.save(out_dir / "test_y.npy", test_y)
+        print(f"train: {train_x.shape}, test: {test_x.shape}", flush=True)
+        return
 
     # Carve 10% of train as validation, deterministic via SPLIT_SEED.
     rng = np.random.default_rng(SPLIT_SEED)
@@ -79,12 +118,12 @@ def main() -> None:
     val_x, val_y = train_x[val_idx], train_y[val_idx]
     train_x, train_y = train_x[train_idx], train_y[train_idx]
 
-    np.save(DATA_DIR / "train_x.npy", train_x)
-    np.save(DATA_DIR / "train_y.npy", train_y)
-    np.save(DATA_DIR / "val_x.npy", val_x)
-    np.save(DATA_DIR / "val_y.npy", val_y)
-    np.save(DATA_DIR / "test_x.npy", test_x)
-    np.save(DATA_DIR / "test_y.npy", test_y)
+    np.save(out_dir / "train_x.npy", train_x)
+    np.save(out_dir / "train_y.npy", train_y)
+    np.save(out_dir / "val_x.npy", val_x)
+    np.save(out_dir / "val_y.npy", val_y)
+    np.save(out_dir / "test_x.npy", test_x)
+    np.save(out_dir / "test_y.npy", test_y)
     print(f"train: {train_x.shape}, val: {val_x.shape}, test: {test_x.shape}", flush=True)
 
 

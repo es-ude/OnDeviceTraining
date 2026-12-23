@@ -163,6 +163,43 @@ printed only when at least one epoch produced a finite validation loss (i.e.
 a snapshot exists — divergence in epoch 0 leaves no snapshot, and the five
 `best_val_*` / `*_at_best_val` fields are `null`).
 
+### Training without a val split, the data directory and the CONFIG line
+
+The three SGD trainers (`train_c_har_classifier`, `_sym`, `_bfp`) share two data
+knobs (`har_env.h`):
+
+| knob | default | meaning |
+|---|---|---|
+| `HAR_DATA_DIR` | `examples/har_classifier/data` | directory of `{train,val,test}_{x,y}.npy` (relative paths resolve against the cwd); the BFP trainer's pre-converted data lives under `<HAR_DATA_DIR>/bfp_m<m>_e<e>_w<wire>/`. A path that does not fit the trainers' buffers stops the run (exit 1) |
+| `NO_VAL` | unset | `1`: no val split. The trainer never opens `val_*` (npy or odta), evaluates nothing per epoch, and logs `"val_loss": null, "val_acc": null` in every epoch; the stdout epoch line drops its val fields. `train_c` takes no best-val snapshot (the five `best_val_*` fields stay `null`). The SYM and BFP trainers' initial-loss gate reads train batch 0 (the first 64 train rows, file order) and prints `initial_train_batch0_loss=…` instead of `initial_val_loss=…`; the test split is never used for monitoring. Unset, empty or `0` keep the val split; any other value stops the run |
+
+`prepare_data.py --no-val [--out-dir DIR]` writes the matching split: the whole
+official train partition (all 21 train subjects, in file order) as `train_*`, the
+official test partition unchanged as `test_*`, and no `val_*`. `DIR` defaults to
+`examples/har_classifier/data_noval/`; the script refuses a `DIR` that already holds
+`val_*.npy`. Train on it with:
+
+```bash
+uv run examples/har_classifier/prepare_data.py --no-val
+NO_VAL=1 HAR_DATA_DIR=examples/har_classifier/data_noval ./build/examples/examples/har_classifier/train_c_har_classifier
+```
+
+Each trainer prints exactly one machine-readable `CONFIG` line (keys in this order,
+`lr` and `momentum` with six decimals) once the data is loaded, before training:
+
+| trainer | keys |
+|---|---|
+| `train_c_har_classifier` | `lr momentum batch_size reshuffle epochs seed train_rows steps_per_epoch test_rows` |
+| `train_c_har_classifier_sym` | `sym_bits sym_wires sym_bwd lr momentum epochs seed group_mode group_size weight_dtype sym_rounding train_rows steps_per_epoch test_rows` |
+| `train_c_har_classifier_bfp` | `mantissa_bits exponent_bits weight_block wire_block bfp_math bfp_grads bfp_state bfp_rounding bfp_head lr momentum epochs seed train_rows steps_per_epoch test_rows` |
+
+`steps_per_epoch = train_rows / batch` (integer division: the train loader drops the
+last partial batch; `train_c` uses the initial `BATCH_SIZE`). `train_c` prints no
+`CONFIG` line under `BIT_PARITY`, `DUMP_PROBLEM` or `DRY_PLAN` (their stdout is
+machine-read), and `train_c_har_classifier_bfp --write-bfp-data` prints none either.
+The JSON `config` mirrors the split as `train_rows`, `steps_per_epoch`, `test_rows`
+and `no_val` (0/1).
+
 ## Packed-SYM weight trainer
 
 A second trainer, `train_c_har_classifier_sym` (source `train_c_sym.c`), trains

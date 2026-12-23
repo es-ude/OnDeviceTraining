@@ -36,7 +36,7 @@
  *     serialization truth).
  *
  * SYM_BITS / SYM_WIRES / SYM_BWD / SEED / LR / MOMENTUM / EPOCHS / LOG_PATH
- * are env-overridable. */
+ * / NO_VAL / HAR_DATA_DIR (har_env.h) are env-overridable. */
 
 #include <errno.h>
 #include <math.h>
@@ -83,6 +83,7 @@
 #include "TraceApi.h"
 #include "TrainingLoopApi.h"
 
+#include "har_env.h"
 #include "mem_instrument.h"
 #include "param_gate.h"
 
@@ -121,6 +122,7 @@ static int g_symBwd = 0;            /* SYM_BWD=1 -> SYM_INT32 dW/db/dx math, any
 static int g_useCosine = 0;         /* LR_SCHEDULE=cosine */
 static float g_lrMin = 0.0f;        /* LR_MIN (cosine floor) */
 static optimizer_t *g_optim = NULL; /* for per-epoch LR logging in epochCallback */
+static bool g_noVal = false;        /* NO_VAL: no val split, no per-epoch evaluation */
 
 /* Group-quant PR5 axis (#300): GROUP_MODE/GROUP_SIZE/WEIGHT_DTYPE env knobs.
  * groupModeSweep_t / groupShape_t / qShapeView_t and the shape helpers live
@@ -186,25 +188,39 @@ static tensorArray_t *buildOneHotLabels(tensorArray_t *intLabels) {
     return out;
 }
 
+/* Under NO_VAL the val files are never opened and g_valDataset stays empty. */
 static void initDataSets(void) {
-    tensorArray_t *trainItems = npyLoad("examples/har_classifier/data/train_x.npy");
-    tensorArray_t *trainLabelsRaw = npyLoad("examples/har_classifier/data/train_y.npy");
+    char path[1024];
+    harSplitPath(path, sizeof(path), "train", "x");
+    tensorArray_t *trainItems = npyLoad(path);
+    harSplitPath(path, sizeof(path), "train", "y");
+    tensorArray_t *trainLabelsRaw = npyLoad(path);
     g_trainDataset.items = trainItems;
     g_trainDataset.labels = buildOneHotLabels(trainLabelsRaw);
 
-    tensorArray_t *valItems = npyLoad("examples/har_classifier/data/val_x.npy");
-    tensorArray_t *valLabelsRaw = npyLoad("examples/har_classifier/data/val_y.npy");
-    g_valDataset.items = valItems;
-    g_valDataset.labels = buildOneHotLabels(valLabelsRaw);
+    if (!g_noVal) {
+        harSplitPath(path, sizeof(path), "val", "x");
+        tensorArray_t *valItems = npyLoad(path);
+        harSplitPath(path, sizeof(path), "val", "y");
+        tensorArray_t *valLabelsRaw = npyLoad(path);
+        g_valDataset.items = valItems;
+        g_valDataset.labels = buildOneHotLabels(valLabelsRaw);
+    }
 
-    tensorArray_t *testItems = npyLoad("examples/har_classifier/data/test_x.npy");
-    tensorArray_t *testLabelsRaw = npyLoad("examples/har_classifier/data/test_y.npy");
+    harSplitPath(path, sizeof(path), "test", "x");
+    tensorArray_t *testItems = npyLoad(path);
+    harSplitPath(path, sizeof(path), "test", "y");
+    tensorArray_t *testLabelsRaw = npyLoad(path);
     g_testDataset.items = testItems;
     g_testDataset.labels = buildOneHotLabels(testLabelsRaw);
 }
 
 static sample_t *getTrainSample(size_t id) {
     return npyGetSample(&g_trainDataset, id);
+}
+/* The initial-loss gate's set under NO_VAL: train batch 0 in file order (never the test split). */
+static size_t getTrainBatch0Size(void) {
+    return g_trainDataset.items->size < BATCH ? g_trainDataset.items->size : BATCH;
 }
 static sample_t *getValSample(size_t id) {
     return npyGetSample(&g_valDataset, id);
@@ -554,11 +570,16 @@ static void epochCallback(epochInfo_t info, epochStats_t evalStats) {
         if (!g_first_epoch) {
             fprintf(g_log_file, ",\n");
         }
-        fprintf(g_log_file,
-                "    {\"epoch\": %zu, \"step_losses\": [], \"train_loss\": %.6f, "
-                "\"val_loss\": %.6f, \"val_acc\": %.6f, \"wall_s\": %.4f, \"lr\": %.8f",
-                info.epoch, (double)info.trainLoss, (double)evalStats.loss,
-                (double)evalStats.accuracy, wall_s,
+        /* Keyed on NO_VAL, never on NaN: a diverged run with a val split keeps logging its nan. */
+        fprintf(g_log_file, "    {\"epoch\": %zu, \"step_losses\": [], \"train_loss\": %.6f, ",
+                info.epoch, (double)info.trainLoss);
+        if (g_noVal) {
+            fprintf(g_log_file, "\"val_loss\": null, \"val_acc\": null, ");
+        } else {
+            fprintf(g_log_file, "\"val_loss\": %.6f, \"val_acc\": %.6f, ", (double)evalStats.loss,
+                    (double)evalStats.accuracy);
+        }
+        fprintf(g_log_file, "\"wall_s\": %.4f, \"lr\": %.8f", wall_s,
                 (double)optimizerFunctions[g_optim->type].getLr(g_optim));
         if (g_trackMovement) {
             fprintf(g_log_file, ", \"codes_changed_frac\": %.6f", codeMovementFraction());
@@ -568,9 +589,14 @@ static void epochCallback(epochInfo_t info, epochStats_t evalStats) {
     }
     g_first_epoch = 0;
 
-    fprintf(stdout, "epoch %zu: train_loss=%.4f val_loss=%.4f val_acc=%.4f wall_s=%.2f\n",
-            info.epoch, (double)info.trainLoss, (double)evalStats.loss, (double)evalStats.accuracy,
-            wall_s);
+    if (g_noVal) {
+        fprintf(stdout, "epoch %zu: train_loss=%.4f wall_s=%.2f\n", info.epoch,
+                (double)info.trainLoss, wall_s);
+    } else {
+        fprintf(stdout, "epoch %zu: train_loss=%.4f val_loss=%.4f val_acc=%.4f wall_s=%.2f\n",
+                info.epoch, (double)info.trainLoss, (double)evalStats.loss,
+                (double)evalStats.accuracy, wall_s);
+    }
     fflush(stdout);
 
     clock_gettime(CLOCK_MONOTONIC, &g_epoch_t0);
@@ -668,6 +694,7 @@ static void runOdtsRoundtrip(layer_t **model, dataLoader_t *testLoader, epochSta
 }
 
 int main(void) {
+    g_noVal = harNoVal();
     g_symBits = envInt("SYM_BITS", g_symBits);
     g_symWires = envInt("SYM_WIRES", g_symWires);
     g_symBwd = envInt("SYM_BWD", g_symBwd);
@@ -784,12 +811,6 @@ int main(void) {
                                                                    : "tensor";
     int groupSizeForLog = (g_groupMode == GROUP_MODE_SIZE) ? g_groupSize : 0;
 
-    fprintf(stdout,
-            "CONFIG sym_bits=%d sym_wires=%d sym_bwd=%d lr=%.5f momentum=%.3f epochs=%d seed=%u "
-            "group_mode=%s group_size=%d weight_dtype=%s sym_rounding=%s\n",
-            g_symBits, g_symWires, g_symBwd, (double)g_lr, (double)g_momentum, g_epochs, g_seed,
-            groupModeStr, groupSizeForLog, weightDtypeStr, symRoundingStr);
-
 #ifdef ODT_MEM_PROFILE
     /* Reset the heap counter to 0 BEFORE the first allocation so dataset_b is
      * counted from a clean baseline; env reads / printf above allocate nothing
@@ -802,6 +823,18 @@ int main(void) {
 #ifdef ODT_MEM_PROFILE
     size_t markDataset = memProfileMark(); /* dataset_b */
 #endif
+
+    /* After the data load: the split sizes are part of the machine-read line. */
+    const size_t trainRows = getTrainSize();
+    const size_t stepsPerEpoch = trainRows / BATCH; /* dropLast */
+    const size_t testRows = getTestSize();
+    fprintf(stdout,
+            "CONFIG sym_bits=%d sym_wires=%d sym_bwd=%d lr=%.6f momentum=%.6f epochs=%d seed=%u "
+            "group_mode=%s group_size=%d weight_dtype=%s sym_rounding=%s train_rows=%zu "
+            "steps_per_epoch=%zu test_rows=%zu\n",
+            g_symBits, g_symWires, g_symBwd, (double)g_lr, (double)g_momentum, g_epochs, g_seed,
+            groupModeStr, groupSizeForLog, weightDtypeStr, symRoundingStr, trainRows, stepsPerEpoch,
+            testRows);
 
     symQuant_t sq = {
         .floatQ = quantizationInitFloat(),
@@ -844,21 +877,28 @@ int main(void) {
 
     dataLoader_t *trainLoader = dataLoaderInit(getTrainSample, getTrainSize, BATCH, NULL, NULL,
                                                /*shuffle*/ true, /*dropLast*/ true);
-    dataLoader_t *valLoader = dataLoaderInit(getValSample, getValSize, 1, NULL, NULL,
-                                             /*shuffle*/ false, /*dropLast*/ true);
+    dataLoader_t *valLoader = g_noVal ? NULL
+                                      : dataLoaderInit(getValSample, getValSize, 1, NULL, NULL,
+                                                       /*shuffle*/ false, /*dropLast*/ true);
     dataLoader_t *testLoader = dataLoaderInit(getTestSample, getTestSize, 1, NULL, NULL,
                                               /*shuffle*/ false, /*dropLast*/ true);
 
     /* ---- Gate: sane initial loss (~ln(6)=1.7918 for 6-class near-uniform) -- */
+    /* Without a val split the gate reads train batch 0; the test split stays untouched. */
+    dataLoader_t *gateLoader =
+        g_noVal ? dataLoaderInit(getTrainSample, getTrainBatch0Size, 1, NULL, NULL,
+                                 /*shuffle*/ false, /*dropLast*/ true)
+                : valLoader;
+    const char *gateName = g_noVal ? "initial_train_batch0" : "initial_val";
     epochStats_t initStats =
-        evaluationEpochWithMetrics(&MODEL_CHAIN(model, MODEL_SIZE), CROSS_ENTROPY, valLoader,
+        evaluationEpochWithMetrics(&MODEL_CHAIN(model, MODEL_SIZE), CROSS_ENTROPY, gateLoader,
                                    inferenceWithLoss, REDUCTION_MEAN, 0);
-    fprintf(stdout, "initial_val_loss=%.6f initial_val_acc=%.6f (expected ~%.4f)\n",
-            (double)initStats.loss, (double)initStats.accuracy, log(6.0));
+    fprintf(stdout, "%s_loss=%.6f %s_acc=%.6f (expected ~%.4f)\n", gateName, (double)initStats.loss,
+            gateName, (double)initStats.accuracy, log(6.0));
     fflush(stdout);
     if (!(fabs((double)initStats.loss - log(6.0)) < 0.25)) {
-        fprintf(stderr, "GATE FAIL: initial val loss %.6f not near ln(6)=%.4f\n",
-                (double)initStats.loss, log(6.0));
+        fprintf(stderr, "GATE FAIL: initial %s loss %.6f not near ln(6)=%.4f\n",
+                g_noVal ? "train batch 0" : "val", (double)initStats.loss, log(6.0));
         return 2;
     }
 
@@ -926,16 +966,18 @@ int main(void) {
                     "\"momentum\": %.6f, \"seed\": %u, "
                     "\"lr_schedule\": \"%s\", \"lr_min\": %.6f, "
                     "\"weight_dtype\": \"%s\", \"group_mode\": \"%s\", \"group_size\": %d, "
+                    "\"train_rows\": %zu, \"steps_per_epoch\": %zu, \"test_rows\": %zu, "
+                    "\"no_val\": %d, "
                     "\"groups_resolved\": {\"conv1\": [%zu, %zu], \"conv2\": [%zu, %zu], "
                     "\"conv3\": [%zu, %zu], \"linear\": [%zu, %zu]}, "
                     "\"group_overhead_b\": %zu%s},\n  \"epochs\": [\n",
                     g_symBits, g_symWires, g_symBwd, g_epochs, BATCH, (double)g_lr,
                     (double)g_momentum, g_seed, g_useCosine ? "cosine" : "none", (double)g_lrMin,
-                    weightDtypeStr, groupModeStr, groupSizeForLog, groupInfo.conv1.numGroups,
-                    groupInfo.conv1.groupSize, groupInfo.conv2.numGroups, groupInfo.conv2.groupSize,
-                    groupInfo.conv3.numGroups, groupInfo.conv3.groupSize,
-                    groupInfo.linear.numGroups, groupInfo.linear.groupSize, groupInfo.overheadBytes,
-                    odtsRoundtripFrag);
+                    weightDtypeStr, groupModeStr, groupSizeForLog, trainRows, stepsPerEpoch,
+                    testRows, g_noVal ? 1 : 0, groupInfo.conv1.numGroups, groupInfo.conv1.groupSize,
+                    groupInfo.conv2.numGroups, groupInfo.conv2.groupSize, groupInfo.conv3.numGroups,
+                    groupInfo.conv3.groupSize, groupInfo.linear.numGroups,
+                    groupInfo.linear.groupSize, groupInfo.overheadBytes, odtsRoundtripFrag);
         }
     }
 

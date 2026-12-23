@@ -1,5 +1,7 @@
 #define SOURCE_FILE "UNIT_TEST_STATE_DICT_API"
 
+#include "Conv1d.h"
+#include "Conv1dApi.h"
 #include "DeathTest.h"
 #include "LayerCommon.h"
 #include "LayerNorm.h"
@@ -121,6 +123,29 @@ void testModelLoadStateDictRejectsAMultiHeadAttentionModel(void) {
     freeQuantization(q);
 }
 
+/* An entry holds the conv's w, which the next forward overwrites from v and g: the load refuses
+ * the model before it reads an entry (NULL buffers here would fail the entry check otherwise). */
+void testLoadStateDictRefusesAWeightNormConv(void) {
+    quantization_t *q = quantizationInitFloat();
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, q);
+    const rngKey_t key = rngFold(rngKeyFromSeed(1u), RNG_TAG_INIT, 0u);
+    layer_t *model[] = {conv1dLayerInit(&(conv1dInit_t){.inChannels = 2,
+                                                        .outChannels = 3,
+                                                        .kernelSize = 3,
+                                                        .weightInit.key = &key,
+                                                        .weightNorm = true},
+                                        &lq)};
+    stateDictEntry_t entries[] = {{.name = "conv", .weightData = NULL, .biasData = NULL}};
+
+    ASSERT_EXITS_WITH_OUTPUT(
+        1, "layer is a weight-normed Conv1d: load v and g through forEachTrainableParameter",
+        modelLoadStateDict(&MODEL_CHAIN(model, 1), entries, 1));
+
+    freeConv1dLayer(model[0]);
+    freeQuantization(q);
+}
+
 /* A bad entry is reported by its name. */
 void testModelLoadStateDictRejectsEntryWithoutWeightData(void) {
     quantization_t *q = quantizationInitFloat();
@@ -175,6 +200,7 @@ int main(void) {
     RUN_TEST(testModelLoadStateDictRejectsEntryCountMismatch);
     RUN_TEST(testModelLoadStateDictRejectsAMultiHeadAttentionModel);
     RUN_TEST(testModelLoadStateDictRejectsEntryWithoutWeightData);
+    RUN_TEST(testLoadStateDictRefusesAWeightNormConv);
     RUN_TEST(testModelLoadStateDictTreatsLayerNormAsParameterLayer);
     return UNITY_END();
 }

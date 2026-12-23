@@ -173,6 +173,49 @@ void testWalkPassesALastStepLayer(void) {
     freeLastStepLayer(layers[0]);
 }
 
+/* A weight-normed conv trains v and g, never the derived w: the walk gives v (weight role), g,
+ * then the bias. A plain conv beside it still gives its weights and bias. */
+void testWalkVisitsVThenGThenBiasOfAWeightNormConv(void) {
+    const rngKey_t key = rngKeyFromSeed(7u);
+    layer_t *layers[] = {conv1dLayerInit(&(conv1dInit_t){.inChannels = 2,
+                                                         .outChannels = 3,
+                                                         .kernelSize = 3,
+                                                         .weightInit.key = &key,
+                                                         .weightNorm = true},
+                                         &g_lq),
+                         conv1dLayerInit(&(conv1dInit_t){.inChannels = 3,
+                                                         .outChannels = 3,
+                                                         .kernelSize = 3,
+                                                         .weightInit.key = &key},
+                                         &g_lq)};
+    visitLog_t log = {0};
+
+    forEachTrainableParameter(&MODEL_CHAIN(layers, 2), recordVisit, &log);
+
+    const conv1dConfig_t *normed = layers[0]->config->conv1d;
+    const conv1dConfig_t *plain = layers[1]->config->conv1d;
+    const struct {
+        size_t layerIndex;
+        paramRole_t role;
+        parameter_t *parameter;
+    } expected[] = {
+        {0, PARAM_ROLE_WEIGHT, normed->weightNorm->v},
+        {0, PARAM_ROLE_WEIGHT_NORM_G, normed->weightNorm->g},
+        {0, PARAM_ROLE_BIAS, normed->bias},
+        {1, PARAM_ROLE_WEIGHT, plain->weights},
+        {1, PARAM_ROLE_BIAS, plain->bias},
+    };
+    const size_t numExpected = sizeof(expected) / sizeof(expected[0]);
+    TEST_ASSERT_EQUAL_size_t(numExpected, log.count);
+    for (size_t i = 0; i < numExpected; i++) {
+        TEST_ASSERT_EQUAL_size_t(expected[i].layerIndex, log.refs[i].layerIndex);
+        TEST_ASSERT_EQUAL_INT(expected[i].role, log.refs[i].role);
+        TEST_ASSERT_EQUAL_PTR(expected[i].parameter, log.refs[i].parameter);
+    }
+    freeConv1dLayer(layers[1]);
+    freeConv1dLayer(layers[0]);
+}
+
 int main(void) {
     g_q = quantizationInitFloat();
     layerQuantInitUniform(&g_lq, g_q);
@@ -181,5 +224,6 @@ int main(void) {
     RUN_TEST(testWalkCountMatchesCalcTotalNumberOfStates);
     RUN_TEST(testParameterWalkGivesEmbeddingRoleToClsAndPos);
     RUN_TEST(testWalkPassesALastStepLayer);
+    RUN_TEST(testWalkVisitsVThenGThenBiasOfAWeightNormConv);
     return UNITY_END();
 }

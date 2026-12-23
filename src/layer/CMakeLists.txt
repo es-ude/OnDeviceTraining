@@ -1,6 +1,19 @@
+add_library(Conv1dWeightNorm Conv1dWeightNorm.c)
+target_include_directories(Conv1dWeightNorm PUBLIC include)
+target_link_libraries(Conv1dWeightNorm PRIVATE
+        ArithmeticType
+        Common
+        ExecuteOp
+        Quantization
+        Rounding
+        Tensor
+        m
+)
+
 add_library(Conv1d Conv1d.c)
 target_include_directories(Conv1d PUBLIC include)
 target_link_libraries(Conv1d PRIVATE
+        Conv1dWeightNorm
         Scratch
         Reduce
         DyadicScale

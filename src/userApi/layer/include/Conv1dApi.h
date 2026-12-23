@@ -1,6 +1,8 @@
 #ifndef CONV1DAPI_H
 #define CONV1DAPI_H
 
+#include <stdbool.h>
+
 #include "Kernel.h"
 #include "Layer.h"
 
@@ -33,6 +35,9 @@ typedef struct conv1dInit {
     bias_t bias;             /* BIAS_DEFAULT (0) → resolves to true (PyTorch parity) */
     weightInit_t weightInit; /* zero-init → INIT_DEFAULT (PyTorch kaiming a=√5) */
     trainable_t trainable;   /* zero-init → TRAINABLE_DEFAULT (trainable) */
+    bool weightNorm; /* false (zero-init): plain conv. true: w = g · v / ||v|| per output channel;
+                        v takes weightInit's draw, g = ||v|| (w starts equal to v); FLOAT32
+                        parameter storage only; exits on a frozen layer */
 } conv1dInit_t;
 
 /*! Arithmetic slots are copied by value. Borrowing keeps the outputQ and
@@ -48,8 +53,8 @@ layer_t *conv1dLayerInit(conv1dInit_t *init, layerQuant_t *lq);
  *  to right after the call; freeConv1dLayer tears the copies down. */
 layer_t *conv1dLayerInitOwning(conv1dInit_t *init, layerQuant_t *lq);
 
-/*! Frees everything the factory allocated, plus outputQ/propLossQ when the
- *  layer owns them. */
+/*! Frees everything the factory allocated (with weight norm also v, g and their grads), plus
+ *  outputQ/propLossQ when the layer owns them. */
 void freeConv1dLayer(layer_t *conv1dLayer);
 
 #endif // CONV1DAPI_H

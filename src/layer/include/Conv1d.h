@@ -7,6 +7,7 @@
 #include <stdlib.h>
 
 #include "ArithmeticType.h"
+#include "Conv1dWeightNorm.h"
 #include "ExecuteOp.h"
 #include "Kernel.h"
 #include "Layer.h"
@@ -35,6 +36,13 @@ typedef struct conv1dConfig {
     bool frozen; /* no parameter-gradient buffers; optimizer collection, state allocation
                     and backward weight/bias-grad ops skip this layer, but input gradients
                     still propagate */
+
+    /* NULL = plain conv. Else weights is the derived w = g * v / ||v||, rewritten by every
+     * forward (FLOAT32 math), and weights->grad is the persistent dW of one backward, written
+     * fresh; v->grad and g->grad accumulate under weightGradAccMode. v and g train, w does not.
+     * Only on a trainable layer. Since every forward, inference included, writes w, concurrent
+     * forwards on one weight-normed layer race: give each thread its own layer. */
+    conv1dWeightNorm_t *weightNorm;
 } conv1dConfig_t;
 
 /*! The geometry contract forward/backward rely on: stride and dilation >= 1, groups dividing
@@ -56,8 +64,9 @@ void conv1dBackward(layer_t *layer, tensor_t *forwardInput, tensor_t *lossGrad, 
 
 /* Weight / bias gradients without the rest of conv1dBackward. Both pairs run the config's own
  * weightGradMath / biasGradMath slot (the name does not choose the arithmetic) and accumulate into
- * cfg->weights->grad / cfg->bias->grad under the layer's accumulate modes. Under ARITH_BFP the
- * weights must be BFP-stored: conv1dBackward checks it, these entries do not. */
+ * cfg->weights->grad / cfg->bias->grad under the layer's accumulate modes (a weight-normed conv
+ * writes its dW instead and leaves v and g alone). Under ARITH_BFP the weights must be
+ * BFP-stored: conv1dBackward checks it, these entries do not. */
 void conv1dCalcWeightGradsSymInt32(conv1dConfig_t *cfg, tensor_t *forwardInput, tensor_t *lossGrad,
                                    const rngKey_t *key);
 void conv1dCalcBiasGradsSymInt32(conv1dConfig_t *cfg, tensor_t *lossGrad, const rngKey_t *key);

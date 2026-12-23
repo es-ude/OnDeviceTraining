@@ -10,6 +10,7 @@
 #include "CheckedSize.h"
 #include "Common.h"
 #include "Conv1dKernel.h"
+#include "Conv1dWeightNorm.h"
 #include "ConvTranspose1dKernel.h"
 #include "ExecuteOp.h"
 #include "Layer.h"
@@ -72,6 +73,7 @@ void initConv1dConfigWithWeightsAndBias(conv1dConfig_t *conv1dConfig, kernel_t *
     conv1dConfig->weightGradAccMode = OUT_ACC_DYNAMIC_RESCALE;
     conv1dConfig->biasGradAccMode = OUT_ACC_DYNAMIC_RESCALE;
     conv1dConfig->frozen = false;
+    conv1dConfig->weightNorm = NULL;
     conv1dValidateConfig(conv1dConfig, "Conv1d");
 }
 
@@ -140,7 +142,13 @@ enum {
     CONV1D_OP_WEIGHT_GRAD = 1,
     CONV1D_OP_BIAS_GRAD = 2,
     CONV1D_OP_PROP_LOSS = 3,
+    CONV1D_OP_WN_WEIGHT = 4,
+    CONV1D_OP_WN_G_GRAD = 5,
+    CONV1D_OP_WN_V_GRAD = 6,
 };
+
+/* Weight norm's own math: FLOAT32, whatever the conv's slots say. */
+static const arithmetic_t WEIGHT_NORM_MATH = {.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY};
 
 static void conv1dForwardOps(layer_t *layer, tensor_t *input, tensor_t *output,
                              const layerExec_t *exec) {
@@ -173,6 +181,21 @@ static void conv1dForwardOps(layer_t *layer, tensor_t *input, tensor_t *output,
             exit(1);
         }
         bfpAnchor = weightTensor->quantization->qConfig;
+    }
+
+    /* w from v and g before every forward, eval included, so a forward never sees a w older than
+     * the last update. */
+    if (cfg->weightNorm != NULL) {
+        executeOpDesc(&conv1dWeightNormWeightOp,
+                      &(opBind_t){
+                          .inputs = {cfg->weightNorm->v->param, cfg->weightNorm->g->param},
+                          .nInputs = 2,
+                          .arithmetic = WEIGHT_NORM_MATH,
+                          .mode = OUT_WRITE,
+                          .key = layerExecOpKey(exec, RNG_TAG_FORWARD, CONV1D_OP_WN_WEIGHT, &opKey),
+                          .scratch = layerExecScratch(exec),
+                      },
+                      weightTensor);
     }
 
     executeOpDesc(&conv1dForwardOp,
@@ -607,6 +630,12 @@ static const opDesc_t conv1dWeightGradOp = {
     .stage = OP_STAGE_AT_ANCHOR,
 };
 
+/* A weight-normed conv's dW is the input of its v and g grads, written fresh by every backward:
+ * only those two accumulate. A plain conv accumulates dW under its own mode. */
+static outputMode_t conv1dWeightGradMode(const conv1dConfig_t *cfg) {
+    return cfg->weightNorm != NULL ? OUT_WRITE : cfg->weightGradAccMode;
+}
+
 /* Runs the weight-grad op under the config's own weightGradMath, whichever
  * entry called it. The BFP width anchor is the weight's qConfig, read
  * unchecked: an ARITH_BFP slot needs BFP-stored weights, which conv1dBackward
@@ -618,7 +647,7 @@ static void conv1dWeightGradEmit(const conv1dConfig_t *cfg, tensor_t *forwardInp
                       .inputs = {forwardInput, lossGrad},
                       .nInputs = 2,
                       .arithmetic = cfg->weightGradMath,
-                      .mode = cfg->weightGradAccMode,
+                      .mode = conv1dWeightGradMode(cfg),
                       .bfpAnchor = cfg->weightGradMath.type == ARITH_BFP
                                        ? cfg->weights->param->quantization->qConfig
                                        : NULL,
@@ -978,6 +1007,33 @@ static void conv1dBackwardOps(layer_t *layer, tensor_t *forwardInput, tensor_t *
         conv1dWeightGradEmit(cfg, forwardInput, lossGrad,
                              layerExecOpKey(exec, RNG_TAG_BACKWARD, CONV1D_OP_WEIGHT_GRAD, &opKey),
                              layerExecScratch(exec));
+        if (cfg->weightNorm != NULL) {
+            tensor_t *dW = cfg->weights->grad;
+            parameter_t *v = cfg->weightNorm->v;
+            parameter_t *g = cfg->weightNorm->g;
+            executeOpDesc(
+                &conv1dWeightNormGGradOp,
+                &(opBind_t){
+                    .inputs = {dW, v->param},
+                    .nInputs = 2,
+                    .arithmetic = WEIGHT_NORM_MATH,
+                    .mode = cfg->weightGradAccMode,
+                    .key = layerExecOpKey(exec, RNG_TAG_BACKWARD, CONV1D_OP_WN_G_GRAD, &opKey),
+                    .scratch = layerExecScratch(exec),
+                },
+                g->grad);
+            executeOpDesc(
+                &conv1dWeightNormVGradOp,
+                &(opBind_t){
+                    .inputs = {dW, v->param, g->param},
+                    .nInputs = 3,
+                    .arithmetic = WEIGHT_NORM_MATH,
+                    .mode = cfg->weightGradAccMode,
+                    .key = layerExecOpKey(exec, RNG_TAG_BACKWARD, CONV1D_OP_WN_V_GRAD, &opKey),
+                    .scratch = layerExecScratch(exec),
+                },
+                v->grad);
+        }
         if (cfg->bias) {
             conv1dBiasGradEmit(cfg, lossGrad,
                                layerExecOpKey(exec, RNG_TAG_BACKWARD, CONV1D_OP_BIAS_GRAD, &opKey),
@@ -1036,15 +1092,28 @@ size_t conv1dForwardScratchBytes(layer_t *layer, tensor_t *const *in, uint8_t k,
     const conv1dConfig_t *cfg = layer->config->conv1d;
     tensor_t *weights = cfg->weights->param;
     tensor_t *bias = cfg->bias != NULL ? cfg->bias->param : NULL;
-    return executeOpDescScratchBytes(&conv1dForwardOp,
-                                     &(opBind_t){
-                                         .inputs = {in[0], weights, bias},
-                                         .nInputs = bias != NULL ? 3 : 2,
-                                         .arithmetic = cfg->forwardMath,
-                                         .mode = OUT_WRITE,
-                                         .bfpAnchor = conv1dSizingAnchor(weights),
-                                     },
-                                     out);
+    size_t bytes = executeOpDescScratchBytes(&conv1dForwardOp,
+                                             &(opBind_t){
+                                                 .inputs = {in[0], weights, bias},
+                                                 .nInputs = bias != NULL ? 3 : 2,
+                                                 .arithmetic = cfg->forwardMath,
+                                                 .mode = OUT_WRITE,
+                                                 .bfpAnchor = conv1dSizingAnchor(weights),
+                                             },
+                                             out);
+    if (cfg->weightNorm != NULL) {
+        bytes = odtScratchMax(
+            bytes, executeOpDescScratchBytes(
+                       &conv1dWeightNormWeightOp,
+                       &(opBind_t){
+                           .inputs = {cfg->weightNorm->v->param, cfg->weightNorm->g->param},
+                           .nInputs = 2,
+                           .arithmetic = WEIGHT_NORM_MATH,
+                           .mode = OUT_WRITE,
+                       },
+                       weights));
+    }
+    return bytes;
 }
 
 size_t conv1dBackwardScratchBytes(layer_t *layer, tensor_t *const *in, uint8_t k, tensor_t *dy,
@@ -1061,10 +1130,33 @@ size_t conv1dBackwardScratchBytes(layer_t *layer, tensor_t *const *in, uint8_t k
                                               .inputs = {in[0], dy},
                                               .nInputs = 2,
                                               .arithmetic = cfg->weightGradMath,
-                                              .mode = cfg->weightGradAccMode,
+                                              .mode = conv1dWeightGradMode(cfg),
                                               .bfpAnchor = bfpAnchor,
                                           },
                                           cfg->weights->grad);
+        if (cfg->weightNorm != NULL) {
+            tensor_t *dW = cfg->weights->grad;
+            parameter_t *v = cfg->weightNorm->v;
+            parameter_t *g = cfg->weightNorm->g;
+            bytes =
+                odtScratchMax(bytes, executeOpDescScratchBytes(&conv1dWeightNormGGradOp,
+                                                               &(opBind_t){
+                                                                   .inputs = {dW, v->param},
+                                                                   .nInputs = 2,
+                                                                   .arithmetic = WEIGHT_NORM_MATH,
+                                                                   .mode = cfg->weightGradAccMode,
+                                                               },
+                                                               g->grad));
+            bytes = odtScratchMax(bytes,
+                                  executeOpDescScratchBytes(&conv1dWeightNormVGradOp,
+                                                            &(opBind_t){
+                                                                .inputs = {dW, v->param, g->param},
+                                                                .nInputs = 3,
+                                                                .arithmetic = WEIGHT_NORM_MATH,
+                                                                .mode = cfg->weightGradAccMode,
+                                                            },
+                                                            v->grad));
+        }
         if (cfg->bias != NULL) {
             bytes =
                 odtScratchMax(bytes, executeOpDescScratchBytes(&conv1dBiasGradOp,

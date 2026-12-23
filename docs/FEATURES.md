@@ -43,7 +43,7 @@ only) and grouped grad/optimizer-state templates (SYM/ASYM/BFP) are unsupported.
 | Layer | Trainable | FLOAT32 arith | SYM_INT32 arith | BFP arith | Quant params | Quant grads | (De)serialize |
 |---|:--:|:--:|:--:|:--:|:--:|:--:|:--:|
 | `LINEAR` | ✓ | ✓ (last axis, rank ≥ 2) | ✓ native (all 4 ops, rank 2) | ✓ native (all 4 ops, rank 2) | ~ requantize path (#270) | ✓ SYM/ASYM/BFP | ✓ |
-| `CONV1D` | ✓ | ✓ | ✓ native (all 4 ops) | ✓ native (all 4 ops) | ~ requantize path (#270) | ✓ SYM/ASYM/BFP | ✓ |
+| `CONV1D` | ✓ (weight norm: see notes) | ✓ | ✓ native (all 4 ops) | ✓ native (all 4 ops) | ~ requantize path (#270) | ✓ SYM/ASYM/BFP | ✓ (not weight-normed) |
 | `CONV1D_TRANSPOSED` | ✓ | ✓ | ✓ native (all 4 ops) | ✓ native (all 4 ops) | ~ requantize path (#270) | ✓ SYM/ASYM/BFP | ✓ |
 | `CONV2D` | ✓ | ✓ | ✓ native (all 4 ops) | ✓ native (all 4 ops) | ~ requantize path (#270) | ~ SYM/ASYM/BFP (BFP pinned; SYM/ASYM: the shared funnel ACC, untested on Conv2d) | ✓ |
 | `LAYERNORM` | ✓ | ✓ | ✓ native fwd, ~ float-core bwd | ✓ native (fwd+bwd) | ~ SYM_INT32/BFP | ~ SYM/ASYM/BFP (SYM_INT32/BFP bwd only) | ✓ |
@@ -80,6 +80,17 @@ Notes on the qualified cells:
   bit-identity holds for FLOAT32 compute and for inputs that are already quantized,
   each with a FLOAT32 output wire. Conv2d and the pools reject `CAUSAL`; ConvT1d is
   VALID only.
+- **Conv1d weight norm** — `conv1dInit_t.weightNorm = true` (Salimans & Kingma; PyTorch
+  `weight_norm`, dim 0): per output channel `w = g · v / ||v||`, no eps. `v` takes the
+  usual weight draw and `g = ||v||` (FLOAT32 `[Cout]`), so `w` starts equal to `v`. Every
+  forward, eval included, rewrites `w` from `v` and `g`; every backward writes `dW` fresh
+  into `w`'s grad buffer, then accumulates the `g` and `v` grads under `weightGradAccMode`.
+  Weight-norm math is FLOAT32 only (its three funnel ops have no other arm); parameter
+  storage FLOAT32 at build; a frozen layer is refused. The walk order is `v`
+  (`PARAM_ROLE_WEIGHT`), `g` (`PARAM_ROLE_WEIGHT_NORM_G`), bias; `layerParameters` still
+  returns `(w, bias)`. `serializeModel`, `deserializeModel`, `modelLoadStateDict` and
+  `layerLoadWeights` refuse a weight-normed conv before they write or read anything (they hold
+  `w` only); load `v` and `g` through `forEachTrainableParameter`.
 - **FLOAT32 reductions** — batch/time/spatial float32 sums (Reduce mean/variance/sum of
   squares, incl. the float accumulation of the SYM/BFP variance; BatchNorm1d, LayerNorm and
   GroupNorm FLOAT32 backward sums; Linear/Conv1d/Conv1dTransposed/Conv2d FLOAT32 bias grads)
@@ -337,7 +348,8 @@ Notes on the qualified cells:
   term is rescaled by `lr_t/lr_{t-1}`, exactly as in `torch.optim.SGD`),
   optimizer state per trainable parameter (SGD_M: 1 momentum buffer, 0 when
   `momentumFactor == 0`; AdamW: 2, `m`/`v`) over the collected parameter slots
-  (Linear/Conv1d/Conv1dTransposed/Conv2d: 2, or 1 when bias-less; LayerNorm/GroupNorm: 2;
+  (Linear/Conv1d/Conv1dTransposed/Conv2d: 2, or 1 when bias-less; a weight-normed Conv1d:
+  3, `v`, `g`, bias, or 2 when bias-less; LayerNorm/GroupNorm: 2;
   BatchNorm1d: 2 if `affine`, else 0; every other layer and every frozen layer: 0),
   dtype-aware `scaleOptimizerGradients` (O(1) scale fold for SYM_INT32/SYM/ASYM grads;
   O(n) value-domain repack for BFP via `scaleBfpTensorInPlace` — a non-finite factor
@@ -362,7 +374,8 @@ Notes on the qualified cells:
   (coupled L2 for SGD, decoupled for AdamW); momentum, betas, eps and the bias
   correction stay optimizer-wide. `paramSelectNormOrBias` is the ready-made rule
   (biases and norm scale/shift: the parameters that usually get no weight decay,
-  torch's two-group recipe); `paramSelectNoDecay` adds the class token and position
+  torch's two-group recipe; it does not pick weight norm's `g`,
+  `PARAM_ROLE_WEIGHT_NORM_G`); `paramSelectNoDecay` adds the class token and position
   table (`PARAM_ROLE_EMBEDDING`), the ViT/KWT no-decay group. Up to 256 groups; a wrong model, an already-grouped
   parameter, an empty selection, a non-finite or non-positive multiplier, or (SGD) a
   nonzero weight decay on a parameter that takes the integer BFP update fail fast.

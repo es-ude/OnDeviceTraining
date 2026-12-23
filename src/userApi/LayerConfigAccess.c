@@ -355,8 +355,20 @@ static const char *nonFloat32Field(layer_t *layer, bool forwardOnly) {
     }
     case CONV1D: {
         const conv1dConfig_t *c = layer->config->conv1d;
-        return gemmNonFloat32(c->forwardMath, c->weightGradMath, c->biasGradMath, c->propLossMath,
-                              c->outputQ, c->propLossQ, c->weights, c->bias, forwardOnly);
+        const char *field =
+            gemmNonFloat32(c->forwardMath, c->weightGradMath, c->biasGradMath, c->propLossMath,
+                           c->outputQ, c->propLossQ, c->weights, c->bias, forwardOnly);
+        /* Under weight norm, weights is the derived w, FLOAT32 whatever the settings; v (with the
+         * configured grad storage) and g are what the forward reads and the optimizer trains. */
+        if (field == NULL && c->weightNorm != NULL) {
+            field = paramNonFloat32(c->weightNorm->v, "weightNorm.v.param", "weightNorm.v.grad",
+                                    forwardOnly);
+        }
+        if (field == NULL && c->weightNorm != NULL) {
+            field = paramNonFloat32(c->weightNorm->g, "weightNorm.g.param", "weightNorm.g.grad",
+                                    forwardOnly);
+        }
+        return field;
     }
     case CONV1D_TRANSPOSED: {
         const conv1dTransposedConfig_t *c = layer->config->conv1dTransposed;

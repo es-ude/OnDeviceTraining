@@ -3123,6 +3123,40 @@ static void testDeserializeConv1dLoadsCausalPadding(void) {
     freeQuantization(floatQ);
 }
 
+/* A plain conv's file fits a weight-normed skeleton of the same geometry record for record, but
+ * would only fill w, which the next forward overwrites from v and g. */
+static void testDeserializeRefusesAWeightNormConvSkeleton(void) {
+    quantization_t *floatQ = quantizationInitFloat();
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, floatQ);
+    const rngKey_t initKey = rngFold(rngKeyFromSeed(1u), RNG_TAG_INIT, 0u);
+    conv1dInit_t plainInit = {.inChannels = 2,
+                              .outChannels = 3,
+                              .kernelSize = 3,
+                              .bias = true,
+                              .trainable = true,
+                              .weightInit.key = &initKey};
+    conv1dInit_t weightNormInit = plainInit;
+    weightNormInit.weightNorm = true;
+    layer_t *serialLayer = conv1dLayerInitOwning(&plainInit, &lq);
+    layer_t *skeletonLayer = conv1dLayerInitOwning(&weightNormInit, &lq);
+    layer_t *serialModel[] = {serialLayer};
+    layer_t *skeletonModel[] = {skeletonLayer};
+
+    FILE *f = fopen(FILE_PATH, "wb");
+    serializeModel(&MODEL_CHAIN(serialModel, 1), f);
+    fclose(f);
+    f = fopen(FILE_PATH, "rb");
+    ASSERT_EXITS_WITH_OUTPUT(
+        1, "deserializeModel: layer 0 is a weight-normed Conv1d; ODTS has no record for v and g",
+        deserializeModel(&MODEL_CHAIN(skeletonModel, 1), f));
+    fclose(f);
+
+    freeConv1dLayer(skeletonLayer);
+    freeConv1dLayer(serialLayer);
+    freeQuantization(floatQ);
+}
+
 /* The record carries the position table's dims, and forward reads D values per row: a [4, 3]
  * table (and grad) keeps the element count of the skeleton's [3, 4] but its rows are one value
  * short of the 4-long class token. The loader re-runs the factory's geometry rule. */
@@ -3686,6 +3720,7 @@ int main(void) {
     RUN_TEST(testDeserializeMhaRejectsHeadsOtherThanTheSkeletons);
     RUN_TEST(testDeserializeConv1dRejectsGroupsNotDividingOutChannels);
     RUN_TEST(testDeserializeConv1dLoadsCausalPadding);
+    RUN_TEST(testDeserializeRefusesAWeightNormConvSkeleton);
     RUN_TEST(testDeserializeConv1dTransposedRejectsNonValidPadding);
     RUN_TEST(testDeserializeConv1dTransposedRejectsOutputPaddingAtStride);
     RUN_TEST(testDeserializeConv1dTransposedRejectsGroupsNotDividingInChannels);

@@ -143,8 +143,23 @@ static void requireWiringEntry(const char *field, size_t index, uint16_t file, u
     }
 }
 
+/* A Conv1d record would fill w, which a weight-normed conv's next forward overwrites from v and
+ * g: the load would change nothing. */
+static void requireNoWeightNorm(const model_t *m) {
+    for (size_t i = 0; i < m->numLayers; i++) {
+        const layer_t *layer = m->layers[i];
+        if (layer->type == CONV1D && layer->config->conv1d->weightNorm != NULL) {
+            PRINT_ERROR("deserializeModel: layer %zu is a weight-normed Conv1d; ODTS has no "
+                        "record for v and g",
+                        i);
+            exit(1);
+        }
+    }
+}
+
 void deserializeModel(const model_t *m, FILE *f) {
     modelRequireValid(m, "deserializeModel");
+    requireNoWeightNorm(m);
     char magic[4];
     serialReadBytes(magic, 4, f);
     if (memcmp(magic, SERIALIZE_MAGIC, 4) != 0) {

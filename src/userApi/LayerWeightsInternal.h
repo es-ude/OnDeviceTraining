@@ -13,7 +13,8 @@ typedef struct {
 } layerLoadTargets_t;
 
 /*! Both NULL for a layer without loadable parameters (incl. BatchNorm1d
- *  without affine). */
+ *  without affine). Exits on a weight-normed Conv1d, whose pair holds only
+ *  the derived w: both loaders reach this before they read a buffer. */
 layerLoadTargets_t layerLoadTargets(layer_t *layer);
 
 /*! NULL when the buffers fit the targets, else why not: weightData is

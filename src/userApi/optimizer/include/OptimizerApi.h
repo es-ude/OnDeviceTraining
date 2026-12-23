@@ -60,13 +60,15 @@ states_t **initMomentStates(optimizer_t *optim, size_t statesPerParameter,
 
 /* The ready-made group rule: biases and norm-layer scale/shift (PARAM_ROLE_BIAS,
  * PARAM_ROLE_NORM_SCALE, PARAM_ROLE_NORM_SHIFT) -- the parameters that usually
- * get no weight decay. ctx is unused. */
+ * get no weight decay. Neither this rule nor paramSelectNoDecay picks weight norm's g
+ * (PARAM_ROLE_WEIGHT_NORM_G), so g stays with the weights and decays like its v
+ * (examples/har_tcn trains at weight decay 0 and never meets the choice). ctx is unused. */
 bool paramSelectNormOrBias(const paramRef_t *ref, void *ctx);
 
 /* The transformer no-decay group (ViT/KWT): paramSelectNormOrBias plus the class token and
- * position table (PARAM_ROLE_EMBEDDING), so only weight matrices decay. Use it for a model
- * with a ClsPosEmbed layer; paramSelectNormOrBias would put the embeddings in the decayed
- * group. ctx is unused. */
+ * position table (PARAM_ROLE_EMBEDDING), so only weight matrices (and weight norm's g) decay.
+ * Use it for a model with a ClsPosEmbed layer; paramSelectNormOrBias would put the embeddings
+ * in the decayed group. ctx is unused. */
 bool paramSelectNoDecay(const paramRef_t *ref, void *ctx);
 
 /* The type-independent half of sgdMAddGroup/adamWAddGroup: fails fast (exit 1)

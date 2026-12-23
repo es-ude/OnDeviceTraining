@@ -23,6 +23,12 @@ layerLoadTargets_t layerLoadTargets(layer_t *layer) {
         targets.bias = layer->config->linear->bias;
         break;
     case CONV1D:
+        /* The pair would fill w, which the next forward overwrites from v and g. */
+        if (layer->config->conv1d->weightNorm != NULL) {
+            PRINT_ERROR("layer is a weight-normed Conv1d: load v and g through "
+                        "forEachTrainableParameter");
+            exit(1);
+        }
         targets.weights = layer->config->conv1d->weights;
         targets.bias = layer->config->conv1d->bias;
         break;

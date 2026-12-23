@@ -380,6 +380,28 @@ void testLayerLoadWeightsRejectsBuffersThatDoNotFitTheLayer(void) {
     freeQuantization(q);
 }
 
+/* The pair holds the conv's w, which the next forward overwrites from v and g: the load refuses
+ * the layer before it reads a buffer (NULL buffers here would fail the buffer check otherwise). */
+void testLoadWeightsRefusesAWeightNormConv(void) {
+    quantization_t *q = quantizationInitFloat();
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, q);
+    const rngKey_t key = rngFold(rngKeyFromSeed(1u), RNG_TAG_INIT, 0u);
+    layer_t *layer = conv1dLayerInit(&(conv1dInit_t){.inChannels = 2,
+                                                     .outChannels = 3,
+                                                     .kernelSize = 3,
+                                                     .weightInit.key = &key,
+                                                     .weightNorm = true},
+                                     &lq);
+
+    ASSERT_EXITS_WITH_OUTPUT(
+        1, "layer is a weight-normed Conv1d: load v and g through forEachTrainableParameter",
+        layerLoadWeights(layer, NULL, NULL));
+
+    freeConv1dLayer(layer);
+    freeQuantization(q);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testLayerLoadWeightsLinearOverwritesWeightAndBiasTensors);
@@ -391,5 +413,6 @@ int main(void) {
     RUN_TEST(testLayerLoadWeightsLayerNormOverwritesGammaAndBeta);
     RUN_TEST(testLayerLoadWeightsLayerNormQuantizesForSymStorage);
     RUN_TEST(testLayerLoadWeightsRejectsBuffersThatDoNotFitTheLayer);
+    RUN_TEST(testLoadWeightsRefusesAWeightNormConv);
     return UNITY_END();
 }

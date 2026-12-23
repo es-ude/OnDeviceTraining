@@ -80,8 +80,22 @@ void serializeParameter(parameter_t *parameter, FILE *f) {
     }
 }
 
+/* A Conv1d record holds w, which a weight-normed conv's next forward overwrites from v and g. */
+static void requireNoWeightNorm(const model_t *m) {
+    for (size_t i = 0; i < m->numLayers; i++) {
+        const layer_t *layer = m->layers[i];
+        if (layer->type == CONV1D && layer->config->conv1d->weightNorm != NULL) {
+            PRINT_ERROR("serializeModel: layer %zu is a weight-normed Conv1d; ODTS has no record "
+                        "for v and g",
+                        i);
+            exit(1);
+        }
+    }
+}
+
 void serializeModel(const model_t *m, FILE *f) {
     modelRequireValid(m, "serializeModel");
+    requireNoWeightNorm(m);
     serialWriteBytes(SERIALIZE_MAGIC, 4, f);
     serialWriteU32LE(SERIALIZE_FORMAT_VERSION, f);
     serialWriteSizeAsU32LE(m->numLayers, f);

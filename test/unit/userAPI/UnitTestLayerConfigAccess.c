@@ -671,6 +671,77 @@ void testLayerIsFloat32OnlyAcceptsFrozenBiaslessAndPassthroughLayers(void) {
     TEST_ASSERT_TRUE(acceptedPassthrough);
 }
 
+/* A weight-normed Conv1d's weights are the derived w, FLOAT32 whatever the layer's settings; v,
+ * the drawn weight with the configured grad storage, and g are what its forward reads and its
+ * optimizer trains, so the gate reads them as well. */
+static layer_t *weightNormedConv1d(layerQuant_t *lq, const rngKey_t *initKey) {
+    return conv1dLayerInit(&(conv1dInit_t){.inChannels = 2,
+                                           .outChannels = 2,
+                                           .kernelSize = 3,
+                                           .weightNorm = true,
+                                           .weightInit.key = initKey},
+                           lq);
+}
+
+void testLayerNonFloat32FieldNamesTheGradStorageOfWeightNormV(void) {
+    quantization_t *q = quantizationInitFloat();
+    quantization_t *sym8 = quantizationInitSym(8, HALF_AWAY);
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, q);
+    lq.weightGradStorage = sym8;
+    const rngKey_t initKey = rngFold(rngKeyFromSeed(1u), RNG_TAG_INIT, 0u);
+    layer_t *layer = weightNormedConv1d(&lq, &initKey);
+    bool accepted = layerIsFloat32Only(layer);
+    const char *field = layerNonFloat32Field(layer);
+    const char *forwardField = layerForwardNonFloat32Field(layer);
+
+    freeConv1dLayer(layer);
+    freeQuantization(sym8);
+    freeQuantization(q);
+
+    TEST_ASSERT_FALSE(accepted);
+    TEST_ASSERT_EQUAL_STRING("weightNorm.v.grad", field);
+    TEST_ASSERT_NULL_MESSAGE(forwardField, "grad storage must not gate the forward");
+}
+
+void testLayerIsFloat32OnlyAcceptsAFloat32WeightNormedConv1dAndNamesG(void) {
+    quantization_t *q = quantizationInitFloat();
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, q);
+    const rngKey_t initKey = rngFold(rngKeyFromSeed(1u), RNG_TAG_INIT, 0u);
+    layer_t *layer = weightNormedConv1d(&lq, &initKey);
+    bool accepted = layerIsFloat32Only(layer);
+    const char *forwardField = layerForwardNonFloat32Field(layer);
+    const char *gotG[2];
+    captureParamFlips(layer, layer->config->conv1d->weightNorm->g, gotG);
+
+    freeConv1dLayer(layer);
+    freeQuantization(q);
+
+    TEST_ASSERT_TRUE(accepted);
+    TEST_ASSERT_NULL(forwardField);
+    assertFieldNames((const char *const[]){"weightNorm.g.param", "weightNorm.g.grad"}, gotG, 2);
+}
+
+void testLayerForwardNonFloat32FieldNamesARequantizedWeightNormV(void) {
+    quantization_t *q = quantizationInitFloat();
+    quantization_t *sym8 = quantizationInitSym(8, HALF_AWAY);
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, q);
+    const rngKey_t initKey = rngFold(rngKeyFromSeed(1u), RNG_TAG_INIT, 0u);
+    layer_t *layer = weightNormedConv1d(&lq, &initKey);
+    requantizeTensorInPlace(layer->config->conv1d->weightNorm->v->param, sym8);
+    const char *forwardField = layerForwardNonFloat32Field(layer);
+    const char *field = layerNonFloat32Field(layer);
+
+    freeConv1dLayer(layer);
+    freeQuantization(sym8);
+    freeQuantization(q);
+
+    TEST_ASSERT_EQUAL_STRING("weightNorm.v.param", forwardField);
+    TEST_ASSERT_EQUAL_STRING("weightNorm.v.param", field);
+}
+
 /* #4 PR0 (remat): the read-set truth table. The rule reads only
  * the type and, for the six param layers, `frozen`; each row is a
  * stack-built layer, and the eight param-free rows keep config == NULL. */
@@ -1189,6 +1260,9 @@ int main(void) {
     RUN_TEST(testLayerNonFloat32FieldNamesEveryWireOnlyLayerField);
     RUN_TEST(testLayerIsFloat32OnlyRejectsBfpNotJustSym);
     RUN_TEST(testLayerIsFloat32OnlyAcceptsFrozenBiaslessAndPassthroughLayers);
+    RUN_TEST(testLayerNonFloat32FieldNamesTheGradStorageOfWeightNormV);
+    RUN_TEST(testLayerIsFloat32OnlyAcceptsAFloat32WeightNormedConv1dAndNamesG);
+    RUN_TEST(testLayerForwardNonFloat32FieldNamesARequantizedWeightNormV);
     RUN_TEST(testLayerBackwardReadsInputTruthTable);
     RUN_TEST(testLayerForwardUpdatesStateTruthTable);
     RUN_TEST(testLayerForwardCostTruthTable);

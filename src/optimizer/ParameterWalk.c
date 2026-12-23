@@ -49,7 +49,16 @@ void forEachTrainableParameter(const model_t *m, paramVisitFn_t visit, void *ctx
             visitWeightAndBias(i, layer, cfg->linear->weights, cfg->linear->bias, visit, ctx);
             break;
         case CONV1D:
-            visitWeightAndBias(i, layer, cfg->conv1d->weights, cfg->conv1d->bias, visit, ctx);
+            if (cfg->conv1d->weightNorm != NULL) {
+                visitParameter(i, layer, PARAM_ROLE_WEIGHT, cfg->conv1d->weightNorm->v, visit, ctx);
+                visitParameter(i, layer, PARAM_ROLE_WEIGHT_NORM_G, cfg->conv1d->weightNorm->g,
+                               visit, ctx);
+                if (cfg->conv1d->bias != NULL) {
+                    visitParameter(i, layer, PARAM_ROLE_BIAS, cfg->conv1d->bias, visit, ctx);
+                }
+            } else {
+                visitWeightAndBias(i, layer, cfg->conv1d->weights, cfg->conv1d->bias, visit, ctx);
+            }
             break;
         case CONV1D_TRANSPOSED:
             visitWeightAndBias(i, layer, cfg->conv1dTransposed->weights,

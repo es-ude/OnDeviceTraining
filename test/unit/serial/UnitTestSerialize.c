@@ -3492,6 +3492,33 @@ void testSerializeModelValidatesTheWiring(void) {
     freeQuantization(floatQ);
 }
 
+/* ODTS holds the conv's w, which the next forward overwrites from v and g: the writer refuses
+ * the model before its first byte, so no half-written file is left behind. */
+void testSerializeRefusesAWeightNormConv(void) {
+    quantization_t *floatQ = quantizationInitFloat();
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, floatQ);
+    const rngKey_t key = rngKeyFromSeed(5u);
+    layer_t *layers[1] = {conv1dLayerInit(&(conv1dInit_t){.inChannels = 2,
+                                                          .outChannels = 3,
+                                                          .kernelSize = 3,
+                                                          .weightInit.key = &key,
+                                                          .weightNorm = true},
+                                          &lq)};
+    FILE *f = tmpfile();
+    TEST_ASSERT_NOT_NULL(f);
+
+    ASSERT_EXITS_WITH_OUTPUT(
+        1, "serializeModel: layer 0 is a weight-normed Conv1d; ODTS has no record for v and g",
+        serializeModel(&MODEL_CHAIN(layers, 1), f));
+
+    TEST_ASSERT_EQUAL_INT(0, fseek(f, 0, SEEK_END));
+    TEST_ASSERT_EQUAL_INT(0, (int)ftell(f));
+    fclose(f);
+    freeConv1dLayer(layers[0]);
+    freeQuantization(floatQ);
+}
+
 static size_t serializeModelToBuffer(const model_t *m, uint8_t *buffer, size_t capacity) {
     FILE *f = tmpfile();
     TEST_ASSERT_NOT_NULL(f);
@@ -4259,6 +4286,7 @@ int main(void) {
     RUN_TEST(testDeserializeRejectsConv1dTransposedBiasPresenceMismatch);
     RUN_TEST(testDeserializeRejectsLinearHasBiasByteOutOfRange);
     RUN_TEST(testSerializeModelValidatesTheWiring);
+    RUN_TEST(testSerializeRefusesAWeightNormConv);
     RUN_TEST(testSerializeWritesKindZeroForABuilderMadeChain);
     RUN_TEST(testGoldenBytesModelReluAddCsrV8);
     RUN_TEST(testRoundTripF3);

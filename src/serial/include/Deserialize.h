@@ -14,7 +14,8 @@ void deserializeTensor(tensor_t *tensor, FILE *f);
  *  Discarding gradients requires a seekable stream. */
 void deserializeParameter(parameter_t *parameter, FILE *f);
 
-/*! m must match the file's layer count and wiring. Requires a seekable stream
+/*! m must match the file's layer count and wiring and hold no weight-normed
+ *  Conv1d (refused before anything is read). Requires a seekable stream
  *  whenever a grad record is discarded (see deserializeParameter). */
 void deserializeModel(const model_t *m, FILE *f);
 

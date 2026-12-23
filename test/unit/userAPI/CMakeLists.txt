@@ -56,6 +56,10 @@ add_elastic_ai_unit_test(
         StateDictApi
         MORE_LIBS
         LossType
+        Conv1dApi
+        Conv1d
+        Kernel
+        ArithmeticType
         MultiHeadAttentionApi
         MultiHeadAttention
         Common

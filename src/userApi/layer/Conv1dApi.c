@@ -7,6 +7,7 @@
 #include "Common.h"
 #include "Conv1d.h"
 #include "Conv1dApi.h"
+#include "Conv1dWeightNorm.h"
 #include "ExecuteOp.h"
 #include "Kernel.h"
 #include "Layer.h"
@@ -67,6 +68,39 @@ static parameter_t *allocateConv1dBias(size_t outChannels, size_t fanIn, quantiz
 
     tensor_t *gradTensor = trainable ? gradInit(paramTensor, gradQ, NULL) : NULL;
     return parameterInit(paramTensor, gradTensor);
+}
+
+/* Weight norm over the drawn weight: the draw becomes v (its grad as drawn), g = ||v_o|| per
+ * output channel and w = g * v / ||v|| through the forward's own op, so w starts equal to v. w and
+ * its dW buffer are FLOAT32. Returns w; *weightNormOut takes v and g. */
+static parameter_t *attachConv1dWeightNorm(parameter_t *drawn, conv1dWeightNorm_t **weightNormOut) {
+    tensor_t *v = drawn->param;
+    size_t outChannels = v->shape->dimensions[0];
+    size_t rowLen = calcNumberOfElementsByTensor(v) / outChannels;
+
+    tensor_t *g =
+        initTensor(buildOwnedShape((size_t[]){outChannels}, 1), quantizationInitFloat(), NULL);
+    const float *vData = (const float *)v->data;
+    float *gData = (float *)g->data;
+    for (size_t o = 0; o < outChannels; o++) {
+        gData[o] = conv1dWeightNormRowNorm(vData + o * rowLen, rowLen);
+    }
+
+    tensor_t *w = initTensor(getShapeLike(v->shape), quantizationInitFloat(), NULL);
+    executeOpDesc(&conv1dWeightNormWeightOp,
+                  &(opBind_t){
+                      .inputs = {v, g},
+                      .nInputs = 2,
+                      .arithmetic = {.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY},
+                      .mode = OUT_WRITE,
+                  },
+                  w);
+
+    conv1dWeightNorm_t *weightNorm = reserveMemory(sizeof(conv1dWeightNorm_t));
+    weightNorm->v = drawn;
+    weightNorm->g = parameterInit(g, gradInitFloat(g, NULL));
+    *weightNormOut = weightNorm;
+    return parameterInit(w, gradInitFloat(w, NULL));
 }
 
 static void validateConv1dInit(conv1dInit_t *init) {
@@ -138,6 +172,10 @@ static kernel_t *buildConv1dKernel(conv1dInit_t *init) {
 
 static layer_t *buildConv1dLayerSkeleton(conv1dInit_t *init, layerQuant_t *lq, bool hasBias,
                                          size_t groups, bool trainable) {
+    if (init->weightNorm && !trainable) {
+        PRINT_ERROR("Conv1d: weightNorm needs a trainable layer (v and g are what trains)");
+        exit(1);
+    }
     validateRandomInit(init->weightInit, lq->weightStorage, hasBias ? lq->biasStorage : NULL,
                        "conv1dLayerInit");
     layer_t *layer = reserveMemory(sizeof(layer_t));
@@ -159,6 +197,9 @@ static layer_t *buildConv1dLayerSkeleton(conv1dInit_t *init, layerQuant_t *lq, b
     cfg->weights =
         allocateConv1dWeights(init->outChannels, init->inChannels, groups, init->kernelSize,
                               init->weightInit, lq->weightStorage, weightGradQ, trainable);
+    if (init->weightNorm) {
+        cfg->weights = attachConv1dWeightNorm(cfg->weights, &cfg->weightNorm);
+    }
     cfg->bias = hasBias ? allocateConv1dBias(init->outChannels, fanIn, lq->biasStorage, biasGradQ,
                                              trainable, init->weightInit)
                         : NULL;
@@ -224,6 +265,11 @@ void freeConv1dLayer(layer_t *conv1dLayer) {
     /* Always factory-owned: parameters + kernel. */
     if (cfg->weights != NULL) {
         freeParameter(cfg->weights);
+    }
+    if (cfg->weightNorm != NULL) {
+        freeParameter(cfg->weightNorm->v);
+        freeParameter(cfg->weightNorm->g);
+        freeReservedMemory(cfg->weightNorm);
     }
     if (cfg->bias != NULL) {
         freeParameter(cfg->bias);

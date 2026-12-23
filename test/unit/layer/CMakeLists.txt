@@ -168,6 +168,38 @@ add_dependencies(UnitTestConv1d generate_expected_bfp_conv1d)
 target_include_directories(UnitTestConv1d PRIVATE ${CMAKE_CURRENT_BINARY_DIR}
         ${CMAKE_CURRENT_BINARY_DIR}/../arithmetic)
 
+set(GEN_CONV1D_WEIGHT_NORM_HEADER ${CMAKE_CURRENT_BINARY_DIR}/expected_conv1d_weight_norm.h)
+add_custom_command(
+        OUTPUT ${GEN_CONV1D_WEIGHT_NORM_HEADER}
+        COMMAND uv run ${CMAKE_CURRENT_SOURCE_DIR}/generate_expected_conv1d_weight_norm.py
+                --out ${GEN_CONV1D_WEIGHT_NORM_HEADER}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/generate_expected_conv1d_weight_norm.py
+        COMMENT "Generating expected_conv1d_weight_norm.h via PyTorch"
+        VERBATIM
+)
+add_custom_target(generate_expected_conv1d_weight_norm
+        DEPENDS ${GEN_CONV1D_WEIGHT_NORM_HEADER})
+
+add_elastic_ai_unit_test(
+        LIB_UNDER_TEST
+        Conv1dWeightNorm
+        MORE_LIBS
+        CommonLayerLibs
+        Conv1d
+        Conv1dApi
+        LayerQuant
+        Kernel
+        Quantization
+        QuantizationApi
+        RNG
+        StorageApi
+        Tensor
+        TensorApi
+        odt_test_death
+)
+add_dependencies(UnitTestConv1dWeightNorm generate_expected_conv1d_weight_norm)
+target_include_directories(UnitTestConv1dWeightNorm PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+
 set(GEN_LINEAR_RANK3_HEADER ${CMAKE_CURRENT_BINARY_DIR}/expected_linear_rank3.h)
 add_custom_command(
         OUTPUT ${GEN_LINEAR_RANK3_HEADER}

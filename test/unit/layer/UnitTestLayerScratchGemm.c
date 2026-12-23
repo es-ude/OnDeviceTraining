@@ -111,7 +111,7 @@ static bool conv1dSupports(const scratchCase_t *c) {
            (c->padding != VALID || c->length >= c->kernel);
 }
 
-static void conv1dBuild(const scratchCase_t *c, scFixture_t *f) {
+static void conv1dBuildWith(const scratchCase_t *c, scFixture_t *f, bool weightNorm) {
     layerQuant_t lq;
     scLayerQuant(c->arm, &lq);
     f->layer = conv1dLayerInitOwning(&(conv1dInit_t){.inChannels = c->channelsIn,
@@ -122,12 +122,23 @@ static void conv1dBuild(const scratchCase_t *c, scFixture_t *f) {
                                                      .groups = scGroupsOf(c),
                                                      .bias = biasOf(c),
                                                      .weightInit.key = scInitKey(),
-                                                     .trainable = trainableOf(c)},
+                                                     .trainable = trainableOf(c),
+                                                     .weightNorm = weightNorm},
                                      &lq);
     scLayerQuantFree(&lq);
     conv1dConfig_t *cfg = f->layer->config->conv1d;
     gemmParams(c, f, cfg->weights, cfg->bias);
+    if (weightNorm) {
+        scWatch(f, cfg->weightNorm->v->param);
+        scWatch(f, cfg->weightNorm->v->grad);
+        scWatch(f, cfg->weightNorm->g->param);
+        scWatch(f, cfg->weightNorm->g->grad);
+    }
     gemmWires(c, f, (size_t[]){c->batch, c->channelsIn, c->length}, 3);
+}
+
+static void conv1dBuild(const scratchCase_t *c, scFixture_t *f) {
+    conv1dBuildWith(c, f, false);
 }
 
 static void conv1dRelease(scFixture_t *f) {
@@ -212,10 +223,15 @@ static const scFamily_t conv2dFamily = {
 
 static const size_t B[] = {1, 3};
 
-static void assertEveryArmRuns(const scCount_t *n, size_t floor) {
+static void assertCaseFloor(const scCount_t *n, size_t floor) {
     char msg[96];
     snprintf(msg, sizeof msg, "%zu cases, floor %zu", n->total, floor);
     TEST_ASSERT_TRUE_MESSAGE(n->total >= floor, msg);
+}
+
+static void assertEveryArmRuns(const scCount_t *n, size_t floor) {
+    char msg[96];
+    assertCaseFloor(n, floor);
     for (size_t a = 0; a < SC_ARM_COUNT; a++) {
         snprintf(msg, sizeof msg, "no case for arm %s", SC_ARMS[a].name);
         TEST_ASSERT_TRUE_MESSAGE(n->perArm[a] > 0, msg);
@@ -248,36 +264,61 @@ void testLinearScratchFunctionsMatchRecordedPeak(void) {
     assertEveryArmRuns(&n, 504);
 }
 
+/* Shared by the plain and the weight-normed Conv1d families. */
+static const scratchAxes_t CONV1D_AXES = {
+    .batches = B,
+    .nBatches = 2,
+    .channelsIns = (const size_t[]){2, 4},
+    .nChannelsIns = 2,
+    .channelsOuts = (const size_t[]){4},
+    .nChannelsOuts = 1,
+    .lengths = (const size_t[]){7, 12},
+    .nLengths = 2,
+    .kernels = (const size_t[]){1, 3},
+    .nKernels = 2,
+    .strides = (const size_t[]){1, 2},
+    .nStrides = 2,
+    .groups = (const size_t[]){1, SC_DEPTHWISE},
+    .nGroups = 2,
+    .paddings = (const paddingType_t[]){VALID, SAME, CAUSAL},
+    .nPaddings = 3,
+    .biases = SC_BOOLS,
+    .nBiases = 2,
+    .frozens = SC_BOOLS,
+    .nFrozens = 2,
+    .withDxs = SC_BOOLS,
+    .nWithDxs = 2,
+    .trains = SC_BOOLS,
+    .nTrains = 2,
+};
+
 void testConv1dScratchFunctionsMatchRecordedPeak(void) {
-    scratchAxes_t ax = {
-        .batches = B,
-        .nBatches = 2,
-        .channelsIns = (const size_t[]){2, 4},
-        .nChannelsIns = 2,
-        .channelsOuts = (const size_t[]){4},
-        .nChannelsOuts = 1,
-        .lengths = (const size_t[]){7, 12},
-        .nLengths = 2,
-        .kernels = (const size_t[]){1, 3},
-        .nKernels = 2,
-        .strides = (const size_t[]){1, 2},
-        .nStrides = 2,
-        .groups = (const size_t[]){1, SC_DEPTHWISE},
-        .nGroups = 2,
-        .paddings = (const paddingType_t[]){VALID, SAME, CAUSAL},
-        .nPaddings = 3,
-        .biases = SC_BOOLS,
-        .nBiases = 2,
-        .frozens = SC_BOOLS,
-        .nFrozens = 2,
-        .withDxs = SC_BOOLS,
-        .nWithDxs = 2,
-        .trains = SC_BOOLS,
-        .nTrains = 2,
-    };
-    scCount_t n = scratchRunFamily(&conv1dFamily, &ax);
+    scCount_t n = scratchRunFamily(&conv1dFamily, &CONV1D_AXES);
     scratchPrintCount("Conv1d", &n);
     assertEveryArmRuns(&n, 10368);
+}
+
+/* ---- Conv1d with weight norm ---- */
+
+/* FLOAT32 math and a trainable layer only (the factory refuses a frozen one). */
+static bool conv1dWnSupports(const scratchCase_t *c) {
+    return conv1dSupports(c) && isArm(c, "F32") && !c->frozen;
+}
+
+static void conv1dWnBuild(const scratchCase_t *c, scFixture_t *f) {
+    conv1dBuildWith(c, f, true);
+}
+
+/* The w op before the forward, and dW written fresh before the g and v grads accumulate: the
+ * v grad's raw is the backward's largest take. */
+void testConv1dWeightNormScratchFunctionsMatchRecordedPeak(void) {
+    const scFamily_t family = {.name = "Conv1d+wn",
+                               .supports = conv1dWnSupports,
+                               .build = conv1dWnBuild,
+                               .release = conv1dRelease};
+    scCount_t n = scratchRunFamily(&family, &CONV1D_AXES);
+    scratchPrintCount("Conv1d+wn", &n);
+    assertCaseFloor(&n, 1152);
 }
 
 void testConv1dTransposedScratchFunctionsMatchRecordedPeak(void) {
@@ -556,6 +597,7 @@ int main(void) {
     RUN_TEST(testScratchFunctionFollowsAFrozenToggle);
     RUN_TEST(testLinearScratchFunctionsMatchRecordedPeak);
     RUN_TEST(testConv1dScratchFunctionsMatchRecordedPeak);
+    RUN_TEST(testConv1dWeightNormScratchFunctionsMatchRecordedPeak);
     RUN_TEST(testConv1dTransposedScratchFunctionsMatchRecordedPeak);
     RUN_TEST(testConv2dScratchFunctionsMatchRecordedPeak);
     RUN_TEST(testGemmBiasGradSizedWhereItIsTheLargestOp);

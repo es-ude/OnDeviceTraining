@@ -130,9 +130,13 @@ bool layerIsFrozen(const layer_t *layer);
  *  Conv1dTransposed, Conv2d; bias may be NULL), gamma/beta (LayerNorm, GroupNorm,
  *  BatchNorm1d), classToken/posEmbed (ClsPosEmbed) or, for MultiHeadAttention, its two projection
  *  weights wQkv/wOut: two slots cannot hold its four tensors, so its biases are reached only
- *  through forEachTrainableParameter (a trace of the pair misses them). Frozen layers still return
- *  theirs. Param-free layers return false and leave both outputs untouched -- including a
- *  non-affine BatchNorm1d, which is config-bearing but has no gamma/beta. */
+ *  through forEachTrainableParameter (a trace of the pair misses them). A weight-normed Conv1d
+ *  returns its derived w as of the last forward (grad: the last backward's dW) and bias; its
+ *  trained v and g are reached only through forEachTrainableParameter. After optimizerStep that
+ *  w is one step behind v and g until the next forward, so export v and g, or run a forward
+ *  first. Frozen layers still return theirs. Param-free layers return false and leave both
+ *  outputs untouched -- including a non-affine BatchNorm1d, which is config-bearing but has no
+ *  gamma/beta. */
 bool layerParameters(const layer_t *layer, parameter_t **weightOut, parameter_t **biasOut);
 
 #endif

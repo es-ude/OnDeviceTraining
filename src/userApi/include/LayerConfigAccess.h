@@ -78,8 +78,9 @@ bool layerBackwardReadsInput(const layer_t *layer);
  * layer state that a second forward on the same input would update again, so
  * a plan must never recompute it. Only a BatchNorm1d that tracks running
  * statistics and is not frozen: every training forward moves its running
- * mean, running variance and batch counter. Dropout's mask and MaxPool's
- * argmax are rewritten with the same values by a forward with the same input
+ * mean, running variance and batch counter. Dropout's mask, MaxPool's argmax
+ * and a weight-normed Conv1d's w (from v and g, which only an optimizer step
+ * changes) are rewritten with the same values by a forward with the same input
  * and key, so they count as false. Reads the config, never the momentary
  * `training` flag: plans are built outside a training call. */
 bool layerForwardUpdatesState(const layer_t *layer);

@@ -3168,7 +3168,9 @@ void testConv1dSrForwardIsAPureFunctionOfItsForwardOpKey(void) {
 }
 
 /* See testLinearInitConfigClearsOwnsQuantizations. The init validates the
- * kernel against the weight's shape, so a stack shape with all three dims is enough. */
+ * kernel against the weight's shape, so a stack shape with all three dims is enough.
+ * It also clears weightNorm: every stack-built config goes through it and must run as a
+ * plain conv. */
 void testConv1dInitConfigClearsOwnsQuantizations(void) {
     kernel_t kernel;
     initKernel(&kernel, 2, VALID, 1, 1);
@@ -3182,6 +3184,7 @@ void testConv1dInitConfigClearsOwnsQuantizations(void) {
     memset(&cfg, 0xFF, sizeof cfg);
     initConv1dConfigWithWeightsAndBias(&cfg, &kernel, &weights, NULL, 1, NULL, NULL, NULL, NULL);
     TEST_ASSERT_EQUAL_UINT8(0, *(const unsigned char *)&cfg.ownsQuantizations);
+    TEST_ASSERT_NULL(cfg.weightNorm);
 }
 
 /* The conv kernels read every wire's batch/channels/length from its

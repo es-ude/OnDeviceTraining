@@ -4,6 +4,8 @@ target_link_libraries(Conv1dApi PRIVATE
         ArithmeticType
         Common
         Conv1d
+        Conv1dWeightNorm
+        ExecuteOp
         Distributions
         Kernel
         Layer

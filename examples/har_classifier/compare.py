@@ -32,11 +32,10 @@ CLASS_NAMES = ["walking", "walking_up", "walking_down", "sitting", "standing", "
 
 CHECKS = [
     ParityCheck("test_acc",  abs_tol=0.025),  # ±2.5 pp
-    ParityCheck("test_loss", abs_tol=0.15),   # ±0.15 nats — empirically calibrated:
-    # The plan's initial 0.10 was speculative. With independent inits and ~91% accuracy
-    # on both sides, observed test_loss drift is ~0.12 nats — same accuracy reached at
-    # different "confidence" calibrations. 0.15 keeps the check tight enough to flag
-    # real divergence (~50% rel) without flagging healthy independent-optima drift.
+    ParityCheck("test_loss", abs_tol=0.15),   # ±0.15 nats
+    # With independent inits both sides reach the same accuracy at different
+    # "confidence", so test_loss drifts between them; the bound flags real divergence
+    # without flagging that drift.
 ]
 
 

@@ -7,7 +7,7 @@ TCR_WIDTH full|half, TCR_SEED, TCR_MICROBATCH, TCR_EPOCHS, TCR_OUT, TCR_SPECAUG.
 TCR_OUT/pytorch.json in the schema of c.json.
 
 `--export-init DIR` writes the initial weights and BN buffers in C node order (the files the C
-program's TCR_SAME_START mode loads) and exits; same_start.py drives the same-start check.
+program's TCR_SAME_START mode loads) and exits.
 """
 from __future__ import annotations
 

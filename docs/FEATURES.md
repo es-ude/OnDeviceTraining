@@ -831,10 +831,10 @@ checkpointing, limitations, literature).
   **The HAR sweep wiring is SHIPPED (PR5, epic wiring complete)**: the
   `har_classifier` sym trainer carries the `GROUP_MODE`/`GROUP_SIZE`/`WEIGHT_DTYPE`
   env axis (per-layer divisibility fallback, resolved shapes + `group_overhead_b`
-  in every log), 14 `run_matrix.py` arms cover sym/asym{4,6} × per-channel/G64/G32 (12) plus the per-tensor asym{4,6} twins,
+  in every log), `run_matrix.py` configs cover sym/asym{4,6} × per-channel/G64/G32 plus per-tensor asym{4,6},
   and an `ODTS_ROUNDTRIP=1` demo proves grouped-file→per-tensor-skeleton format
   parity on the real model (see `examples/har_classifier/README.md` §"Group-granular
-  quantization"). The #300 acceptance sweep itself runs offline (≥10 seeds).
+  quantization").
   Grads, bias, gamma/beta, wires,
   and momentum stay per-tensor (funnel-enforced); `symInt32QConfig_t` (compute/wires)
   stays scalar by design.
@@ -1090,8 +1090,8 @@ checkpointing, limitations, literature).
   SYM_INT32, and equal bytes (a BFP wire never shares); the plan keeps one
   range per such chain, the buffer table binds the chain with its root, and
   the checker admits exactly these plan-marked pairs (remat D41). The
-  gradients stay bit-identical; HAR's LIVENESS peak of training buffers falls
-  from 49152 B to 41216 B.
+  gradients stay bit-identical, and the shared buffers need no slots of their
+  own, which can lower the plan's peak of training buffers.
   The peak stack of a training call under a recompute plan is the larger of a
   layer forward and a layer backward, as without recompute; the CI stack
   measurement runs the default plan only.

@@ -167,9 +167,8 @@ static void buildModel(layer_t **model, layerQuant_t *lq, const trainingRng_t *r
 
     /* 3x [Conv1d -> LayerNorm([C,L]) -> ReLU -> MaxPool(4)]. Per-conv LayerNorm over the full
      * feature map (mirrors PyTorch nn.LayerNorm([C,L]), eps 1e-5) is what gives the raw model
-     * stable convergence: a 10-seed sweep showed end-feature LayerNorm collapses on ~40% of
-     * seeds while per-conv converges 10/10. normalizedShape is L-coupled like the MaxPool
-     * inputLengths, so it tracks the downsample rate. */
+     * stable convergence; a single LayerNorm on the end features does not. normalizedShape is
+     * L-coupled like the MaxPool inputLengths, so it tracks the downsample rate. */
     model[1] = conv1dLayerInit(&(conv1dInit_t){.inChannels = IN_CHANNELS,
                                                .outChannels = C1_OUT,
                                                .kernelSize = C1_K,

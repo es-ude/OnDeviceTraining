@@ -11,10 +11,9 @@ Loads:
 Reports final-state parity (INFORMATIONAL — does not gate; see note at bottom):
   - test_mse       ±20 % relative  (ECG-specific override of the default ±10 %;
                                     K=2 stride-2 ConvTranspose substitution +
-                                    independent random init produce a ~20 %
+                                    independent random init leave a wider
                                     test-set gap on out-of-distribution
-                                    anomaly samples while train/val parity
-                                    holds within ~7 %)
+                                    anomaly samples than on train/val)
   - anomaly AUC    ±3 pp absolute
 
 Writes plots:
@@ -62,13 +61,12 @@ CHECKS = [
     # ECG-specific override of the default ±10 % test_mse tolerance: with
     # the K=2 stride-2 ConvTranspose substitution and independent random
     # init, the C-side XAVIER_UNIFORM init produces a
-    # near-zero initial output (epoch-0 loss ~mean(target²) ~1.0) while
+    # near-zero initial output (epoch-0 loss ~mean(target²)) while
     # PyTorch's default Kaiming-uniform produces non-trivial initial
-    # output (epoch-0 loss ~1.39). Both converge cleanly (train/val
-    # within ~7 % by epoch 199) but to slightly different test-set points
+    # output. Both converge, but to slightly different test-set points
     # because the test set is anomaly-heavy and each AE fails OOD samples
-    # differently. Loosening to ±20 % captures the run-to-run variance
-    # without papering over a real correctness issue. The default stays
+    # differently. The wider bound covers that without papering over a
+    # real correctness issue. The default stays
     # ±10 % for the HAR/KWS examples; ECG is the override.
     ParityCheck("test_mse", rel_tol=0.20),
     ParityCheck("auc",      abs_tol=0.03),  # ±3 pp

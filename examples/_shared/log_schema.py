@@ -43,7 +43,7 @@ class TrainConfig(TypedDict):
     spec_augment: NotRequired[int]  # 0/1: training samples masked by a SpecAugment stream (examples/_shared/spec_augment.py); absent = 0
 
     # BFP sweep (epic #410 PR7; see examples/har_classifier/README.md). All NotRequired at the type
-    # level; MANDATORY for impl == "c-bfp" (pinned by test_run_matrix_configs.py).
+    # level; MANDATORY for impl == "c-bfp".
     mantissa_bits: NotRequired[int]
     exponent_bits: NotRequired[int]
     weight_block: NotRequired[str]  # "tensor" | "channel" | "<int>" as given to BFP_WEIGHT_BLOCK
@@ -144,7 +144,7 @@ class MemoryLog(TypedDict):
     grad_overhead_b: NotRequired[int]  # per-tensor packed grad scales/exponents
     optstate_overhead_b: NotRequired[int]  # per-tensor packed optimizer-state scales/exponents
     wire_overhead_b: NotRequired[int]  # live forward-wire exponents + peak dx pair
-    mcu_total_b: int  # sum of the eleven categories (legacy logs: seven, metadata added by compare_memory.py)
+    mcu_total_b: int  # sum of the eleven categories (legacy logs: seven)
     heap_peak_b: int  # instrumented: memProfilePeakBytes()
     stack_peak_b: int  # instrumented: measurePeakStackBytes() on one step
     rss_peak_kb: int  # instrumented: memProfileRssPeakKb() (KiB)

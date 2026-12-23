@@ -93,12 +93,12 @@ void gemmFloat32Scalar4x4(gemmOperand_t a, gemmOperand_t b, float *c, size_t ldc
     }
 }
 
-/* Packed panels, the lane broadcast and the vector tile are tuned and measured on 64-bit hosts
- * only. Every other target (MCUs: no SIMD, small RAM, no scratch) runs the 4 x 4 scalar tile or
- * the direct loop. The tile wins where its 16 accumulators fit in FP registers; without an FPU
- * each multiply-add is a library call and the tile gains next to nothing. So the default is the
- * tile on an M-profile core with a single-precision FPU (__ARM_FP bit 2: M4F, M33, M7 built with
- * an FPU; never M0+ or M3, and not a soft-float build of an FPU core), else the direct loop.
+/* Packed panels, the lane broadcast and the vector tile are built for 64-bit hosts only. Every
+ * other target (MCUs: no SIMD, small RAM, no scratch) runs the 4 x 4 scalar tile or the direct
+ * loop. The tile wins where its 16 accumulators fit in FP registers; without an FPU each
+ * multiply-add is a library call and the tile gains next to nothing. So the default is the tile on
+ * an M-profile core with a single-precision FPU (__ARM_FP bit 2: M4F, M33, M7 built with an FPU;
+ * never M0+ or M3, and not a soft-float build of an FPU core), else the direct loop.
  * ODT_GEMM_TILE=1 or =0 forces either one, for an A/B on the rig. */
 #if !defined(ODT_GEMM_TILE)
 #if defined(__arm__) && defined(__ARM_ARCH_PROFILE) && __ARM_ARCH_PROFILE == 'M' &&                \
@@ -222,7 +222,7 @@ static void packB(gemmOperand_t b, size_t k0, size_t kc, size_t n0, size_t nc, f
 /* op(A)[row0 .. row0+rows) x [k0 .. k0+kc) as one MR-row panel: kc depths of MR values, each
  * written once per lane, so the tile loads a broadcast A value instead of shuffling one (a shuffle
  * competes with the multiplies on x86). Rows past `rows` are 0. One panel at a time stays in L1
- * while it meets every B panel; packing a block of rows first measured slower. */
+ * while it meets every B panel, which a block of rows packed up front would not. */
 static void packAPanel(gemmOperand_t a, size_t row0, size_t rows, size_t k0, size_t kc,
                        float *panel) {
     size_t rowStep = a.transposed ? 1 : a.ld;

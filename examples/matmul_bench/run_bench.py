@@ -1,10 +1,10 @@
-"""Build bench_matmul at one or two revisions and write the benchmark-rule table.
+"""Build bench_matmul at one or two revisions and write a comparison table.
 
 Each revision is checked out into its own jj workspace next to the repo and built
 into a fresh build dir (deleted first). bench_matmul then runs pinned to one CPU.
 The table gives, per shape, the current kernel's GMAC/s, the ratio vs the
 previous revision's kernel (with --prev) and the ratio vs the naive reference
-measured in the same run, plus the geometric means and the K5 gate line.
+measured in the same run, plus the geometric means and the worst shape vs prev.
 --prev-preset compares one revision under two presets.
 
 Run it inside the dev shell on the timing machine:
@@ -81,7 +81,7 @@ def table(cur: dict, prev: dict | None, cur_id: str, prev_id: str | None) -> str
     prev_geo = f"{geomean(vs_prev):.3f}" if vs_prev else "-"
     lines.append(f"| **geomean** | | | | | {prev_geo} | {geomean(vs_naive):.3f} | | |")
     if vs_prev:
-        lines += ["", f"K5: geomean vs prev {prev_geo}, worst shape {min(vs_prev):.3f} (gate: >= 0.95)"]
+        lines += ["", f"geomean vs prev {prev_geo}, worst shape {min(vs_prev):.3f}"]
     return "\n".join(lines) + "\n"
 
 

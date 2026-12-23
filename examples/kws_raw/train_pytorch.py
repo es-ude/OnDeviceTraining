@@ -58,10 +58,8 @@ class KwsRawCnn(nn.Module):
         self.pool0 = nn.AvgPool1d(kernel_size=16, stride=16)     # 16 kHz -> 1 kHz downsample
         # Per-conv LayerNorm over the full [C, L] feature map, pre-ReLU. Normalising
         # INSIDE the conv stack (not just before the classifier) is what gives the raw
-        # model stable, reproducible convergence: a 10-seed sweep showed end-feature
-        # LayerNorm collapses on ~40% of seeds (test_acc 0.47 +/- 0.25), while per-conv
-        # LayerNorm converges on 10/10 (0.72 +/- 0.01). The C framework has bit-parity
-        # LayerNorm so the gate is preserved.
+        # model stable, reproducible convergence; a single LayerNorm on the end features
+        # does not. The C framework has bit-parity LayerNorm so the gate is preserved.
         self.conv1 = nn.Conv1d(1, 16, kernel_size=3, padding=1)  # SAME (K odd, stride 1)
         self.ln1 = nn.LayerNorm([16, 1000])
         self.conv2 = nn.Conv1d(16, 32, kernel_size=3, padding=1)

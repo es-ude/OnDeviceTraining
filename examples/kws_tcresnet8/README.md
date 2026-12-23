@@ -20,9 +20,6 @@ because PyTorch's `padding='same'` rejects stride 2.
 |---|---|
 | `train_c.c` | the C program (target `train_c_kws_tcresnet8`); one binary for every run |
 | `train_pytorch.py` | the PyTorch twin, written from the paper and the reference code |
-| `same_start.py` | the same-start check (below) |
-| `run_sweep.py` | the sweep runner |
-| `compare.py` | the C-vs-PyTorch comparison, loss curves and memory table |
 
 ## Data
 
@@ -47,12 +44,12 @@ The C program reads T and the class count from the `.npy` files, so one binary s
 | `TCR_MICROBATCH` | 100 | rows per forward/backward call (must divide the batch of 100); BN statistics are taken over the micro-batch |
 | `TCR_EPOCHS` | paper count | override the epoch count (the LR schedule keeps the paper's step size) |
 | `TCR_OUT` | `examples/kws_tcresnet8/logs` | where `c.json` / `pytorch.json` go (schema: `examples/_shared/log_schema.py`) |
-| `TCR_SAME_START` | unset | C only: load the twin's exported initial state; used by `same_start.py` |
+| `TCR_SAME_START` | unset | C only: a directory written by `train_pytorch.py --export-init`; runs the same-start mode below instead of training |
 | `TCR_SAME_START_STEPS` | 100 | C only, with `TCR_SAME_START`: steps to train (1 to 100); writes the losses, the state after the last step and the first 200 validation probabilities |
 | `TCR_SAME_START_TRACE` | 0 | C only, with `TCR_SAME_START` and `TCR_SAME_START_STEPS=1`: 1 runs the step through `tracedGrads` and also writes every ReLU's forward output to `<TCR_OUT>/relu/<node>.<name>.npy` |
 | `TCR_SPECAUG` | unset | a directory holding `masks_seed<TCR_SEED>.npy`: SpecAugment on the training samples (below). A missing file, or one of another split size or with fewer epochs than the run, stops the program before training |
 | `TCR_INPUT_LEN`, `TCR_NUM_CLASSES` | unset | C only: T and the class count for `DUMP_PROBLEM` / `DRY_PLAN` without data (below). A run that loads data exits if one is set and differs: `ERROR: TCR_INPUT_LEN=99 does not match the data (98)` |
-| `TCR_DUMP_STATE` | unset | C only, paper run: after training, write the state (parameters, SGD momentum, BN running statistics) to `<dir>/state/` and the eval probabilities of the first 200 validation samples to `<dir>/val_probs.npy`, the same-start check's layout, so two runs compare byte by byte |
+| `TCR_DUMP_STATE` | unset | C only, paper run: after training, write the state (parameters, SGD momentum, BN running statistics) to `<dir>/state/` and the eval probabilities of the first 200 validation samples to `<dir>/val_probs.npy`, the same-start mode's layout, so two runs compare byte by byte |
 | `REMAT_STORAGE`, `REMAT_PLAN`, `REMAT_BUDGET_B`, `DRY_PLAN`, `DUMP_PROBLEM` | unset | C only: the training call's memory scheme (`examples/_shared/remat_select.h`); not with `TCR_SAME_START` |
 
 ## Recompute plans (remat)
@@ -116,47 +113,19 @@ smaller micro-batch (4 is the Pico-sized memory setting) takes BN statistics ove
 also shortens the running-statistics horizon: BN updates its running average once per micro-batch,
 so at micro-batch 4 it updates 25 times per optimizer step instead of once.
 
-## Same-start check
+## Same-start mode
 
-`same_start.py` exports the twin's initial weights and BN buffers, the C program loads them, and
-both train the first steps of epoch 0 in the same sample order (`examples/_shared/keyed_sampler.py`
-mirrors C's shuffle) with Dropout off. The results go to
-`logs/same_start_<data>_<width>/same_start.json`.
+`train_pytorch.py --export-init DIR` writes the twin's initial weights and BN buffers in C node
+order; with `TCR_SAME_START=DIR` the C program loads them and trains the first
+`TCR_SAME_START_STEPS` steps of epoch 0 in the keyed sample order (`examples/_shared/keyed_sampler.py`
+mirrors C's shuffle) with Dropout off, at micro-batch = batch = 100 so the BN batch statistics cover
+the same rows as the twin's. It writes the step losses (`step_losses.npy`), the training state after
+the last step (`state/`: parameters, SGD momentum, BN running statistics) and the eval
+probabilities of the first 200 validation samples (`val_probs.npy`) to `TCR_OUT`. The twin's side
+of the same start is `same_start_model` / `same_start_train` in `train_pytorch.py`.
 
-```
-uv run examples/kws_tcresnet8/same_start.py --data A --width full [--c-binary PATH]
-```
-
-It exits 0 only when all its checks pass (the limits are in `same_start.py`). It compares:
-
-1. **Step-1 loss:** C against PyTorch float32.
-2. **State after one update:** parameters, SGD momentum, BN running mean and running variance,
-   each against a float64 run of the twin. In this comparison the twins take **C's ReLU
-   decisions** in their backward: a ReLU passes the gradient exactly where C's ReLU output is > 0
-   (C's backward zeroes it where the input is ≤ 0, as PyTorch's does), while the forward values
-   stay the twin's own, so a ReLU input within float32 noise of 0 cannot fail the check by
-   rounding to the other side in one implementation. BN running buffers get no exemption.
-3. **ReLU decisions:** where C decides an element differently from the plain float64 twin, that
-   twin's pre-activation must be close to 0. Each run prints the disputed elements per layer
-   (count and largest |pre|).
-4. **Traced = untraced:** C writes its decisions from a separate run through `tracedGrads`
-   (`TCR_SAME_START_TRACE=1`). Its state, step loss and eval output must be bit-equal to the
-   untraced run's, which is the path training takes and the one checks 1, 2 and 5 read.
-5. **Eval argmax:** after that update, C against PyTorch float32 on the first 200 validation
-   samples (running BN statistics, no Dropout).
-
-Checks 1 and 5 compare with the plain twin; check 2 against the plain twins is printed for
-information only.
-
-The 100-step loss curve is printed and saved, with the first step where the two sides part, but
-it never fails the check. Any two float32 implementations part within a few steps: a ReLU input
-near zero rounds to the other side, and LR 0.1 with momentum amplifies it.
-
-What the check does not cover:
-- the momentum factor 0.9 (one step has no momentum history);
-- the LR schedule (one step at the base LR);
-- Dropout (off on both sides);
-- micro-batches smaller than 100 (BN batch statistics over the full batch only).
+With `TCR_SAME_START_TRACE=1` (one step only) the step runs through `tracedGrads` and also writes
+every ReLU's forward output; its other outputs are bit-equal to an untraced run's.
 
 ## SpecAugment
 
@@ -172,17 +141,15 @@ reference's: the stream's time axis is the frames (TC-ResNet8's length), its fre
   callback loads the next epoch's rows. The rows and the ring count as training heap, so a memory
   run with the knob reports them.
 - Twin: the loader carries each sample's id, and `apply_masks` masks the batch before the step.
-- The files are 320 epochs long (the KWT run's length); a TC-ResNet8 run reads its first 81. They
-  exist for data A only, seeds 0–9.
+- A mask file is 320 epochs long (the KWT run's length); a TC-ResNet8 run reads its first 81.
 
 **The fill is not neutral on this data.** The reference masks after its feature normalizer, so
 +0.0 is the mean there. `prepare_data.py` does not normalize, so +0.0 is not the mean of the MFCC
 coefficients (coefficient 0 least of all), and a time mask moves them away from their mean instead
 of to it. Both sides do the same; a normalized input would be a separate change of the data setup.
 
-`uv run examples/kws_tcresnet8/same_start.py --data A --width full --seed 0 --specaug
-examples/kws_mfcc/data/12class_paper` runs the same-start check with masks on both sides (epoch 0's
-rows; the eval rows stay unmasked); its results go to `logs/same_start_A_full_specaug/`.
+The same-start mode masks too when `TCR_SPECAUG` is set (epoch 0's rows; the eval rows stay
+unmasked).
 
 ## Builds
 
@@ -195,40 +162,6 @@ cmake --preset examples_release_memprofile && cmake --build --preset examples_re
 ```
 
 `examples_release` is `examples` with `CMAKE_BUILD_TYPE=Release` (training and timing);
-`examples_release_memprofile` adds `ODT_MEM_PROFILE` (memory runs). `run_sweep.py` configures
-and builds both itself. The optimized build rounds differently from an -O0 build (most likely
+`examples_release_memprofile` adds `ODT_MEM_PROFILE` (memory runs). The optimized build rounds differently from an -O0 build (most likely
 multiply-add contraction: every host preset sets `-ffp-contract=fast`), so the same seed gives
 losses that agree early and drift apart over training; compare runs of one build only.
-
-## Sweep and comparison
-
-```
-uv run examples/kws_tcresnet8/run_sweep.py --time-one      # 2 epochs per configuration and arm, solo; projects the sweep
-uv run examples/kws_tcresnet8/run_sweep.py --dry-run       # list what would run
-uv run examples/kws_tcresnet8/run_sweep.py --jobs 6 [--only 'A_full_*,*mem*']
-uv run examples/kws_tcresnet8/compare.py
-```
-
-`run_sweep.py` runs the C program and the twin over the configurations in its own run list
-(`--dry-run` prints it), plus SpecAugment runs (`TCR_SPECAUG` = data A's directory) and one-epoch
-memory runs (`ODT_MEM_PROFILE` build; the heap peak is reached in the first step). Runs are named
-`<data>_<width>_<side>_m<micro-batch>_s<seed>`, `A_full_specaug_s<seed>` and
-`<data>_<width>_mem_m<micro-batch>` (the names `--only` matches). A run with a complete log is
-skipped, so a stopped sweep resumes.
-
-Logs land in `logs/sweep/<data>_<width>/<side>_m<mb>/seed<k>/{c,pytorch}.json` (console
-output next to it), the SpecAugment runs in `logs/sweep/A_full/c_m100_specaug/seed<k>/`, memory
-runs in `logs/sweep/<data>_<width>/mem_m<mb>/`, timing runs in `logs/timing/`, and the plot in
-`plots/sweep/loss_curves.png`. `compare.py` does not read the SpecAugment runs.
-
-`compare.py` prints, per configuration, mean ± std of the test accuracy for each side and
-micro-batch, with missing and diverged seeds listed (diverged seeds are kept out of the mean and
-the std), and a memory table.
-
-The memory table reports the training memory: the heap peak minus the loaded splits and minus the
-train/val loader index arrays (one `size_t` per sample; shown in their own column), i.e.
-parameters, gradients, optimizer state, activations and scratch. The table prints its margin to the
-Pico 2 (RP2350) SRAM of 520 KiB. The number is the heap only, measured on a 64-bit host: it leaves
-out the stack, static data and the firmware, and host pointers and `size_t` are twice the RP2350
-width, so a device fit needs headroom beyond a positive margin. The test loader is created after the
-peak is read.

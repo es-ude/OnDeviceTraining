@@ -14,9 +14,9 @@ typedef struct gemmOperand {
 } gemmOperand_t;
 
 /* The register tile of gemmFloat32 on 64-bit hosts (other targets: see gemmFloat32Direct): an MR
- * x NR block of C is accumulated in locals over a K block. On packed operands 6 x 8 measured
- * fastest with gcc on x86-64 (SSE2): its 12 accumulators, 2 B vectors and a product fit the 16
- * vector registers (8 x 8 spills). It was not tuned for MCU cores. Tiles cut by the edge of C run
+ * x NR block of C is accumulated in locals over a K block. On packed operands the tile is 6 x 8
+ * for x86-64 (SSE2): its 12 accumulators, 2 B vectors and a product fit the 16 vector registers
+ * (8 x 8 spills). It was not tuned for MCU cores. Tiles cut by the edge of C run
  * on a zero-padded local tile with the same summation order. NR is a multiple of the lanes. An
  * AVX2 build (examples_release_v3) has 8-float lanes and NR = 16: 6 x 16 takes the same 12
  * accumulators in the 16 ymm registers. */
@@ -31,8 +31,8 @@ typedef struct gemmOperand {
  * MR-row panel at a time (4 floats per value, one per lane), in scratch from reserveMemory that
  * is sized to the call and freed before return. A k longer than KC runs in K blocks that carry
  * each element's partial sum through C. With KC = 256 an A panel (24 KiB) and a B panel (8 KiB)
- * share a 48 KiB L1; NC = 256 takes every width up to 256 in one block. On x86-64 the speed is flat
- * within 0.5 % for KC 128..512 and NC 256..512. At most 280 KiB of scratch per call. Under AVX2
+ * share a 48 KiB L1; NC = 256 takes every width up to 256 in one block. At most 280 KiB of scratch
+ * per call. Under AVX2
  * a value takes 8 floats, so KC = 128 keeps the A panel at 24 KiB. */
 #if defined(__AVX2__)
 #define GEMM_FLOAT32_KC 128

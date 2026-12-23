@@ -98,9 +98,8 @@ draws each layer's initial values from that layer's `INIT` key
 (`trainingRngInitKey`), through the factory's `initWeightTensor`/
 `initBiasTensor` and `initDistribution`.
 
-One opt-in mode exchanges them: the TC-ResNet8 same-start check
-(`examples/kws_tcresnet8/same_start.py`). The twin writes its initial weights
-and BatchNorm running buffers in C node order
+One opt-in mode exchanges them: the TC-ResNet8 same-start mode. The twin
+writes its initial weights and BatchNorm running buffers in C node order
 (`train_pytorch.py --export-init`), and the C program loads them when
 `TCR_SAME_START=<dir>` is set (`modelLoadStateDict`,
 `modelLoadStateDictBuffers`). Both sides then train the first 100 steps of
@@ -112,16 +111,10 @@ BatchNorm batch statistics cover the same rows. C runs those steps through
 training state after the last step and the eval-mode outputs of the first 200
 validation samples. Every other run keeps its own init.
 
-The check passes on three things: the step-1 loss (relative 1e-4), the state
-after one update (parameters, SGD momentum, BN running mean and variance,
-each kind within 10× PyTorch float32's distance to a float64 twin of the same
-step, floored at 1e-6), and the eval argmax on those 200 samples (≥ 199
-agree). The loss curve over 100 steps is reported but never fails the check:
-two float32 implementations part within a few steps, because an element near
-zero at a ReLU rounds to the other side (a "tie") and LR 0.1 with momentum
-amplifies it, and PyTorch float32 parts from its own float64 run as early as
-step 3. C parts earlier than PyTorch float32 mainly because its BatchNorm
-sums batch × time in one float32 accumulator (#548).
+Two float32 implementations part within a few steps of the same start: an
+element near zero at a ReLU rounds to the other side (a "tie"), and a large LR
+with momentum amplifies it. C's float32 reductions (BatchNorm included) sum
+pairwise, in a different order from PyTorch's.
 
 ## Shuffle ordering
 
@@ -161,15 +154,11 @@ multiplies by the mask (a negative value becomes -0.0) where both sides here
 write +0.0, and the reference draws one mask set per batch where every sample
 here draws its own.
 
-A file of 320 epochs over the 36,923 data-A training samples is 378 MB, so
-10 seeds take 3.8 GB of disk; TC-ResNet8 arms read its first 81 epochs.
-The sweep's streams are `masks_seed<S>.npy` for seeds 0-9 in data A's directory
-(`examples/kws_mfcc/data/12class_paper/`), generated from commit `a3fca53a` on
-the workstation: n = 36,923, F = 40, T = 98, 378,091,648 B each and
-3,780,916,480 B (3.6 GiB) in total, 0.6-0.7 s per seed and 7 s wall for all
-ten. Each file was checked for dtype `<i4`, shape (320, 36923, 8), byte size
-and epochs 0 and 319 against `mask_rows`, and C's `specAugOpen` with
-`specAugLoadEpoch(319)` read the same rows as Python from seed 0's file.
+A file holds `epochs × n × 8` int32 values, so 320 epochs over the 36,923
+data-A training samples take 378 MB per seed; a run reads the first epochs it
+trains. The files are `masks_seed<S>.npy` in the data directory the run reads
+(data A: `examples/kws_mfcc/data/12class_paper/`).
+
 `python/tests/test_spec_augment.py` checks the vectorised writer against the
 scalar `keyed_rng.py` draws, C's applier against Python's bit for bit, and runs
 the C self-checks of `verify_spec_augment.c` (a mask follows its sample id; a
@@ -195,7 +184,7 @@ scheduler.
 Final-state only. After `N` epochs both sides should reach the same
 test accuracy / loss within per-example tolerance tables in `compare.py`.
 The framework's `parity.ParityCheck` either uses absolute or relative
-tolerance, never both. The same-start check above is the one comparison
+tolerance, never both. The same-start mode above is the one way to compare
 inside training: step 1 and the state after one update, not every step.
 
 ## The tests that hold this contract

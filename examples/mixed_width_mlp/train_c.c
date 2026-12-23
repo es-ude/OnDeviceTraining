@@ -360,9 +360,8 @@ int main(void) {
     };
 
     layer_t *model[MODEL_SIZE];
-    /* Fixed seed. The 10-seed sweep harness patches the sed-able literal on
-     * the next line per run; that one variable seeds the keys of the training
-     * draws. */
+    /* Fixed seed. A sweep harness can patch the sed-able literal on the next
+     * line per run; that one variable seeds the keys of the training draws. */
     const uint32_t seed = 1u;
     trainingRng_t rng;
     trainingRngInit(&rng, seed);

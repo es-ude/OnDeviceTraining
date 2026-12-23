@@ -2032,12 +2032,10 @@ i.e. `0 + g` — what an all-zero operand produced before. The pre-pass reads
 each operand code at most once per call (O(elements), never per MAC; a group
 whose exponent cannot raise the max is not read). A zero partial whose group
 sits any distance above `E_acc` aligns to 0 (`bfpAlignPartial`: `−k >= 32`
-returns 0 instead of the out-of-range shift). Measured, HAR 1 epoch seed 1,
-bfp8 `BFP_GRADS=1 BFP_STATE=0`: live partials right-shifted inexactly
-before → after the rule — Conv1d dx 203.8 M → 0 (829 M dropped bits, 3.0 M
-partials flushed to 0), Conv1d weightGrad 6.02 M → 0.12 M, Conv1d biasGrad
-23 → 0, Conv1d forward 100.1 M → 99.5 M (the rest is the live exponent
-spread), Linear forward 345 → 344, Linear backward and AvgPool 0 both. The `*_zero_*` differential
+returns 0 instead of the out-of-range shift). Without the rule, an all-zero
+group raises `E_acc` and live partials are right-shifted inexactly (in the
+backward, some flush to 0); with it, the inexact shifts that remain come from
+the live exponent spread alone. The `*_zero_*` differential
 cells mismatch under a kernel or a mirror that counts zero groups.
 
 **Relation to the float authority.** On data where the float path is exact
@@ -2279,10 +2277,9 @@ summation order and therefore the numbers.
   rule: `E_acc` is a bound, and a loose N (or, before zero groups were
   excluded from every pre-pass, §13, an all-zero loss group in the zero
   state) inflates a row's bound far above its data; under a per-tensor grad that inflated row would re-grid every other
-  row HALF_AWAY to a few bits. Measured on HAR bfp8 `BFP_GRADS=1` (1 epoch,
-  18,000 weightGrad calls): with the max-`E_acc` rule 12.6 % of calls kept
+  row HALF_AWAY to a few bits: under the max-`E_acc` rule a call can keep
   fewer than 9 bits at the tensor top (a rounding at or above the 8-bit grad
-  step BEFORE the SR) and 3.6 % of the nonzero sums flushed to 0; the
+  step BEFORE the SR) and flush nonzero sums to 0; the
   differential cell `b4_conv_dw_grad_bfp_zero_rows_m8` shows 28 of 64 codes
   differ. The dx raw keeps its rule (HAR dx has one `E_acc` per call; for
   batch or conv groups > 1 the same change would apply there).

@@ -300,8 +300,8 @@ requested group size — a property of the topology, not a bug; always read
 `asym{4,6}`/`pc`/`g64`/`g32`): see the `CONFIGS` dict's own header comment in
 `run_matrix.py` for the exact per-config env. A config's weight footprint is
 `params_b + group_overhead_b`: the per-group scale/zero-point metadata is real
-on-device memory. `compare_memory.py` reports `params_b` only; each config's
-constant `config.group_overhead_b` is in any of its logs. `groups_resolved` in
+on-device memory. Each config's constant `config.group_overhead_b` is in any
+of its logs. `groups_resolved` in
 each log is the ground truth for what a config name actually ran (see the
 fallback table above).
 
@@ -641,16 +641,13 @@ defines `NDEBUG`. To optimize without `NDEBUG`, configure with
 `-ffp-contract=fast` must be repeated or the build drops the CI/unit-test numerics
 contract.
 
-### Offline sweep and aggregation
+### Offline sweep
 
 ```bash
 # run_matrix.py trains the configs of its CONFIGS dict over seeds (offline, not in CI).
 # --configs/--seeds/--epochs pick a subset; --jobs and --resume apply.
 uv run examples/har_classifier/run_matrix.py                 # every config
 uv run examples/har_classifier/run_matrix.py --configs float sym8 --seeds 1 2 --epochs 2  # smoke
-
-# Aggregate mean±std + comparison table + pictograms.
-uv run examples/har_classifier/compare_memory.py --plots
 ```
 
 The training loop streams the macro-batch one sample at a time (**micro-batch B=1**;
@@ -659,9 +656,7 @@ sample's* worth, not the batch's. `mcu_total_b` sums the **heap** categories onl
 training-step **stack** high-water (`stack_peak_b`) is reported separately
 (`check_stack_watermark.py`). `mcu_total_b` includes the backward-only on-device state:
 the persistent MaxPool argmax buffers (`pool_backward_b`) and the transient dx ping-pong
-peak (`dx_peak_b`). `compare_memory.py` reports the weight-category drop and the
-total-footprint drop **separately** — they answer different questions — and its
-`--min-seeds` guard warns on runs with fewer seeds.
+peak (`dx_peak_b`).
 
-Sweep artifacts (`logs/`, `outputs/memory_summary.json`, `plots/har_mem_*.png`) are
-gitignored like every other example's results — regenerate them locally.
+Sweep logs (`logs/`) are gitignored like every other example's results —
+regenerate them locally.

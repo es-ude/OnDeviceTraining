@@ -186,7 +186,7 @@ def plot_anomaly_score_hist(
 
 
 # ---------------------------------------------------------------------------
-# HAR memory-sweep pictograms (consume compare_memory.py's aggregate dict).
+# HAR memory-sweep pictograms (consume a memory aggregate dict, shape below).
 #
 # These three are theme-aware (accept dark=) — the older five above are not, so
 # theming is opt-in and additive. Colors are the Okabe-Ito colorblind-safe set.
@@ -194,22 +194,19 @@ def plot_anomaly_score_hist(
 # {"mean","std"}}, ...}}, "comparisons": {cfg: {"weight_bytes_drop_pct", ...}}}.
 # ---------------------------------------------------------------------------
 
-# Real run_matrix.py sweep set (#322 — was drifted: sym16 never ran, sym10/sym6 missing).
-# adamw/sym8w/sym8det/sym6det/sym4det — keep in sync with CONFIG_ORDER in
-# compare_memory.py (found by test_run_matrix_configs.py's five-consumer contract, PR7).
+# Display order of the run_matrix.py configs; keep in sync with run_matrix.CONFIGS.
 _MEM_CONFIG_ORDER = [
     "float", "adamw", "sym12", "sym10", "sym8", "sym8w", "sym6", "sym4",
     "sym8cos", "sym4cos", "sym8det", "sym6det", "sym4det",
     # Linear-quant baseline arms (sym8b/sym8bw: memory-identical to sym8/sym8w).
     "sym8b", "sym8bw", "sym8bwg", "sym8bwg64", "sym8bwg32", "asym8",
     "asym8b", "asym8bw", "asym8bwg",
-    # #300 granularity axis — keep in sync with CONFIG_ORDER in compare_memory.py.
+    # Granularity axis.
     "sym6pc", "sym6g64", "sym6g32",
     "sym4pc", "sym4g64", "sym4g32",
     "asym6", "asym6pc", "asym6g64", "asym6g32",
     "asym4", "asym4pc", "asym4g64", "asym4g32",
-    # BFP epic PR7 (#410) -- keep in sync with compare_memory.CONFIG_ORDER, pinned by
-    # test_compare_memory.py: anchor first, then one axis per row.
+    # BFP configs: anchor first, then one axis per row.
     "bfp_wb32_ab16_m6_e8_xnat_g0_s0_rsr_lconst_hbfp",
     "bfp_wb32_ab16_m6_e8_xnat_g0_s0_rsr_lconst_hflt",
     "bfp_wbt_ab16_m6_e8_xnat_g0_s0_rsr_lconst_hbfp",
@@ -228,9 +225,9 @@ _MEM_CONFIG_ORDER = [
     # The full-integer training path, one alias per head (run_matrix._BFP8FULL_CONFIGS).
     "bfp8full_hflt", "bfp8full_hbfp",
 ]
-# MUST stay in sync with CATEGORIES in compare_memory.py: the stacked bar labels each
+# MUST list every category that mcu_total_b sums (log_schema.py): the stacked bar labels each
 # bar with the sum of these, so an omission here silently prints a total that
-# disagrees with mcu_total_b in the summary JSON.
+# disagrees with mcu_total_b.
 _MEM_CATEGORIES = ["params_b", "group_overhead_b", "grads_b", "grad_overhead_b",
                    "optstate_analytic_b", "optstate_overhead_b", "activations_b",
                    "wire_overhead_b", "io_b", "pool_backward_b", "dx_peak_b"]
@@ -373,10 +370,10 @@ def plot_weight_compression_bar(out_path: Path | str, agg: dict, dark: bool = Fa
 
     The compression 'money shot' on its own axis — invisible inside the
     activation-dominated stacked bar. STACKED on purpose (#300): a group config
-    buys accuracy with scale/zero-point bytes, and at 4 bits that surcharge
-    reaches ~24% of the payload. Drawing params_b alone made per-tensor,
+    pays for finer granularity with scale/zero-point bytes, a surcharge that
+    grows as the bit width shrinks. Drawing params_b alone made per-tensor,
     per-channel, g64 and g32 render as four identical bars, i.e. it showed finer
-    granularity as free — the exact claim this chart exists to test.
+    granularity as free.
 
     Bars annotated with the mean TOTAL weight bytes (payload + metadata) and,
     where a baseline exists, the percent reduction vs FLOAT32.

@@ -188,8 +188,8 @@ are in `same_start.py`). It compares:
 4. **Eval argmax:** after the update, C against PyTorch float32 on the first 200 validation
    samples (unmasked).
 
-KWT has GELU and no ReLU, so there are no on/off decisions to force, unlike the TC-ResNet8
-check. The loss curve is printed and saved with the first step where the two sides part, but it
+KWT has GELU and no ReLU, so there are no on/off decisions to force. The loss curve is printed
+and saved with the first step where the two sides part, but it
 never fails the check. It covers the first 100 updates or, when epoch 0 is shorter, all of
 epoch 0: 72 updates on data A, since neither side runs a same-start past epoch 0.
 

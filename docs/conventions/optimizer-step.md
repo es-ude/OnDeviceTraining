@@ -17,9 +17,9 @@ Why:
 - The stack-watermark probe (`examples/har_classifier/mem_instrument.c`) measures
   the production training path, and `trainingEpochDefault` steps through the
   wrapper, so the probe mirrors that call graph. The wrapper's own frame is
-  tens of bytes and only shows up where the peak lies inside the step (the
-  packed-SYM binary); provenance for the measured deltas lives with the budgets
-  in `examples/_shared/check_stack_watermark.py` (#432).
+  small and only shows up where the peak lies inside the step (the packed-SYM
+  binary); the budgets it is checked against live in
+  `examples/_shared/check_stack_watermark.py`.
 - Every raw-vtable stepper in `examples/` is a copy-paste source for the next one.
 
 Grad zeroing (`optimizerFunctions[type].zero` / `optimizerZeroGrad`),

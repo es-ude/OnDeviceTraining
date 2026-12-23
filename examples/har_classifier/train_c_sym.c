@@ -781,8 +781,8 @@ int main(void) {
      * weight IN EXPECTATION. Since #279 the mode is OPTIMIZER-owned (set on
      * the optimizer below); the param storage qConfig stays HALF_AWAY so the
      * initial requantize + any storage encode stay deterministic.
-     * SYM_ROUNDING=det forces deterministic HALF_AWAY write-backs to A/B the
-     * dead-zone claim (the numerics hypothesis this example exists to test). */
+     * SYM_ROUNDING=det forces deterministic HALF_AWAY write-backs, to compare
+     * against the SR write-backs. */
     const char *roundingEnv = getenv("SYM_ROUNDING");
     roundingMode_t symRounding =
         (roundingEnv != NULL && strcmp(roundingEnv, "det") == 0) ? HALF_AWAY : SR_HALF_AWAY;
@@ -1011,11 +1011,9 @@ int main(void) {
     }
 
     /* ---- Convergence DIAGNOSTIC (advisory, never fatal) ------------------- */
-    /* Whether train loss descends is the very quantity this sweep MEASURES: at
-     * coarse widths (e.g. SYM@4) a config may legitimately fail to descend, and
-     * that is a FINDING to record, not a run to crash (integrity rule). This is
-     * a printed diagnostic only — per-epoch train_loss is already in the JSON,
-     * and compare_memory.py reports convergence as k/N across seeds. The fatal
+    /* At coarse widths (e.g. SYM@4) a config may legitimately fail to descend;
+     * that is a result to record, not a run to crash. This is a printed
+     * diagnostic only — per-epoch train_loss is already in the JSON. The fatal
      * build-sanity gates are the dtype checks + the initial-loss gate above;
      * those still hard-fail on a genuinely broken build. */
     fprintf(stdout, "train_loss first=%.6f last=%.6f\n", (double)g_firstTrainLoss,

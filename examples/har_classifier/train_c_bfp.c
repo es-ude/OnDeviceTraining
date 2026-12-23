@@ -1506,11 +1506,9 @@ int main(int argc, char **argv) {
     }
 
     /* ---- Convergence DIAGNOSTIC (advisory, never fatal) ------------------- */
-    /* Whether train loss descends is the very quantity this sweep MEASURES: at
-     * coarse widths (e.g. m=4) a config may legitimately fail to descend, and
-     * that is a FINDING to record, not a run to crash (integrity rule). This is
-     * a printed diagnostic only — per-epoch train_loss is already in the JSON,
-     * and compare_memory.py reports convergence as k/N across seeds. The fatal
+    /* At coarse widths (e.g. m=4) a config may legitimately fail to descend;
+     * that is a result to record, not a run to crash. This is a printed
+     * diagnostic only — per-epoch train_loss is already in the JSON. The fatal
      * build-sanity gates are the dtype checks + the initial-loss gate above;
      * those still hard-fail on a genuinely broken build. */
     fprintf(stdout, "train_loss first=%.6f last=%.6f\n", (double)g_firstTrainLoss,

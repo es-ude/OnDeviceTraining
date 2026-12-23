@@ -754,8 +754,7 @@ Deutel arXiv:2407.10734 is per-tensor) — per the research-deviation rule.
 When the noise matters (coarse groups, deep chains), `propLossMath =
 ARITH_FLOAT32` is the exact alternative: the funnel prologue dequantizes the
 grouped weight per-group (exact per element) and computes in float. The
-integer path exists per group-quant D2; convergence validation at
-scale is the #300-methodology sweep (PR5, ≥10 seeds, Leo).
+integer path exists per group-quant D2.
 
 **Optimizer updates on grouped params** (SGD/AdamW, PR3): the value-space
 update dequantizes the param per-group in the FLOAT32 prologue, updates in

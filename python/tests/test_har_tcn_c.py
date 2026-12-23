@@ -19,7 +19,7 @@ import torch  # noqa: E402
 
 from examples._shared.log_schema import EpochLog, FinalLog, TrainConfig, load_log  # noqa: E402
 from examples.har_tcn import train_pytorch as twin  # noqa: E402
-from examples.kws_tcresnet8.same_start import (  # noqa: E402
+from examples._shared.c_run_outputs import (  # noqa: E402
     c_output_files, load_c_decisions, match_decisions, traced_check)
 
 BINARY = Path(os.environ.get(

@@ -1,8 +1,7 @@
 """TCR_SPECAUG in the C program (examples/kws_tcresnet8/train_c.c), run on a tiny fixture.
 
 Runs the binary of the `examples` preset (or $ODT_TCR_C_BINARY); build it first, since a stale
-binary tests old code. Skipped when it is absent: the Python CI job does not build the examples.
-The C-vs-twin agreement under masks is same_start.py --specaug, on real data."""
+binary tests old code. Skipped when it is absent: the Python CI job does not build the examples."""
 import json
 import os
 import subprocess

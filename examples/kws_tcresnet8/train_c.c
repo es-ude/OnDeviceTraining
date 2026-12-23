@@ -840,10 +840,9 @@ static void writeValProbs(const model_t *m, const char *dir) {
  * under epoch 0's key, then trainingEpochDefault (the per-batch code trainingRun runs) trains over
  * a copy of the loader whose dataset ends after those steps. Writes <outDir>/step_losses.npy (one
  * loss per step), the training state after the last step to <outDir>/state/, and
- * <outDir>/val_probs.npy. same_start.py runs 1 step for the state and eval checks and 100 for the
- * loss curve. With TCR_SAME_START_TRACE=1 the step runs through tracedGrads and also writes the
- * ReLU outputs to <outDir>/relu/; same_start.py requires its other outputs to be bit-equal to an
- * untraced run's. */
+ * <outDir>/val_probs.npy. With TCR_SAME_START_TRACE=1 the step runs through tracedGrads and also
+ * writes the ReLU outputs to <outDir>/relu/; its other outputs are bit-equal to an untraced
+ * run's. */
 static int runSameStart(const tcrModel_t *r, const runConfig_t *cfg, trainingRng_t *rng) {
     if (getTrainSize() / BATCH < cfg->sameStartSteps) {
         fprintf(stderr, "ERROR: TCR_SAME_START: epoch 0 holds %zu steps, fewer than %zu\n",

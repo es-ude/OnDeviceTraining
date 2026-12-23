@@ -608,7 +608,7 @@ Notes on the qualified cells:
   CONV2D and the pool records reject it at load.
   Every `u8 rounding` byte (arithmetic records and qconfigs) carries `roundingMode_t`:
   0 `HALF_AWAY`, 1 `SR_HALF_AWAY`, 2 `HALF_EVEN` (appended, same bytes, no bump); the
-  arithmetic reader rejects a tag above 2.
+  reader rejects a tag above 2 in either place.
   Since v11: the GELU record (tag 18), the layer tail only (`arithmetic forwardMath,
   propLossMath`, `quantization outputQ, propLossQ`); the reader re-checks it with
   `geluValidateConfig`. The CLS_POS_EMBED record (tag 19, also new in v11): `parameter

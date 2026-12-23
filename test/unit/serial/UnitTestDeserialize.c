@@ -2627,6 +2627,88 @@ static void testRoundingModeTagsRoundTrip(void) {
     }
 }
 
+/* The four qconfig kinds that carry a rounding byte. makeQconfigTensorWithRoundingTag builds a
+ * 4-element tensor of one kind and writes any tag, valid or not, into its qconfig, so the
+ * serializer puts that byte on the wire as is. */
+static const qtype_t roundingQconfigKinds[] = {SYM_INT32, SYM, ASYM, BFP};
+static const char *const roundingQconfigErrors[] = {
+    "deserializeQConfig (SYM_INT32): unknown roundingMode wire tag 3",
+    "deserializeQConfig (SYM): unknown roundingMode wire tag 3",
+    "deserializeQConfig (ASYM): unknown roundingMode wire tag 3",
+    "deserializeQConfig (BFP): unknown roundingMode wire tag 3"};
+
+static tensor_t *makeQconfigTensorWithRoundingTag(qtype_t kind, uint8_t tag) {
+    tensor_t *t = NULL;
+    switch (kind) {
+    case SYM_INT32:
+        t = makeSymInt32Tensor2D(2, 2);
+        ((symInt32QConfig_t *)t->quantization->qConfig)->roundingMode = (roundingMode_t)tag;
+        break;
+    case SYM:
+        t = makeSymTensor1D(4, 8, HALF_AWAY);
+        ((symQConfig_t *)t->quantization->qConfig)->roundingMode = (roundingMode_t)tag;
+        break;
+    case ASYM:
+        t = makeAsymTensor1D(4);
+        ((asymQConfig_t *)t->quantization->qConfig)->roundingMode = (roundingMode_t)tag;
+        break;
+    default:
+        t = makeBfpGroupedTensor1D(4, 4, 8, HALF_AWAY, 2, 2);
+        ((bfpQConfig_t *)t->quantization->qConfig)->roundingMode = (roundingMode_t)tag;
+        break;
+    }
+    return t;
+}
+
+static roundingMode_t qconfigRoundingMode(const tensor_t *t) {
+    const void *qc = t->quantization->qConfig;
+    switch (t->quantization->type) {
+    case SYM_INT32:
+        return ((const symInt32QConfig_t *)qc)->roundingMode;
+    case SYM:
+        return ((const symQConfig_t *)qc)->roundingMode;
+    case ASYM:
+        return ((const asymQConfig_t *)qc)->roundingMode;
+    default:
+        return ((const bfpQConfig_t *)qc)->roundingMode;
+    }
+}
+
+/*! A HALF_EVEN qconfig record loads into a HALF_AWAY skeleton of every qconfig kind. */
+static void testQconfigRecordsLoadTheHalfEvenTag(void) {
+    for (size_t k = 0; k < sizeof roundingQconfigKinds / sizeof roundingQconfigKinds[0]; k++) {
+        tensor_t *src = makeQconfigTensorWithRoundingTag(roundingQconfigKinds[k], HALF_EVEN);
+        tensor_t *dst = makeQconfigTensorWithRoundingTag(roundingQconfigKinds[k], HALF_AWAY);
+        FILE *f = fopen(FILE_PATH, "wb");
+        serializeTensor(src, f);
+        fclose(f);
+        f = fopen(FILE_PATH, "rb");
+        deserializeTensor(dst, f);
+        fclose(f);
+        roundingMode_t loaded = qconfigRoundingMode(dst);
+        freeTensor(dst);
+        freeTensor(src);
+        TEST_ASSERT_EQUAL_INT_MESSAGE(HALF_EVEN, loaded, roundingQconfigErrors[k]);
+    }
+}
+
+/*! A qconfig record with a rounding tag past the last roundingMode_t stops the load, for every
+ *  qconfig kind, as an arithmetic record does. */
+static void testQconfigRecordsRejectAnUnknownRoundingTag(void) {
+    for (size_t k = 0; k < sizeof roundingQconfigKinds / sizeof roundingQconfigKinds[0]; k++) {
+        tensor_t *src = makeQconfigTensorWithRoundingTag(roundingQconfigKinds[k], 3);
+        tensor_t *dst = makeQconfigTensorWithRoundingTag(roundingQconfigKinds[k], HALF_AWAY);
+        FILE *f = fopen(FILE_PATH, "wb");
+        serializeTensor(src, f);
+        fclose(f);
+        f = fopen(FILE_PATH, "rb");
+        ASSERT_EXITS_WITH_OUTPUT(1, roundingQconfigErrors[k], deserializeTensor(dst, f));
+        fclose(f);
+        freeTensor(dst);
+        freeTensor(src);
+    }
+}
+
 /* BATCHNORM1D reader tests (#460, wire format v6). Byte offsets below are
  * named constants derived from the record layout for a FROZEN (no grad
  * tensors -- `.trainable = TRAINABLE_FALSE`), C = 2, affine, tracking
@@ -3745,6 +3827,8 @@ int main(void) {
     RUN_TEST(testDeserializeArithmeticRejectsUnknownTypeTag);
     RUN_TEST(testDeserializeArithmeticRejectsUnknownRoundingModeTag);
     RUN_TEST(testRoundingModeTagsRoundTrip);
+    RUN_TEST(testQconfigRecordsLoadTheHalfEvenTag);
+    RUN_TEST(testQconfigRecordsRejectAnUnknownRoundingTag);
     RUN_TEST(testDeserializeBatchNormRejectsChannelMismatch);
     RUN_TEST(testDeserializeBatchNormRejectsAffineMismatch);
     RUN_TEST(testDeserializeBatchNormRejectsNonFiniteEps);

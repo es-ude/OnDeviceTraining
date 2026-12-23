@@ -267,6 +267,17 @@ static void deserializeQuantization(quantization_t *q, FILE *f, size_t numberOfE
     deserializeQConfig(q, f, numberOfElements);
 }
 
+/* Every u8 rounding byte on the wire (arithmetic records and qconfigs) is read here: a tag past
+ * the last roundingMode_t would reach the kernels as a mode none of them handles. */
+static roundingMode_t deserializeRoundingMode(FILE *f, const char *who) {
+    uint8_t tag = serialReadU8(f);
+    if (tag > (uint8_t)HALF_EVEN) {
+        PRINT_ERROR("%s: unknown roundingMode wire tag %u", who, (unsigned)tag);
+        exit(1);
+    }
+    return (roundingMode_t)tag;
+}
+
 static void deserializeArithmetic(arithmetic_t *arithmetic, FILE *f) {
     uint8_t typeTag = serialReadU8(f);
     if (typeTag > (uint8_t)ARITH_BFP) {
@@ -276,12 +287,7 @@ static void deserializeArithmetic(arithmetic_t *arithmetic, FILE *f) {
     }
     arithmetic->type = (arithmeticType_t)typeTag;
 
-    uint8_t roundingTag = serialReadU8(f);
-    if (roundingTag > (uint8_t)HALF_EVEN) {
-        PRINT_ERROR("deserializeArithmetic: unknown roundingMode wire tag %u", roundingTag);
-        exit(1);
-    }
-    arithmetic->roundingMode = (roundingMode_t)roundingTag;
+    arithmetic->roundingMode = deserializeRoundingMode(f, "deserializeArithmetic");
 }
 
 /* The pools have no config validator; CAUSAL is Conv1d only. */
@@ -376,7 +382,7 @@ static void deserializeQConfig(quantization_t *q, FILE *f, size_t numberOfElemen
     case SYM_INT32: {
         symInt32QConfig_t *symIntQC = q->qConfig;
         odtScaleStore(&symIntQC->scale, deserializeScale(f));
-        symIntQC->roundingMode = (roundingMode_t)serialReadU8(f);
+        symIntQC->roundingMode = deserializeRoundingMode(f, "deserializeQConfig (SYM_INT32)");
         symIntQC->qMaxBits = serialReadU8(f);
         if (symIntQC->qMaxBits == 0) {
             PRINT_ERROR("deserializeQConfig: SYM_INT32 file qMaxBits 0 has no representable "
@@ -405,7 +411,7 @@ static void deserializeQConfig(quantization_t *q, FILE *f, size_t numberOfElemen
             exit(1);
         }
         symQC->qBits = fileQBits;
-        symQC->roundingMode = (roundingMode_t)serialReadU8(f);
+        symQC->roundingMode = deserializeRoundingMode(f, "deserializeQConfig (SYM)");
         break;
     }
     case ASYM: {
@@ -433,7 +439,7 @@ static void deserializeQConfig(quantization_t *q, FILE *f, size_t numberOfElemen
             exit(1);
         }
         asymQC->qBits = fileQBits;
-        asymQC->roundingMode = (roundingMode_t)serialReadU8(f);
+        asymQC->roundingMode = deserializeRoundingMode(f, "deserializeQConfig (ASYM)");
         break;
     }
     case BFP: {
@@ -478,7 +484,7 @@ static void deserializeQConfig(quantization_t *q, FILE *f, size_t numberOfElemen
                 exit(1);
             }
         }
-        bfpQC->roundingMode = (roundingMode_t)serialReadU8(f);
+        bfpQC->roundingMode = deserializeRoundingMode(f, "deserializeQConfig (BFP)");
         break;
     }
     case BFP_RAW:

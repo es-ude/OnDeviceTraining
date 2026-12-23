@@ -2353,8 +2353,8 @@ typedef struct {
     dataLoader_t *evalDl;
 } shuffleRunFixture_t;
 
-static void buildShuffleRunFixture(shuffleRunFixture_t *f, bool reshufflePerEpoch,
-                                   bool shuffleEval) {
+static void buildShuffleRunFixtureWithMomentum(shuffleRunFixture_t *f, bool reshufflePerEpoch,
+                                               bool shuffleEval, float momentum) {
     f->wParam = buildFloatTensor2D(2, 2, (float[]){1.f, 0.f, 0.f, 1.f}, 4);
     f->bParam = buildFloatTensor2D(1, 2, (float[]){0.f, 0.f}, 2);
     initFloat32Quantization(&f->testQ);
@@ -2363,13 +2363,18 @@ static void buildShuffleRunFixture(shuffleRunFixture_t *f, bool reshufflePerEpoc
                                          &f->testQ);
     f->model[0] = f->linear;
     f->momentumQ = quantizationInitFloat();
-    f->sgd = sgdMCreateOptim(0.01f, 0.f, 0.f, &MODEL_CHAIN(f->model, 1), f->momentumQ,
+    f->sgd = sgdMCreateOptim(0.01f, momentum, 0.f, &MODEL_CHAIN(f->model, 1), f->momentumQ,
                              (arithmetic_t){.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY});
     initEpochDataset();
     f->trainDl = dataLoaderInit(getEpochSample, getEpochDatasetSize, 1, NULL, NULL, true, true);
     f->evalDl =
         dataLoaderInit(getEpochSample, getEpochDatasetSize, 1, NULL, NULL, shuffleEval, true);
     dataLoaderSetReshufflePerEpoch(f->trainDl, reshufflePerEpoch);
+}
+
+static void buildShuffleRunFixture(shuffleRunFixture_t *f, bool reshufflePerEpoch,
+                                   bool shuffleEval) {
+    buildShuffleRunFixtureWithMomentum(f, reshufflePerEpoch, shuffleEval, 0.f);
 }
 
 static void freeShuffleRunFixture(shuffleRunFixture_t *f) {
@@ -2552,6 +2557,70 @@ void testTrainingRunShuffleFollowsTheEpochCounterAcrossCalls(void) {
         ODT_ASSERT_EQUAL_size_t_ARRAY(kEvalOrderGold, splitEval[e], 4);
     }
     TEST_ASSERT_EQUAL_MEMORY(wholeParams, splitParams, sizeof splitParams);
+}
+
+/* Without an eval loader trainingRun only drops evaluation: the evaluation keys are pure folds of
+ * the run key, so a two-epoch SGD-M run trains in the same reshuffled orders and ends with the same
+ * parameter bits as the run that evaluates on a shuffled eval loader. */
+void testTrainingRunNullEvalLoaderTrainsLikeWithEvalLoader(void) {
+    float params[2][6];
+    float trainLoss[2];
+    float initial[6];
+    for (int withEval = 0; withEval < 2; withEval++) {
+        shuffleRunFixture_t f;
+        buildShuffleRunFixtureWithMomentum(&f, true, true, 0.9f);
+        captureShuffleRunParams(&f, initial);
+        trainingRng_t rng;
+        trainingRngInit(&rng, SHUFFLE_RUN_SEED);
+        trainingRunResult_t r =
+            trainingRun(&MODEL_CHAIN(f.model, 1), defaultLossConfig(MSE), f.trainDl,
+                        withEval ? f.evalDl : NULL, f.sgd, 2, calculateGradsSequential,
+                        inferenceWithLoss, &(trainingRunOptions_t){.rng = &rng});
+        captureShuffleRunParams(&f, params[withEval]);
+        trainLoss[withEval] = r.finalTrainLoss;
+        freeShuffleRunFixture(&f);
+    }
+    TEST_ASSERT_FALSE_MESSAGE(memcmp(initial, params[1], sizeof initial) == 0,
+                              "the run did not train");
+    TEST_ASSERT_EQUAL_MEMORY(params[1], params[0], sizeof params[0]);
+    TEST_ASSERT_EQUAL_MEMORY(&trainLoss[1], &trainLoss[0], sizeof(float));
+}
+
+static size_t g_nanStatsCalls;
+static bool g_nanStatsAllNan;
+
+static void recordNanEvalStats(epochInfo_t info, epochStats_t evalStats) {
+    (void)info;
+    g_nanStatsCalls++;
+    g_nanStatsAllNan = g_nanStatsAllNan && isnan(evalStats.loss) && isnan(evalStats.accuracy) &&
+                       isnan(evalStats.precision) && isnan(evalStats.recall) && isnan(evalStats.f1);
+}
+
+/* Without an eval loader every epoch reports NaN evaluation metrics, and stopOnNonFiniteLoss
+ * judges the finite train loss alone, so the run is not stopped by the missing evaluation. Runs
+ * without an rng, so the key-less eval shuffle is skipped too. */
+void testTrainingRunNullEvalLoaderReportsNanEvalStats(void) {
+    shuffleRunFixture_t f;
+    buildShuffleRunFixture(&f, false, false);
+    dataLoader_t *trainDl =
+        dataLoaderInit(getEpochSample, getEpochDatasetSize, 1, NULL, NULL, false, true);
+    g_nanStatsCalls = 0;
+    g_nanStatsAllNan = true;
+    trainingRunResult_t r = trainingRun(
+        &MODEL_CHAIN(f.model, 1), defaultLossConfig(MSE), trainDl, NULL, f.sgd, 3,
+        calculateGradsSequential, NULL,
+        &(trainingRunOptions_t){.callback = recordNanEvalStats, .stopOnNonFiniteLoss = true});
+    freeDataLoader(trainDl);
+    freeShuffleRunFixture(&f);
+
+    TEST_ASSERT_EQUAL_size_t(3, g_nanStatsCalls);
+    TEST_ASSERT_TRUE(g_nanStatsAllNan);
+    TEST_ASSERT_EQUAL_size_t(3, r.epochsCompleted);
+    TEST_ASSERT_FALSE(r.stoppedOnNonFiniteLoss);
+    TEST_ASSERT_TRUE(isfinite(r.finalTrainLoss));
+    TEST_ASSERT_TRUE(isnan(r.finalEvalStats.loss) && isnan(r.finalEvalStats.accuracy) &&
+                     isnan(r.finalEvalStats.precision) && isnan(r.finalEvalStats.recall) &&
+                     isnan(r.finalEvalStats.f1));
 }
 
 static void runWithoutAnRngOverAShuffledEvalLoader(void) {
@@ -5127,6 +5196,8 @@ int main(void) {
     RUN_TEST(testTrainingRunValidatesTheWiringAtItsEntry);
     RUN_TEST(testEvaluationEntriesValidateTheWiringAtTheirEntry);
     RUN_TEST(testTrainingRunShuffleFollowsTheEpochCounterAcrossCalls);
+    RUN_TEST(testTrainingRunNullEvalLoaderTrainsLikeWithEvalLoader);
+    RUN_TEST(testTrainingRunNullEvalLoaderReportsNanEvalStats);
     RUN_TEST(testTrainingRunWithoutAnRngStopsAtAShuffledEvalLoader);
     RUN_TEST(testTrainingRunWithoutAnRngStopsAtAShuffledTrainLoader);
     RUN_TEST(testTrainingRunFetchesEachTrainBatchWithTheKeyOfItsUpdate);

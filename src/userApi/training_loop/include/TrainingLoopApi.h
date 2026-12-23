@@ -132,7 +132,7 @@ typedef struct classificationReport {
  * fixed weights. Both use per-sample mean units. */
 typedef struct trainingRunResult {
     float finalTrainLoss;
-    epochStats_t finalEvalStats;
+    epochStats_t finalEvalStats; /* all five fields NAN when the run had no eval loader */
     size_t epochsCompleted;      /* epochs that completed training + evaluation (== numberOfEpochs
                                     unless stopped) */
     bool stoppedOnNonFiniteLoss; /* true iff stopOnNonFiniteLoss ended the run early */
@@ -188,7 +188,8 @@ typedef struct epochInfo {
 
 /*! Invoked once per training epoch, after evaluation and after options->rng
  * counts the epoch, before the epoch-boundary scheduler steps (under
- * lrStepPerOptimizerStep the LR scheduler has already stepped per update). */
+ * lrStepPerOptimizerStep the LR scheduler has already stepped per update).
+ * Without an eval loader every field of evalStats is NAN. */
 typedef void (*epochCallbackFn_t)(epochInfo_t info, epochStats_t evalStats);
 
 /*! Optional inputs of trainingRun(). NULL, or a zero-initialised struct, means
@@ -200,7 +201,7 @@ typedef struct trainingRunOptions {
     bsScheduler_t *bsScheduler; /* NULLable; stepped once per epoch after lrScheduler */
     epochCallbackFn_t callback; /* NULLable */
     bool stopOnNonFiniteLoss;   /* end the run after the first epoch whose train or eval loss is
-                                    not finite */
+                                    not finite; without an eval loader the train loss alone */
     size_t microBatchSize;      /* rows per forward/backward call inside each macro batch;
                                     0 means 1. m > 1 stacks m samples into one [m, ...] call:
                                     FLOAT32 models only, every macro batch must be divisible by m.
@@ -230,7 +231,8 @@ typedef struct trainingRunOptions {
                                     caller-initialised (trainingRngInit) and caller-owned: the
                                     loaders' shuffle keys, every training epoch's step and
                                     update keys and each epoch's evaluation key come from it,
-                                    and the epoch counter advances after each evaluation. */
+                                    and the epoch counter advances after each evaluation (after
+                                    each epoch's training without an eval loader). */
     /* Step lrScheduler right after every optimizer step (one per macro batch, however many
      * micro-batches it holds) instead of once per epoch; the epoch-boundary step is skipped.
      * Requires lrScheduler: trainingRun stops at its entry otherwise. */
@@ -271,7 +273,13 @@ evaluationEpochWithReport(const model_t *model, lossFuncType_t funcType, dataLoa
  * layer under CROSS_ENTROPY) and evaluation feasibility before training. A
  * shuffle = true eval loader is shuffled once, under trainingRngShuffleEvalKey.
  * Each epoch shuffles, trains, evaluates, advances the RNG epoch, calls back,
- * then steps LR (unless it steps per optimizer step) and batch schedulers. */
+ * then steps LR (unless it steps per optimizer step) and batch schedulers.
+ *
+ * evalDataLoader NULL trains without evaluation, e.g. on a split with no
+ * validation set: no evaluation pre-flight and no per-epoch evaluation, every
+ * eval metric is NAN, and inferenceFn, read only by evaluation, may be NULL.
+ * The training keys are those of the same run with an eval loader, because the
+ * evaluation keys are pure folds of the run key. */
 trainingRunResult_t trainingRun(const model_t *model, lossConfig_t lossConfig,
                                 dataLoader_t *trainDataLoader, dataLoader_t *evalDataLoader,
                                 optimizer_t *optimizer, size_t numberOfEpochs,

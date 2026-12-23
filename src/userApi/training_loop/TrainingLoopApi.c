@@ -754,33 +754,36 @@ trainingRunResult_t trainingRun(const model_t *model, lossConfig_t lossConfig,
         exit(1);
     }
 
-    (void)requireEvalBatches(evalDataLoader, "trainingRun");
-    /* A shuffle = true eval loader gets one order per run, under the run's
-     * evaluation shuffle key, before the label probe below fetches from it;
-     * it is never reshuffled, so every evaluation sees the same order. Without
-     * options->rng it has no key and stops here. */
-    if (rng != NULL) {
-        rngKey_t evalShuffleKey = trainingRngShuffleEvalKey(rng);
-        dataLoaderShuffle(evalDataLoader, &evalShuffleKey);
-    } else {
-        dataLoaderShuffle(evalDataLoader, NULL);
-    }
-    batch_t *firstBatch = evalDataLoader->getBatch(evalDataLoader, 0, NULL);
-    requireNonEmptyFirstBatch(firstBatch, "trainingRun");
-    size_t numClasses = calcNumberOfElementsByTensor(firstBatch->samples[0]->label);
-    if (evalMicroBatchSize > 1) {
-        stackGatherRequireFloat32Model("trainingRun", "evalMicroBatchSize", model,
-                                       evalMicroBatchSize, layerForwardNonFloat32Field);
-    }
-    requireEvaluableChunks(model, evalDataLoader, firstBatch->samples[0]->item, evalMicroBatchSize,
-                           "trainingRun");
     /* Evaluation offers every call the training scheduler; evalCallFor keeps it
      * only for an input that fits the key. */
     const trainingCall_t evalCall = {.remat = trainCall.remat};
-    for (size_t i = 0; i < firstBatch->size; i++) {
-        freeSample(firstBatch->samples[i]);
+    size_t numClasses = 0;
+    if (evalDataLoader != NULL) {
+        (void)requireEvalBatches(evalDataLoader, "trainingRun");
+        /* A shuffle = true eval loader gets one order per run, under the run's
+         * evaluation shuffle key, before the label probe below fetches from it;
+         * it is never reshuffled, so every evaluation sees the same order. Without
+         * options->rng it has no key and stops here. */
+        if (rng != NULL) {
+            rngKey_t evalShuffleKey = trainingRngShuffleEvalKey(rng);
+            dataLoaderShuffle(evalDataLoader, &evalShuffleKey);
+        } else {
+            dataLoaderShuffle(evalDataLoader, NULL);
+        }
+        batch_t *firstBatch = evalDataLoader->getBatch(evalDataLoader, 0, NULL);
+        requireNonEmptyFirstBatch(firstBatch, "trainingRun");
+        numClasses = calcNumberOfElementsByTensor(firstBatch->samples[0]->label);
+        if (evalMicroBatchSize > 1) {
+            stackGatherRequireFloat32Model("trainingRun", "evalMicroBatchSize", model,
+                                           evalMicroBatchSize, layerForwardNonFloat32Field);
+        }
+        requireEvaluableChunks(model, evalDataLoader, firstBatch->samples[0]->item,
+                               evalMicroBatchSize, "trainingRun");
+        for (size_t i = 0; i < firstBatch->size; i++) {
+            freeSample(firstBatch->samples[i]);
+        }
+        freeBatch(firstBatch);
     }
-    freeBatch(firstBatch);
 
     /* Policy: trainingRun is the SOLE place that hardcodes forwardReduction.
      * Both train and eval use MEAN to keep the two reported losses comparable
@@ -811,17 +814,21 @@ trainingRunResult_t trainingRun(const model_t *model, lossConfig_t lossConfig,
         float trainLoss =
             trainingEpochDefault(model, lossConfig, trainDataLoader, optimizer, calculateGradsFn,
                                  forwardReduction, microBatchSize, &trainCall, perStepLr);
-        rngKey_t evalKey;
-        trainingCall_t epochEvalCall = evalCall;
-        if (rng != NULL) {
-            evalKey = trainingRngEvalKey(rng);
-            epochEvalCall.key = &evalKey;
+        /* Without an eval loader nothing is measured: NaN, never a 0 that reads as a result. */
+        epochStats_t evalStats = {NAN, NAN, NAN, NAN, NAN};
+        if (evalDataLoader != NULL) {
+            rngKey_t evalKey;
+            trainingCall_t epochEvalCall = evalCall;
+            if (rng != NULL) {
+                evalKey = trainingRngEvalKey(rng);
+                epochEvalCall.key = &evalKey;
+            }
+            size_t evalBatches = requireEvalBatches(evalDataLoader, "trainingRun");
+            evalStats = evaluateEpochWithMetrics("trainingRun", "evalMicroBatchSize", model,
+                                                 lossConfig.funcType, evalDataLoader, evalBatches,
+                                                 inferenceFn, NULL, numClasses, forwardReduction,
+                                                 evalMicroBatchSize, &epochEvalCall);
         }
-        size_t evalBatches = requireEvalBatches(evalDataLoader, "trainingRun");
-        epochStats_t evalStats = evaluateEpochWithMetrics(
-            "trainingRun", "evalMicroBatchSize", model, lossConfig.funcType, evalDataLoader,
-            evalBatches, inferenceFn, NULL, numClasses, forwardReduction, evalMicroBatchSize,
-            &epochEvalCall);
         if (rng != NULL) {
             trainingRngAdvanceEpoch(rng);
         }
@@ -835,8 +842,10 @@ trainingRunResult_t trainingRun(const model_t *model, lossConfig_t lossConfig,
         result.finalEvalStats = evalStats;
 
         /* Opt-in divergence stop: the epoch that diverged is logged (callback
-         * above) and reported as the final one; nothing steps past it. */
-        if (stopOnNonFiniteLoss && (!isfinite(trainLoss) || !isfinite(evalStats.loss))) {
+         * above) and reported as the final one; nothing steps past it. Without
+         * an eval loader the NaN eval loss is no divergence. */
+        if (stopOnNonFiniteLoss &&
+            (!isfinite(trainLoss) || (evalDataLoader != NULL && !isfinite(evalStats.loss)))) {
             result.stoppedOnNonFiniteLoss = true;
             break;
         }

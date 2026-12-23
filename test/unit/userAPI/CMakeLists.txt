@@ -1112,6 +1112,75 @@ add_dependencies(UnitTestKwtTraining generate_expected_kwt)
 target_include_directories(UnitTestKwtTraining PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 __register_target_as_unit_test(UnitTestKwtTraining)
 
+# Tiny dilated TCN (causal Conv1d, GroupNorm, residual ADD, LastStep) trained through
+# trainingRun on the HAR TCN's arms, the FLOAT32 ones against the PyTorch twin. Own binary: it
+# has no library under test and needs the gold generator, which imports the twin.
+set(GEN_TCN_HEADER ${CMAKE_CURRENT_BINARY_DIR}/expected_tcn.h)
+add_custom_command(
+        OUTPUT ${GEN_TCN_HEADER}
+        COMMAND uv run ${CMAKE_CURRENT_SOURCE_DIR}/generate_expected_tcn.py
+                --out ${GEN_TCN_HEADER}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/generate_expected_tcn.py
+                ${PROJECT_SOURCE_DIR}/examples/har_tcn/train_pytorch.py
+                ${PROJECT_SOURCE_DIR}/examples/kws_tcresnet8/train_pytorch.py
+        COMMENT "Generating expected_tcn.h via PyTorch"
+        VERBATIM
+)
+add_custom_target(generate_expected_tcn DEPENDS ${GEN_TCN_HEADER})
+
+add_executable(UnitTestTcnTraining UnitTestTcnTraining.c)
+target_link_libraries(UnitTestTcnTraining PRIVATE
+        Scratch
+        unity
+        ModelGraphApi
+        Model
+        OpTable
+        AddApi
+        AddLayer
+        Conv1dApi
+        Conv1d
+        GroupNormApi
+        GroupNorm
+        LastStepApi
+        LastStep
+        QuantLayerApi
+        QuantizationLayer
+        ReluApi
+        LinearApi
+        SoftmaxApi
+        TrainingLoopApi
+        TrainingEpochDefault
+        TrainingBatchDefault
+        CalculateGradsSequential
+        RematScheduler
+        RematPlan
+        CommonLayerLibs
+        LayerQuant
+        LayerCommon
+        ArithmeticType
+        Quantization
+        QuantizationApi
+        Rounding
+        TensorApi
+        Tensor
+        StorageApi
+        LossFunction
+        InferenceApi
+        DataLoader
+        DataLoaderApi
+        OptimizerApi
+        Optimizer
+        ParameterWalk
+        AdamWApi
+        AdamW
+        RNG
+        Common
+        odt_test_layer_builders
+)
+add_dependencies(UnitTestTcnTraining generate_expected_tcn)
+target_include_directories(UnitTestTcnTraining PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+__register_target_as_unit_test(UnitTestTcnTraining)
+
 # The scheduler scratch block, and chain inference's per-layer block, keep a training or eval
 # call's stack flat in the spatial size and the sequence length (ScratchModels.h: the inverted
 # residual block and a tiny KWT). Own binary: it has no library under test.

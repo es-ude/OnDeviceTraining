@@ -87,6 +87,12 @@ class TrainConfig(TypedDict):
     adam_eps: NotRequired[float]
     recompute_probs: NotRequired[int]  # kws_kwt C: 0/1 attention recomputes P in the backward (KWT_RECOMPUTE_PROBS)
 
+    # har_tcn: the normalization arm (TCN_NORM), the number format of wires, weights and grads
+    # (TCN_ARM; the C program only, the twin is FLOAT32) and the Dropout p (TCN_DROPOUT)
+    norm: NotRequired[str]  # "none" | "wn" | "gln"
+    arm: NotRequired[str]  # "fp32" | "sym8" | "bfp8"
+    dropout: NotRequired[float]
+
 
 class EpochLog(TypedDict):
     epoch: int
@@ -159,6 +165,10 @@ class MemoryLog(TypedDict):
     # anything that grows with the dataset
     loader_index_b: NotRequired[int]
     train_heap_peak_b: NotRequired[int]
+    # har_tcn writes only the four kws_tcresnet8 keys, params_b, grads_b, optstate_analytic_b
+    # and, with a remat scheduler, its wires_peak_b, activations_peak_b, arena_b and scratch_b
+    # (the layers' and the loss's scratch block, the worst step's need: rematReport_t.scratchBytes)
+    scratch_b: NotRequired[int]
 
 
 class RunLog(TypedDict, total=False):

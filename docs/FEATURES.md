@@ -271,7 +271,8 @@ Notes on the qualified cells:
   PyTorch in CI; its memory numbers are in `examples/har_classifier/README.md`. Every
   frontier plan of it trains like STORE_ALL (`remat_conformance.py --example
   har_residual`); `kws_tcresnet8` (TC-ResNet8, three residual blocks with BatchNorm1d)
-  plans and trains under recompute too.
+  and `har_tcn` (a dilated TCN, five residual levels) plan and train under recompute too;
+  `kws_kwt` (KWT-1, two residual ADDs per transformer block) trains under LIVENESS.
 - **2D CNN** — a MobileNetV2-style block (Conv2d stride 2 → ReLU6 → depthwise Conv2d →
   ReLU6 → pointwise Conv2d, residual ADD, GlobalAvgPool2d → Flatten → FLOAT32 Linear head,
   Softmax under CrossEntropy) trains end to end in FLOAT32 (matches PyTorch on every remat
@@ -312,7 +313,8 @@ Notes on the qualified cells:
   load-only), so a resumed run restarts bias correction at `t=1` (#350). The `m`-update's `lerp` bit-parity holds only for
   `beta1 > 0.5` (documented, not branched — validation still admits `[0, 1)`).
   Scheduler-compatible via the same `getLr`/`setLr` vtable row as SGD. Exercised by
-  the `train_c_har_classifier_adamw` example.
+  the `train_c_har_classifier_adamw`, `train_c_kws_kwt` (warm-up cosine, `paramSelectNoDecay`
+  group) and `train_c_har_tcn` (weight decay 0, StepLR) examples.
 - **Arithmetic** — `sgdMCreateOptim`'s `updateMath` parameter (by-value `arithmetic_t`,
   #310) selects what the update kernels compute in. Only `ARITH_FLOAT32` is
   implemented; any other type fails fast at optimizer-create time and again at
@@ -381,7 +383,9 @@ Notes on the qualified cells:
   nonzero weight decay on a parameter that takes the integer BFP update fail fast.
   `setLr` sets every group to base x its multiplier, so schedulers drive all groups;
   deviation from torch: `COSINE_ANNEALING_LR`'s `etaMin` is scaled by the multiplier
-  too. Exercised by `examples/kws_tcresnet8` (no weight decay on BN gamma/beta).
+  too. Exercised by `examples/kws_tcresnet8` (no weight decay on BN gamma/beta) and
+  `examples/kws_kwt` (`paramSelectNoDecay`: no weight decay on biases, LayerNorm
+  scale/shift, class token and position table).
 - **Global-norm gradient clipping** (`optimizerClipGradNorm(optim, maxNorm)`, #382,
   `torch.nn.utils.clip_grad_norm_` parity): ONE joint L2 norm over every element of
   every tracked grad (as if concatenated into a single vector, not a per-tensor
@@ -1034,8 +1038,8 @@ checkpointing, limitations, literature).
   pins it). `rematPlanSpec_t.measureScratch` (off by default; training inits only) sizes
   each step whose walk is pure by running it on a measuring region instead of calling its
   sizing function, a cross-check of the functions. The HAR main trainer, finetune stage 2,
-  the HAR residual trainer, `mnist_cnn` and `kws_tcresnet8` choose the scheme at start-up
-  (`REMAT_STORAGE=arena|heap`,
+  the HAR residual trainer, `mnist_cnn`, `kws_tcresnet8` and `har_tcn` choose the scheme
+  at start-up (`REMAT_STORAGE=arena|heap`,
   `REMAT_PLAN=store_all|liveness|retain:<j>[,<j>...]|retain:sqrt|retain:speed`,
   each optionally followed by `+inplace`,
   `DRY_PLAN=1`) and log the choice (a retain list as it runs, the last output
@@ -1044,7 +1048,8 @@ checkpointing, limitations, literature).
   model as a planner problem (one JSON line on stdout, its FNV-1a 64 hash on stderr;
   the layer types the planner accepts, below, with each BatchNorm1d's `trackRunningStats`
   and, on a DAG, each layer's input ids) and stops (`kws_tcresnet8` dumps and plans
-  without its dataset when `TCR_INPUT_LEN` and `TCR_NUM_CLASSES` are set);
+  without its dataset when `TCR_INPUT_LEN` and `TCR_NUM_CLASSES` are set; `har_tcn`
+  refuses it, since the planner accepts neither `LAST_STEP` nor `GROUPNORM` yet);
   `REMAT_BUDGET_B=<bytes>` (ARENA only) stops a run whose arena is larger,
   naming both numbers, and logs the budget (`wire_budget_b`, `wire_cost_model`).
   The budget and the planner below bound the arena only; the scratch block comes on top
@@ -1091,11 +1096,18 @@ checkpointing, limitations, literature).
   The peak stack of a training call under a recompute plan is the larger of a
   layer forward and a layer backward, as without recompute; the CI stack
   measurement runs the default plan only.
-- **Examples** — 7 end-to-end: `har_classifier` (`train_c_har_classifier` plus the
-  `train_c_har_classifier_{adamw,sym,bfp,finetune}` variants — `_finetune` is the
-  pretrain → freeze → fine-tune flow, #380 PR3 — and the continual-learning
-  `train_c_continual`), `ecg_anomaly_ae`, `mnist_mlp`, `mnist_cnn`,
-  `kws_mfcc`, `kws_raw` (+ trace harness `trace_c_kws_raw`), `mixed_width_mlp`.
+- **Examples** — 10 end-to-end training examples: `har_classifier`
+  (`train_c_har_classifier` plus the `train_c_har_classifier_{adamw,sym,bfp,finetune}`
+  variants — `_finetune` is the pretrain → freeze → fine-tune flow, #380 PR3 — the
+  skip-connection `train_c_har_residual` and the continual-learning `train_c_continual`),
+  `ecg_anomaly_ae`, `mnist_mlp`, `mnist_cnn`, `kws_mfcc`, `kws_raw` (+ trace harness
+  `trace_c_kws_raw`), `mixed_width_mlp`, `kws_tcresnet8` (`train_c_kws_tcresnet8`:
+  TC-ResNet8 on Speech Commands against a PyTorch twin), `kws_kwt` (`train_c_kws_kwt`: KWT-1,
+  the Keyword Transformer, on Speech Commands against a PyTorch twin), `har_tcn`
+  (`train_c_har_tcn`: a dilated residual TCN with a `LAST_STEP` head on HAR, FLOAT32 variants
+  without normalization, with Conv1d weight norm and with gLN, against a PyTorch twin); plus
+  `matmul_bench` (`bench_matmul`), a FLOAT32 GEMM speed bench on the KWT shapes that trains
+  nothing.
   `train_c_har_classifier_bfp` (epic #410 PR7) runs the HAR model end to end on
   BFP storage + `ARITH_BFP` compute with sweepable weight/wire blocks, widths,
   rounding and grad/state storage. Its `bfp8full_hflt` / `bfp8full_hbfp` configs run the

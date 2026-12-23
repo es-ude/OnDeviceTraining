@@ -233,3 +233,14 @@ def test_the_kwt_c_recompute_key_is_declared_optional():
     backward (KWT_RECOMPUTE_PROBS), the knob the memory table splits on; the twin omits it."""
     assert "recompute_probs" in TrainConfig.__optional_keys__
     assert get_type_hints(TrainConfig)["recompute_probs"] is int
+
+
+def test_the_har_tcn_keys_are_declared_optional():
+    """har_tcn logs its norm arm, number-format arm (C only) and Dropout p in config and, in
+    ODT_MEM_PROFILE builds with a remat scheduler, the scratch block in memory; no other
+    trainer writes them."""
+    assert {"norm", "arm", "dropout"} <= TrainConfig.__optional_keys__
+    assert "scratch_b" in MemoryLog.__optional_keys__
+    hints = get_type_hints(TrainConfig)
+    assert (hints["norm"], hints["arm"], hints["dropout"]) == (str, str, float)
+    assert get_type_hints(MemoryLog)["scratch_b"] is int

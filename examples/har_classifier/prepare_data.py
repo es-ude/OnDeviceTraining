@@ -3,7 +3,7 @@
 Output (under examples/har_classifier/data/):
   train_x.npy  shape [N_train, 9, 128] float32
   train_y.npy  shape [N_train]         int32  values 0..5
-  val_x.npy, val_y.npy   (10% of train, by sample order -- not by subject)
+  val_x.npy, val_y.npy   (a random 10% of train, seeded by SPLIT_SEED -- not by subject)
   test_x.npy, test_y.npy
 
 Channels: body_acc_{x,y,z}, body_gyro_{x,y,z}, total_acc_{x,y,z}.

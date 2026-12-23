@@ -1,0 +1,96 @@
+"""The PyTorch reference caches of c-bit-parity are keyed on every local file that feeds them."""
+import re
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO_ROOT / "tools" / "ci"))
+
+from reference_inputs import local_imports  # noqa: E402
+
+ACTION = REPO_ROOT / ".github/actions/parity-references/action.yml"
+WORKFLOW = REPO_ROOT / ".github/workflows/ci.yml"
+
+# Per cache: the scripts whose outputs (directly, or through the data they prepare) it holds.
+REFERENCE_ENTRIES = {
+    "har": ["examples/har_classifier/train_pytorch.py", "examples/har_classifier/prepare_data.py"],
+    "har_residual": [
+        "examples/har_classifier/train_pytorch_residual.py",
+        "examples/har_classifier/prepare_data.py",
+    ],
+    "ecg": ["examples/ecg_anomaly_ae/train_pytorch.py", "examples/ecg_anomaly_ae/prepare_data.py"],
+    "mnist_mlp": ["examples/mnist_mlp/train_pytorch.py", "examples/mnist_mlp/prepare_data.py"],
+    "mnist_cnn": ["examples/mnist_cnn/train_pytorch.py", "examples/mnist_cnn/prepare_data.py"],
+    "kws_mfcc": ["examples/kws_mfcc/train_pytorch.py", "examples/kws_mfcc/prepare_data.py"],
+    "kws_raw": ["examples/kws_raw/train_pytorch.py", "examples/kws_raw/prepare_data.py"],
+}
+
+KEY_LINE = re.compile(r"^\s*key:\s*ref-(?P<example>[a-z0-9_]+)-\$\{\{.*hashFiles\((?P<args>[^)]*)\)", re.M)
+
+
+def reference_key_globs() -> dict[str, list[str]]:
+    keys: dict[str, list[str]] = {}
+    for match in KEY_LINE.finditer(ACTION.read_text()):
+        assert match["example"] not in keys, f"two key lines for {match['example']}"
+        keys[match["example"]] = re.findall(r"'([^']+)'", match["args"])
+    return keys
+
+
+def files_matching(globs: list[str]) -> set[Path]:
+    # Path.glob, not fnmatch: like hashFiles, '*' stays inside one directory and '**' spans many.
+    return {path.resolve() for pattern in globs for path in REPO_ROOT.glob(pattern)}
+
+
+def test_local_imports_follows_shared_modules():
+    found = local_imports(REPO_ROOT / "examples/mnist_mlp/prepare_data.py", REPO_ROOT)
+    assert (REPO_ROOT / "examples/_shared/mnist_data.py").resolve() in found
+
+
+def test_local_imports_is_transitive_and_skips_third_party():
+    found = local_imports(REPO_ROOT / "examples/har_classifier/train_pytorch_residual.py", REPO_ROOT)
+    # train_pytorch_residual -> train_pytorch -> keyed_sampler -> keyed_rng
+    assert (REPO_ROOT / "examples/har_classifier/train_pytorch.py").resolve() in found
+    assert (REPO_ROOT / "examples/_shared/keyed_rng.py").resolve() in found
+    assert all(path.is_relative_to(REPO_ROOT) for path in found)
+
+
+def test_every_reference_input_is_in_its_cache_key():
+    keys = reference_key_globs()
+    assert set(keys) == set(REFERENCE_ENTRIES)
+    for example, entries in REFERENCE_ENTRIES.items():
+        assert "uv.lock" in keys[example], f"{example}: uv.lock missing from its key"
+        covered = files_matching(keys[example])
+        for entry in entries:
+            inputs = {(REPO_ROOT / entry).resolve()} | local_imports(REPO_ROOT / entry, REPO_ROOT)
+            missing = sorted(str(path.relative_to(REPO_ROOT)) for path in inputs - covered)
+            assert not missing, f"{example}: key misses {missing}"
+
+
+def step_paths() -> dict[str, list[str]]:
+    """`id` -> `path:` entries of every action step that has both."""
+    paths: dict[str, list[str]] = {}
+    for step in re.split(r"^    - ", ACTION.read_text(), flags=re.M)[1:]:
+        step_id = re.search(r"^\s*id:\s*(\S+)", step, re.M)
+        block = re.search(r"^(\s*)path:\s*\|\n((?:\1  .*\n)+)", step, re.M)
+        single = re.search(r"^\s*path:\s*([^|\s].*)$", step, re.M)
+        if step_id and (block or single):
+            lines = block[2].splitlines() if block else [single[1]]
+            paths[step_id[1]] = [line.strip() for line in lines]
+    return paths
+
+
+def test_every_cache_save_stores_what_its_restore_reads():
+    # The cache version hashes the path list: a save with another list is never restored.
+    paths = step_paths()
+    saves = {step_id for step_id in paths if step_id.startswith("save-")}
+    assert {f"save-ref-{example}" for example in REFERENCE_ENTRIES} <= saves
+    for save in saves:
+        assert paths[save] == paths[save.removeprefix("save-")], save
+
+
+def test_kws_processed_keys_include_uv_lock():
+    text = ACTION.read_text() + WORKFLOW.read_text()
+    for prefix in ("kws-mfcc-6class-", "kws-raw-6class-"):
+        lines = [line for line in text.splitlines() if re.search(rf"key:\s*{prefix}", line)]
+        assert lines, f"no {prefix} key"
+        assert all("uv.lock" in line for line in lines), lines

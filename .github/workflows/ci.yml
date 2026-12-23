@@ -11,6 +11,11 @@ on:
 permissions:
   contents: read
 
+env:
+  # Epoch of the PyTorch reference caches of c-bit-parity
+  # (.github/actions/parity-references): bump it to drop every cached reference.
+  REF_CACHE_EPOCH: v1
+
 jobs:
   # Runner images are pinned, never ubuntu-latest: the gold and bit-parity
   # jobs need gcc 13, and ubuntu-latest moved to 26.04 (gcc 15) without
@@ -778,81 +783,12 @@ jobs:
       - name: Sync Python deps
         run: uv sync
 
-      # Cache the raw dataset downloads (zip + extracted files). The flaky
-      # external hosts (timeseriesclassification.com, archive.ics.uci.edu) are
-      # only hit on a cache miss; _download_if_missing() skips the network call
-      # when the zip is already present. Keyed on the prep scripts so a URL or
-      # download-logic change invalidates the cache and forces a fresh fetch.
-      - name: Cache raw datasets
-        uses: actions/cache@v4
+      # PyTorch reference outputs from exact-key caches (training only on a miss), plus
+      # the prepared datasets every step below reads.
+      - name: PyTorch reference outputs and prepared datasets
+        uses: ./.github/actions/parity-references
         with:
-          path: |
-            examples/har_classifier/data/raw
-            examples/ecg_anomaly_ae/data/raw
-            examples/mnist_mlp/data/raw
-            examples/mnist_cnn/data/raw
-          key: datasets-raw-${{ hashFiles('examples/har_classifier/prepare_data.py', 'examples/ecg_anomaly_ae/prepare_data.py', 'examples/mnist_mlp/prepare_data.py', 'examples/mnist_cnn/prepare_data.py') }}
-
-      - name: Cache SpeechCommands raw download (shared, ~2.3 GB)
-        uses: actions/cache@v4
-        with:
-          path: examples/_shared/data/speech_commands
-          key: speechcommands-raw-${{ hashFiles('examples/_shared/speechcommands_data.py') }}
-
-      - name: Prepare HAR data
-        run: uv run examples/har_classifier/prepare_data.py
-
-      - name: Prepare ECG data
-        run: uv run examples/ecg_anomaly_ae/prepare_data.py
-
-      - name: Train PyTorch HAR (produces reference predictions + weights)
-        run: uv run examples/har_classifier/train_pytorch.py
-
-      - name: Train PyTorch HAR residual twin (reference predictions + weights)
-        run: uv run examples/har_classifier/train_pytorch_residual.py
-
-      - name: Train PyTorch ECG (produces reference reconstructions + weights)
-        run: uv run examples/ecg_anomaly_ae/train_pytorch.py
-
-      - name: Prepare MNIST MLP data
-        run: uv run examples/mnist_mlp/prepare_data.py
-
-      - name: Train PyTorch MNIST MLP (produces reference predictions + weights)
-        run: uv run examples/mnist_mlp/train_pytorch.py
-
-      - name: Prepare MNIST CNN data
-        run: uv run examples/mnist_cnn/prepare_data.py
-
-      - name: Train PyTorch MNIST CNN (produces reference predictions + weights)
-        run: uv run examples/mnist_cnn/train_pytorch.py
-
-      - name: Cache kws_mfcc processed data (6-class)
-        id: kws-mfcc-cache
-        uses: actions/cache@v4
-        with:
-          path: examples/kws_mfcc/data/6class
-          key: kws-mfcc-6class-${{ hashFiles('examples/kws_mfcc/prepare_data.py', 'examples/_shared/speechcommands_data.py') }}
-
-      - name: Prepare kws_mfcc data (6-class; only on cache miss)
-        if: steps.kws-mfcc-cache.outputs.cache-hit != 'true'
-        run: uv run examples/kws_mfcc/prepare_data.py
-
-      - name: Train PyTorch kws_mfcc (produces reference predictions + weights)
-        run: uv run examples/kws_mfcc/train_pytorch.py
-
-      - name: Cache kws_raw processed data (6-class)
-        id: kws-raw-cache
-        uses: actions/cache@v4
-        with:
-          path: examples/kws_raw/data/6class
-          key: kws-raw-6class-${{ hashFiles('examples/kws_raw/prepare_data.py', 'examples/_shared/speechcommands_data.py') }}
-
-      - name: Prepare kws_raw data (6-class; only on cache miss)
-        if: steps.kws-raw-cache.outputs.cache-hit != 'true'
-        run: uv run examples/kws_raw/prepare_data.py
-
-      - name: Train PyTorch kws_raw (produces reference predictions + weights)
-        run: uv run examples/kws_raw/train_pytorch.py
+          mode: run
 
       - name: Configure
         run: cmake --preset examples
@@ -952,7 +888,7 @@ jobs:
             --dtype int32
 
       # Re-splits the HAR raw data (already restored/prepared above by the
-      # "Cache raw datasets" + "Prepare HAR data" steps) into T=5 sequential
+      # parity-references step) into T=5 sequential
       # domains by subject. No network access -- fails fast if data/raw is
       # missing.
       - name: Prepare HAR domain splits (continual)

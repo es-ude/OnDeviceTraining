@@ -52,11 +52,17 @@ def local_imports(entry: Path, repo_root: Path) -> set[Path]:
     """The transitive closure of repo-local `.py` files `entry` imports (entry itself excluded).
 
     Names resolve against the repo root (the scripts put it on sys.path and import
-    `examples._shared.x`), `examples/`, `examples/_shared/` and the importing file's own
-    directory. A name found in none of them is third-party or stdlib and is ignored.
+    `examples._shared.x`), `examples/`, `examples/_shared/`, `python/` (the `odt` package)
+    and the importing file's own directory. A name found in none of them is third-party or
+    stdlib and is ignored.
     """
     repo_root = repo_root.resolve()
-    shared_roots = [repo_root, repo_root / "examples", repo_root / "examples" / "_shared"]
+    shared_roots = [
+        repo_root,
+        repo_root / "examples",
+        repo_root / "examples" / "_shared",
+        repo_root / "python",
+    ]
     entry = entry.resolve()
     found: set[Path] = set()
     pending = [entry]

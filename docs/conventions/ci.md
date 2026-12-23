@@ -33,11 +33,18 @@ Each key is exact (no fallback to a similar key) and is made of:
 - the runner image and the Python version;
 - the build of the installed torch (`torchcpu` in CI, `torchcu<version>` for the locked
   CUDA torch), so references of the two builds never share an entry;
+- the CPU capability torch picks its kernels for
+  (`torch.backends.cpu.get_cpu_capability()`) and the CPU vendor from `/proc/cpuinfo`:
+  hosted runners of one image may come with different CPU families, and float results can
+  differ between them, so references made on one family are never reused or compared on
+  another (the CPU model is only logged);
 - a hash of the example's own Python files, every Python file under `examples/_shared/`,
   and `uv.lock`.
 
 A test (`python/tests/test_ci_reference_inputs.py`) checks that every local Python file a
-reference depends on is covered by its key.
+reference depends on is covered by its key. The files each entry stores are listed by hand
+in `.github/actions/parity-references/action.yml`: a change to which files a trainer
+writes means updating its path lists there (restore, save and the full-mode `REFS_` list).
 
 ### Bumping the epoch
 
@@ -50,9 +57,9 @@ although none of the keyed files changed, for instance:
 
 Any new value works; the old entries are never read again and expire on their own. The
 epoch is also part of the processed keyword-spotting data keys, so a bump drops those
-caches too; so is the torch build, since `kws_mfcc` computes its features with
-torchaudio. The first run after the bump prepares that data again, trains every example
-and fills the new entries.
+caches too; so are the torch build and the CPU, since `kws_mfcc` computes its features
+with torchaudio. The first run after the bump prepares that data again, trains every
+example and fills the new entries.
 
 ## Full runs
 

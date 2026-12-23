@@ -54,6 +54,13 @@ def test_local_imports_is_transitive_and_skips_third_party():
     assert all(path.is_relative_to(REPO_ROOT) for path in found)
 
 
+def test_local_imports_resolves_the_odt_package_under_python():
+    # A trainer that imports `odt.*` depends on those files too; python/ is where they live.
+    found = local_imports(REPO_ROOT / "examples/_shared/remat_frontier.py", REPO_ROOT)
+    assert (REPO_ROOT / "python/odt/planner/frontier.py").resolve() in found
+    assert (REPO_ROOT / "python/odt/__init__.py").resolve() in found
+
+
 def test_every_reference_input_is_in_its_cache_key():
     keys = reference_key_globs()
     assert set(keys) == set(REFERENCE_ENTRIES)
@@ -116,6 +123,17 @@ def test_every_reference_key_carries_the_epoch_and_torch_build_from_keyparts():
             line,
         ), line
     assert "env.REF_CACHE_EPOCH" not in ACTION.read_text()
+
+
+def test_the_torch_key_part_carries_the_cpu_capability_and_vendor():
+    # PyTorch picks its CPU kernels by the CPU's vector capability, and CPU families may
+    # round differently: a cache filled on one must never be restored or compared on
+    # another. The kws processed-data keys reuse this part.
+    steps = re.split(r"^    - ", ACTION.read_text(), flags=re.M)[1:]
+    (script,) = [step for step in steps if re.search(r"^\s*id:\s*keyparts\s*$", step, re.M)]
+    assert "torch.backends.cpu.get_cpu_capability()" in script
+    assert re.search(r"\^vendor_id.*/proc/cpuinfo", script)
+    assert 'echo "torch=${torch}-${cpu}-${vendor}" >> "$GITHUB_OUTPUT"' in script
 
 
 def test_full_mode_sets_aside_exactly_the_cached_files():

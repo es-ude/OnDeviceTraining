@@ -19,29 +19,22 @@ inputs:
     required: false
     default: run
 
-outputs:
-  refs-hit:
-    description: "'true' when every reference cache hit (in full mode: every cache existed)"
-    value: >-
-      ${{ steps.ref-har.outputs.cache-hit == 'true'
-      && steps.ref-har_residual.outputs.cache-hit == 'true'
-      && steps.ref-ecg.outputs.cache-hit == 'true'
-      && steps.ref-mnist_mlp.outputs.cache-hit == 'true'
-      && steps.ref-mnist_cnn.outputs.cache-hit == 'true'
-      && steps.ref-kws_mfcc.outputs.cache-hit == 'true'
-      && steps.ref-kws_raw.outputs.cache-hit == 'true' }}
-
 runs:
   using: composite
   steps:
-    # The keys take the epoch, the runner image, the Python version and the torch build
-    # from this step's outputs. ImageOS/ImageVersion are runner process variables, not part
-    # of the `env` expression context, and the workflow env may not reach the expressions of
-    # a composite action either; an empty epoch would let a bump leave the old caches in
-    # use, so this step fails on it. The torch build comes from the installed torch
+    # The keys take the epoch, the runner image, the Python version, the torch build and the
+    # CPU from this step's outputs. ImageOS/ImageVersion are runner process variables, not
+    # part of the `env` expression context, and the workflow env may not reach the
+    # expressions of a composite action either; an empty epoch would let a bump leave the old
+    # caches in use, so this step fails on it. The torch build comes from the installed torch
     # (torchcpu, or torchcu<version> for the locked CUDA torch), not from what the caller
-    # meant to install, so references of the two builds never share an entry.
-    - name: Reference key parts (epoch, runner image, Python version, torch build)
+    # meant to install, so references of the two builds never share an entry. The torch
+    # part also carries the CPU capability torch dispatches its kernels for and the CPU
+    # vendor: hosted runners of one image may come with different CPU families, and float
+    # results can differ between them, so a reference filled on one family is never
+    # restored or compared on another. The model name is only logged: as a key part it
+    # would split the caches too finely.
+    - name: Reference key parts (epoch, runner image, Python version, torch build and CPU)
       id: keyparts
       shell: bash
       env:
@@ -57,10 +50,18 @@ runs:
         fi
         py=$(uv run python -c 'import platform; print(platform.python_version())')
         torch=$(uv run python -c 'import torch; cuda = torch.version.cuda; print("torchcpu" if cuda is None else "torchcu" + cuda.replace(".", ""))')
+        cpu=$(uv run python -c 'import re, torch; print(re.sub(r"[^a-z0-9]+", "_", torch.backends.cpu.get_cpu_capability().lower()).strip("_"))')
+        vendor=$(grep -m1 '^vendor_id' /proc/cpuinfo | cut -d: -f2 | tr -cd '[:alnum:]' | tr '[:upper:]' '[:lower:]' || true)
+        model=$(grep -m1 '^model name' /proc/cpuinfo | cut -d: -f2- | sed 's/^ *//' || true)
+        echo "CPU: ${model:-unknown model} (torch capability: ${cpu:-none}, vendor: ${vendor:-none})"
+        if [ -z "$cpu" ] || [ -z "$vendor" ]; then
+          echo "::error::parity-references: the torch CPU capability and the /proc/cpuinfo vendor_id must both be known"
+          exit 1
+        fi
         echo "epoch=${REF_CACHE_EPOCH}" >> "$GITHUB_OUTPUT"
         echo "image=${ImageOS}-${ImageVersion}" >> "$GITHUB_OUTPUT"
         echo "py=${py}" >> "$GITHUB_OUTPUT"
-        echo "torch=${torch}" >> "$GITHUB_OUTPUT"
+        echo "torch=${torch}-${cpu}-${vendor}" >> "$GITHUB_OUTPUT"
 
     # Reference caches: exact keys, no restore-keys. Each path list is what the example's
     # train_pytorch*.py writes AND its BIT_PARITY C run or diff step reads (logs and

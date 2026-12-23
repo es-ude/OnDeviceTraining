@@ -31,6 +31,11 @@ jobs:
   # notice. A move to a newer image is a deliberate toolchain change; see
   # docs/conventions/toolchain-parity.md.
   #
+  # No job installs its compiler or cmake from apt: gcc 13, clang 18 and cmake
+  # come with the pinned image, and ninja, clang-format and arm-gcc are pinned
+  # downloads, so an apt mirror stall cannot hold a job. Every job carries a
+  # timeout-minutes, so a hung step fails the job instead of holding a runner.
+  #
   # develop and main are both push- and PR-targets, so a commit landing on
   # develop while a develop->main release PR is open fires push AND
   # pull_request for the identical SHA (surfaced by #320/#324): the push
@@ -54,6 +59,7 @@ jobs:
   # continue on error. docs/conventions/ci.md describes both rules.
   gate:
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     # Job permissions replace the workflow default, so contents: read is
     # restated for the checkout and the compare API.
     permissions:
@@ -115,6 +121,7 @@ jobs:
     needs: gate
     if: needs.gate.outputs.proceed == 'false' && github.event_name == 'push'
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
 
     steps:
       - uses: actions/checkout@v4
@@ -137,6 +144,7 @@ jobs:
     needs: gate
     if: needs.gate.outputs.proceed == 'true'
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
 
     steps:
       - uses: actions/checkout@v4
@@ -260,6 +268,7 @@ jobs:
     needs: gate
     if: needs.gate.outputs.proceed == 'true'
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
 
     steps:
       - uses: actions/checkout@v4
@@ -311,6 +320,7 @@ jobs:
     needs: gate
     if: needs.gate.outputs.proceed == 'true'
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
 
     steps:
       - uses: actions/checkout@v4
@@ -341,6 +351,7 @@ jobs:
     needs: gate
     if: needs.gate.outputs.proceed == 'true'
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
 
     steps:
       - uses: actions/checkout@v4
@@ -369,6 +380,7 @@ jobs:
     needs: gate
     if: needs.gate.outputs.proceed == 'true'
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
 
     steps:
       - uses: actions/checkout@v4
@@ -542,6 +554,7 @@ jobs:
     needs: gate
     if: needs.gate.outputs.proceed == 'true'
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
 
     steps:
       - uses: actions/checkout@v4
@@ -699,26 +712,29 @@ jobs:
     needs: gate
     if: needs.gate.outputs.proceed == 'true'
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install clang-format-21
-        run: |
-          wget https://apt.llvm.org/llvm.sh
-          chmod +x llvm.sh
-          sudo ./llvm.sh 21
-          sudo apt-get install -y clang-format-21
+      # No uv cache: this job only fetches clang-format, and a save from it would
+      # take the cache key the uv sync jobs share.
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: false
 
-      - name: Check format
+      - name: Check format (clang-format 21.1.8 from PyPI)
         run: |
+          uvx clang-format==21.1.8 --version
           find src test examples \( -name '*.c' -o -name '*.h' \) -print0 | \
-            xargs -0 clang-format-21 --dry-run -Werror
+            xargs -0 uvx clang-format==21.1.8 --dry-run -Werror
 
   c-build-and-test:
     needs: gate
     if: needs.gate.outputs.proceed == 'true'
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
 
     steps:
       - uses: actions/checkout@v4
@@ -729,9 +745,6 @@ jobs:
         run: |
           tools/check-scale-access.sh --self-test
           tools/check-scale-access.sh
-
-      - name: Install dependencies
-        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build gcc
 
       - name: Assert pinned toolchain (gcc major 13)
         run: |
@@ -745,6 +758,11 @@ jobs:
 
       - name: Install uv
         uses: astral-sh/setup-uv@v6
+
+      - name: Install ninja 1.13.2 from PyPI
+        run: |
+          uv tool install ninja==1.13.2
+          ninja --version
 
       - name: Set up Python
         run: uv python install 3.12
@@ -777,15 +795,29 @@ jobs:
     needs: gate
     if: needs.gate.outputs.proceed == 'true'
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install dependencies
-        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build clang
+      # clang comes with the image (its default clang), not from apt.
+      - name: Assert pinned toolchain (clang major 18)
+        run: |
+          clang --version | head -1
+          cmake --version | head -1
+          major=$(clang -dumpversion | cut -d. -f1)
+          if [ "$major" != "18" ]; then
+            echo "::error::CI clang major is ${major}, expected 18, the default clang of the ubuntu-24.04 image. A runner/toolchain bump must be deliberate, never an accident. See docs/conventions/toolchain-parity.md."
+            exit 1
+          fi
 
       - name: Install uv
         uses: astral-sh/setup-uv@v6
+
+      - name: Install ninja 1.13.2 from PyPI
+        run: |
+          uv tool install ninja==1.13.2
+          ninja --version
 
       - name: Set up Python
         run: uv python install 3.12
@@ -806,15 +838,18 @@ jobs:
     needs: gate
     if: needs.gate.outputs.proceed == 'true'
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install dependencies
-        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build gcc
-
       - name: Install uv
         uses: astral-sh/setup-uv@v6
+
+      - name: Install ninja 1.13.2 from PyPI
+        run: |
+          uv tool install ninja==1.13.2
+          ninja --version
 
       - name: Set up Python
         run: uv python install 3.12
@@ -835,12 +870,10 @@ jobs:
     needs: gate
     if: needs.gate.outputs.proceed == 'true'
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
 
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install dependencies
-        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build gcc
 
       - name: Assert pinned toolchain (gcc major 13)
         run: |
@@ -854,6 +887,11 @@ jobs:
 
       - name: Install uv
         uses: astral-sh/setup-uv@v6
+
+      - name: Install ninja 1.13.2 from PyPI
+        run: |
+          uv tool install ninja==1.13.2
+          ninja --version
 
       - name: Set up Python
         run: uv python install 3.12
@@ -1006,12 +1044,16 @@ jobs:
     needs: gate
     if: needs.gate.outputs.proceed == 'true'
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install cmake + ninja
-        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build
+      # cmake comes with the image; pipx is preinstalled and its bin dir is on PATH.
+      - name: Install ninja 1.13.2 from PyPI
+        run: |
+          pipx install ninja==1.13.2
+          ninja --version
 
       - name: Cache Arm GNU toolchain 13.3.Rel1
         id: arm-gcc-cache
@@ -1090,34 +1132,60 @@ jobs:
   # the gcc 10.x lines still shipped by many vendor MCU SDKs. arm-gcc 10.x
   # HARD-ERRORS that whole class by default ("a label can only be part of a
   # statement"), with no flag needed and no false positives -- it is literally
-  # the toolchain that surfaced #352. Ubuntu 22.04's apt gcc-arm-none-eabi is
-  # the 10.3 line; the compiler and the newlib headers ship as separate
-  # packages, and a compile-only build still needs the headers. Deliberately
-  # NON-required, like the parity job.
+  # the toolchain that surfaced #352. The compiler is Arm's GNU Arm Embedded
+  # 10.3-2021.10 release (gcc 10.3.1, newlib headers bundled), a pinned and
+  # cached tarball like the 13.3 job's. Deliberately NON-required, like the
+  # parity job.
   c-arm-cross-compile-min:
     needs: gate
     if: needs.gate.outputs.proceed == 'true'
     runs-on: ubuntu-22.04
+    timeout-minutes: 30
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install cmake + ninja + oldest-supported arm-gcc (10.x)
+      # cmake comes with the image; pipx is preinstalled and its bin dir is on PATH.
+      - name: Install ninja 1.13.2 from PyPI
         run: |
-          sudo apt-get update
-          sudo apt-get install -y cmake ninja-build gcc-arm-none-eabi libnewlib-arm-none-eabi
+          pipx install ninja==1.13.2
+          ninja --version
+
+      - name: Cache Arm GNU toolchain 10.3-2021.10
+        id: arm-gcc-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/arm-gnu-toolchain-10
+          key: arm-gnu-toolchain-10.3-2021.10-x86_64
+
+      - name: Install Arm GNU toolchain 10.3-2021.10 (oldest-supported arm-gcc)
+        if: steps.arm-gcc-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL -o /tmp/arm-gnu-10.tar.bz2 \
+            "https://developer.arm.com/-/media/Files/downloads/gnu-rm/10.3-2021.10/gcc-arm-none-eabi-10.3-2021.10-x86_64-linux.tar.bz2"
+          # Arm publishes no sha256 for this release, only an MD5 on its (now archived) download page;
+          # this sha256 is of the download whose MD5 matches Arm's
+          # (2383e4eb4ea23f248d33adc70dc3227e, checked 2026-12-23). Supply-chain guard:
+          # fail before extracting a tampered tarball.
+          echo "97dbb4f019ad1650b732faffcc881689cedc14e2b7ee863d390e0a41ef16c9a3  /tmp/arm-gnu-10.tar.bz2" | sha256sum -c -
+          mkdir -p ~/arm-gnu-toolchain-10
+          tar -xjf /tmp/arm-gnu-10.tar.bz2 -C ~/arm-gnu-toolchain-10 --strip-components=1
+
+      # On PATH for every later step, on a cache hit too.
+      - name: Put arm-gcc 10.3 on PATH
+        run: echo "$HOME/arm-gnu-toolchain-10/bin" >> "$GITHUB_PATH"
 
       - name: Assert portability floor (arm-gcc major 10)
         run: |
           arm-none-eabi-gcc --version | head -1
           major=$(arm-none-eabi-gcc -dumpversion | cut -d. -f1)
           if [ "$major" != "10" ]; then
-            echo "::error::apt arm-none-eabi-gcc major is ${major}, expected 10 (the pre-C23 portability floor this job exists to guard). If the runner image bumped the package, re-pin the floor deliberately -- do not just widen this check."
+            echo "::error::arm-none-eabi-gcc from the pinned Arm 10.3-2021.10 tarball reports major ${major}, expected 10 (the pre-C23 portability floor this job exists to guard). If the tarball pin changed, re-pin the floor deliberately -- do not just widen this check."
             exit 1
           fi
 
-      # Ubuntu 22.04's apt cmake is 3.22, so this job needs a newer runner
-      # cmake winning PATH; fail fast with a clear message if it does not.
+      # The cmake on PATH is the one that comes with the ubuntu-22.04 image (Ubuntu's
+      # own package there is 3.22); fail fast with a clear message if it is too old.
       - name: Assert cmake >= 3.25 (CMakePresets.json schema 6)
         run: |
           cmake --version | head -1
@@ -1145,15 +1213,18 @@ jobs:
     needs: gate
     if: needs.gate.outputs.proceed == 'true'
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install dependencies
-        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build gcc
-
       - name: Install uv
         uses: astral-sh/setup-uv@v6
+
+      - name: Install ninja 1.13.2 from PyPI
+        run: |
+          uv tool install ninja==1.13.2
+          ninja --version
 
       - name: Set up Python
         run: uv python install 3.12
@@ -1188,6 +1259,7 @@ jobs:
     needs: gate
     if: needs.gate.outputs.proceed == 'true'
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
 
     steps:
       - uses: actions/checkout@v4

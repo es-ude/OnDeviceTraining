@@ -15,6 +15,7 @@ permissions:
 jobs:
   dispatch:
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - name: Dispatch a full CI run on develop
         env:

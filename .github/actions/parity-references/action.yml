@@ -5,20 +5,22 @@ description: >-
   example's references live in an exact-key cache; an example trains only when its cache
   misses, and its fresh outputs are saved only after its training succeeded. The caller has
   checked out the repo, installed uv and run `uv sync`, and defines REF_CACHE_EPOCH in the
-  workflow env (bump it to drop every reference cache at once).
+  workflow env (bump it to drop every reference cache at once; docs/conventions/ci.md).
 
 inputs:
   mode:
     description: >-
       run: restore everything the C bit-parity run needs, train on a miss.
       warm: only check the caches exist (no restore); on a miss do what run does, to fill
-      the cache for later runs. full: like run, with every reference restore skipped.
+      the cache for later runs. full: train every example and regenerate the kws data
+      from the raw downloads; where a reference cache exists, fail when it differs from
+      the fresh outputs, else save the fresh outputs. Later steps read the fresh files.
     required: false
     default: run
 
 outputs:
   refs-hit:
-    description: "'true' when every reference cache hit"
+    description: "'true' when every reference cache hit (in full mode: every cache existed)"
     value: >-
       ${{ steps.ref-har.outputs.cache-hit == 'true'
       && steps.ref-har_residual.outputs.cache-hit == 'true'
@@ -31,9 +33,12 @@ outputs:
 runs:
   using: composite
   steps:
-    # ImageOS/ImageVersion are runner process variables, not part of the `env` expression
-    # context, so the keys take them from this step's output.
-    - name: Reference key parts (runner image, Python version)
+    # The keys take the epoch, the runner image and the Python version from this step's
+    # outputs. ImageOS/ImageVersion are runner process variables, not part of the `env`
+    # expression context, and the workflow env may not reach the expressions of a composite
+    # action either; an empty epoch would let a bump leave the old caches in use, so this
+    # step fails on it.
+    - name: Reference key parts (epoch, runner image, Python version)
       id: keyparts
       shell: bash
       env:
@@ -48,6 +53,7 @@ runs:
           exit 1
         fi
         py=$(uv run python -c 'import platform; print(platform.python_version())')
+        echo "epoch=${REF_CACHE_EPOCH}" >> "$GITHUB_OUTPUT"
         echo "image=${ImageOS}-${ImageVersion}" >> "$GITHUB_OUTPUT"
         echo "py=${py}" >> "$GITHUB_OUTPUT"
 
@@ -60,7 +66,6 @@ runs:
     # train_c.c loads weights/ in BIT_PARITY mode; the diff step reads the predictions.
     - name: Restore PyTorch references (har)
       id: ref-har
-      if: inputs.mode != 'full'
       uses: actions/cache/restore@v4
       with:
         lookup-only: ${{ inputs.mode == 'warm' }}
@@ -74,13 +79,12 @@ runs:
           examples/har_classifier/weights/conv3.bias.npy
           examples/har_classifier/weights/fc.weight.npy
           examples/har_classifier/weights/fc.bias.npy
-        key: ref-har-${{ env.REF_CACHE_EPOCH }}-${{ steps.keyparts.outputs.image }}-py${{ steps.keyparts.outputs.py }}-${{ hashFiles('examples/har_classifier/*.py', 'examples/_shared/**/*.py', 'uv.lock') }}
+        key: ref-har-${{ steps.keyparts.outputs.epoch }}-${{ steps.keyparts.outputs.image }}-py${{ steps.keyparts.outputs.py }}-${{ hashFiles('examples/har_classifier/*.py', 'examples/_shared/**/*.py', 'uv.lock') }}
 
     # train_pytorch_residual.py writes the predictions and weights_residual/{conv1,conv2,conv3,fc}.*;
     # train_c_residual.c loads weights_residual/; the diff step reads the predictions.
     - name: Restore PyTorch references (har_residual)
       id: ref-har_residual
-      if: inputs.mode != 'full'
       uses: actions/cache/restore@v4
       with:
         lookup-only: ${{ inputs.mode == 'warm' }}
@@ -94,13 +98,12 @@ runs:
           examples/har_classifier/weights_residual/conv3.bias.npy
           examples/har_classifier/weights_residual/fc.weight.npy
           examples/har_classifier/weights_residual/fc.bias.npy
-        key: ref-har_residual-${{ env.REF_CACHE_EPOCH }}-${{ steps.keyparts.outputs.image }}-py${{ steps.keyparts.outputs.py }}-${{ hashFiles('examples/har_classifier/*.py', 'examples/_shared/**/*.py', 'uv.lock') }}
+        key: ref-har_residual-${{ steps.keyparts.outputs.epoch }}-${{ steps.keyparts.outputs.image }}-py${{ steps.keyparts.outputs.py }}-${{ hashFiles('examples/har_classifier/*.py', 'examples/_shared/**/*.py', 'uv.lock') }}
 
     # train_pytorch.py writes the test reconstructions and weights/{e1,e2,d1,d2,d3}.*;
     # train_c.c loads weights/; the diff step reads the test reconstructions.
     - name: Restore PyTorch references (ecg)
       id: ref-ecg
-      if: inputs.mode != 'full'
       uses: actions/cache/restore@v4
       with:
         lookup-only: ${{ inputs.mode == 'warm' }}
@@ -116,13 +119,12 @@ runs:
           examples/ecg_anomaly_ae/weights/d2.bias.npy
           examples/ecg_anomaly_ae/weights/d3.weight.npy
           examples/ecg_anomaly_ae/weights/d3.bias.npy
-        key: ref-ecg-${{ env.REF_CACHE_EPOCH }}-${{ steps.keyparts.outputs.image }}-py${{ steps.keyparts.outputs.py }}-${{ hashFiles('examples/ecg_anomaly_ae/*.py', 'examples/_shared/**/*.py', 'uv.lock') }}
+        key: ref-ecg-${{ steps.keyparts.outputs.epoch }}-${{ steps.keyparts.outputs.image }}-py${{ steps.keyparts.outputs.py }}-${{ hashFiles('examples/ecg_anomaly_ae/*.py', 'examples/_shared/**/*.py', 'uv.lock') }}
 
     # train_pytorch.py writes the predictions and weights/{fc1,fc2}.*;
     # train_c.c loads weights/; the diff step reads the predictions.
     - name: Restore PyTorch references (mnist_mlp)
       id: ref-mnist_mlp
-      if: inputs.mode != 'full'
       uses: actions/cache/restore@v4
       with:
         lookup-only: ${{ inputs.mode == 'warm' }}
@@ -132,13 +134,12 @@ runs:
           examples/mnist_mlp/weights/fc1.bias.npy
           examples/mnist_mlp/weights/fc2.weight.npy
           examples/mnist_mlp/weights/fc2.bias.npy
-        key: ref-mnist_mlp-${{ env.REF_CACHE_EPOCH }}-${{ steps.keyparts.outputs.image }}-py${{ steps.keyparts.outputs.py }}-${{ hashFiles('examples/mnist_mlp/*.py', 'examples/_shared/**/*.py', 'uv.lock') }}
+        key: ref-mnist_mlp-${{ steps.keyparts.outputs.epoch }}-${{ steps.keyparts.outputs.image }}-py${{ steps.keyparts.outputs.py }}-${{ hashFiles('examples/mnist_mlp/*.py', 'examples/_shared/**/*.py', 'uv.lock') }}
 
     # train_pytorch.py writes the predictions and weights/{conv1,conv2,fc}.*;
     # train_c.c loads weights/; the diff step reads the predictions.
     - name: Restore PyTorch references (mnist_cnn)
       id: ref-mnist_cnn
-      if: inputs.mode != 'full'
       uses: actions/cache/restore@v4
       with:
         lookup-only: ${{ inputs.mode == 'warm' }}
@@ -150,14 +151,13 @@ runs:
           examples/mnist_cnn/weights/conv2.bias.npy
           examples/mnist_cnn/weights/fc.weight.npy
           examples/mnist_cnn/weights/fc.bias.npy
-        key: ref-mnist_cnn-${{ env.REF_CACHE_EPOCH }}-${{ steps.keyparts.outputs.image }}-py${{ steps.keyparts.outputs.py }}-${{ hashFiles('examples/mnist_cnn/*.py', 'examples/_shared/**/*.py', 'uv.lock') }}
+        key: ref-mnist_cnn-${{ steps.keyparts.outputs.epoch }}-${{ steps.keyparts.outputs.image }}-py${{ steps.keyparts.outputs.py }}-${{ hashFiles('examples/mnist_cnn/*.py', 'examples/_shared/**/*.py', 'uv.lock') }}
 
     # train_pytorch.py (KWS_CLASSES unset: 6 classes) writes the predictions and
     # weights/6class/{conv1,conv2,fc}.*; train_c.c loads weights/6class/; the diff step
     # reads the predictions.
     - name: Restore PyTorch references (kws_mfcc)
       id: ref-kws_mfcc
-      if: inputs.mode != 'full'
       uses: actions/cache/restore@v4
       with:
         lookup-only: ${{ inputs.mode == 'warm' }}
@@ -169,14 +169,13 @@ runs:
           examples/kws_mfcc/weights/6class/conv2.bias.npy
           examples/kws_mfcc/weights/6class/fc.weight.npy
           examples/kws_mfcc/weights/6class/fc.bias.npy
-        key: ref-kws_mfcc-${{ env.REF_CACHE_EPOCH }}-${{ steps.keyparts.outputs.image }}-py${{ steps.keyparts.outputs.py }}-${{ hashFiles('examples/kws_mfcc/*.py', 'examples/_shared/**/*.py', 'uv.lock') }}
+        key: ref-kws_mfcc-${{ steps.keyparts.outputs.epoch }}-${{ steps.keyparts.outputs.image }}-py${{ steps.keyparts.outputs.py }}-${{ hashFiles('examples/kws_mfcc/*.py', 'examples/_shared/**/*.py', 'uv.lock') }}
 
     # train_pytorch.py (KWS_CLASSES unset: 6 classes) writes the predictions and
     # weights/6class/{conv1,ln1,conv2,ln2,conv3,ln3,fc}.*; train_c.c loads weights/6class/;
     # the diff step reads the predictions.
     - name: Restore PyTorch references (kws_raw)
       id: ref-kws_raw
-      if: inputs.mode != 'full'
       uses: actions/cache/restore@v4
       with:
         lookup-only: ${{ inputs.mode == 'warm' }}
@@ -196,7 +195,102 @@ runs:
           examples/kws_raw/weights/6class/ln3.bias.npy
           examples/kws_raw/weights/6class/fc.weight.npy
           examples/kws_raw/weights/6class/fc.bias.npy
-        key: ref-kws_raw-${{ env.REF_CACHE_EPOCH }}-${{ steps.keyparts.outputs.image }}-py${{ steps.keyparts.outputs.py }}-${{ hashFiles('examples/kws_raw/*.py', 'examples/_shared/**/*.py', 'uv.lock') }}
+        key: ref-kws_raw-${{ steps.keyparts.outputs.epoch }}-${{ steps.keyparts.outputs.image }}-py${{ steps.keyparts.outputs.py }}-${{ hashFiles('examples/kws_raw/*.py', 'examples/_shared/**/*.py', 'uv.lock') }}
+
+    # Full mode, cache hit: move the restored references out of the trainers' way; the
+    # last step compares them with the fresh outputs. Each REFS_ list repeats its restore's
+    # path list. A miss stashes nothing, so that example is saved, never compared. Every
+    # reference key above is computed before the SpeechCommands download lands under
+    # examples/_shared/, which the keys' `examples/_shared/**/*.py` glob would walk.
+    - name: Set aside the cached PyTorch references (full mode)
+      if: inputs.mode == 'full'
+      shell: bash
+      env:
+        HIT_har: ${{ steps.ref-har.outputs.cache-hit }}
+        HIT_har_residual: ${{ steps.ref-har_residual.outputs.cache-hit }}
+        HIT_ecg: ${{ steps.ref-ecg.outputs.cache-hit }}
+        HIT_mnist_mlp: ${{ steps.ref-mnist_mlp.outputs.cache-hit }}
+        HIT_mnist_cnn: ${{ steps.ref-mnist_cnn.outputs.cache-hit }}
+        HIT_kws_mfcc: ${{ steps.ref-kws_mfcc.outputs.cache-hit }}
+        HIT_kws_raw: ${{ steps.ref-kws_raw.outputs.cache-hit }}
+        REFS_har: |
+          examples/har_classifier/outputs/pytorch_predictions.npy
+          examples/har_classifier/weights/conv1.weight.npy
+          examples/har_classifier/weights/conv1.bias.npy
+          examples/har_classifier/weights/conv2.weight.npy
+          examples/har_classifier/weights/conv2.bias.npy
+          examples/har_classifier/weights/conv3.weight.npy
+          examples/har_classifier/weights/conv3.bias.npy
+          examples/har_classifier/weights/fc.weight.npy
+          examples/har_classifier/weights/fc.bias.npy
+        REFS_har_residual: |
+          examples/har_classifier/outputs/pytorch_residual_predictions.npy
+          examples/har_classifier/weights_residual/conv1.weight.npy
+          examples/har_classifier/weights_residual/conv1.bias.npy
+          examples/har_classifier/weights_residual/conv2.weight.npy
+          examples/har_classifier/weights_residual/conv2.bias.npy
+          examples/har_classifier/weights_residual/conv3.weight.npy
+          examples/har_classifier/weights_residual/conv3.bias.npy
+          examples/har_classifier/weights_residual/fc.weight.npy
+          examples/har_classifier/weights_residual/fc.bias.npy
+        REFS_ecg: |
+          examples/ecg_anomaly_ae/outputs/pytorch_reconstructions.npy
+          examples/ecg_anomaly_ae/weights/e1.weight.npy
+          examples/ecg_anomaly_ae/weights/e1.bias.npy
+          examples/ecg_anomaly_ae/weights/e2.weight.npy
+          examples/ecg_anomaly_ae/weights/e2.bias.npy
+          examples/ecg_anomaly_ae/weights/d1.weight.npy
+          examples/ecg_anomaly_ae/weights/d1.bias.npy
+          examples/ecg_anomaly_ae/weights/d2.weight.npy
+          examples/ecg_anomaly_ae/weights/d2.bias.npy
+          examples/ecg_anomaly_ae/weights/d3.weight.npy
+          examples/ecg_anomaly_ae/weights/d3.bias.npy
+        REFS_mnist_mlp: |
+          examples/mnist_mlp/outputs/pytorch_predictions.npy
+          examples/mnist_mlp/weights/fc1.weight.npy
+          examples/mnist_mlp/weights/fc1.bias.npy
+          examples/mnist_mlp/weights/fc2.weight.npy
+          examples/mnist_mlp/weights/fc2.bias.npy
+        REFS_mnist_cnn: |
+          examples/mnist_cnn/outputs/pytorch_predictions.npy
+          examples/mnist_cnn/weights/conv1.weight.npy
+          examples/mnist_cnn/weights/conv1.bias.npy
+          examples/mnist_cnn/weights/conv2.weight.npy
+          examples/mnist_cnn/weights/conv2.bias.npy
+          examples/mnist_cnn/weights/fc.weight.npy
+          examples/mnist_cnn/weights/fc.bias.npy
+        REFS_kws_mfcc: |
+          examples/kws_mfcc/outputs/6class/pytorch_predictions.npy
+          examples/kws_mfcc/weights/6class/conv1.weight.npy
+          examples/kws_mfcc/weights/6class/conv1.bias.npy
+          examples/kws_mfcc/weights/6class/conv2.weight.npy
+          examples/kws_mfcc/weights/6class/conv2.bias.npy
+          examples/kws_mfcc/weights/6class/fc.weight.npy
+          examples/kws_mfcc/weights/6class/fc.bias.npy
+        REFS_kws_raw: |
+          examples/kws_raw/outputs/6class/pytorch_predictions.npy
+          examples/kws_raw/weights/6class/conv1.weight.npy
+          examples/kws_raw/weights/6class/conv1.bias.npy
+          examples/kws_raw/weights/6class/ln1.weight.npy
+          examples/kws_raw/weights/6class/ln1.bias.npy
+          examples/kws_raw/weights/6class/conv2.weight.npy
+          examples/kws_raw/weights/6class/conv2.bias.npy
+          examples/kws_raw/weights/6class/ln2.weight.npy
+          examples/kws_raw/weights/6class/ln2.bias.npy
+          examples/kws_raw/weights/6class/conv3.weight.npy
+          examples/kws_raw/weights/6class/conv3.bias.npy
+          examples/kws_raw/weights/6class/ln3.weight.npy
+          examples/kws_raw/weights/6class/ln3.bias.npy
+          examples/kws_raw/weights/6class/fc.weight.npy
+          examples/kws_raw/weights/6class/fc.bias.npy
+      run: |
+        for example in har har_residual ecg mnist_mlp mnist_cnn kws_mfcc kws_raw; do
+          hit="HIT_${example}"
+          refs="REFS_${example}"
+          if [ "${!hit}" = "true" ]; then
+            printf '%s' "${!refs}" | python3 tools/ci/full_refs.py stash --state "$RUNNER_TEMP/parity-refs" --example "$example"
+          fi
+        done
 
     # Raw dataset downloads (zip + extracted files): the flaky external hosts
     # (timeseriesclassification.com, archive.ics.uci.edu) are only hit on a miss, since _download_if_missing() skips the network call when the zip is present.
@@ -262,35 +356,39 @@ runs:
         key: ${{ steps.datasets-raw.outputs.cache-primary-key }}
 
     # Processed 6-class kws data. On a hit the C run reads it as is; warm mode restores it
-    # only when the example's references must be trained.
+    # only when the example's references must be trained. Full mode only looks the caches up
+    # and regenerates the data from the raw download; a missing entry is then saved. The
+    # epoch is in these keys too, so one bump retrains the references on fresh kws data.
     - name: Restore kws_mfcc processed data (6-class)
       id: kws-mfcc-cache
       uses: actions/cache/restore@v4
       with:
-        lookup-only: ${{ inputs.mode == 'warm' && steps.ref-kws_mfcc.outputs.cache-hit == 'true' }}
+        lookup-only: ${{ inputs.mode == 'full' || (inputs.mode == 'warm' && steps.ref-kws_mfcc.outputs.cache-hit == 'true') }}
         path: examples/kws_mfcc/data/6class
-        key: kws-mfcc-6class-${{ hashFiles('examples/kws_mfcc/prepare_data.py', 'examples/_shared/speechcommands_data.py', 'uv.lock') }}
+        key: kws-mfcc-6class-${{ steps.keyparts.outputs.epoch }}-${{ hashFiles('examples/kws_mfcc/prepare_data.py', 'examples/_shared/speechcommands_data.py', 'uv.lock') }}
 
     - name: Restore kws_raw processed data (6-class)
       id: kws-raw-cache
       uses: actions/cache/restore@v4
       with:
-        lookup-only: ${{ inputs.mode == 'warm' && steps.ref-kws_raw.outputs.cache-hit == 'true' }}
+        lookup-only: ${{ inputs.mode == 'full' || (inputs.mode == 'warm' && steps.ref-kws_raw.outputs.cache-hit == 'true') }}
         path: examples/kws_raw/data/6class
-        key: kws-raw-6class-${{ hashFiles('examples/kws_raw/prepare_data.py', 'examples/_shared/speechcommands_data.py', 'uv.lock') }}
+        key: kws-raw-6class-${{ steps.keyparts.outputs.epoch }}-${{ hashFiles('examples/kws_raw/prepare_data.py', 'examples/_shared/speechcommands_data.py', 'uv.lock') }}
 
     # The shared SpeechCommands download is large and slow to restore; only a kws prepare
-    # reads it, and a prepare runs only when its processed-data cache missed.
+    # reads it, and a prepare runs only in full mode or when its processed-data cache missed.
     - name: Restore SpeechCommands raw download (shared)
       id: speechcommands-raw
-      if: steps.kws-mfcc-cache.outputs.cache-hit != 'true' || steps.kws-raw-cache.outputs.cache-hit != 'true'
+      if: >-
+        inputs.mode == 'full' || steps.kws-mfcc-cache.outputs.cache-hit != 'true'
+        || steps.kws-raw-cache.outputs.cache-hit != 'true'
       uses: actions/cache/restore@v4
       with:
         path: examples/_shared/data/speech_commands
         key: speechcommands-raw-${{ hashFiles('examples/_shared/speechcommands_data.py') }}
 
     - name: Prepare kws_mfcc data (6-class)
-      if: steps.kws-mfcc-cache.outputs.cache-hit != 'true'
+      if: inputs.mode == 'full' || steps.kws-mfcc-cache.outputs.cache-hit != 'true'
       shell: bash
       run: uv run examples/kws_mfcc/prepare_data.py
 
@@ -303,7 +401,7 @@ runs:
         key: ${{ steps.kws-mfcc-cache.outputs.cache-primary-key }}
 
     - name: Prepare kws_raw data (6-class)
-      if: steps.kws-raw-cache.outputs.cache-hit != 'true'
+      if: inputs.mode == 'full' || steps.kws-raw-cache.outputs.cache-hit != 'true'
       shell: bash
       run: uv run examples/kws_raw/prepare_data.py
 
@@ -323,16 +421,16 @@ runs:
         path: examples/_shared/data/speech_commands
         key: ${{ steps.speechcommands-raw.outputs.cache-primary-key }}
 
-    # Training on a reference miss; the save runs only after that training succeeded. Full
-    # mode trains every example and saves nothing (its restores were skipped).
+    # Training on a reference miss, and in full mode always; the save runs on a miss only,
+    # after that training succeeded.
     - name: Train PyTorch HAR (reference predictions + weights)
-      if: steps.ref-har.outputs.cache-hit != 'true'
+      if: inputs.mode == 'full' || steps.ref-har.outputs.cache-hit != 'true'
       shell: bash
       run: uv run examples/har_classifier/train_pytorch.py
 
     - name: Save PyTorch references (har)
       id: save-ref-har
-      if: inputs.mode != 'full' && steps.ref-har.outputs.cache-hit != 'true'
+      if: steps.ref-har.outputs.cache-hit != 'true'
       uses: actions/cache/save@v4
       with:
         path: |
@@ -348,13 +446,13 @@ runs:
         key: ${{ steps.ref-har.outputs.cache-primary-key }}
 
     - name: Train PyTorch HAR residual twin (reference predictions + weights)
-      if: steps.ref-har_residual.outputs.cache-hit != 'true'
+      if: inputs.mode == 'full' || steps.ref-har_residual.outputs.cache-hit != 'true'
       shell: bash
       run: uv run examples/har_classifier/train_pytorch_residual.py
 
     - name: Save PyTorch references (har_residual)
       id: save-ref-har_residual
-      if: inputs.mode != 'full' && steps.ref-har_residual.outputs.cache-hit != 'true'
+      if: steps.ref-har_residual.outputs.cache-hit != 'true'
       uses: actions/cache/save@v4
       with:
         path: |
@@ -370,13 +468,13 @@ runs:
         key: ${{ steps.ref-har_residual.outputs.cache-primary-key }}
 
     - name: Train PyTorch ECG (reference reconstructions + weights)
-      if: steps.ref-ecg.outputs.cache-hit != 'true'
+      if: inputs.mode == 'full' || steps.ref-ecg.outputs.cache-hit != 'true'
       shell: bash
       run: uv run examples/ecg_anomaly_ae/train_pytorch.py
 
     - name: Save PyTorch references (ecg)
       id: save-ref-ecg
-      if: inputs.mode != 'full' && steps.ref-ecg.outputs.cache-hit != 'true'
+      if: steps.ref-ecg.outputs.cache-hit != 'true'
       uses: actions/cache/save@v4
       with:
         path: |
@@ -394,13 +492,13 @@ runs:
         key: ${{ steps.ref-ecg.outputs.cache-primary-key }}
 
     - name: Train PyTorch MNIST MLP (reference predictions + weights)
-      if: steps.ref-mnist_mlp.outputs.cache-hit != 'true'
+      if: inputs.mode == 'full' || steps.ref-mnist_mlp.outputs.cache-hit != 'true'
       shell: bash
       run: uv run examples/mnist_mlp/train_pytorch.py
 
     - name: Save PyTorch references (mnist_mlp)
       id: save-ref-mnist_mlp
-      if: inputs.mode != 'full' && steps.ref-mnist_mlp.outputs.cache-hit != 'true'
+      if: steps.ref-mnist_mlp.outputs.cache-hit != 'true'
       uses: actions/cache/save@v4
       with:
         path: |
@@ -412,13 +510,13 @@ runs:
         key: ${{ steps.ref-mnist_mlp.outputs.cache-primary-key }}
 
     - name: Train PyTorch MNIST CNN (reference predictions + weights)
-      if: steps.ref-mnist_cnn.outputs.cache-hit != 'true'
+      if: inputs.mode == 'full' || steps.ref-mnist_cnn.outputs.cache-hit != 'true'
       shell: bash
       run: uv run examples/mnist_cnn/train_pytorch.py
 
     - name: Save PyTorch references (mnist_cnn)
       id: save-ref-mnist_cnn
-      if: inputs.mode != 'full' && steps.ref-mnist_cnn.outputs.cache-hit != 'true'
+      if: steps.ref-mnist_cnn.outputs.cache-hit != 'true'
       uses: actions/cache/save@v4
       with:
         path: |
@@ -432,13 +530,13 @@ runs:
         key: ${{ steps.ref-mnist_cnn.outputs.cache-primary-key }}
 
     - name: Train PyTorch kws_mfcc (reference predictions + weights)
-      if: steps.ref-kws_mfcc.outputs.cache-hit != 'true'
+      if: inputs.mode == 'full' || steps.ref-kws_mfcc.outputs.cache-hit != 'true'
       shell: bash
       run: uv run examples/kws_mfcc/train_pytorch.py
 
     - name: Save PyTorch references (kws_mfcc)
       id: save-ref-kws_mfcc
-      if: inputs.mode != 'full' && steps.ref-kws_mfcc.outputs.cache-hit != 'true'
+      if: steps.ref-kws_mfcc.outputs.cache-hit != 'true'
       uses: actions/cache/save@v4
       with:
         path: |
@@ -452,13 +550,13 @@ runs:
         key: ${{ steps.ref-kws_mfcc.outputs.cache-primary-key }}
 
     - name: Train PyTorch kws_raw (reference predictions + weights)
-      if: steps.ref-kws_raw.outputs.cache-hit != 'true'
+      if: inputs.mode == 'full' || steps.ref-kws_raw.outputs.cache-hit != 'true'
       shell: bash
       run: uv run examples/kws_raw/train_pytorch.py
 
     - name: Save PyTorch references (kws_raw)
       id: save-ref-kws_raw
-      if: inputs.mode != 'full' && steps.ref-kws_raw.outputs.cache-hit != 'true'
+      if: steps.ref-kws_raw.outputs.cache-hit != 'true'
       uses: actions/cache/save@v4
       with:
         path: |
@@ -478,3 +576,10 @@ runs:
           examples/kws_raw/weights/6class/fc.weight.npy
           examples/kws_raw/weights/6class/fc.bias.npy
         key: ${{ steps.ref-kws_raw.outputs.cache-primary-key }}
+
+    # Full mode: every example whose cache hit was stashed above; compare it with the fresh
+    # outputs, report each one that differs, then fail. The fresh files stay in place.
+    - name: Compare the cached PyTorch references with the fresh run (full mode)
+      if: inputs.mode == 'full'
+      shell: bash
+      run: python3 tools/ci/full_refs.py check --state "$RUNNER_TEMP/parity-refs"

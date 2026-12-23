@@ -88,9 +88,47 @@ def test_every_cache_save_stores_what_its_restore_reads():
         assert paths[save] == paths[save.removeprefix("save-")], save
 
 
-def test_kws_processed_keys_include_uv_lock():
+def test_kws_processed_keys_include_uv_lock_and_the_epoch():
+    # One REF_CACHE_EPOCH bump must also drop the processed kws data the references train on.
     text = ACTION.read_text() + WORKFLOW.read_text()
     for prefix in ("kws-mfcc-6class-", "kws-raw-6class-"):
         lines = [line for line in text.splitlines() if re.search(rf"key:\s*{prefix}", line)]
         assert lines, f"no {prefix} key"
         assert all("uv.lock" in line for line in lines), lines
+        assert all(f"{prefix}${{{{ steps.keyparts.outputs.epoch }}}}-" in line for line in lines), lines
+
+
+def test_every_reference_key_carries_the_epoch_from_keyparts():
+    # A composite action may see an empty env.REF_CACHE_EPOCH; then a bump would not
+    # invalidate the caches. The keyparts step fails on an empty epoch and outputs it.
+    lines = [line.strip() for line in ACTION.read_text().splitlines() if re.match(r"\s*key:\s*ref-", line)]
+    assert len(lines) == len(REFERENCE_ENTRIES)
+    for line in lines:
+        assert re.match(
+            r"key: ref-[a-z0-9_]+-\$\{\{ steps\.keyparts\.outputs\.epoch \}\}-"
+            r"\$\{\{ steps\.keyparts\.outputs\.image \}\}-py\$\{\{ steps\.keyparts\.outputs\.py \}\}-",
+            line,
+        ), line
+    assert "env.REF_CACHE_EPOCH" not in ACTION.read_text()
+
+
+def test_full_mode_sets_aside_exactly_the_cached_files():
+    # The full-mode stash moves REFS_<example> aside; a list other than the cached path
+    # list leaves a file behind or compares one that was never cached.
+    paths = step_paths()
+    lists = {
+        match["example"]: [line.strip() for line in match["body"].splitlines()]
+        for match in re.finditer(
+            r"^(?P<indent>\s*)REFS_(?P<example>[a-z0-9_]+):\s*\|\n(?P<body>(?:(?P=indent)  .*\n)+)", ACTION.read_text(), re.M
+        )
+    }
+    assert set(lists) == set(REFERENCE_ENTRIES)
+    for example, files in lists.items():
+        assert files == paths[f"ref-{example}"], example
+
+
+def test_full_mode_documented_epoch_matches_workflow():
+    # docs/conventions/ci.md tells how to bump the epoch; the variable it names must exist.
+    doc = (REPO_ROOT / "docs/conventions/ci.md").read_text()
+    assert "REF_CACHE_EPOCH" in doc
+    assert re.search(r"^env:\n(?:  .*\n)*?  REF_CACHE_EPOCH: \S+", WORKFLOW.read_text(), re.M)

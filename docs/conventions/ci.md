@@ -1,0 +1,92 @@
+# CI
+
+The workflow is `.github/workflows/ci.yml`. Every check runs on every pull request; the
+rules below only skip runs that would test a commit again, and reuse PyTorch outputs that
+an earlier run already produced.
+
+## PyTorch reference caches
+
+The `c-bit-parity` job compares the C examples with PyTorch reference outputs (predictions
+or reconstructions, and the trained weights the C run loads in `BIT_PARITY` mode). The
+composite action `.github/actions/parity-references` keeps each example's references in
+its own cache entry and trains an example only when its entry is missing. C outputs are
+never cached.
+
+Each key is exact (no fallback to a similar key) and is made of:
+
+- the epoch `REF_CACHE_EPOCH`, set in the `env:` block of `ci.yml`;
+- the runner image and the Python version;
+- a hash of the example's own Python files, every Python file under `examples/_shared/`,
+  and `uv.lock`.
+
+A test (`python/tests/test_ci_reference_inputs.py`) checks that every local Python file a
+reference depends on is covered by its key.
+
+### Bumping the epoch
+
+Bump `REF_CACHE_EPOCH` (for example `v1` to `v2`) when the references must be retrained
+although none of the keyed files changed, for instance:
+
+- a full run reports `cached PyTorch references for <example> differ from a fresh run`;
+- a dataset download changed upstream;
+- a dependency outside `uv.lock` changes PyTorch's numbers.
+
+Any new value works; the old entries are never read again and expire on their own. The
+epoch is also part of the processed keyword-spotting data keys, so a bump drops those
+caches too. The first run after the bump prepares that data again, trains every example
+and fills the new entries.
+
+## Full runs
+
+A full run retrains every PyTorch reference and regenerates the keyword-spotting data from
+the raw download (raw downloads stay cached: they are source data). Where a cache entry
+exists, the run byte-compares it with the fresh outputs and fails with the error above if
+any example differs, after all of them were compared. Where no entry exists yet, the run
+saves the fresh outputs. If the comparison passes, the C bit-parity steps then run
+against the fresh files; a stale cache stops the job before them.
+
+A full run is a `workflow_dispatch` run of `ci.yml` with the input `full` set. Three ways
+start one:
+
+- **The manual button.** Actions, CI, "Run workflow", with "Full run" ticked.
+- **The `full-ci` label.** Adding it to a pull request makes
+  `.github/workflows/full-ci-label.yml` dispatch one full run on the PR's branch. The
+  result shows as a separate "CI" run on the PR's head commit, next to the PR's normal
+  run; later pushes to the PR get normal runs again (remove and re-add the label for
+  another full run). The label `full-ci` must exist in the repository's labels. Other
+  labels start nothing, and PRs from forks are not dispatched (their branch is not in
+  this repository).
+
+  The label's run is a `workflow_dispatch` run on the PR's branch, so it restores only
+  cache entries saved on that branch or on `main`. The `develop` entries that the PR's own
+  runs use are checked by the nightly. The label's run reports checks with the same names
+  as the PR's run, on the PR's head commit. It tests the branch head, not the merge with
+  the base, and it can stand in for the PR run's result in branch protection.
+- **The nightly.** `.github/workflows/nightly.yml` dispatches a full run on `develop`
+  every night.
+
+The two dispatching workflows hold the only write permission in CI (`actions: write`,
+to dispatch); `ci.yml` itself only reads. GitHub dispatches a workflow only when its copy
+on the default branch (`main`) has the `workflow_dispatch` trigger, and runs schedules
+only from `main`, so the button, the label and the nightly start working after the next
+`develop` to `main` merge.
+
+## When the gate skips a run
+
+The `gate` job runs first. When it skips, every other job reports "skipped" instead of
+running. It never fails: any lookup error, missing data or doubt means a normal run.
+
+1. **A push of a commit that is the head of an open pull request.** The pull request's own
+   run covers that commit.
+2. **A fast-forward push to `develop` of a commit that a pull request run already tested.**
+   `tools/ci/reuse_pr_run.py` looks for a green `pull_request` run of `ci.yml` from this
+   repository for the exact commit, with every job green and the commit ahead of the PR's
+   base. Pushes to `main` and forced pushes never reuse.
+
+## The cache-warm job
+
+When the gate skips a push run, `cache-warm` still runs the reference action in `warm`
+mode on the pushed branch. It only looks the cache entries up and trains the examples
+whose entry is missing, so later pull requests against that branch find the references.
+It tests nothing and is not a required check. Every `pull_request` run lists it as
+skipped, so it must stay in `NON_TEST_JOBS` of `tools/ci/reuse_pr_run.py`.

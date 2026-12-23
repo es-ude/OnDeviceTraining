@@ -1,0 +1,23 @@
+name: Nightly full CI
+
+# Dispatches ci.yml on develop with full=true: every PyTorch reference is retrained and
+# the reference caches are checked against it (docs/conventions/ci.md). GitHub runs
+# schedules only from the default branch, so this starts once the file is on main.
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+
+# Only what the dispatch needs.
+permissions:
+  actions: write
+
+jobs:
+  dispatch:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Dispatch a full CI run on develop
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: gh workflow run ci.yml --repo "$REPO" --ref develop -f full=true

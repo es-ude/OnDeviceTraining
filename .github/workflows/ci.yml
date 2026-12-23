@@ -5,6 +5,14 @@ on:
     branches: [main, develop]
   pull_request:
     branches: [main, develop]
+  # The "Run workflow" button. nightly.yml dispatches it with full=true on develop, and
+  # full-ci-label.yml on a PR's branch when the PR gets the full-ci label.
+  workflow_dispatch:
+    inputs:
+      full:
+        description: "Full run: retrain every PyTorch reference and check the caches"
+        type: boolean
+        default: false
 
 # Least privilege: every job only reads the repo (build/test/cache; nothing
 # pushes, comments, or releases). Widen per-job if a future job needs more.
@@ -13,7 +21,8 @@ permissions:
 
 env:
   # Epoch of the PyTorch reference caches of c-bit-parity
-  # (.github/actions/parity-references): bump it to drop every cached reference.
+  # (.github/actions/parity-references): bump it to drop every cached reference
+  # (docs/conventions/ci.md).
   REF_CACHE_EPOCH: v1
 
 jobs:
@@ -42,7 +51,7 @@ jobs:
   #   - as a backstop, the SHA is ahead of (or equal to) the PR's base SHA.
   # Pushes to main never reuse. Any lookup error, missing data or ambiguity
   # means a full run, and the gate itself never fails: its reuse steps
-  # continue on error.
+  # continue on error. docs/conventions/ci.md describes both rules.
   gate:
     runs-on: ubuntu-24.04
     # Job permissions replace the workflow default, so contents: read is
@@ -853,11 +862,13 @@ jobs:
         run: uv sync
 
       # PyTorch reference outputs from exact-key caches (training only on a miss), plus
-      # the prepared datasets every step below reads.
+      # the prepared datasets every step below reads. A dispatch with full=true (the
+      # button, the nightly, the full-ci label) retrains every reference and checks the
+      # caches against it.
       - name: PyTorch reference outputs and prepared datasets
         uses: ./.github/actions/parity-references
         with:
-          mode: run
+          mode: ${{ github.event_name == 'workflow_dispatch' && inputs.full && 'full' || 'run' }}
 
       - name: Configure
         run: cmake --preset examples

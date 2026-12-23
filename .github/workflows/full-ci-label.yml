@@ -1,0 +1,24 @@
+name: Full CI on label
+
+# Adding the full-ci label to a pull request dispatches ci.yml with full=true on the PR's
+# branch (docs/conventions/ci.md). The full run shows as a separate CI run on the PR's head
+# commit. Fork PRs are excluded: their branch is not in this repository.
+on:
+  pull_request:
+    types: [labeled]
+
+# Only what the dispatch needs.
+permissions:
+  actions: write
+
+jobs:
+  dispatch:
+    if: github.event.label.name == 'full-ci' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Dispatch a full CI run on the PR's branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        run: gh workflow run ci.yml --repo "$REPO" --ref "$HEAD_REF" -f full=true

@@ -119,6 +119,9 @@ cannot be planned. Details: [`conventions/arithmetic-sym.md`](conventions/arithm
   test memory discipline; build-time gold-value generators.
 - [`conventions/data-shape.md`](conventions/data-shape.md) — datasets deliver the
   natural geometric shape; reshape/flatten is the first model layer.
+- [`conventions/ci.md`](conventions/ci.md) — CI: the PyTorch reference caches and
+  bumping `REF_CACHE_EPOCH`; full runs (manual button, `full-ci` label, nightly); when
+  the gate skips a run; the cache-warm job.
 - [`conventions/toolchain-parity.md`](conventions/toolchain-parity.md) — gold
   tests are toolchain-sensitive (FMA contraction, libm); the `-ffp-contract=fast`
   pin and the CI gcc-major-13 assert; host/CI parity gap tracked as open.

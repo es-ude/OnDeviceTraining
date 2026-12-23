@@ -88,25 +88,31 @@ def test_every_cache_save_stores_what_its_restore_reads():
         assert paths[save] == paths[save.removeprefix("save-")], save
 
 
-def test_kws_processed_keys_include_uv_lock_and_the_epoch():
+def test_kws_processed_keys_include_uv_lock_the_epoch_and_the_torch_build():
     # One REF_CACHE_EPOCH bump must also drop the processed kws data the references train on.
+    # kws_mfcc computes its features with torchaudio, so the torch build is part of the key.
     text = ACTION.read_text() + WORKFLOW.read_text()
     for prefix in ("kws-mfcc-6class-", "kws-raw-6class-"):
         lines = [line for line in text.splitlines() if re.search(rf"key:\s*{prefix}", line)]
         assert lines, f"no {prefix} key"
         assert all("uv.lock" in line for line in lines), lines
-        assert all(f"{prefix}${{{{ steps.keyparts.outputs.epoch }}}}-" in line for line in lines), lines
+        assert all(
+            f"{prefix}${{{{ steps.keyparts.outputs.epoch }}}}-${{{{ steps.keyparts.outputs.torch }}}}-" in line
+            for line in lines
+        ), lines
 
 
-def test_every_reference_key_carries_the_epoch_from_keyparts():
+def test_every_reference_key_carries_the_epoch_and_torch_build_from_keyparts():
     # A composite action may see an empty env.REF_CACHE_EPOCH; then a bump would not
     # invalidate the caches. The keyparts step fails on an empty epoch and outputs it.
+    # References made by CPU-only torch and by the locked (CUDA) torch never share an entry.
     lines = [line.strip() for line in ACTION.read_text().splitlines() if re.match(r"\s*key:\s*ref-", line)]
     assert len(lines) == len(REFERENCE_ENTRIES)
     for line in lines:
         assert re.match(
             r"key: ref-[a-z0-9_]+-\$\{\{ steps\.keyparts\.outputs\.epoch \}\}-"
-            r"\$\{\{ steps\.keyparts\.outputs\.image \}\}-py\$\{\{ steps\.keyparts\.outputs\.py \}\}-",
+            r"\$\{\{ steps\.keyparts\.outputs\.image \}\}-py\$\{\{ steps\.keyparts\.outputs\.py \}\}-"
+            r"\$\{\{ steps\.keyparts\.outputs\.torch \}\}-",
             line,
         ), line
     assert "env.REF_CACHE_EPOCH" not in ACTION.read_text()

@@ -1,0 +1,52 @@
+name: Python deps with CPU-only torch
+description: >-
+  Installs the project's locked Python deps, except that torch, torchaudio and torchvision
+  are the CPU-only builds of their locked versions and none of the CUDA wheels the lock
+  adds on Linux is installed. CI has no GPU. pyproject.toml and uv.lock stay as they are,
+  so local machines and GPU hosts keep the locked torch. The caller has checked out the
+  repo and installed uv and Python. Every later `uv run` of the job skips the project sync
+  (UV_NO_SYNC), which would put the locked CUDA torch back.
+
+runs:
+  using: composite
+  steps:
+    # tools/ci/locked_version.py reads the CUDA package names and the versions from
+    # uv.lock, so a torch bump needs no edit here. `uv sync --no-install-package` skips
+    # only the named package, not its dependencies, hence the full list.
+    - name: Sync the locked deps without torch and its CUDA wheels
+      shell: bash
+      run: |
+        cuda=$(python3 tools/ci/locked_version.py --cuda-only)
+        skip=()
+        for package in torch torchaudio torchvision $cuda; do
+          skip+=(--no-install-package "$package")
+        done
+        uv sync "${skip[@]}"
+
+    # `==X.Y.Z` matches the CPU build X.Y.Z+cpu. The packages the lock already installed
+    # satisfy the CPU builds' requirements, so this step changes no other package.
+    - name: Install the CPU-only torch, torchaudio and torchvision of the locked versions
+      shell: bash
+      run: |
+        torch=$(python3 tools/ci/locked_version.py torch)
+        torchaudio=$(python3 tools/ci/locked_version.py torchaudio)
+        torchvision=$(python3 tools/ci/locked_version.py torchvision)
+        uv pip install --torch-backend cpu "torch==$torch" "torchaudio==$torchaudio" "torchvision==$torchvision"
+
+    - name: Later uv run calls of the job use this environment as it is
+      shell: bash
+      run: echo "UV_NO_SYNC=1" >> "$GITHUB_ENV"
+
+    # A step of its own, so it runs with UV_NO_SYNC from the job env as every later step
+    # does: a re-sync would have put the locked builds back, without the +cpu tag (the
+    # Linux tag; CI runs on Linux only).
+    - name: Check that torch, torchaudio and torchvision are the CPU builds
+      shell: bash
+      run: |
+        uv run python - <<'PY'
+        from importlib.metadata import version
+        builds = {name: version(name) for name in ("torch", "torchaudio", "torchvision")}
+        print(builds)
+        if not all(v.endswith("+cpu") for v in builds.values()):
+            raise SystemExit(f"::error::python-deps-cpu: expected CPU builds (+cpu), got {builds}")
+        PY

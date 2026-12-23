@@ -132,8 +132,8 @@ jobs:
       - name: Set up Python
         run: uv python install 3.12
 
-      - name: Sync Python deps
-        run: uv sync
+      - name: Sync Python deps, CPU-only torch
+        uses: ./.github/actions/python-deps-cpu
 
       - name: Warm the PyTorch reference caches
         uses: ./.github/actions/parity-references
@@ -767,8 +767,8 @@ jobs:
       - name: Set up Python
         run: uv python install 3.12
 
-      - name: Sync Python deps for build-time generators
-        run: uv sync
+      - name: Sync Python deps for build-time generators, CPU-only torch
+        uses: ./.github/actions/python-deps-cpu
 
       - name: Configure
         run: cmake --preset unit_test
@@ -822,8 +822,8 @@ jobs:
       - name: Set up Python
         run: uv python install 3.12
 
-      - name: Sync Python deps for build-time generators
-        run: uv sync
+      - name: Sync Python deps for build-time generators, CPU-only torch
+        uses: ./.github/actions/python-deps-cpu
 
       - name: Configure
         run: CC=clang cmake --preset unit_test_asan
@@ -854,8 +854,8 @@ jobs:
       - name: Set up Python
         run: uv python install 3.12
 
-      - name: Sync Python deps for build-time generators
-        run: uv sync
+      - name: Sync Python deps for build-time generators, CPU-only torch
+        uses: ./.github/actions/python-deps-cpu
 
       - name: Configure
         run: CC=gcc cmake --preset unit_test_ubsan
@@ -896,8 +896,8 @@ jobs:
       - name: Set up Python
         run: uv python install 3.12
 
-      - name: Sync Python deps
-        run: uv sync
+      - name: Sync Python deps, CPU-only torch
+        uses: ./.github/actions/python-deps-cpu
 
       # PyTorch reference outputs from exact-key caches (training only on a miss), plus
       # the prepared datasets every step below reads. A dispatch with full=true (the
@@ -1229,8 +1229,8 @@ jobs:
       - name: Set up Python
         run: uv python install 3.12
 
-      - name: Sync Python deps
-        run: uv sync
+      - name: Sync Python deps, CPU-only torch
+        uses: ./.github/actions/python-deps-cpu
 
       - name: Cache raw HAR dataset
         uses: actions/cache@v4
@@ -1270,8 +1270,8 @@ jobs:
       - name: Set up Python
         run: uv python install 3.12
 
-      - name: Install dependencies
-        run: uv sync
+      - name: Install dependencies, CPU-only torch
+        uses: ./.github/actions/python-deps-cpu
 
       - name: Test
         run: uv run pytest

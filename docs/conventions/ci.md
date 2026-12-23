@@ -4,6 +4,21 @@ The workflow is `.github/workflows/ci.yml`. Every check runs on every pull reque
 rules below only skip runs that would test a commit again, and reuse PyTorch outputs that
 an earlier run already produced.
 
+## CPU-only torch
+
+CI has no GPU, so every job that needs Python deps runs the composite action
+`.github/actions/python-deps-cpu` instead of `uv sync`. It syncs the lock without torch,
+torchaudio, torchvision and the CUDA wheels the lock adds on Linux, then installs the
+CPU-only builds of the locked torch versions (`uv pip install --torch-backend cpu`).
+`tools/ci/locked_version.py` reads both the versions and the CUDA package names from
+`uv.lock`, so a torch bump needs no CI edit. `pyproject.toml` and `uv.lock` stay as they
+are: local machines and GPU hosts keep the locked torch.
+
+A plain `uv run` syncs the project first and would put the locked CUDA torch back, so the
+action sets `UV_NO_SYNC=1` for the rest of the job and checks that the CPU builds are the
+ones installed. A test (`python/tests/test_ci_locked_version.py`) rejects a plain
+`uv sync` step in `ci.yml`.
+
 ## PyTorch reference caches
 
 The `c-bit-parity` job compares the C examples with PyTorch reference outputs (predictions
@@ -16,6 +31,8 @@ Each key is exact (no fallback to a similar key) and is made of:
 
 - the epoch `REF_CACHE_EPOCH`, set in the `env:` block of `ci.yml`;
 - the runner image and the Python version;
+- the build of the installed torch (`torchcpu` in CI, `torchcu<version>` for the locked
+  CUDA torch), so references of the two builds never share an entry;
 - a hash of the example's own Python files, every Python file under `examples/_shared/`,
   and `uv.lock`.
 
@@ -33,7 +50,8 @@ although none of the keyed files changed, for instance:
 
 Any new value works; the old entries are never read again and expire on their own. The
 epoch is also part of the processed keyword-spotting data keys, so a bump drops those
-caches too. The first run after the bump prepares that data again, trains every example
+caches too; so is the torch build, since `kws_mfcc` computes its features with
+torchaudio. The first run after the bump prepares that data again, trains every example
 and fills the new entries.
 
 ## Full runs

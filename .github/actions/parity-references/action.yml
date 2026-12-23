@@ -4,8 +4,9 @@ description: >-
   mnist_mlp, mnist_cnn, kws_mfcc, kws_raw) and their prepared datasets on disk. Each
   example's references live in an exact-key cache; an example trains only when its cache
   misses, and its fresh outputs are saved only after its training succeeded. The caller has
-  checked out the repo, installed uv and run `uv sync`, and defines REF_CACHE_EPOCH in the
-  workflow env (bump it to drop every reference cache at once; docs/conventions/ci.md).
+  checked out the repo, installed uv and run .github/actions/python-deps-cpu, and defines
+  REF_CACHE_EPOCH in the workflow env (bump it to drop every reference cache at once;
+  docs/conventions/ci.md).
 
 inputs:
   mode:
@@ -33,12 +34,14 @@ outputs:
 runs:
   using: composite
   steps:
-    # The keys take the epoch, the runner image and the Python version from this step's
-    # outputs. ImageOS/ImageVersion are runner process variables, not part of the `env`
-    # expression context, and the workflow env may not reach the expressions of a composite
-    # action either; an empty epoch would let a bump leave the old caches in use, so this
-    # step fails on it.
-    - name: Reference key parts (epoch, runner image, Python version)
+    # The keys take the epoch, the runner image, the Python version and the torch build
+    # from this step's outputs. ImageOS/ImageVersion are runner process variables, not part
+    # of the `env` expression context, and the workflow env may not reach the expressions of
+    # a composite action either; an empty epoch would let a bump leave the old caches in
+    # use, so this step fails on it. The torch build comes from the installed torch
+    # (torchcpu, or torchcu<version> for the locked CUDA torch), not from what the caller
+    # meant to install, so references of the two builds never share an entry.
+    - name: Reference key parts (epoch, runner image, Python version, torch build)
       id: keyparts
       shell: bash
       env:
@@ -53,9 +56,11 @@ runs:
           exit 1
         fi
         py=$(uv run python -c 'import platform; print(platform.python_version())')
+        torch=$(uv run python -c 'import torch; cuda = torch.version.cuda; print("torchcpu" if cuda is None else "torchcu" + cuda.replace(".", ""))')
         echo "epoch=${REF_CACHE_EPOCH}" >> "$GITHUB_OUTPUT"
         echo "image=${ImageOS}-${ImageVersion}" >> "$GITHUB_OUTPUT"
         echo "py=${py}" >> "$GITHUB_OUTPUT"
+        echo "torch=${torch}" >> "$GITHUB_OUTPUT"
 
     # Reference caches: exact keys, no restore-keys. Each path list is what the example's
     # train_pytorch*.py writes AND its BIT_PARITY C run or diff step reads (logs and
@@ -79,7 +84,7 @@ runs:
           examples/har_classifier/weights/conv3.bias.npy
           examples/har_classifier/weights/fc.weight.npy
           examples/har_classifier/weights/fc.bias.npy
-        key: ref-har-${{ steps.keyparts.outputs.epoch }}-${{ steps.keyparts.outputs.image }}-py${{ steps.keyparts.outputs.py }}-${{ hashFiles('examples/har_classifier/*.py', 'examples/_shared/**/*.py', 'uv.lock') }}
+        key: ref-har-${{ steps.keyparts.outputs.epoch }}-${{ steps.keyparts.outputs.image }}-py${{ steps.keyparts.outputs.py }}-${{ steps.keyparts.outputs.torch }}-${{ hashFiles('examples/har_classifier/*.py', 'examples/_shared/**/*.py', 'uv.lock') }}
 
     # train_pytorch_residual.py writes the predictions and weights_residual/{conv1,conv2,conv3,fc}.*;
     # train_c_residual.c loads weights_residual/; the diff step reads the predictions.
@@ -98,7 +103,7 @@ runs:
           examples/har_classifier/weights_residual/conv3.bias.npy
           examples/har_classifier/weights_residual/fc.weight.npy
           examples/har_classifier/weights_residual/fc.bias.npy
-        key: ref-har_residual-${{ steps.keyparts.outputs.epoch }}-${{ steps.keyparts.outputs.image }}-py${{ steps.keyparts.outputs.py }}-${{ hashFiles('examples/har_classifier/*.py', 'examples/_shared/**/*.py', 'uv.lock') }}
+        key: ref-har_residual-${{ steps.keyparts.outputs.epoch }}-${{ steps.keyparts.outputs.image }}-py${{ steps.keyparts.outputs.py }}-${{ steps.keyparts.outputs.torch }}-${{ hashFiles('examples/har_classifier/*.py', 'examples/_shared/**/*.py', 'uv.lock') }}
 
     # train_pytorch.py writes the test reconstructions and weights/{e1,e2,d1,d2,d3}.*;
     # train_c.c loads weights/; the diff step reads the test reconstructions.
@@ -119,7 +124,7 @@ runs:
           examples/ecg_anomaly_ae/weights/d2.bias.npy
           examples/ecg_anomaly_ae/weights/d3.weight.npy
           examples/ecg_anomaly_ae/weights/d3.bias.npy
-        key: ref-ecg-${{ steps.keyparts.outputs.epoch }}-${{ steps.keyparts.outputs.image }}-py${{ steps.keyparts.outputs.py }}-${{ hashFiles('examples/ecg_anomaly_ae/*.py', 'examples/_shared/**/*.py', 'uv.lock') }}
+        key: ref-ecg-${{ steps.keyparts.outputs.epoch }}-${{ steps.keyparts.outputs.image }}-py${{ steps.keyparts.outputs.py }}-${{ steps.keyparts.outputs.torch }}-${{ hashFiles('examples/ecg_anomaly_ae/*.py', 'examples/_shared/**/*.py', 'uv.lock') }}
 
     # train_pytorch.py writes the predictions and weights/{fc1,fc2}.*;
     # train_c.c loads weights/; the diff step reads the predictions.
@@ -134,7 +139,7 @@ runs:
           examples/mnist_mlp/weights/fc1.bias.npy
           examples/mnist_mlp/weights/fc2.weight.npy
           examples/mnist_mlp/weights/fc2.bias.npy
-        key: ref-mnist_mlp-${{ steps.keyparts.outputs.epoch }}-${{ steps.keyparts.outputs.image }}-py${{ steps.keyparts.outputs.py }}-${{ hashFiles('examples/mnist_mlp/*.py', 'examples/_shared/**/*.py', 'uv.lock') }}
+        key: ref-mnist_mlp-${{ steps.keyparts.outputs.epoch }}-${{ steps.keyparts.outputs.image }}-py${{ steps.keyparts.outputs.py }}-${{ steps.keyparts.outputs.torch }}-${{ hashFiles('examples/mnist_mlp/*.py', 'examples/_shared/**/*.py', 'uv.lock') }}
 
     # train_pytorch.py writes the predictions and weights/{conv1,conv2,fc}.*;
     # train_c.c loads weights/; the diff step reads the predictions.
@@ -151,7 +156,7 @@ runs:
           examples/mnist_cnn/weights/conv2.bias.npy
           examples/mnist_cnn/weights/fc.weight.npy
           examples/mnist_cnn/weights/fc.bias.npy
-        key: ref-mnist_cnn-${{ steps.keyparts.outputs.epoch }}-${{ steps.keyparts.outputs.image }}-py${{ steps.keyparts.outputs.py }}-${{ hashFiles('examples/mnist_cnn/*.py', 'examples/_shared/**/*.py', 'uv.lock') }}
+        key: ref-mnist_cnn-${{ steps.keyparts.outputs.epoch }}-${{ steps.keyparts.outputs.image }}-py${{ steps.keyparts.outputs.py }}-${{ steps.keyparts.outputs.torch }}-${{ hashFiles('examples/mnist_cnn/*.py', 'examples/_shared/**/*.py', 'uv.lock') }}
 
     # train_pytorch.py (KWS_CLASSES unset: 6 classes) writes the predictions and
     # weights/6class/{conv1,conv2,fc}.*; train_c.c loads weights/6class/; the diff step
@@ -169,7 +174,7 @@ runs:
           examples/kws_mfcc/weights/6class/conv2.bias.npy
           examples/kws_mfcc/weights/6class/fc.weight.npy
           examples/kws_mfcc/weights/6class/fc.bias.npy
-        key: ref-kws_mfcc-${{ steps.keyparts.outputs.epoch }}-${{ steps.keyparts.outputs.image }}-py${{ steps.keyparts.outputs.py }}-${{ hashFiles('examples/kws_mfcc/*.py', 'examples/_shared/**/*.py', 'uv.lock') }}
+        key: ref-kws_mfcc-${{ steps.keyparts.outputs.epoch }}-${{ steps.keyparts.outputs.image }}-py${{ steps.keyparts.outputs.py }}-${{ steps.keyparts.outputs.torch }}-${{ hashFiles('examples/kws_mfcc/*.py', 'examples/_shared/**/*.py', 'uv.lock') }}
 
     # train_pytorch.py (KWS_CLASSES unset: 6 classes) writes the predictions and
     # weights/6class/{conv1,ln1,conv2,ln2,conv3,ln3,fc}.*; train_c.c loads weights/6class/;
@@ -195,7 +200,7 @@ runs:
           examples/kws_raw/weights/6class/ln3.bias.npy
           examples/kws_raw/weights/6class/fc.weight.npy
           examples/kws_raw/weights/6class/fc.bias.npy
-        key: ref-kws_raw-${{ steps.keyparts.outputs.epoch }}-${{ steps.keyparts.outputs.image }}-py${{ steps.keyparts.outputs.py }}-${{ hashFiles('examples/kws_raw/*.py', 'examples/_shared/**/*.py', 'uv.lock') }}
+        key: ref-kws_raw-${{ steps.keyparts.outputs.epoch }}-${{ steps.keyparts.outputs.image }}-py${{ steps.keyparts.outputs.py }}-${{ steps.keyparts.outputs.torch }}-${{ hashFiles('examples/kws_raw/*.py', 'examples/_shared/**/*.py', 'uv.lock') }}
 
     # Full mode, cache hit: move the restored references out of the trainers' way; the
     # last step compares them with the fresh outputs. Each REFS_ list repeats its restore's
@@ -365,7 +370,7 @@ runs:
       with:
         lookup-only: ${{ inputs.mode == 'full' || (inputs.mode == 'warm' && steps.ref-kws_mfcc.outputs.cache-hit == 'true') }}
         path: examples/kws_mfcc/data/6class
-        key: kws-mfcc-6class-${{ steps.keyparts.outputs.epoch }}-${{ hashFiles('examples/kws_mfcc/prepare_data.py', 'examples/_shared/speechcommands_data.py', 'uv.lock') }}
+        key: kws-mfcc-6class-${{ steps.keyparts.outputs.epoch }}-${{ steps.keyparts.outputs.torch }}-${{ hashFiles('examples/kws_mfcc/prepare_data.py', 'examples/_shared/speechcommands_data.py', 'uv.lock') }}
 
     - name: Restore kws_raw processed data (6-class)
       id: kws-raw-cache
@@ -373,7 +378,7 @@ runs:
       with:
         lookup-only: ${{ inputs.mode == 'full' || (inputs.mode == 'warm' && steps.ref-kws_raw.outputs.cache-hit == 'true') }}
         path: examples/kws_raw/data/6class
-        key: kws-raw-6class-${{ steps.keyparts.outputs.epoch }}-${{ hashFiles('examples/kws_raw/prepare_data.py', 'examples/_shared/speechcommands_data.py', 'uv.lock') }}
+        key: kws-raw-6class-${{ steps.keyparts.outputs.epoch }}-${{ steps.keyparts.outputs.torch }}-${{ hashFiles('examples/kws_raw/prepare_data.py', 'examples/_shared/speechcommands_data.py', 'uv.lock') }}
 
     # The shared SpeechCommands download is large and slow to restore; only a kws prepare
     # reads it, and a prepare runs only in full mode or when its processed-data cache missed.

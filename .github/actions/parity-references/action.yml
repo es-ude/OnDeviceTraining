@@ -5,8 +5,8 @@ description: >-
   example's references live in an exact-key cache; an example trains only when its cache
   misses, and its fresh outputs are saved only after its training succeeded. The caller has
   checked out the repo, installed uv and run .github/actions/python-deps-cpu, and defines
-  REF_CACHE_EPOCH in the workflow env (bump it to drop every reference cache at once;
-  docs/conventions/ci.md).
+  REF_CACHE_EPOCH in the workflow env (bump it to drop every reference and dataset cache
+  at once; docs/conventions/ci.md).
 
 inputs:
   mode:

@@ -120,7 +120,11 @@ running. It never fails: any lookup error, missing data or doubt means a normal 
    different commit once the PR is retargeted, and a merged PR's runs no longer list their
    PR, so neither is used. A run whose name has no such marker is never reused, for
    instance a run made before the marker existed; a new push to the PR (or a rebase) gets a
-   new run that has it. Pushes to `main` and forced pushes never reuse.
+   new run that has it. Pushes to `main` and forced pushes never reuse. The marker is only
+   as trustworthy as the `ci.yml` that wrote it: a pull request runs the workflow from its
+   own merge commit, so a same-repository author can change the `run-name`, or, in a run
+   without it, choose a title that looks like a marker. Fork runs are never reused, and a
+   same-repository author can already change any job, so this adds no new risk.
 
 ## The cache-warm job
 

@@ -135,6 +135,18 @@ def test_retargeted_pr_is_checked_against_its_run_time_base():
     assert f"{SHA} is diverged of its PR base {OLD_BASE}" in reason
 
 
+def test_a_later_run_proves_the_commit_when_an_earlier_one_does_not():
+    # Each run is judged on its own marker: a run made before a retarget must not veto the
+    # run made after it, whatever order the API lists them in.
+    old_run = _run(display_title=f"base {OLD_BASE} feat: before the retarget")
+    new_run = _run(id=RUN_ID + 1)
+    routes = _routes(runs=[old_run, new_run])
+    routes[f"repos/{REPO}/actions/runs/{RUN_ID + 1}/jobs"] = _jobs()
+    reuse, reason = decide(fake_api(routes), REPO, SHA)
+    assert reuse, reason
+    assert f"pull_request run {RUN_ID + 1} tested {SHA}" in reason
+
+
 def test_no_reuse_without_a_base_marker():
     # Runs from before the run-name, and PR titles alone, carry no run-time base.
     reason = _no_reuse(_routes(runs=[_run(display_title="feat: a change")]))
@@ -185,6 +197,27 @@ def test_workflow_run_name_writes_the_marker_the_gate_parses():
     assert reuse_pr_run.marker_base(match[1].format(BASE, f"base {OLD_BASE} title")) == BASE
     assert reuse_pr_run.marker_base(match[1].format(BASE, "")) == BASE
     assert reuse_pr_run.marker_base(match[1].format("", f"base {OLD_BASE} title")) is None
+
+
+def _step(workflow, step_id_or_name):
+    """The text of one gate step, from its `- name:` line to the next step."""
+    steps = re.split(r"\n(?=      - )", workflow.split("\n  gate:\n", 1)[1].split("\n\n  cache-warm:", 1)[0])
+    found = [s for s in steps if step_id_or_name in s]
+    assert len(found) == 1, step_id_or_name
+    return found[0]
+
+
+def test_gate_reuses_only_fast_forward_pushes():
+    # decide() cannot see whether the push was forced; the gate must check it, or a forced
+    # push to develop could reuse a run whose base is no longer an ancestor of the branch.
+    workflow = (REPO_ROOT / ".github/workflows/ci.yml").read_text()
+    for step in ("Check out the reuse script", "id: reuse"):
+        condition = re.search(r"^        if: (.*)$", _step(workflow, step), re.M)
+        assert condition, step
+        assert "github.event.forced == false" in condition[1], condition[1]
+    skip = _step(workflow, "id: check")
+    assert "FORCED: ${{ github.event.forced }}" in skip
+    assert re.search(r'\[ "\$FORCED" = "false" \] && \[ "\$REUSE" = "true" \]', skip), skip
 
 
 def test_api_error_means_full_run():

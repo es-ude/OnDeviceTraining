@@ -49,7 +49,9 @@ target_link_libraries(OptimizerKeys PRIVATE
         RNG
 )
 
-add_library(Sgd Sgd.c)
+# UpdateOp.c: the update ops' chunked, fixed-stack path (UpdateOp.h), its own translation unit so
+# the kernels it runs are the bodies executeOp runs.
+add_library(Sgd Sgd.c UpdateOp.c)
 target_include_directories(Sgd PUBLIC include)
 target_link_libraries(Sgd PRIVATE
         LossType
@@ -57,9 +59,12 @@ target_link_libraries(Sgd PRIVATE
         RNG
         DTypes
         Tensor
-        # the integer momentum store on BFP state (momentumStoreBfpInPlace)
+        # the integer momentum store on BFP state (momentumStoreBfpInPlace), and the chunked
+        # update ops' unpack and pack
         TensorConversion
         Quantization
+        Rounding
+        DyadicScale
         Arithmetic
         ArithmeticType
         ExecuteOp

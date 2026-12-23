@@ -967,9 +967,13 @@ checkpointing, limitations, literature).
   `inference`/`inferenceWithLoss` reserve a block per layer for that layer's call and report
   none. The exception is `optimizerStep`: it takes no region and stages its operands in its
   own frame, which does grow with the parameter, 4 B × (staged operands + raw output) × the
-  elements of its largest parameter update, at most 16 B per element (Sgd with momentum,
-  AdamW), while the scheduler's block stays resident and idle; the integer BFP update paths
-  use fixed-size chunks instead. Not in `scratchBytes`: the host FLOAT32 GEMM's packing
+  elements of its largest parameter update, at most 16 B per element (AdamW), while the
+  scheduler's block stays resident and idle; the integer BFP update paths, and Sgd's update ops
+  on FLOAT32 or SYM targets with SYM or ASYM operands (`executeUpdateOp`, 256-element chunks),
+  use fixed-size chunks instead. Sgd still stages in the frame, per element, its fused
+  FLOAT32-state op on a packed param (8 B) and any op that falls back to `executeOp` (an ASYM,
+  SYM_INT32 or BFP target or operand): 4 B per staged operand plus the raw row, up to 16 B for
+  the momentum state op. Not in `scratchBytes`: the host FLOAT32 GEMM's packing
   buffer (64-bit hosts only, one `reserveMemory` per call) and MULTI_HEAD_ATTENTION's
   factory-owned saved state (its backward buffers and recompute mode's probabilities are in
   the block, one set for all attention layers); a merge never mixes the

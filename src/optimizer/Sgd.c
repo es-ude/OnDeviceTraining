@@ -14,6 +14,7 @@
 #include "Sgd.h"
 #include "Tensor.h"
 #include "TensorConversion.h"
+#include "UpdateOp.h"
 
 /* Config time: the learning rate and its integer encoding for the integer
  * parameter update on BFP parameters (non-finite: no encoding, that update
@@ -97,7 +98,10 @@ typedef struct {
  * Momentum runs a state op and then a param op; with a FLOAT32 state and grad
  * the two collapse into one op (sgdMFusedKernel) so a quantized param is
  * decoded once per step instead of twice. A quantized state keeps the two
- * ops: the param op must read the state from its re-quantized codes. */
+ * ops: the param op must read the state from its re-quantized codes.
+ * The stateless op and the two momentum ops run through executeUpdateOp:
+ * the funnel's result, chunk by chunk, so packed SYM targets and operands
+ * cost a fixed stack instead of full-tensor copies (UpdateOp.h). */
 
 /* operands {param, grad} -> rawOut = param - lr*(grad + wd*param) */
 static void sgdUpdateKernel(tensor_t **op, size_t n, tensor_t *rawOut, tensor_t *aux,
@@ -283,7 +287,7 @@ void sgdStepM(optimizer_t *optim, const rngKey_t *updateKey) {
             /* All three update kernels are elementwise (read i before
              * write i), so the FLOAT32 fast paths may write params/state in place
              * instead of staging through rawData. */
-            executeOp(
+            executeUpdateOp(
                 &(opSpec_t){
                     .kernel = sgdUpdateKernel,
                     .ctx = &ctx,
@@ -348,7 +352,7 @@ void sgdStepM(optimizer_t *optim, const rngKey_t *updateKey) {
         } else {
             sgdMStateCtx_t sc = {.momentum = sgd->momentumFactor, .weightDecay = sgd->weightDecay};
             rngKey_t stateKey;
-            executeOp(
+            executeUpdateOp(
                 &(opSpec_t){
                     .kernel = sgdMStateKernel,
                     .ctx = &sc,
@@ -373,7 +377,7 @@ void sgdStepM(optimizer_t *optim, const rngKey_t *updateKey) {
         }
         sgdMParamCtx_t pc = {.lr = sgd->learningRate};
         rngKey_t paramKey;
-        executeOp(
+        executeUpdateOp(
             &(opSpec_t){
                 .kernel = sgdMParamKernel,
                 .ctx = &pc,

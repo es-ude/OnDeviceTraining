@@ -17,6 +17,9 @@ add_elastic_ai_unit_test(
         RNG
         DyadicScale
         OptimizerKeys
+        ExecuteOp
+        MemProfile
+        odt_test_stack_growth
         odt_test_death
         odt_test_layer_builders
 )

@@ -2,7 +2,7 @@
 # executes (host, -finstrument-functions, both heads, three steps each), as
 # <translation unit> <function>. Do not edit; census.py --strict fails when
 # the sources no longer match the fingerprint.
-# fingerprint 7cced437849db27f625aa79270cda9d533aa114a6232c3d35775c545a019e513
+# fingerprint 4311def64b58655e05cb8bc479ff6479444f4d1544e7a7e004cba01a5b34380e
 Arithmetic.c               calcElementIndexByIndices
 Arithmetic.c               getDimensionsByIndex
 AvgPool1d.c                avgPool1dBackward
@@ -67,6 +67,7 @@ Conv1d.c                   conv1dForwardOps
 Conv1d.c                   conv1dForwardScratchBytes
 Conv1d.c                   conv1dSizingAnchor
 Conv1d.c                   conv1dWeightGradEmit
+Conv1d.c                   conv1dWeightGradMode
 Conv1d.c                   forwardKernelBfpRaw
 Conv1d.c                   layerRequireDenseWire
 Conv1d.c                   layerRequireRank
@@ -430,6 +431,7 @@ RematWireTable.c           copyGradShape
 RematWireTable.c           deriveFacts
 RematWireTable.c           deriveInheritedHeader
 RematWireTable.c           elementsOf
+RematWireTable.c           inputKeyBreak
 RematWireTable.c           isMember
 RematWireTable.c           layoutTable
 RematWireTable.c           mulSize

@@ -119,6 +119,9 @@ exclude Conv1dTransposed.c  propLossKernelSym                       ConvTranspos
 exclude Conv1dTransposed.c  weightGradKernelBfp                     ConvTranspose1d: not a HAR layer (its layerFunctions[] entry and kernels)
 exclude Conv1dTransposed.c  weightGradKernelFloat                   ConvTranspose1d: not a HAR layer (its layerFunctions[] entry and kernels)
 exclude Conv1dTransposed.c  weightGradKernelSym                     ConvTranspose1d: not a HAR layer (its layerFunctions[] entry and kernels)
+exclude Conv1dWeightNorm.c  gGradKernelFloat                        Conv1d weight norm: no HAR Conv1d carries one (the FLOAT32-only kernels of its ops)
+exclude Conv1dWeightNorm.c  vGradKernelFloat                        Conv1d weight norm: no HAR Conv1d carries one (the FLOAT32-only kernels of its ops)
+exclude Conv1dWeightNorm.c  weightKernelFloat                       Conv1d weight norm: no HAR Conv1d carries one (the FLOAT32-only kernels of its ops)
 exclude Conv2d.c            biasGradKernelBfp                       Conv2d: not a HAR layer (its layerFunctions[] entry and kernels)
 exclude Conv2d.c            biasGradKernelBfpRaw                    Conv2d: not a HAR layer (its layerFunctions[] entry and kernels)
 exclude Conv2d.c            biasGradKernelFloat                     Conv2d: not a HAR layer (its layerFunctions[] entry and kernels)
@@ -165,6 +168,9 @@ exclude GroupNorm.c         groupNormForwardKernelBfp               GroupNorm: n
 exclude GroupNorm.c         groupNormForwardKernelFloat             GroupNorm: not a HAR layer (its layerFunctions[] entry and kernels)
 exclude GroupNorm.c         groupNormForwardKernelSym               GroupNorm: not a HAR layer (its layerFunctions[] entry and kernels)
 exclude GroupNorm.c         groupNormForwardScratchBytes            GroupNorm: not a HAR layer (its opFunctions[] scratch sizing)
+exclude LastStep.c          lastStepBackward                        LastStep: not a HAR layer (its layerFunctions[] entry and kernels)
+exclude LastStep.c          lastStepCalcOutputShape                 LastStep: not a HAR layer (its layerFunctions[] entry and kernels)
+exclude LastStep.c          lastStepForward                         LastStep: not a HAR layer (its layerFunctions[] entry and kernels)
 exclude Layer.c             addChainBackwardStub                    the ADD row of layerFunctions[] (exits: ADD runs through opFunctions[]): HAR is a chain
 exclude Layer.c             addChainForwardStub                     the ADD row of layerFunctions[] (exits: ADD runs through opFunctions[]): HAR is a chain
 exclude Layer.c             addChainShapeStub                       the ADD row of layerFunctions[] (exits: ADD runs through opFunctions[]): HAR is a chain

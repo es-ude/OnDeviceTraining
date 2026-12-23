@@ -132,6 +132,10 @@ Tensor.c                    getGradFromParameter
 # (the shape copy of the interpreter's getTensorLike, walked: inlined there in the
 #  arm build, out of line in the host trace)
 TensorApi.c                 getShapeLike
+# (the integer stored-exponent rule of the BFP raw re-block and the accumulate /
+#  mean-scale / SGD scaled-sum scans, walked: inlined there in the arm build, out
+#  of line in the host trace)
+TensorConversion.c          deriveBfpRawStoredExponent
 # - the per-op / per-update RNG keys and streams (the layer and SGD helpers' own
 #   folds), the per-call key, the plan's step index;
 LayerExec.c                 layerExecOpKey

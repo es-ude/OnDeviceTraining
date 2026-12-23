@@ -136,6 +136,9 @@ CLAUDE.md
 claude*
 docs/superpowers/
 
+# local research notes and results (never committed)
+/research/
+
 # test/differential — harness outputs (operands, driver dumps, reports)
 test/differential/out/
 

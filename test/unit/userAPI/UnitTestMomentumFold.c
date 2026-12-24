@@ -918,6 +918,30 @@ void testFoldStepWithoutDivisorFails(void) {
     ASSERT_EXITS_WITH_OUTPUT(1, "momentum folding has no batch divisor yet", stepWithoutDivisor());
 }
 
+static void decayUnfolded(optimizerType_t type) {
+    foldFix_t f;
+    fixInitGrad(&f, type, 0.1f, 0.9f, 0.0f, NULL);
+    optimizerFoldDecay(f.optim, NULL);
+}
+
+static void divisorUnfolded(void) {
+    foldFix_t f;
+    fixInit(&f, 0.1f, 0.9f, 0.0f);
+    optimizerSetFoldDivisor(f.optim, 4);
+}
+
+/* On an unfolded optimizer the decay would silently shrink the gradients of an SGD-M run and read
+ * an ADAM_W optimizer as SGD; the divisor would be set for a step that never reads it. */
+void testFoldCallsOnUnfoldedOptimizerFail(void) {
+    ASSERT_EXITS_WITH_OUTPUT(1, "optimizerFoldDecay: needs optimizerSetMomentumFold(MFOLD_B) first",
+                             decayUnfolded(SGD_M));
+    ASSERT_EXITS_WITH_OUTPUT(1, "optimizerFoldDecay: needs optimizerSetMomentumFold(MFOLD_B) first",
+                             decayUnfolded(ADAM_W));
+    ASSERT_EXITS_WITH_OUTPUT(
+        1, "optimizerSetFoldDivisor: needs optimizerSetMomentumFold(MFOLD_B) first",
+        divisorUnfolded());
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testFoldFreesStateAndReportsBytes);
@@ -943,5 +967,6 @@ int main(void) {
     RUN_TEST(testFoldDivisorChangeFails);
     RUN_TEST(testFoldDivisorZeroFails);
     RUN_TEST(testFoldStepWithoutDivisorFails);
+    RUN_TEST(testFoldCallsOnUnfoldedOptimizerFail);
     return UNITY_END();
 }

@@ -126,7 +126,8 @@ size_t optimizerSetMomentumFold(optimizer_t *optim, momentumFold_t mode);
  * scales the learning rate by 1/N and fails fast while no N is set). N == 0, or an N different
  * from the first one, fails fast: the buffer holds N times the momentum, so a batch-size
  * schedule or a short last batch would rescale it silently. trainingEpochDefault calls it with
- * the loss's mean divisor under REDUCTION_MEAN and 1 under REDUCTION_SUM. */
+ * the loss's mean divisor under REDUCTION_MEAN and 1 under REDUCTION_SUM. An optimizer not
+ * folded by optimizerSetMomentumFold(MFOLD_B) fails fast (exit 1). */
 void optimizerSetFoldDivisor(optimizer_t *optim, size_t divisor);
 
 /* Replaces the gradient zeroing after the step of a folded optimizer: decays every gradient by
@@ -134,7 +135,8 @@ void optimizerSetFoldDivisor(optimizer_t *optim, size_t divisor);
  * buffer. A SYM_INT32/SYM/ASYM scale leaving the dyadic range stops in odtScaleMul (never
  * clamped). updateKey is the key of the update just stepped (NULLable, but an SR BFP gradient
  * needs it: its decay draws from the SCALE stream); with a key, more than 2^32 parameters stop
- * the program with a named error. */
+ * the program with a named error. An optimizer not folded by optimizerSetMomentumFold(MFOLD_B)
+ * fails fast (exit 1): on an unfolded one the decay would silently shrink live gradients. */
 void optimizerFoldDecay(optimizer_t *optim, const rngKey_t *updateKey);
 
 /* Frees one parameter's state tensors, their array and the states_t itself. */

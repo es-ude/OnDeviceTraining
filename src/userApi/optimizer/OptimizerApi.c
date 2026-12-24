@@ -567,7 +567,19 @@ size_t optimizerSetMomentumFold(optimizer_t *optim, momentumFold_t mode) {
     return freed;
 }
 
+/* The fold entries read the folded optimizer's state (SGD groups, foldDivisor), which only
+ * optimizerSetMomentumFold(MFOLD_B) establishes. */
+static void requireFolded(const optimizer_t *optim, const char *what) {
+    if (optim->momentumFold != MFOLD_B) {
+        PRINT_ERROR("%s: needs optimizerSetMomentumFold(MFOLD_B) first (the optimizer is not "
+                    "folded)",
+                    what);
+        exit(1);
+    }
+}
+
 void optimizerSetFoldDivisor(optimizer_t *optim, size_t divisor) {
+    requireFolded(optim, "optimizerSetFoldDivisor");
     if (divisor == 0) {
         PRINT_ERROR("optimizerSetFoldDivisor: a mean over zero samples has no divisor");
         exit(1);
@@ -583,6 +595,7 @@ void optimizerSetFoldDivisor(optimizer_t *optim, size_t divisor) {
 
 void optimizerFoldDecay(optimizer_t *optim, const rngKey_t *updateKey) {
     const char *what = "optimizerFoldDecay";
+    requireFolded(optim, what);
     requireParamIndexFitsKey(optim, updateKey, what);
     const sgd_t *sgd = optim->impl->sgd;
     const gradFold_t decay = {.factor = sgd->momentumFactor, .divisor = 0};

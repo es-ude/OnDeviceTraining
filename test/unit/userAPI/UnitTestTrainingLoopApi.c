@@ -2623,6 +2623,23 @@ void testTrainingRunNullEvalLoaderReportsNanEvalStats(void) {
                      isnan(r.finalEvalStats.f1));
 }
 
+/* A zero-epoch run without an eval loader measured nothing either: its eval stats are NaN, never
+ * zeros that read as a result. */
+void testTrainingRunZeroEpochsWithoutEvalLoaderReportsNanEvalStats(void) {
+    shuffleRunFixture_t f;
+    buildShuffleRunFixture(&f, false, false);
+    trainingRunResult_t r = trainingRun(&MODEL_CHAIN(f.model, 1), defaultLossConfig(MSE), f.trainDl,
+                                        NULL, f.sgd, 0, calculateGradsSequential, NULL, NULL);
+    freeShuffleRunFixture(&f);
+
+    TEST_ASSERT_EQUAL_size_t(0, r.epochsCompleted);
+    TEST_ASSERT_TRUE(isnan(r.finalEvalStats.loss));
+    TEST_ASSERT_TRUE(isnan(r.finalEvalStats.accuracy));
+    TEST_ASSERT_TRUE(isnan(r.finalEvalStats.precision));
+    TEST_ASSERT_TRUE(isnan(r.finalEvalStats.recall));
+    TEST_ASSERT_TRUE(isnan(r.finalEvalStats.f1));
+}
+
 static void runWithoutAnRngOverAShuffledEvalLoader(void) {
     shuffleRunFixture_t f;
     buildShuffleRunFixture(&f, false, true);
@@ -5198,6 +5215,7 @@ int main(void) {
     RUN_TEST(testTrainingRunShuffleFollowsTheEpochCounterAcrossCalls);
     RUN_TEST(testTrainingRunNullEvalLoaderTrainsLikeWithEvalLoader);
     RUN_TEST(testTrainingRunNullEvalLoaderReportsNanEvalStats);
+    RUN_TEST(testTrainingRunZeroEpochsWithoutEvalLoaderReportsNanEvalStats);
     RUN_TEST(testTrainingRunWithoutAnRngStopsAtAShuffledEvalLoader);
     RUN_TEST(testTrainingRunWithoutAnRngStopsAtAShuffledTrainLoader);
     RUN_TEST(testTrainingRunFetchesEachTrainBatchWithTheKeyOfItsUpdate);

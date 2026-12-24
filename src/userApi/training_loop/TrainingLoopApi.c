@@ -651,6 +651,10 @@ trainingRunResult_t trainingRun(const model_t *model, lossConfig_t lossConfig,
     /* Before the evaluation pre-flight, the first reader of the wiring. */
     modelRequireValid(model, "trainingRun");
     trainingRunResult_t result = {0};
+    /* Without an eval loader nothing is ever measured, also when no epoch runs. */
+    if (evalDataLoader == NULL) {
+        result.finalEvalStats = (epochStats_t){NAN, NAN, NAN, NAN, NAN};
+    }
     lrScheduler_t *lrScheduler = (options != NULL) ? options->lrScheduler : NULL;
     bsScheduler_t *bsScheduler = (options != NULL) ? options->bsScheduler : NULL;
     epochCallbackFn_t callback = (options != NULL) ? options->callback : NULL;

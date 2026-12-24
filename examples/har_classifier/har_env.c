@@ -34,3 +34,20 @@ void harSplitPath(char *dst, size_t cap, const char *split, const char *xy) {
         exit(1);
     }
 }
+
+momentumFold_t harMomentumFold(bool *isSet) {
+    const char *v = getenv("MFOLD");
+    *isSet = v != NULL && v[0] != '\0';
+    if (!*isSet || strcmp(v, "off") == 0) {
+        return MFOLD_OFF;
+    }
+    if (strcmp(v, "b") == 0) {
+        return MFOLD_B;
+    }
+    fprintf(stderr, "ERROR: MFOLD=%s not supported (only: off, b)\n", v);
+    exit(1);
+}
+
+const char *harMomentumFoldName(momentumFold_t mode) {
+    return mode == MFOLD_B ? "b" : "off";
+}

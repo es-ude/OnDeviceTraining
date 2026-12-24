@@ -25,6 +25,7 @@
 #include "LossFunction.h"
 #include "LrScheduler.h"
 #include "NPYLoaderApi.h"
+#include "OptimizerApi.h"
 #include "Pool1dApi.h"
 #include "Quantization.h"
 #include "QuantizationApi.h"
@@ -82,6 +83,10 @@ static int g_stepSize = 1;                /* STEP_SIZE: step schedules only */
 static int g_maxBatchSize = 0;            /* MAX_BATCH_SIZE: resolved after the data load */
 static int g_reshuffle = 1;               /* RESHUFFLE: per-epoch reshuffle of the train loader */
 static bool g_noVal = false;              /* NO_VAL: no val split, no per-epoch evaluation */
+
+/* MFOLD: off | b; given or not (only a given MFOLD calls optimizerSetMomentumFold). */
+static momentumFold_t g_mfold = MFOLD_OFF;
+static bool g_mfoldSet = false;
 
 static float envFloat(const char *name, float dflt) {
     const char *v = getenv(name);
@@ -397,6 +402,7 @@ static int ensureDir(const char *p) {
 
 int main(void) {
     g_noVal = harNoVal();
+    g_mfold = harMomentumFold(&g_mfoldSet);
     if (ensureDir("examples/har_classifier/logs") != 0) {
         return 1;
     }
@@ -421,6 +427,15 @@ int main(void) {
     }
     if (!isKnownSchedule(g_bsSchedule)) {
         fprintf(stderr, "ERROR: BS_SCHEDULE=%s (expected none|step|exp)\n", g_bsSchedule);
+        return 1;
+    }
+    /* The folded buffer holds N x the momentum: a batch that changes size would rescale it
+     * (the library stops on the first changed N; this stops before any output exists). */
+    if (g_mfold == MFOLD_B && strcmp(g_bsSchedule, "none") != 0) {
+        fprintf(stderr,
+                "ERROR: MFOLD=b cannot be combined with BS_SCHEDULE=%s: momentum folding needs a "
+                "constant batch size\n",
+                g_bsSchedule);
         return 1;
     }
     if (g_batchSize < 1 || g_batchSize > UINT16_MAX) {
@@ -569,6 +584,9 @@ int main(void) {
                 "train_rows=%zu steps_per_epoch=%zu test_rows=%zu",
                 (double)g_lr, (double)g_momentum, g_batchSize, g_reshuffle != 0, g_epochs, g_seed,
                 trainRows, stepsPerEpoch, testRows);
+        if (g_mfoldSet) {
+            fprintf(stdout, " mfold=%s", harMomentumFoldName(g_mfold));
+        }
         fprintf(stdout, "\n"); /* keys set only by an optional knob go before this newline */
         fflush(stdout);
 
@@ -591,9 +609,15 @@ int main(void) {
                               &MODEL_CHAIN(model, MODEL_SIZE), momentumQ,
                               (arithmetic_t){.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY});
         freeQuantization(momentumQ);
+        /* Inside the optimizer's memory window, so optstate_b excludes the freed state. */
+        size_t foldFreedBytes = g_mfoldSet ? optimizerSetMomentumFold(sgd, g_mfold) : 0;
 #ifdef ODT_MEM_PROFILE
         markAfterOpt = memProfileMark(); /* optstate_b = delta */
 #endif
+        if (g_mfoldSet) {
+            fprintf(stdout, "MFOLD=%s freed_state_bytes=%zu\n", harMomentumFoldName(g_mfold),
+                    foldFreedBytes);
+        }
 
         g_snapshotOptim = sgd;
         size_t snapshotFloats = snapshotFloatCount(sgd);
@@ -652,6 +676,9 @@ int main(void) {
                 g_bsSchedule, (options.bsScheduler != NULL && g_bsLrCompensation != 0),
                 (double)g_gamma, g_stepSize, g_maxBatchSize, g_reshuffle != 0, trainRows,
                 stepsPerEpoch, testRows, g_noVal ? 1 : 0);
+        if (g_mfoldSet) {
+            fprintf(g_log_file, ", \"mfold\": \"%s\"", harMomentumFoldName(g_mfold));
+        }
         rematSelectPrintConfigKeys(g_log_file, &rematSel);
         fprintf(g_log_file, ", \"toolchain\": \"");
         fputsJsonEscaped(g_log_file, __VERSION__);

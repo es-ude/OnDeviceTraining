@@ -201,6 +201,32 @@ machine-read), and `train_c_har_classifier_bfp --write-bfp-data` prints none eit
 The JSON `config` mirrors the split as `train_rows`, `steps_per_epoch`, `test_rows`
 and `no_val` (0/1).
 
+### Momentum folding (`MFOLD`, `train_c`)
+
+`MFOLD=b` trains SGD with momentum without a momentum state: the trainer calls
+`optimizerSetMomentumFold(sgd, MFOLD_B)` right after creating the optimizer, which frees
+the momentum buffers. The gradient buffer carries the momentum instead: after each step
+it is multiplied by `MOMENTUM` rather than zeroed, the next batch's raw gradient sum is
+added on top, and the step divides the learning rate by the batch's mean divisor. In
+exact arithmetic this is the same SGD-M trajectory; in FLOAT32 it differs only by
+rounding. The contract: weight decay 0 (the trainer's), a nonzero `MOMENTUM`, and a
+constant batch size, so `MFOLD=b` with a `BS_SCHEDULE` other than `none` stops the run
+(exit 1) before it starts.
+
+| `MFOLD` | effect |
+|---|---|
+| unset or empty | no call: the default path, unchanged |
+| `off` | `optimizerSetMomentumFold(sgd, MFOLD_OFF)`: trains exactly like unset |
+| `b` | folded momentum; the state is freed |
+| anything else | stops the run (exit 1) |
+
+When `MFOLD` is set, stdout gets one `MFOLD=<off|b> freed_state_bytes=<n>` line, the
+`CONFIG` line ends with ` mfold=<off|b>` and the JSON `config` gains `"mfold"`. In the
+memory report (`examples_memprofile`) `optstate_analytic_b` is 0 under `MFOLD=b`;
+`optstate_b` still counts the optimizer's own bookkeeping. The memory build's stack
+probe steps once after training, so `MFOLD=b EPOCHS=0` stops there: a folded step
+needs the batch divisor that only a trained batch sets.
+
 ## Packed-SYM weight trainer
 
 A second trainer, `train_c_har_classifier_sym` (source `train_c_sym.c`), trains

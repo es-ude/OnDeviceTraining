@@ -1,0 +1,109 @@
+"""train_c's MFOLD knob (momentum folding, optimizerSetMomentumFold).
+
+Runs the `examples` binary (and the `examples_memprofile` one for the memory test); build them
+first, since a stale binary tests old code. Skipped when absent: the Python CI job does not build
+the examples. Every run reads a tiny random data dir through an absolute HAR_DATA_DIR and runs with
+cwd = a tmp dir, so nothing is written into the repository."""
+import math
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO_ROOT))
+
+from examples._shared.log_schema import load_log  # noqa: E402
+
+BINARY = REPO_ROOT / "build/examples/examples/har_classifier/train_c_har_classifier"
+MEM_BINARY = REPO_ROOT / "build/examples_memprofile/examples/har_classifier/train_c_har_classifier"
+# Train 200 rows at batch 64 = 3 steps (the loader drops the last partial batch).
+ROWS = {"train": 200, "val": 64, "test": 64}
+
+pytestmark = pytest.mark.skipif(not BINARY.exists(), reason=f"{BINARY} not built")
+
+
+@pytest.fixture
+def run_dir(tmp_path) -> Path:
+    (tmp_path / "examples/har_classifier/outputs").mkdir(parents=True)
+    d = tmp_path / "data"
+    d.mkdir()
+    rng = np.random.default_rng(0)
+    for split, n in ROWS.items():
+        np.save(d / f"{split}_x.npy", (0.1 * rng.standard_normal((n, 9, 128))).astype(np.float32))
+        np.save(d / f"{split}_y.npy", rng.integers(0, 6, n).astype(np.int32))
+    return tmp_path
+
+
+def _run(run_dir: Path, binary: Path = BINARY, **knobs: str) -> subprocess.CompletedProcess:
+    """Only PATH survives from the caller's environment: a knob exported in the shell would
+    otherwise change the run."""
+    env = {"PATH": os.environ.get("PATH", ""), "HAR_DATA_DIR": str(run_dir / "data"),
+           "EPOCHS": "1", "LOG_PATH": str(run_dir / "c.json")}
+    env.update(knobs)
+    return subprocess.run([str(binary)], env=env, cwd=run_dir, capture_output=True, text=True,
+                          timeout=600)
+
+
+def _config_line(stdout: str) -> str:
+    lines = [line for line in stdout.splitlines() if line.startswith("CONFIG ")]
+    assert len(lines) == 1, lines
+    return lines[0]
+
+
+def test_train_c_mfold_b_runs(run_dir):
+    r = _run(run_dir, MFOLD="b")
+    assert r.returncode == 0, r.stderr
+    assert _config_line(r.stdout).endswith(" mfold=b")
+    freed = [line for line in r.stdout.splitlines() if line.startswith("MFOLD=b freed_state_bytes=")]
+    assert len(freed) == 1, r.stdout
+    assert int(freed[0].split("=")[-1]) > 0
+    log = load_log(run_dir / "c.json")
+    assert log["config"]["mfold"] == "b"
+    assert len(log["epochs"]) == 1
+    assert math.isfinite(log["epochs"][0]["train_loss"])
+
+
+def test_train_c_mfold_off_is_echoed_and_frees_nothing(run_dir):
+    r = _run(run_dir, MFOLD="off")
+    assert r.returncode == 0, r.stderr
+    assert _config_line(r.stdout).endswith(" mfold=off")
+    assert "MFOLD=off freed_state_bytes=0" in r.stdout.splitlines()
+    assert load_log(run_dir / "c.json")["config"]["mfold"] == "off"
+
+
+def test_train_c_mfold_unset_adds_nothing(run_dir):
+    r = _run(run_dir)
+    assert r.returncode == 0, r.stderr
+    assert "mfold" not in _config_line(r.stdout)
+    assert "MFOLD=" not in r.stdout
+    assert "mfold" not in load_log(run_dir / "c.json")["config"]
+
+
+@pytest.mark.parametrize("knobs, named", [
+    ({"MFOLD": "a"}, ["MFOLD"]),
+    ({"MFOLD": "B"}, ["MFOLD"]),
+    ({"MFOLD": "b", "BS_SCHEDULE": "step"}, ["MFOLD", "BS_SCHEDULE"]),
+])
+def test_train_c_mfold_rejects_bad(run_dir, knobs, named):
+    r = _run(run_dir, **knobs)
+    assert r.returncode == 1, (r.returncode, r.stderr)
+    assert all(name in r.stderr for name in named), r.stderr
+    assert not (run_dir / "c.json").exists(), "a rejected run must not start a log"
+
+
+@pytest.mark.skipif(not MEM_BINARY.exists(), reason=f"{MEM_BINARY} not built")
+def test_train_c_mfold_b_frees_the_state_in_the_memory_report(run_dir):
+    r = _run(run_dir, binary=MEM_BINARY, MFOLD="b")
+    assert r.returncode == 0, r.stderr
+    folded = load_log(run_dir / "c.json")["memory"]
+    r = _run(run_dir, binary=MEM_BINARY)
+    assert r.returncode == 0, r.stderr
+    unfolded = load_log(run_dir / "c.json")["memory"]
+    assert folded["optstate_analytic_b"] == 0
+    assert unfolded["optstate_analytic_b"] > 0
+    # The heap-measured window loses at least the freed payload (plus the state tensors' headers).
+    assert unfolded["optstate_b"] - folded["optstate_b"] >= unfolded["optstate_analytic_b"]

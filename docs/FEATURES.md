@@ -390,6 +390,10 @@ Notes on the qualified cells:
   too. Exercised by `examples/kws_tcresnet8` (no weight decay on BN gamma/beta) and
   `examples/kws_kwt` (`paramSelectNoDecay`: no weight decay on biases, LayerNorm
   scale/shift, class token and position table).
+- **Momentum folding** (`optimizerSetMomentumFold(optim, MFOLD_B)`, SGD_M): frees the
+  momentum state; the FLOAT32 gradient buffer carries the momentum (`trainingEpochDefault`
+  decays it by `μ` instead of zeroing it and the step uses `lr / N`, N the constant mean
+  divisor). AdamW, momentum 0, weight decay, non-FLOAT32 grads and a changing N fail fast.
 - **Global-norm gradient clipping** (`optimizerClipGradNorm(optim, maxNorm)`, #382,
   `torch.nn.utils.clip_grad_norm_` parity): ONE joint L2 norm over every element of
   every tracked grad (as if concatenated into a single vector, not a per-tensor

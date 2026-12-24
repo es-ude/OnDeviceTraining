@@ -165,8 +165,8 @@ a snapshot exists — divergence in epoch 0 leaves no snapshot, and the five
 
 ### Training without a val split, the data directory and the CONFIG line
 
-The three SGD trainers (`train_c_har_classifier`, `_sym`, `_bfp`) share two data
-knobs (`har_env.h`):
+The SGD trainers (`train_c_har_classifier`, `_sym`, `_bfp` and `train_c_sym_packed`)
+share two data knobs (`har_env.h`):
 
 | knob | default | meaning |
 |---|---|---|
@@ -192,6 +192,7 @@ Each trainer prints exactly one machine-readable `CONFIG` line (keys in this ord
 | `train_c_har_classifier` | `lr momentum batch_size reshuffle epochs seed train_rows steps_per_epoch test_rows` |
 | `train_c_har_classifier_sym` | `sym_bits sym_wires sym_bwd lr momentum epochs seed group_mode group_size weight_dtype sym_rounding train_rows steps_per_epoch test_rows` |
 | `train_c_har_classifier_bfp` | `mantissa_bits exponent_bits weight_block wire_block bfp_math bfp_grads bfp_state bfp_rounding bfp_head lr momentum epochs seed train_rows steps_per_epoch test_rows` |
+| `train_c_sym_packed` | `pack_dtype sym_bits group_mode pack_a pack_g pack_s sym_rounding epochs seed lr momentum train_rows steps_per_epoch test_rows` (`momentum` with three decimals) |
 
 `steps_per_epoch = train_rows / batch` (integer division: the train loader drops the
 last partial batch; `train_c` uses the initial `BATCH_SIZE`). `train_c` prints no
@@ -224,6 +225,61 @@ Key design points (see `docs/CONVENTIONS.md` and the source comments):
   storage qConfigs stay deterministic `HALF_AWAY`). `SYM_ROUNDING=det` opts out via
   `optimizerSetWriteBackRounding`; `SYM_ROUNDING=half_even` opts out to deterministic
   `HALF_EVEN` instead, and any other value stops the run.
+
+### Packed grads, momentum and wires (`train_c_sym_packed`)
+
+`train_c_sym_packed` (source `train_c_sym_packed.c`) trains the same model with the
+weights packed per output channel and the biases per tensor, both SYM or ASYM, and
+packs, per knob, the gradients, the SGD momentum and the activation and dx wires
+per tensor in the same dtype and width. The Softmax and the CrossEntropy loss grad
+stay FLOAT32. The GEMM forward and dx run on SYM_INT32 compute, dW and db on
+FLOAT32 compute. `train_c_sym.c` is unchanged.
+
+| knob | values | default | meaning |
+|---|---|---|---|
+| `PACK_DTYPE` | `sym`, `asym` | `sym` | dtype of every packed tensor |
+| `SYM_BITS` | 2..12 | `8` | width of every packed tensor (12 is the SYM_INT32 operand cap; SYM has no 1-bit grid, and ASYM at 1 bit is rejected, see below) |
+| `GROUP_MODE` | `channel` | `channel` | weights one group per output channel; everything else per tensor |
+| `PACK_A` | `0`, `1` | `1` | `1`: forward and dx wires packed; `0`: SYM_INT32 wires at `SYM_BITS` |
+| `PACK_G` | `0`, `1` | `1` | `1`: weight and bias grads packed; `0`: FLOAT32 |
+| `PACK_S` | `0`, `1` | `1` | `1`: SGD momentum packed; `0`: FLOAT32 (valid with `PACK_G=0`) |
+| `SYM_ROUNDING` | `sr`, `det`, `half_even` | `sr` | rounding of every training-side write: the dx packs, the grad accumulate, the param and momentum write-backs |
+| `LR`, `MOMENTUM` | finite float > 0 | `0.01`, `0.9` | SGD-M; no LR schedule |
+| `SEED`, `EPOCHS` | unsigned int, int >= 0 | `1`, `50` | |
+| `LOG_PATH`, `LOG_CODE_MOVEMENT` | path, `0`/`1` | unset, `0` | JSON log (`"impl": "c-sym-packed"`), `codes_changed_frac` per epoch (`-1.0` at epoch 0) |
+| `NO_VAL`, `HAR_DATA_DIR` | see above | | |
+
+The batch is fixed at 64 with one sample per forward/backward, one shuffle per run
+and the last partial batch dropped: `BATCH_SIZE`, `MICRO_BATCH`, `RESHUFFLE` and
+`LR_SCHEDULE` may be unset, empty or `64`, `1`, `0`, `none`; any other value stops the
+run. `train_c_sym`'s own knobs (`WEIGHT_DTYPE`, `SYM_WIRES`, `SYM_BWD`, `GROUP_SIZE`,
+`ODTS_ROUNDTRIP`, `LR_MIN`) print a `WARN` and are ignored. Every number parses
+strictly; an unknown value of any knob exits 1 and names the knob. `PACK_DTYPE=asym
+SYM_BITS=1` exits 1 too: the grouped SYM_INT32 GEMM kernels check per-channel ASYM
+weights with the SYM grid rule, which starts at 2 bits.
+
+Before training the run prints one `GATES PASS: <gate> ...` line per gate, and a
+failing gate exits 2: `PARAM` (every weight and bias in the dtype, width and group
+shape the knobs ask for), `GRAD` (every grad, and its accumulate rounding), `STATE`
+(every momentum buffer, and the write-back rounding), `INITIAL_LOSS` (untrained loss
+near ln 6, as in `train_c_sym`), and on the first training step `WIRE` (every forward
+and dx wire, the FLOAT32 head included). A non-finite train or test loss exits 3
+after the JSON log is written; a scale that leaves the dyadic range stops in the
+library with exit 1 and an `odtScale...` message. `EPOCHS=0` trains no step, so it
+prints no `WIRE` line.
+
+With packed SYM grads and momentum the SGD update runs chunk by chunk on a bounded
+stack; ASYM targets and FLOAT32 grads with FLOAT32 momentum take the full-tensor
+path, whose stack grows with the largest parameter tensor. The memory report
+(`examples_memprofile`) has the `train_c_sym` fields plus `grad_overhead_b` and
+`optstate_overhead_b` (packed grad and momentum scales and zero points) and
+`wire_overhead_b`.
+
+```bash
+cmake --preset examples && cmake --build --preset examples --target train_c_sym_packed
+PACK_DTYPE=asym SYM_BITS=8 PACK_A=1 PACK_G=1 PACK_S=1 EPOCHS=1 \
+  ./build/examples/examples/har_classifier/train_c_sym_packed
+```
 
 ### Cosine LR schedule on the SYM trainer (#327)
 

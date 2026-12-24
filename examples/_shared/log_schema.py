@@ -100,7 +100,8 @@ class TrainConfig(TypedDict):
     dataset: NotRequired[str]  # "flowers" | "pets"
     warmup_epochs: NotRequired[int]
 
-    # HAR SGD trainers (train_c, train_c_sym, train_c_bfp): the split the run trained on.
+    # HAR SGD trainers (train_c, train_c_sym, train_c_bfp, train_c_sym_packed): the split the run
+    # trained on.
     # steps_per_epoch = train_rows // batch (the train loader drops the last partial batch);
     # no_val 1 = NO_VAL: no val split, every epoch's val_loss/val_acc is null
     train_rows: NotRequired[int]
@@ -233,7 +234,7 @@ class MemoryLog(TypedDict):
 
 
 class RunLog(TypedDict, total=False):
-    impl: str  # "pytorch" | "c" | "c-sym-weights" | "c-finetune" | "c-bfp"
+    impl: str  # "pytorch" | "c" | "c-sym-weights" | "c-sym-packed" | "c-finetune" | "c-bfp"
     example: str
     config: TrainConfig
     epochs: list[EpochLog]

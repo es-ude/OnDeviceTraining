@@ -1108,6 +1108,7 @@ checkpointing, limitations, literature).
 - **Examples** — 11 end-to-end training examples: `har_classifier`
   (`train_c_har_classifier` plus the `train_c_har_classifier_{adamw,sym,bfp,finetune}`
   variants — `_finetune` is the pretrain → freeze → fine-tune flow, #380 PR3 — the
+  packed SYM/ASYM grads, momentum and wires trainer `train_c_sym_packed`, the
   skip-connection `train_c_har_residual` and the continual-learning `train_c_continual`),
   `ecg_anomaly_ae`, `mnist_mlp`, `mnist_cnn`, `kws_mfcc`, `kws_raw` (+ trace harness
   `trace_c_kws_raw`), `mixed_width_mlp`, `kws_tcresnet8` (`train_c_kws_tcresnet8`:

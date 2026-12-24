@@ -1,5 +1,6 @@
 #define SOURCE_FILE "TRAINING_EPOCH_DEFAULT"
 
+#include <stdbool.h>
 #include <stdlib.h>
 
 #include "BatchView.h"
@@ -29,6 +30,7 @@ float trainingEpochDefault(const model_t *model, lossConfig_t lossConfig, dataLo
         exit(1);
     }
     optimizerFunctions_t optimFns = optimizerFunctions[optimizer->type];
+    const bool folded = optimizer->momentumFold == MFOLD_B;
     float totalLoss = 0.0f;
     /* The only level that reads .rng; it never hands its own .key down. */
     trainingRng_t *rng = (call != NULL) ? call->rng : NULL;
@@ -68,7 +70,14 @@ float trainingEpochDefault(const model_t *model, lossConfig_t lossConfig, dataLo
             batchView_t labelRefView;
             size_t meanDivisor = lossFunctions[lossConfig.funcType].computeMeanDivisor(
                 batch->size, batchViewOf(&labelRefView, labelRef));
-            scaleOptimizerGradientsMean(optimizer, meanDivisor, updateKey);
+            /* A folded buffer keeps the raw sum; its step divides by the divisor. */
+            if (folded) {
+                optimizerSetFoldDivisor(optimizer, meanDivisor);
+            } else {
+                scaleOptimizerGradientsMean(optimizer, meanDivisor, updateKey);
+            }
+        } else if (folded) {
+            optimizerSetFoldDivisor(optimizer, 1);
         }
 
         optimizerStep(optimizer, updateKey);
@@ -78,7 +87,12 @@ float trainingEpochDefault(const model_t *model, lossConfig_t lossConfig, dataLo
         if (rng != NULL) {
             trainingRngAdvance(rng);
         }
-        optimFns.zero(optimizer);
+        /* The folded buffer is the momentum: decayed, never zeroed. */
+        if (folded) {
+            optimizerFoldDecay(optimizer, updateKey);
+        } else {
+            optimFns.zero(optimizer);
+        }
         freeBatch(batch);
     }
 

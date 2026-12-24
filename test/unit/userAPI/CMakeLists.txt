@@ -1238,3 +1238,37 @@ target_link_libraries(UnitTestScratchStack PRIVATE
         odt_test_scratch_models
 )
 __register_target_as_unit_test(UnitTestScratchStack)
+
+# Momentum folding (optimizerSetMomentumFold): driven through trainingEpochDefault.
+add_executable(UnitTestMomentumFold UnitTestMomentumFold.c)
+target_link_libraries(UnitTestMomentumFold PRIVATE
+        unity
+        TrainingEpochDefault
+        TrainingBatchDefault
+        TrainingLoopApi
+        CalculateGradsSequential
+        RematScheduler
+        Scratch
+        CommonLayerLibs
+        LinearApi
+        DataLoader
+        DataLoaderApi
+        LossFunction
+        ArithmeticType
+        OptimizerApi
+        SgdApi
+        AdamWApi
+        Sgd
+        AdamW
+        Optimizer
+        ParameterWalk
+        TensorApi
+        Tensor
+        QuantizationApi
+        Quantization
+        StorageApi
+        RNG
+        odt_test_layer_builders
+        odt_test_death
+)
+__register_target_as_unit_test(UnitTestMomentumFold)

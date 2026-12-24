@@ -80,6 +80,34 @@ bool paramSelectNoDecay(const paramRef_t *ref, void *ctx);
 size_t assignParameterGroup(optimizer_t *optim, const model_t *m, paramSelectFn_t select, void *ctx,
                             float lrMultiplier, const char *what);
 
+/* Momentum folding: MFOLD_B frees the SGD-M momentum state and lets the gradient buffer carry
+ * the momentum, for a training loop that cannot afford a state tensor per parameter. Call once,
+ * after creating the optimizer and adding all parameter groups, before the first step, on zero
+ * gradients (fresh, or after optimizerZeroGrad). Returns the freed state payload bytes (0 for
+ * MFOLD_OFF, which changes nothing: an explicit OFF trains bit-identically to never calling).
+ * Fails fast (exit 1) for MFOLD_B on: an optimizer that is not SGD_M, momentum 0 (no state to
+ * fold), a nonzero weight decay in any group, a second call, a nonzero gradient, and gradient
+ * storage other than FLOAT32. MFOLD_OFF on a folded optimizer fails as a second call.
+ * The batch's mean divisor N must stay constant for the run (optimizerSetFoldDivisor checks it).
+ * Out of contract once folded, and not checked: optimizerClipGradNorm and
+ * scaleOptimizerGradients(Mean) on the folded buffer, optimizerZeroGrad (it drops the momentum),
+ * sgdMAddGroup. trainingEpochDefault drives the folded loop; a direct caller accumulates the
+ * raw gradient sum, calls optimizerSetFoldDivisor, optimizerStep, then optimizerFoldDecay. */
+size_t optimizerSetMomentumFold(optimizer_t *optim, momentumFold_t mode);
+
+/* The batch's mean divisor N of a folded optimizer, called before every step (the folded step
+ * scales the learning rate by 1/N and fails fast while no N is set). N == 0, or an N different
+ * from the first one, fails fast: the buffer holds N times the momentum, so a batch-size
+ * schedule or a short last batch would rescale it silently. trainingEpochDefault calls it with
+ * the loss's mean divisor under REDUCTION_MEAN and 1 under REDUCTION_SUM. */
+void optimizerSetFoldDivisor(optimizer_t *optim, size_t divisor);
+
+/* Replaces the gradient zeroing after the step of a folded optimizer: multiplies every
+ * gradient by the momentum (group 0's momentumFactor), so the next accumulation adds the new
+ * batch on top of the decayed buffer. updateKey is the key of the update just stepped
+ * (NULLable); with a key, more than 2^32 parameters stop the program with a named error. */
+void optimizerFoldDecay(optimizer_t *optim, const rngKey_t *updateKey);
+
 /* Frees one parameter's state tensors, their array and the states_t itself. */
 void freeState(states_t *state);
 

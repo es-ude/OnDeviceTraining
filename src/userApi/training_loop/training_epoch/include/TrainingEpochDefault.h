@@ -6,7 +6,11 @@
 /*! One epoch: datasetSize / batchSize macro batches, each trained by
  *  trainingBatchDefault in chunks of microBatchSize rows (0 means 1), then
  *  mean-scaled (backwardReduction == REDUCTION_MEAN), stepped via
- *  optimizerStep and zeroed. dataLoader->batchSize must be divisible by
+ *  optimizerStep and zeroed. Under momentum folding (optimizerSetMomentumFold)
+ *  the mean scale becomes optimizerSetFoldDivisor (the loss's mean divisor, 1
+ *  under REDUCTION_SUM) and the zeroing becomes optimizerFoldDecay, so the
+ *  buffer carries the momentum into the next batch; a batch size that changes
+ *  between steps then fails fast. dataLoader->batchSize must be divisible by
  *  microBatchSize, and at microBatchSize > 1 the model must be FLOAT32-only
  *  (trainingRun checks both; a direct caller must too). Fails fast when no batch can
  *  be formed. Returns the mean of the per-batch losses. Derives each batch's

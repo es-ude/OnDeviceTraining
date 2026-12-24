@@ -13,6 +13,7 @@
 #include "ParameterWalk.h"
 #include "Quantization.h"
 #include "ScaleCanon.h"
+#include "Sgd.h"
 #include "StorageApi.h"
 #include "Tensor.h"
 #include "TensorApi.h"
@@ -437,4 +438,146 @@ void freeOptim(optimizer_t *optim) {
     freeReservedMemory(optim->impl->sgd);
     freeReservedMemory(optim->impl);
     freeReservedMemory(optim);
+}
+
+/* n packed codes of `bits` width, each compared with `want` (signed: two's complement). */
+static bool packedCodesAllEqual(const uint8_t *data, size_t bits, bool isSigned, size_t n,
+                                int32_t want) {
+    for (size_t j = 0; j < n; j++) {
+        int32_t code;
+        if (isSigned) {
+            unpackSignExtend(data, bits, j * bits, &code, 1);
+        } else {
+            unpackZeroExtend(data, bits, j * bits, &code, 1);
+        }
+        if (code != want) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* By value, not by bytes: a zero gradient keeps whatever grid it has (a SYM scale, an ASYM zero
+ * point, BFP exponents at the bias after optimizerZeroGrad), so only the codes are read. */
+static bool gradHoldsZero(parameter_t *param) {
+    const tensor_t *grad = param->grad;
+    const size_t n = calcNumberOfElementsByParameter(param);
+    switch (grad->quantization->type) {
+    case FLOAT32: {
+        const float *values = (const float *)grad->data;
+        for (size_t j = 0; j < n; j++) {
+            if (values[j] != 0.0f) {
+                return false;
+            }
+        }
+        return true;
+    }
+    case SYM_INT32: {
+        const int32_t *codes = (const int32_t *)grad->data;
+        for (size_t j = 0; j < n; j++) {
+            if (codes[j] != 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+    case SYM: {
+        const symQConfig_t *q = grad->quantization->qConfig;
+        return packedCodesAllEqual(grad->data, q->qBits, true, n, 0);
+    }
+    case ASYM: {
+        const asymQConfig_t *q = grad->quantization->qConfig;
+        return packedCodesAllEqual(grad->data, q->qBits, false, n, (int32_t)q->zeroPoints[0]);
+    }
+    case BFP: {
+        const bfpQConfig_t *q = grad->quantization->qConfig;
+        return packedCodesAllEqual(grad->data, q->mantissaBits, true, n, 0);
+    }
+    default:
+        /* The factories accept no other grad dtype (validateOptimizerGradStorage). */
+        return false;
+    }
+}
+
+size_t optimizerSetMomentumFold(optimizer_t *optim, momentumFold_t mode) {
+    const char *what = "optimizerSetMomentumFold";
+    if (optim->momentumFold != MFOLD_OFF) {
+        PRINT_ERROR("%s: called twice (momentum folding is already on)", what);
+        exit(1);
+    }
+    if (mode == MFOLD_OFF) {
+        return 0;
+    }
+    if (optim->type != SGD_M) {
+        PRINT_ERROR("%s: momentum folding needs SGD_M", what);
+        exit(1);
+    }
+    const sgd_t *groups = optim->impl->sgd;
+    if (groups[0].momentumIsZero) {
+        PRINT_ERROR("%s: momentum 0 has no state to fold", what);
+        exit(1);
+    }
+    const size_t numGroups = optim->numGroups == 0 ? 1 : optim->numGroups;
+    for (size_t g = 0; g < numGroups; g++) {
+        if (groups[g].weightDecayIsNonzero) {
+            PRINT_ERROR("%s: weight decay is not supported with momentum folding (group %zu)", what,
+                        g);
+            exit(1);
+        }
+    }
+    /* The zero check runs before the dtype check, so a non-FLOAT32 grad that is zero by value
+     * stops at the dtype message, not here. */
+    for (size_t i = 0; i < optim->sizeStates; i++) {
+        if (!gradHoldsZero(optim->parameter[i])) {
+            PRINT_ERROR("%s: gradients must be zero (call after creation or optimizerZeroGrad); "
+                        "parameter %zu is not",
+                        what, i);
+            exit(1);
+        }
+    }
+    for (size_t i = 0; i < optim->sizeStates; i++) {
+        qtype_t gradType = optim->parameter[i]->grad->quantization->type;
+        if (gradType != FLOAT32) {
+            PRINT_ERROR("%s: momentum folding for %s gradients is not implemented yet", what,
+                        quantTypeToString(gradType));
+            exit(1);
+        }
+    }
+
+    size_t freed = 0;
+    for (size_t i = 0; i < optim->sizeStates; i++) {
+        states_t *st = optim->states[i];
+        for (size_t k = 0; k < st->statesPerParameter; k++) {
+            freed += calcBytesPerTensor(st->stateBuffers[k]);
+        }
+        freeState(st);
+    }
+    freeReservedMemory(optim->states);
+    optim->states = NULL;
+    optim->momentumFold = MFOLD_B;
+    optim->foldDivisor = 0;
+    return freed;
+}
+
+void optimizerSetFoldDivisor(optimizer_t *optim, size_t divisor) {
+    if (divisor == 0) {
+        PRINT_ERROR("optimizerSetFoldDivisor: a mean over zero samples has no divisor");
+        exit(1);
+    }
+    if (optim->foldDivisor != 0 && optim->foldDivisor != divisor) {
+        PRINT_ERROR("optimizerSetFoldDivisor: the batch's mean divisor changed from %zu to %zu; "
+                    "momentum folding needs a constant batch size",
+                    optim->foldDivisor, divisor);
+        exit(1);
+    }
+    optim->foldDivisor = divisor;
+}
+
+void optimizerFoldDecay(optimizer_t *optim, const rngKey_t *updateKey) {
+    const char *what = "optimizerFoldDecay";
+    requireParamIndexFitsKey(optim, updateKey, what);
+    const gradFold_t decay = {.factor = optim->impl->sgd[0].momentumFactor, .divisor = 0};
+    for (size_t i = 0; i < optim->sizeStates; i++) {
+        scaleNonBfpGradient(optim->parameter[i], decay, what);
+    }
 }

@@ -28,6 +28,11 @@ typedef union optimImpl {
 
 typedef enum { SGD_M, ADAM_W } optimizerType_t;
 
+/* How SGD-M keeps its momentum. MFOLD_B: no momentum state; the grad buffer is decayed by
+ * the momentum after each step instead of zeroed and the step divides by the batch's mean
+ * divisor N. Set only through optimizerSetMomentumFold. */
+typedef enum { MFOLD_OFF = 0, MFOLD_B = 1 } momentumFold_t;
+
 typedef struct optimizer {
     optimizerType_t type;
     optimImpl_t *impl;
@@ -51,6 +56,8 @@ typedef struct optimizer {
      * add-group entries (sgdMAddGroup, adamWAddGroup), before training. */
     uint8_t *groupOf;
     size_t numGroups;
+    momentumFold_t momentumFold;
+    size_t foldDivisor; /* N under MFOLD_B: fixed by the first optimizerSetFoldDivisor */
 } optimizer_t;
 
 /* Pointer-only use, like rngKey_t: the identical typedef lives in

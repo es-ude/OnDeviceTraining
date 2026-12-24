@@ -254,6 +254,42 @@ static void sgdParamUpdateBfp(const sgd_t *sgd, tensor_t *param, const tensor_t 
                           sgdOpOutStream(updateKey, paramIndex, SGD_OP_PARAM, &stream));
 }
 
+/* The step under MFOLD_B: the gradient buffer already holds N times the momentum
+ * (mu * B + this batch's raw sum), so each parameter takes the momentum param op with the
+ * buffer in the state's operand slot and lr / N. Out of line: sgdStepM is a census `self`
+ * root, and the float lr / N must stay out of its body. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static void sgdStepFolded(optimizer_t *optim, arithmetic_t updateMath, const rngKey_t *updateKey) {
+    if (optim->foldDivisor == 0) {
+        PRINT_ERROR("sgdStepM: momentum folding has no batch divisor yet (call "
+                    "optimizerSetFoldDivisor before the first step)");
+        exit(1);
+    }
+    for (size_t i = 0; i < optim->sizeStates; i++) {
+        parameter_t *p = optim->parameter[i];
+        const sgd_t *sgd = sgdGroupOf(optim, i);
+        sgdMParamCtx_t pc = {.lr = sgd->learningRate / (float)optim->foldDivisor};
+        rngKey_t paramKey;
+        executeUpdateOp(
+            &(opSpec_t){
+                .kernel = sgdMParamKernel,
+                .ctx = &pc,
+                .inputs = (tensor_t *[]){p->param, p->grad},
+                .nInputs = 2,
+                .arithmetic = updateMath,
+                .key = optimizerUpdateOpKey(updateKey, (uint32_t)i, SGD_OP_PARAM, &paramKey),
+                .mode = OUT_WRITE,
+                .auxOut = NULL,
+                .writesInPlaceSafe = true,
+                /* param, inputs[0], is the only operand that may be grouped. */
+                .groupedSymOperandPos = 1,
+            },
+            p->param);
+    }
+}
+
 void sgdStepM(optimizer_t *optim, const rngKey_t *updateKey) {
     /* Momentum and updateMath are optimizer-wide: group 0 holds them. */
     const sgd_t *base = optim->impl->sgd;
@@ -262,6 +298,11 @@ void sgdStepM(optimizer_t *optim, const rngKey_t *updateKey) {
      * ops run with writeBackRounding as their operation-owned rounding. */
     arithmetic_t updateMath = base->updateMath;
     updateMath.roundingMode = optim->writeBackRounding;
+
+    if (optim->momentumFold == MFOLD_B) {
+        sgdStepFolded(optim, updateMath, updateKey);
+        return;
+    }
 
     /* momentumFactor == 0: momentum state is semantically nonexistent --
      * the factory allocates no state buffers in this mode (optim->states

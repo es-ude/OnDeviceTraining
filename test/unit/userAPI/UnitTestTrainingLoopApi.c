@@ -2623,8 +2623,7 @@ void testTrainingRunNullEvalLoaderReportsNanEvalStats(void) {
                      isnan(r.finalEvalStats.f1));
 }
 
-/* A zero-epoch run without an eval loader measured nothing either: its eval stats are NaN, never
- * zeros that read as a result. */
+/* A zero-epoch run without an eval loader reports NaN eval stats, as every run without one does. */
 void testTrainingRunZeroEpochsWithoutEvalLoaderReportsNanEvalStats(void) {
     shuffleRunFixture_t f;
     buildShuffleRunFixture(&f, false, false);

@@ -127,14 +127,17 @@ typedef struct classificationReport {
 
 /*! Final result of trainingRun() after the last epoch completed: the last of
  * numberOfEpochs, or, when stopOnNonFiniteLoss ended the run early, the first
- * epoch whose train or eval loss was non-finite. Training loss averages batch
- * means while weights change; evaluation loss is measured after the epoch with
- * fixed weights. Both use per-sample mean units. */
+ * epoch whose train loss, or eval loss when an eval loader is given, was
+ * non-finite. Training loss averages batch means while weights change;
+ * evaluation loss is measured after the epoch with fixed weights. Both use
+ * per-sample mean units. With numberOfEpochs == 0 nothing ran: finalTrainLoss
+ * is not a measured loss, and finalEvalStats is all NAN without an eval loader
+ * and not measured with one; read neither as a result. */
 typedef struct trainingRunResult {
     float finalTrainLoss;
     epochStats_t finalEvalStats; /* all five fields NAN when the run had no eval loader */
-    size_t epochsCompleted;      /* epochs that completed training + evaluation (== numberOfEpochs
-                                    unless stopped) */
+    size_t epochsCompleted;      /* epochs that completed (training, plus evaluation when an eval
+                                    loader is given; == numberOfEpochs unless stopped) */
     bool stoppedOnNonFiniteLoss; /* true iff stopOnNonFiniteLoss ended the run early */
 } trainingRunResult_t;
 

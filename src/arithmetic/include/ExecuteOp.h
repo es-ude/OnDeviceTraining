@@ -90,7 +90,8 @@ typedef enum {
     OUT_ACC_FIXED_SCALE      /* bias scheme: rescale increment into the target's
                               * EXISTING scale via rescaleIntoAccumulatorScale
                               * (honors the TARGET's roundingMode), integer
-                              * add, no clamp (SYM targets); exact add (FLOAT32) */
+                              * add, no clamp, exits on int32 overflow (SYM
+                              * targets); exact add (FLOAT32) */
 } outputMode_t;
 
 /*! @brief Descriptor for a funnel op invocation.

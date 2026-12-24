@@ -492,6 +492,32 @@ void testAccFixedSymIntoSymRescalesIntoExistingScale(void) {
     TEST_ASSERT_FLOAT_WITHIN(1e-9f, 0.015625f, gScale);
 }
 
+/* The fixed scale never re-fits, so a SYM_INT32 target's codes can outgrow int32
+ * (momentum folding shrinks that scale every update). The add must stop, not wrap:
+ * a wrapped code flips the gradient's sign. The increment (100*2^-6/2^-6 = 100) is
+ * far inside rescaleIntoAccumulatorScale's envelope, so only the add can fail. */
+void testAccFixedSymIntoSymInt32OverflowAborts(void) {
+    tensor_t *inc = buildSym(1, (int32_t[]){100}, 0.015625f);
+    tensor_t *grad = buildSym(1, (int32_t[]){INT32_MAX - 50}, 0.015625f);
+    quantization_t arith;
+    symInt32QConfig_t arithQC;
+    initSymInt32QConfig(HALF_AWAY, &arithQC);
+    initSymInt32Quantization(&arithQC, &arith);
+
+    ASSERT_EXITS_WITH_FAILURE(executeOp(
+        &(opSpec_t){
+            .kernel = executeOpIdentityKernel,
+            .inputs = (tensor_t *[]){inc},
+            .nInputs = 1,
+            .arithmetic = arithmeticFromQuantization(&arith),
+            .mode = OUT_ACC_FIXED_SCALE,
+        },
+        grad));
+
+    freeTensor(grad);
+    freeTensor(inc);
+}
+
 /* The first fixed-grid accumulate derives the grid of a fresh SYM@8 target; the
  * second carries it. inc2 shrinks the element that set the grid, so a mutant that
  * re-derives dynamically lands on a visibly smaller scale. Oracle: a twin driven
@@ -4777,6 +4803,7 @@ int main(void) {
     RUN_TEST(testAccDynamicSymIntoSymBitEqualsAddSymInplace);
     RUN_TEST(testAccDynamicFloatIncIntoSymTargetMatchesLayerNormReference);
     RUN_TEST(testAccFixedSymIntoSymRescalesIntoExistingScale);
+    RUN_TEST(testAccFixedSymIntoSymInt32OverflowAborts);
     RUN_TEST(testAccFixedIntoPackedSymDerivesThenCarriesGrid);
     RUN_TEST(testAccFixedSymPackedAcceptsSymInt32IntermediateBitIdenticalToFloatBridge);
     RUN_TEST(testAccDynamicSymPackedRederivesScaleMatchesRescalePrimitive);

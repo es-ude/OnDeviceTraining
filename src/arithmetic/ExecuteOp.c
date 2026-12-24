@@ -149,9 +149,18 @@ static void accumulateOut(tensor_t *intermediate, tensor_t *target, outputMode_t
             float targetScale = loadCanonScale(&targetQC->scale);
             int32_t *tg = (int32_t *)target->data;
             int32_t *in = (int32_t *)intermediate->data;
+            /* The fixed scale never re-fits, so the codes can outgrow int32 (momentum folding
+             * shrinks the scale every update); a wrapped code would flip the gradient's sign. */
             for (size_t i = 0; i < n; i++) {
-                tg[i] += rescaleIntoAccumulatorScale(in[i], intermScale, targetScale,
-                                                     targetQC->roundingMode, acc0);
+                int32_t inc = rescaleIntoAccumulatorScale(in[i], intermScale, targetScale,
+                                                          targetQC->roundingMode, acc0);
+                if (__builtin_add_overflow(tg[i], inc, &tg[i])) {
+                    PRINT_ERROR("executeOp: SYM int32 accumulator overflow -- the "
+                                "OUT_ACC_FIXED_SCALE target's codes outgrew int32 at element "
+                                "%zu; accumulate it under OUT_ACC_DYNAMIC_RESCALE",
+                                i);
+                    exit(1);
+                }
             }
             return;
         }

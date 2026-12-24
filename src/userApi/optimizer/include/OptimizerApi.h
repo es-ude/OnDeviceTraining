@@ -88,10 +88,13 @@ size_t assignParameterGroup(optimizer_t *optim, const model_t *m, paramSelectFn_
  * Every gradient dtype folds: FLOAT32 (the decay multiplies), SYM_INT32, SYM and ASYM (the decay
  * folds the momentum into the per-tensor scale; codes and zero point stay), BFP (the integer
  * momentum scalar on the parameter's SCALE stream, the stream the skipped mean scale leaves
- * unused). A SYM/ASYM gradient folds correctly only if its layer accumulates with
- * OUT_ACC_DYNAMIC_RESCALE (re-fits the grid on every add): under OUT_ACC_FIXED_SCALE the fixed
- * scale would shrink by the momentum every step. The accumulate mode lives in the layer, out of
- * the optimizer's sight, so this is the caller's contract, not checked.
+ * unused). Fold a SYM_INT32/SYM/ASYM gradient only if its layer accumulates with
+ * OUT_ACC_DYNAMIC_RESCALE (re-fits the grid on every add). Under OUT_ACC_FIXED_SCALE the decay
+ * shrinks the never re-fitted scale every update, so the codes grow by up to 1/momentum per
+ * update until a check stops the run: a SYM_INT32 gradient at the int32 accumulator check in
+ * executeOp, a packed SYM gradient at the pack's range check, and an ASYM gradient at once
+ * (executeOp rejects FIXED_SCALE for ASYM). The accumulate mode lives in the layer, out of the
+ * optimizer's sight, so the setter does not check it.
  * Fails fast (exit 1) for MFOLD_B on: an optimizer that is not SGD_M, momentum 0 (no state to
  * fold), a nonzero weight decay in any group, a second call, a nonzero gradient, and a BFP
  * gradient with a momentum outside (0, 1] (no integer decay scalar). MFOLD_OFF on a folded

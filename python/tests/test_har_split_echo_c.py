@@ -24,7 +24,8 @@ TRAINERS = {
     "sym": "train_c_har_classifier_sym",
     "bfp": "train_c_har_classifier_bfp",
 }
-# Every HAR trainer that reads the x/y .npy splits (the split checks below run all of them).
+# The HAR trainers that honour HAR_DATA_DIR and check their splits with harRequireSplit
+# (har_env.h); the split checks below run all of them.
 BINARIES = {**TRAINERS, "sym_packed": "train_c_sym_packed"}
 # The CONFIG keys of each trainer, in order: the line is machine-read, so its key set is a contract.
 CONFIG_KEYS = {

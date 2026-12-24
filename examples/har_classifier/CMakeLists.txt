@@ -28,11 +28,13 @@ target_link_libraries(har_mem_instrument PUBLIC
 )
 
 # The data-split and momentum-folding knobs (NO_VAL, HAR_DATA_DIR, MFOLD) of the HAR SGD
-# trainers. The libraries below provide only include paths (momentumFold_t lives in Optimizer.h);
-# har_env calls none of their functions.
+# trainers and their split check. Tensor provides calcNumberOfElementsByTensor; the other
+# libraries provide only include paths (momentumFold_t lives in Optimizer.h, tensorArray_t in
+# DataLoader's Dataset.h).
 add_library(har_env STATIC har_env.c)
 target_include_directories(har_env PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(har_env PRIVATE Optimizer Layer Tensor Quantization Rounding RNG LossType)
+target_link_libraries(har_env PRIVATE Optimizer Layer Tensor Quantization Rounding RNG LossType
+        DataLoader)
 
 add_executable(train_c_har_classifier train_c.c)
 target_link_libraries(train_c_har_classifier PRIVATE har_env)

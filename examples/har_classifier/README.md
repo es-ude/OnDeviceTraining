@@ -170,7 +170,7 @@ share two data knobs (`har_env.h`):
 
 | knob | default | meaning |
 |---|---|---|
-| `HAR_DATA_DIR` | `examples/har_classifier/data` | directory of `{train,val,test}_{x,y}.npy` (relative paths resolve against the cwd); the BFP trainer's pre-converted data lives under `<HAR_DATA_DIR>/bfp_m<m>_e<e>_w<wire>/`. A path that does not fit the trainers' buffers stops the run (exit 1) |
+| `HAR_DATA_DIR` | `examples/har_classifier/data` | directory of `{train,val,test}_{x,y}.npy` (relative paths resolve against the cwd; a split whose x and y sample counts differ, or with a label that is not one int32 in [0, 6), stops the run with exit 1 naming the split); the BFP trainer's pre-converted data lives under `<HAR_DATA_DIR>/bfp_m<m>_e<e>_w<wire>/`. A path that does not fit the trainers' buffers stops the run (exit 1) |
 | `NO_VAL` | unset | `1`: no val split. The trainer never opens `val_*` (npy or odta), evaluates nothing per epoch, and logs `"val_loss": null, "val_acc": null` in every epoch; the stdout epoch line drops its val fields. `train_c` takes no best-val snapshot (the five `best_val_*` fields stay `null`). The SYM and BFP trainers' initial-loss gate reads train batch 0 (the first 64 train rows, file order) and prints `initial_train_batch0_loss=…` instead of `initial_val_loss=…`; the test split is never used for monitoring. Unset, empty or `0` keep the val split; any other value stops the run |
 
 `prepare_data.py --no-val [--out-dir DIR]` writes the matching split: the whole

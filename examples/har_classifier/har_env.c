@@ -1,5 +1,6 @@
 #define SOURCE_FILE "har_classifier_har_env"
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -50,4 +51,27 @@ momentumFold_t harMomentumFold(bool *isSet) {
 
 const char *harMomentumFoldName(momentumFold_t mode) {
     return mode == MFOLD_B ? "b" : "off";
+}
+
+void harRequireSplit(const tensorArray_t *items, const tensorArray_t *labelsRaw, size_t numClasses,
+                     const char *split) {
+    if (items->size != labelsRaw->size) {
+        fprintf(stderr, "ERROR: HAR split %s: %s_x.npy has %zu samples but %s_y.npy has %zu\n",
+                split, split, items->size, split, labelsRaw->size);
+        exit(1);
+    }
+    for (size_t i = 0; i < labelsRaw->size; i++) {
+        tensor_t *label = labelsRaw->array[i];
+        if (label->quantization->type != INT32 || calcNumberOfElementsByTensor(label) != 1) {
+            fprintf(stderr, "ERROR: HAR split %s: sample %zu of %s_y.npy is not one INT32 label\n",
+                    split, i, split);
+            exit(1);
+        }
+        int32_t cls = ((const int32_t *)label->data)[0];
+        if (cls < 0 || (size_t)cls >= numClasses) {
+            fprintf(stderr, "ERROR: HAR split %s: label %ld of sample %zu is outside [0, %zu)\n",
+                    split, (long)cls, i, numClasses);
+            exit(1);
+        }
+    }
 }

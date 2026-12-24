@@ -24,6 +24,8 @@ TRAINERS = {
     "sym": "train_c_har_classifier_sym",
     "bfp": "train_c_har_classifier_bfp",
 }
+# Every HAR trainer that reads the x/y .npy splits (the split checks below run all of them).
+BINARIES = {**TRAINERS, "sym_packed": "train_c_sym_packed"}
 # The CONFIG keys of each trainer, in order: the line is machine-read, so its key set is a contract.
 CONFIG_KEYS = {
     "c": ["lr", "momentum", "batch_size", "reshuffle", "epochs", "seed", "train_rows",
@@ -70,7 +72,7 @@ def _run(trainer: str, run_dir: Path, **knobs: str) -> subprocess.CompletedProce
     if trainer == "bfp":
         env["BFP_HEAD"] = "float"
     env.update(knobs)
-    return subprocess.run([str(BIN_DIR / TRAINERS[trainer])], env=env, cwd=run_dir,
+    return subprocess.run([str(BIN_DIR / BINARIES[trainer])], env=env, cwd=run_dir,
                           capture_output=True, text=True, timeout=600)
 
 
@@ -148,13 +150,17 @@ def test_no_val_takes_no_snapshot(run_dir):
     assert "FINAL@best-val" not in r.stdout
 
 
+# The BFP trainer's full-integer path, the one that trains on --write-bfp-data's output.
+FULL_INTEGER = {"BFP_WEIGHT_BLOCK": "channel", "BFP_WIRE_BLOCK": "16", "BFP_MATH": "native",
+                "BFP_MANTISSA_BITS": "8", "BFP_EXPONENT_BITS": "8", "BFP_GRADS": "1",
+                "BFP_STATE": "1"}
+
+
 def test_no_val_full_integer_path_writes_and_reads_no_val_split(run_dir):
     """The BFP full-integer path trains on pre-converted data: under NO_VAL --write-bfp-data
     converts no val split (and prints no CONFIG, it trains nothing), and training ignores a stale
     val_*.odta left by an earlier write."""
-    full = {"BFP_WEIGHT_BLOCK": "channel", "BFP_WIRE_BLOCK": "16", "BFP_MATH": "native",
-            "BFP_MANTISSA_BITS": "8", "BFP_EXPONENT_BITS": "8", "BFP_GRADS": "1",
-            "BFP_STATE": "1", "NO_VAL": "1"}
+    full = {**FULL_INTEGER, "NO_VAL": "1"}
     env = {"PATH": os.environ.get("PATH", ""), "HAR_DATA_DIR": str(run_dir / "data"),
            "BFP_HEAD": "float", **full}
     w = subprocess.run([str(BIN_DIR / TRAINERS["bfp"]), "--write-bfp-data"], env=env,
@@ -173,3 +179,49 @@ def test_no_val_full_integer_path_writes_and_reads_no_val_split(run_dir):
     log = load_log(run_dir / "bfp.json")
     assert log["config"]["no_val"] == 1
     assert all(e["val_loss"] is None for e in log["epochs"])
+
+
+# defect -> (split, label 5 or None for a y file one row short, the error naming it); one defect
+# per split, since each split is checked at its own load. A short y file would make the loader
+# read past the label array; a label outside [0, 6) would train on an all-zero one-hot target.
+SPLIT_DEFECTS = {
+    "train_short_y": ("train", None, "train_x.npy has 200 samples but train_y.npy has 199"),
+    "val_label_6": ("val", 6, "label 6 of sample 5 is outside [0, 6)"),
+    "test_label_-1": ("test", -1, "label -1 of sample 5 is outside [0, 6)"),
+}
+
+
+def _break_split(data: Path, defect: str) -> None:
+    split, label, _ = SPLIT_DEFECTS[defect]
+    y = np.load(data / f"{split}_y.npy")
+    if label is None:
+        y = y[:-1]
+    else:
+        y[5] = label
+    np.save(data / f"{split}_y.npy", y)
+
+
+@pytest.mark.parametrize("defect", SPLIT_DEFECTS)
+@pytest.mark.parametrize("trainer", BINARIES)
+def test_bad_split_stops_with_its_name(trainer, defect, run_dir):
+    if not (BIN_DIR / BINARIES[trainer]).exists():
+        pytest.skip(f"{BINARIES[trainer]} not built")
+    _break_split(run_dir / "data", defect)
+    r = _run(trainer, run_dir)
+    split, _, message = SPLIT_DEFECTS[defect]
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert f"HAR split {split}: {message}" in r.stderr, r.stderr
+
+
+@pytest.mark.parametrize("defect", SPLIT_DEFECTS)
+def test_bad_split_stops_bfp_data_write(defect, run_dir):
+    """--write-bfp-data reads the same x/y pairs and must stop before writing a mismatched or
+    mislabelled .odta split."""
+    _break_split(run_dir / "data", defect)
+    env = {"PATH": os.environ.get("PATH", ""), "HAR_DATA_DIR": str(run_dir / "data"),
+           "BFP_HEAD": "float", **FULL_INTEGER}
+    w = subprocess.run([str(BIN_DIR / TRAINERS["bfp"]), "--write-bfp-data"], env=env,
+                       cwd=run_dir, capture_output=True, text=True, timeout=600)
+    split, _, message = SPLIT_DEFECTS[defect]
+    assert w.returncode == 1, w.stdout + w.stderr
+    assert f"HAR split {split}: {message}" in w.stderr, w.stderr

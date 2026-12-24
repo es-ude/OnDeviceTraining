@@ -199,6 +199,7 @@ static void initDataSets(void) {
     harSplitPath(path, sizeof(path), "train", "y");
     tensorArray_t *trainLabelsRaw = npyLoad(path);
     g_trainDataset.items = trainItems;
+    harRequireSplit(trainItems, trainLabelsRaw, NUM_CLASSES, "train");
     g_trainDataset.labels = buildOneHotLabels(trainLabelsRaw);
 
     if (!g_noVal) {
@@ -207,6 +208,7 @@ static void initDataSets(void) {
         harSplitPath(path, sizeof(path), "val", "y");
         tensorArray_t *valLabelsRaw = npyLoad(path);
         g_valDataset.items = valItems;
+        harRequireSplit(valItems, valLabelsRaw, NUM_CLASSES, "val");
         g_valDataset.labels = buildOneHotLabels(valLabelsRaw);
     }
 
@@ -215,6 +217,7 @@ static void initDataSets(void) {
     harSplitPath(path, sizeof(path), "test", "y");
     tensorArray_t *testLabelsRaw = npyLoad(path);
     g_testDataset.items = testItems;
+    harRequireSplit(testItems, testLabelsRaw, NUM_CLASSES, "test");
     g_testDataset.labels = buildOneHotLabels(testLabelsRaw);
 }
 

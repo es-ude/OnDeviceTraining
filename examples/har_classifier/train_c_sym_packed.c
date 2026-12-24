@@ -458,7 +458,9 @@ static void loadSplit(dataset_t *d, const char *split) {
     harSplitPath(path, sizeof(path), split, "x");
     d->items = npyLoad(path);
     harSplitPath(path, sizeof(path), split, "y");
-    d->labels = buildOneHotLabels(npyLoad(path));
+    tensorArray_t *labelsRaw = npyLoad(path);
+    harRequireSplit(d->items, labelsRaw, NUM_CLASSES, split);
+    d->labels = buildOneHotLabels(labelsRaw);
 }
 
 /* Under NO_VAL the val files are never opened and g_valDataset stays empty. */

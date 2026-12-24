@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 
+#include "Dataset.h"
 #include "Optimizer.h"
 
 /* The data-split and momentum-folding knobs the HAR SGD trainers share. Each call re-reads the
@@ -29,5 +30,12 @@ momentumFold_t harMomentumFold(bool *isSet);
 
 /* The MFOLD value a log echoes for mode: "off" or "b". */
 const char *harMomentumFoldName(momentumFold_t mode);
+
+/* Checks one split as npyLoad read it from <split>_x.npy and <split>_y.npy, before its labels are
+ * one-hot encoded: both files hold the same number of samples (the loader fetches item and label
+ * by one index) and every label is one INT32 in [0, numClasses) (any other value would encode as
+ * an all-zero target and train silently). Exits 1 naming the split and the first defect. */
+void harRequireSplit(const tensorArray_t *items, const tensorArray_t *labelsRaw, size_t numClasses,
+                     const char *split);
 
 #endif // HAR_ENV_H

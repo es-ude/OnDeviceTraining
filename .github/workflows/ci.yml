@@ -929,9 +929,16 @@ jobs:
         # (#235) and the legacy v1 trainers silently rot — nothing built them.
         run: cmake --build --preset examples
 
+      - name: Build the memory-profile trainers the env-contract suites read
+        # The memory-report cases of test_har_mfold_c.py and test_har_sym_packed_c.py skip
+        # without these binaries.
+        run: |
+          cmake --preset examples_memprofile
+          cmake --build --preset examples_memprofile --target train_c_har_classifier train_c_har_classifier_bfp train_c_sym_packed
+
       - name: HAR trainer env contracts (NO_VAL, HAR_DATA_DIR, CONFIG keys, MFOLD, packed trainer)
         # The python-test job builds no examples, so these suites skip there. Tiny synthetic data
-        # in tmp dirs; the cases that need the examples_memprofile binaries skip here too.
+        # in tmp dirs.
         run: uv run pytest python/tests/test_har_split_echo_c.py python/tests/test_har_mfold_c.py python/tests/test_har_sym_packed_c.py
 
       - name: Planner goldens are what the trainers print today

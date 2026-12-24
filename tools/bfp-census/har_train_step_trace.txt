@@ -2,7 +2,7 @@
 # executes (host, -finstrument-functions, both heads, three steps each), as
 # <translation unit> <function>. Do not edit; census.py --strict fails when
 # the sources no longer match the fingerprint.
-# fingerprint 2b0baf5c9c08c53196d602a52d553f7e539ddda6e30ca312281352897f7bf213
+# fingerprint 43895e4f40ed96f0aa89533a90351bd152ec431ea107d8f60c1c41e677303f0d
 Arithmetic.c               calcElementIndexByIndices
 Arithmetic.c               getDimensionsByIndex
 AvgPool1d.c                avgPool1dBackward

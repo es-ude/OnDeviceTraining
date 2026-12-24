@@ -211,13 +211,17 @@ name), and can leave `LOG_PATH` a truncated, unparseable file.
 
 A zero exit code alone does not mean the losses stayed finite. Only
 `train_c_sym_packed` has an exit code for a non-finite loss (3, after the log is
-written). `train_c_har_classifier` stops at the first non-finite loss and exits 0 with
-`final.diverged: 1` (see above). `train_c_har_classifier_sym` and
+written). `train_c_har_classifier` stops after the first epoch with a non-finite loss
+and exits 0 with `final.diverged: 1` (see above). `train_c_har_classifier_sym` and
 `train_c_har_classifier_bfp` have no non-finite check: unless something else stops the
-run first (a library stop, for example), they train on, write bare `nan` losses into
-the log (not valid JSON for a strict parser such as Python's `json`) and exit 0. A
-runner should therefore also read the log: `final.diverged` for
-`train_c_har_classifier`, finite losses for the other two.
+run first (a library stop, for example), they train on and exit 0. The log of a
+diverged run, from any of the four trainers, carries a bare `nan`/`inf` token wherever
+a logged value is not finite (the diverged epoch's losses, and usually the final test
+loss), which is not valid JSON for a strict parser such as Python's `json`. A runner
+should therefore parse the log with `load_log` from `examples/_shared/log_schema.py`,
+which rewrites those tokens, or with a parser that accepts them, and only then read
+`final.diverged` for `train_c_har_classifier` and check that the losses are finite for
+`train_c_har_classifier_sym` and `train_c_har_classifier_bfp`.
 
 ### Momentum folding (`MFOLD`: `train_c`, `train_c_bfp`, `train_c_sym_packed`)
 

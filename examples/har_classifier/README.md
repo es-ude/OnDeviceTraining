@@ -338,7 +338,7 @@ FLOAT32 compute. `train_c_sym.c` is unchanged.
 | `GROUP_MODE` | `channel` | `channel` | weights one group per output channel; everything else per tensor |
 | `PACK_A` | `0`, `1` | `1` | `1`: forward and dx wires packed; `0`: SYM_INT32 wires at `SYM_BITS` |
 | `PACK_G` | `0`, `1` | `1` | `1`: weight and bias grads packed; `0`: FLOAT32 |
-| `PACK_S` | `0`, `1` | `1` | `1`: SGD momentum packed; `0`: FLOAT32 (valid with `PACK_G=0`) |
+| `PACK_S` | `0`, `1` | `1` | `1`: SGD momentum packed; `0`: FLOAT32 (with either `PACK_G`; `MFOLD=b` requires it) |
 | `SYM_ROUNDING` | `sr`, `det`, `half_even` | `sr` | rounding of every training-side write: the dx packs, the grad accumulate, the param and momentum write-backs |
 | `LR`, `MOMENTUM` | finite float > 0 | `0.01`, `0.9` | SGD-M; no LR schedule |
 | `SEED`, `EPOCHS` | unsigned int, int >= 0 | `1`, `50` | |

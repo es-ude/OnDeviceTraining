@@ -85,9 +85,17 @@ size_t assignParameterGroup(optimizer_t *optim, const model_t *m, paramSelectFn_
  * after creating the optimizer and adding all parameter groups, before the first step, on zero
  * gradients (fresh, or after optimizerZeroGrad). Returns the freed state payload bytes (0 for
  * MFOLD_OFF, which changes nothing: an explicit OFF trains bit-identically to never calling).
+ * Every gradient dtype folds: FLOAT32 (the decay multiplies), SYM_INT32, SYM and ASYM (the decay
+ * folds the momentum into the per-tensor scale; codes and zero point stay), BFP (the integer
+ * momentum scalar on the parameter's SCALE stream, the stream the skipped mean scale leaves
+ * unused). A SYM/ASYM gradient folds correctly only if its layer accumulates with
+ * OUT_ACC_DYNAMIC_RESCALE (re-fits the grid on every add): under OUT_ACC_FIXED_SCALE the fixed
+ * scale would shrink by the momentum every step. The accumulate mode lives in the layer, out of
+ * the optimizer's sight, so this is the caller's contract, not checked.
  * Fails fast (exit 1) for MFOLD_B on: an optimizer that is not SGD_M, momentum 0 (no state to
- * fold), a nonzero weight decay in any group, a second call, a nonzero gradient, and gradient
- * storage other than FLOAT32. MFOLD_OFF on a folded optimizer fails as a second call.
+ * fold), a nonzero weight decay in any group, a second call, a nonzero gradient, and a BFP
+ * gradient with a momentum outside (0, 1] (no integer decay scalar). MFOLD_OFF on a folded
+ * optimizer fails as a second call.
  * The batch's mean divisor N must stay constant for the run (optimizerSetFoldDivisor checks it).
  * Out of contract once folded, and not checked: optimizerClipGradNorm and
  * scaleOptimizerGradients(Mean) on the folded buffer, optimizerZeroGrad (it drops the momentum),
@@ -102,10 +110,12 @@ size_t optimizerSetMomentumFold(optimizer_t *optim, momentumFold_t mode);
  * the loss's mean divisor under REDUCTION_MEAN and 1 under REDUCTION_SUM. */
 void optimizerSetFoldDivisor(optimizer_t *optim, size_t divisor);
 
-/* Replaces the gradient zeroing after the step of a folded optimizer: multiplies every
- * gradient by the momentum (group 0's momentumFactor), so the next accumulation adds the new
- * batch on top of the decayed buffer. updateKey is the key of the update just stepped
- * (NULLable); with a key, more than 2^32 parameters stop the program with a named error. */
+/* Replaces the gradient zeroing after the step of a folded optimizer: decays every gradient by
+ * the momentum (group 0's), so the next accumulation adds the new batch on top of the decayed
+ * buffer. A SYM_INT32/SYM/ASYM scale leaving the dyadic range stops in odtScaleMul (never
+ * clamped). updateKey is the key of the update just stepped (NULLable, but an SR BFP gradient
+ * needs it: its decay draws from the SCALE stream); with a key, more than 2^32 parameters stop
+ * the program with a named error. */
 void optimizerFoldDecay(optimizer_t *optim, const rngKey_t *updateKey);
 
 /* Frees one parameter's state tensors, their array and the states_t itself. */

@@ -8,6 +8,7 @@
 
 #include "AdamWApi.h"
 #include "ArithmeticType.h"
+#include "BfpKernelSupport.h"
 #include "BorrowedLayer.h"
 #include "CalculateGradsSequential.h"
 #include "DataLoaderApi.h"
@@ -18,13 +19,19 @@
 #include "LossFunction.h"
 #include "Optimizer.h"
 #include "OptimizerApi.h"
+#include "OptimizerKeys.h"
 #include "ParameterWalk.h"
 #include "Quantization.h"
 #include "QuantizationApi.h"
+#include "RNG.h"
+#include "ScaleCanon.h"
+#include "Sgd.h"
 #include "SgdApi.h"
+#include "SoftmaxApi.h"
 #include "StorageApi.h"
 #include "Tensor.h"
 #include "TensorApi.h"
+#include "TensorConversion.h"
 #include "TrainingEpochDefault.h"
 #include "TrainingLoopApi.h"
 #include "unity.h"
@@ -75,14 +82,13 @@ typedef struct {
     optimizer_t *optim;
 } foldFix_t;
 
-/* gradQ NULL: FLOAT32 grads; otherwise the weight's grad takes gradQ's storage (the bias stays
- * FLOAT32). */
+/* gradQ NULL: FLOAT32 grads; otherwise both grads take gradQ's storage. */
 static void fixInitGrad(foldFix_t *f, optimizerType_t type, float lr, float mu, float wd,
                         quantization_t *gradQ) {
     tensor_t *wp = floatTensor(OUT_F, IN_F, W0);
     tensor_t *bp = floatTensor(1, OUT_F, B0);
     f->w = parameterInit(wp, gradQ == NULL ? gradInitFloat(wp, NULL) : gradInit(wp, gradQ, NULL));
-    f->b = parameterInit(bp, gradInitFloat(bp, NULL));
+    f->b = parameterInit(bp, gradQ == NULL ? gradInitFloat(bp, NULL) : gradInit(bp, gradQ, NULL));
     initFloat32Quantization(&f->q);
     f->layer[0] = buildBorrowedLinearLayer(f->w, f->b, &f->q);
     quantization_t *momentQ = quantizationInitFloat();
@@ -347,6 +353,334 @@ void testFoldDecayMultipliesByMomentum(void) {
     TEST_ASSERT_EQUAL_MEMORY(decayed, bOut, sizeof bOut);
 }
 
+/* ---- Packed and BFP gradient buffers ------------------------------------------------------ */
+
+/* Writes known codes and a canonical per-tensor scale into a folded SYM_INT32/SYM/ASYM grad
+ * (ASYM: zero point 5) and returns the scale. */
+static float seedScaleGrad(tensor_t *grad, size_t n, float scale) {
+    const float s = canonFixedScale(scale);
+    switch (grad->quantization->type) {
+    case SYM_INT32: {
+        symInt32QConfig_t *q = grad->quantization->qConfig;
+        for (size_t j = 0; j < n; j++) {
+            ((int32_t *)grad->data)[j] = (int32_t)(j * 37u % 101u) - 50;
+        }
+        storeCanonScale(&q->scale, s);
+        break;
+    }
+    case SYM: {
+        symQConfig_t *q = grad->quantization->qConfig;
+        for (size_t j = 0; j < n; j++) {
+            ((uint8_t *)grad->data)[j] = (uint8_t)(int8_t)((int)(j * 37u % 101u) - 50);
+        }
+        storeCanonScale(&q->scales[0], s);
+        break;
+    }
+    case ASYM: {
+        asymQConfig_t *q = grad->quantization->qConfig;
+        for (size_t j = 0; j < n; j++) {
+            ((uint8_t *)grad->data)[j] = (uint8_t)(j * 37u % 101u);
+        }
+        q->zeroPoints[0] = 5;
+        storeCanonScale(&q->scales[0], s);
+        break;
+    }
+    default:
+        TEST_FAIL_MESSAGE("not a scale-fold grad dtype");
+    }
+    return s;
+}
+
+static float storedGradScale(const tensor_t *grad) {
+    switch (grad->quantization->type) {
+    case SYM_INT32:
+        return loadCanonScale(&((symInt32QConfig_t *)grad->quantization->qConfig)->scale);
+    case SYM:
+        return loadCanonScale(&((symQConfig_t *)grad->quantization->qConfig)->scales[0]);
+    case ASYM:
+        return loadCanonScale(&((asymQConfig_t *)grad->quantization->qConfig)->scales[0]);
+    default:
+        TEST_FAIL_MESSAGE("not a scale-fold grad dtype");
+        return 0.0f;
+    }
+}
+
+/* SYM_INT32, SYM and ASYM grads decay by folding mu into their per-tensor scale: the codes and
+ * the ASYM zero point stay byte for byte, the scale becomes canonCoeffScale(s, mu), the one
+ * canonical rounding of the product onto the dyadic grid. */
+void testScaleDecayFoldsMomentumIntoScale(void) {
+    quantization_t *qs[] = {quantizationInitSymInt32(HALF_AWAY), quantizationInitSym(8, HALF_AWAY),
+                            quantizationInitAsym(8, HALF_AWAY)};
+    const float mu = 0.9f;
+    for (size_t i = 0; i < sizeof qs / sizeof qs[0]; i++) {
+        foldFix_t f;
+        fixInitGrad(&f, SGD_M, 0.1f, mu, 0.0f, qs[i]);
+        (void)optimizerSetMomentumFold(f.optim, MFOLD_B);
+        const float sW = seedScaleGrad(f.w->grad, W_N, 0.0123f);
+        const float sB = seedScaleGrad(f.b->grad, OUT_F, 0.5f);
+        const size_t bytesW = calcBytesPerTensor(f.w->grad);
+        const size_t bytesB = calcBytesPerTensor(f.b->grad);
+        uint8_t codesW[W_N * sizeof(int32_t)];
+        uint8_t codesB[OUT_F * sizeof(int32_t)];
+        memcpy(codesW, f.w->grad->data, bytesW);
+        memcpy(codesB, f.b->grad->data, bytesB);
+
+        optimizerFoldDecay(f.optim, NULL);
+
+        const float wantW = canonCoeffScale(sW, mu);
+        const float wantB = canonCoeffScale(sB, mu);
+        const float gotW = storedGradScale(f.w->grad);
+        const float gotB = storedGradScale(f.b->grad);
+        const bool codesKept = memcmp(codesW, f.w->grad->data, bytesW) == 0 &&
+                               memcmp(codesB, f.b->grad->data, bytesB) == 0;
+        const bool zeroPointKept =
+            qs[i]->type != ASYM ||
+            (((asymQConfig_t *)f.w->grad->quantization->qConfig)->zeroPoints[0] == 5 &&
+             ((asymQConfig_t *)f.b->grad->quantization->qConfig)->zeroPoints[0] == 5);
+        fixFree(&f);
+        TEST_ASSERT_EQUAL_MEMORY_MESSAGE(&wantW, &gotW, sizeof(float),
+                                         quantTypeToString(qs[i]->type));
+        TEST_ASSERT_EQUAL_MEMORY_MESSAGE(&wantB, &gotB, sizeof(float),
+                                         quantTypeToString(qs[i]->type));
+        TEST_ASSERT_TRUE_MESSAGE(codesKept, quantTypeToString(qs[i]->type));
+        TEST_ASSERT_TRUE(zeroPointKept);
+        freeQuantization(qs[i]);
+    }
+}
+
+static const float BFP_W_GRAD[W_N] = {1.37f, -2.91f, 0.43f, 3.77f, -0.61f, 0.19f,
+                                      2.23f, -1.13f, 0.71f, -0.3f, 1.51f,  -3.07f};
+static const float BFP_B_GRAD[OUT_F] = {0.83f, -1.67f, 2.41f};
+
+/* A folded optimizer whose two BFP m8/e8 grads hold the values above, rounding SR. The fill
+ * runs under HALF_AWAY (an SR encode needs a stream); the SR mode is switched on after. */
+static void bfpSrFoldFix(foldFix_t *f) {
+    quantization_t *gradQ = quantizationInitBfp(8, 8, HALF_AWAY);
+    fixInitGrad(f, SGD_M, 0.1f, 0.9f, 0.0f, gradQ);
+    freeQuantization(gradQ);
+    (void)optimizerSetMomentumFold(f->optim, MFOLD_B);
+    setGrads(f, BFP_W_GRAD, BFP_B_GRAD);
+    ((bfpQConfig_t *)f->w->grad->quantization->qConfig)->roundingMode = SR_HALF_AWAY;
+    ((bfpQConfig_t *)f->b->grad->quantization->qConfig)->roundingMode = SR_HALF_AWAY;
+}
+
+static bool bfpGradsEqual(const foldFix_t *a, const foldFix_t *b) {
+    const parameter_t *pa[2] = {a->w, a->b};
+    const parameter_t *pb[2] = {b->w, b->b};
+    for (size_t i = 0; i < 2; i++) {
+        const bfpQConfig_t *qa = pa[i]->grad->quantization->qConfig;
+        const bfpQConfig_t *qb = pb[i]->grad->quantization->qConfig;
+        if (memcmp(pa[i]->grad->data, pb[i]->grad->data, calcBytesPerTensor(pa[i]->grad)) != 0 ||
+            qa->exponents[0] != qb->exponents[0]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* A BFP grad decays by the integer momentum scalar (momentumQ, momentumE) on parameter i's
+ * SCALE stream of the update key: byte for byte what scaleBfpTensorByScalarInPlace gives with
+ * that stream, for both parameters. Another key gives other SR draws, so the key is used. The
+ * bias has only three draws: with key 13 the weight's stream (parameter 0) rounds it
+ * differently from its own, so a decay that took parameter 0's stream for every grad fails. */
+void testBfpDecayMatchesIntegerScalarOnScaleStream(void) {
+    const rngKey_t key = rngKeyFromSeed(13u);
+    const rngKey_t otherKey = rngKeyFromSeed(12u);
+    foldFix_t decayed;
+    foldFix_t reference;
+    foldFix_t otherDecayed;
+    bfpSrFoldFix(&decayed);
+    bfpSrFoldFix(&reference);
+    bfpSrFoldFix(&otherDecayed);
+
+    optimizerFoldDecay(decayed.optim, &key);
+    optimizerFoldDecay(otherDecayed.optim, &otherKey);
+    const sgd_t *sgd = reference.optim->impl->sgd;
+    const bfpScalar_t mu = {.q = sgd->momentumQ, .e = sgd->momentumE};
+    for (uint32_t i = 0; i < 2; i++) {
+        rngStream_t stream;
+        scaleBfpTensorByScalarInPlace(reference.optim->parameter[i]->grad, mu,
+                                      optimizerScaleStream(&key, i, &stream));
+    }
+
+    const bool matches = bfpGradsEqual(&decayed, &reference);
+    const bool keyUsed = !bfpGradsEqual(&decayed, &otherDecayed);
+    fixFree(&decayed);
+    fixFree(&reference);
+    fixFree(&otherDecayed);
+    TEST_ASSERT_TRUE_MESSAGE(matches, "BFP decay is not the integer scalar on the SCALE stream");
+    TEST_ASSERT_TRUE_MESSAGE(keyUsed, "BFP decay ignores the update key");
+}
+
+/* ---- Folded vs unfolded trajectory with packed and BFP gradients -------------------------
+ * Linear 4 -> 3 + Softmax, CrossEntropy (mean over the batch: N = BATCH), weights SYM12 per
+ * output channel and bias SYM12 per tensor (the update op writes them back HALF_AWAY), grads in
+ * the dtype under test, both accumulating OUT_ACC_DYNAMIC_RESCALE. Labels lean on class 0, so
+ * the gradients keep one direction and momentum visibly speeds the run up. */
+
+#define TRAJ_LR 0.02f
+#define TRAJ_MU 0.9f
+#define TRAJ_EPOCHS 2
+
+static tensor_t *g_ceLabels[SAMPLES];
+
+static void ceDataInit(void) {
+    dataInit();
+    for (size_t i = 0; i < SAMPLES; i++) {
+        float y[OUT_F] = {0.0f, 0.0f, 0.0f};
+        y[i % 4u == 3u ? 1u : 0u] = 1.0f;
+        g_ceLabels[i] = floatVector(OUT_F, y);
+    }
+}
+
+static void ceDataFree(void) {
+    for (size_t i = 0; i < SAMPLES; i++) {
+        freeTensor(g_ceLabels[i]);
+    }
+    dataFree();
+}
+
+static sample_t *getCeSample(size_t id) {
+    sample_t *s = reserveMemory(sizeof(sample_t));
+    s->item = g_items[id];
+    s->label = g_ceLabels[id];
+    return s;
+}
+
+typedef struct {
+    layer_t *layer[2];
+    parameter_t *w, *b;
+    quantization_t q; /* borrowed by both layers */
+    optimizer_t *optim;
+} ceFix_t;
+
+static void ceFixInit(ceFix_t *f, float mu, quantization_t *gradQ) {
+    tensor_t *wp = floatTensor(OUT_F, IN_F, W0);
+    tensor_t *bp = floatTensor(1, OUT_F, B0);
+    quantization_t *wQ = quantizationInitSymGrouped(12, HALF_AWAY, OUT_F, IN_F);
+    quantization_t *bQ = quantizationInitSym(12, HALF_AWAY);
+    requantizeTensorInPlace(wp, wQ);
+    requantizeTensorInPlace(bp, bQ);
+    freeQuantization(wQ);
+    freeQuantization(bQ);
+    f->w = parameterInit(wp, gradInit(wp, gradQ, NULL));
+    f->b = parameterInit(bp, gradInit(bp, gradQ, NULL));
+    initFloat32Quantization(&f->q);
+    f->layer[0] = buildBorrowedLinearLayer(f->w, f->b, &f->q);
+    f->layer[0]->config->linear->biasGradAccMode = OUT_ACC_DYNAMIC_RESCALE;
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, &f->q);
+    f->layer[1] = softmaxLayerInit(&lq);
+    quantization_t *momentQ = quantizationInitFloat();
+    f->optim = sgdMCreateOptim(TRAJ_LR, mu, 0.0f, &MODEL_CHAIN(f->layer, 2), momentQ,
+                               (arithmetic_t){.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY});
+    freeQuantization(momentQ);
+    optimizerSetWriteBackRounding(f->optim, HALF_AWAY);
+}
+
+static void ceFixFree(ceFix_t *f) {
+    freeOptim(f->optim);
+    freeLinearLayerShellOnly(f->layer[0]);
+    freeSoftmaxLayer(f->layer[1]);
+}
+
+/* TRAJ_EPOCHS keyed epochs; the dequantised parameters go to out[W_N + OUT_F]. */
+static void ceTrain(ceFix_t *f, float *out) {
+    dataLoader_t *dl = dataLoaderInit(getCeSample, getSize, BATCH, NULL, NULL, false, true);
+    trainingRng_t rng;
+    trainingRngInit(&rng, 7u);
+    const trainingCall_t call = {.rng = &rng};
+    const lossConfig_t loss = {
+        .funcType = CROSS_ENTROPY, .backwardReduction = REDUCTION_MEAN, .classWeights = NULL};
+    for (size_t e = 0; e < TRAJ_EPOCHS; e++) {
+        trainingEpochDefault(&MODEL_CHAIN(f->layer, 2), loss, dl, f->optim,
+                             calculateGradsSequential, REDUCTION_MEAN, 1, &call, NULL);
+    }
+    freeDataLoader(dl);
+    dequantChunkToFloat(f->w->param, 0, W_N, out);
+    dequantChunkToFloat(f->b->param, 0, OUT_F, out + W_N);
+}
+
+/* The bound on max |folded - unfolded| over the parameters, for a per-tensor grad grid whose
+ * step is at most gridPerAbsMax * absMax: gridPerAbsMax = 1 / qMax for SYM (absmax fit),
+ * 2 / (2^bits - 1) for ASYM (range fit, range <= 2 absmax), 2 / qMax for BFP (the exponent
+ * rounds the fit up to a power of two).
+ * - CrossEntropy's per-sample grad is (p - y) x: at most 1 per bias element and
+ *   max|x| = 0.5 per weight element, so a raw batch sum stays within G = BATCH, and the folded
+ *   buffer (mu B + this batch's partial sum) at update k within M_k = G (1 - mu^k) / (1 - mu).
+ * - Rounding at update k: the folded buffer re-fits its grid on each of the BATCH sample adds
+ *   and rounds once more in the BFP decay (the SYM/ASYM decay leaves the codes alone), at most
+ *   half a step of the M_k grid each; mu itself sits on a 15-bit grid (relative 2^-15 of M_k).
+ *   The unfolded run rounds its BATCH sample adds on the grid of G.
+ * - A buffer error made at update k enters updates k..U with weights mu^j, so it moves the
+ *   final parameters by at most (lr / N) e_k (1 - mu^(U - k + 1)) / (1 - mu).
+ * - The parameter difference feeds back into the gradients: CrossEntropy's Lipschitz constant
+ *   in the weights is at most max|softmax Jacobian| |x|^2 <= 0.5, so each update can grow it by
+ *   at most a factor 1 + lr 0.5 / (1 - mu) (the momentum sums the feedback too).
+ * - Each SYM12 parameter write-back may round the two runs one parameter step apart: U steps
+ *   of max|p| / 2047, |p| < 1 here (checked by the caller).
+ * The mu = 0 run, and a decay by a momentum off by a few percent, sit beyond this bound. */
+static float trajectoryTolerance(float gridPerAbsMax, size_t divisor) {
+    const size_t updates = TRAJ_EPOCHS * SAMPLES / BATCH;
+    const float g = (float)BATCH;
+    float bufferErrorWeighted = 0.0f;
+    float muK = 1.0f;
+    for (size_t k = 1; k <= updates; k++) {
+        muK *= TRAJ_MU;
+        const float mK = g * (1.0f - muK) / (1.0f - TRAJ_MU);
+        const float eK = (float)(BATCH + 1) * 0.5f * gridPerAbsMax * mK +
+                         (float)BATCH * 0.5f * gridPerAbsMax * g + mK / 32768.0f;
+        const float carry = (1.0f - powf(TRAJ_MU, (float)(updates - k + 1))) / (1.0f - TRAJ_MU);
+        bufferErrorWeighted += eK * carry;
+    }
+    const float feedback = powf(1.0f + TRAJ_LR * 0.5f / (1.0f - TRAJ_MU), (float)updates);
+    return feedback * TRAJ_LR / (float)divisor * bufferErrorWeighted + (float)updates / 2047.0f;
+}
+
+static void foldTrajectoryCase(quantization_t *gradQ, float gridPerAbsMax) {
+    const char *name = quantTypeToString(gradQ->type);
+    ceDataInit();
+    ceFix_t ref;
+    ceFix_t fold;
+    ceFix_t noMomentum;
+    ceFixInit(&ref, TRAJ_MU, gradQ);
+    ceFixInit(&fold, TRAJ_MU, gradQ);
+    ceFixInit(&noMomentum, 0.0f, gradQ);
+    (void)optimizerSetMomentumFold(fold.optim, MFOLD_B);
+    float pRef[W_N + OUT_F];
+    float pFold[W_N + OUT_F];
+    float pNoMomentum[W_N + OUT_F];
+    ceTrain(&ref, pRef);
+    ceTrain(&fold, pFold);
+    ceTrain(&noMomentum, pNoMomentum);
+    const size_t divisor = fold.optim->foldDivisor;
+    ceFixFree(&ref);
+    ceFixFree(&fold);
+    ceFixFree(&noMomentum);
+    ceDataFree();
+
+    const float tol = trajectoryTolerance(gridPerAbsMax, divisor);
+    const float gap = maxAbsDiff(pRef, pFold, W_N + OUT_F);
+    const float gapNoMomentum = maxAbsDiff(pNoMomentum, pFold, W_N + OUT_F);
+    TEST_ASSERT_EQUAL_size_t_MESSAGE(BATCH, divisor, name);
+    TEST_ASSERT_TRUE_MESSAGE(maxAbs(pRef, W_N + OUT_F) < 1.0f, name);
+    TEST_ASSERT_TRUE_MESSAGE(gap <= tol, name);
+    TEST_ASSERT_TRUE_MESSAGE(gap < gapNoMomentum, name);
+    TEST_ASSERT_TRUE_MESSAGE(gapNoMomentum > tol, name);
+}
+
+void testPackedFoldTrajectoryTracksUnfolded(void) {
+    quantization_t *sym = quantizationInitSym(12, HALF_AWAY);
+    quantization_t *asym = quantizationInitAsym(12, HALF_AWAY);
+    quantization_t *bfp = quantizationInitBfp(12, 8, HALF_AWAY);
+    foldTrajectoryCase(sym, 1.0f / 2047.0f);
+    foldTrajectoryCase(asym, 2.0f / 4095.0f);
+    foldTrajectoryCase(bfp, 2.0f / 2047.0f);
+    freeQuantization(sym);
+    freeQuantization(asym);
+    freeQuantization(bfp);
+}
+
 /* ---- Contracts at the public entry (each death pins one documented rejection) -------------- */
 
 static void foldFresh(float mu, float wd) {
@@ -407,25 +741,32 @@ void testFoldRejectsWeightDecay(void) {
                              foldGroupWeightDecay());
 }
 
-static void foldWithGrad(quantization_t *gradQ) {
+/* Every grad dtype the decay handles is accepted, and the state is freed for each. */
+static bool foldAccepts(quantization_t *gradQ) {
     foldFix_t f;
     fixInitGrad(&f, SGD_M, 0.1f, 0.9f, 0.0f, gradQ);
-    (void)optimizerSetMomentumFold(f.optim, MFOLD_B);
+    const size_t freed = optimizerSetMomentumFold(f.optim, MFOLD_B);
+    const bool statesGone = f.optim->states == NULL;
+    fixFree(&f);
+    return freed == (W_N + OUT_F) * sizeof(float) && statesGone;
 }
 
-void testFoldRejectsNonFloatGradForNow(void) {
-    quantization_t *symQ = quantizationInitSym(8, HALF_AWAY);
-    ASSERT_EXITS_WITH_OUTPUT(1, "momentum folding for SYM gradients is not implemented yet",
-                             foldWithGrad(symQ));
-    freeQuantization(symQ);
+void testFoldAcceptsPackedAndBfpGrads(void) {
+    quantization_t *qs[] = {quantizationInitSymInt32(HALF_AWAY), quantizationInitSym(8, HALF_AWAY),
+                            quantizationInitAsym(8, HALF_AWAY),
+                            quantizationInitBfp(8, 8, SR_HALF_AWAY)};
+    for (size_t i = 0; i < sizeof qs / sizeof qs[0]; i++) {
+        TEST_ASSERT_TRUE_MESSAGE(foldAccepts(qs[i]), quantTypeToString(qs[i]->type));
+        freeQuantization(qs[i]);
+    }
 }
 
 /* The zero check reads values, not bytes: a SYM/SYM_INT32 code 0, an ASYM code equal to its
- * zero point and a BFP mantissa 0 (any exponent) are zero. A grad that passes it reaches the
- * dtype rejection; one that fails it stops at the zero rejection. */
+ * zero point and a BFP mantissa 0 (any exponent) are zero, so the setter folds; one code off
+ * stops at the zero rejection. */
 typedef enum { GRAD_ZERO, GRAD_ONE_CODE_OFF } gradFill_t;
 
-static void foldWithFilledGrad(quantization_t *gradQ, gradFill_t fill) {
+static bool foldWithFilledGrad(quantization_t *gradQ, gradFill_t fill) {
     foldFix_t f;
     fixInitGrad(&f, SGD_M, 0.1f, 0.9f, 0.0f, gradQ);
     tensor_t *g = f.w->grad;
@@ -456,6 +797,13 @@ static void foldWithFilledGrad(quantization_t *gradQ, gradFill_t fill) {
         break;
     }
     (void)optimizerSetMomentumFold(f.optim, MFOLD_B);
+    const bool folded = f.optim->states == NULL;
+    fixFree(&f);
+    return folded;
+}
+
+static void foldWithOneCodeOff(quantization_t *gradQ) {
+    (void)foldWithFilledGrad(gradQ, GRAD_ONE_CODE_OFF);
 }
 
 void testFoldZeroCheckJudgesValuesPerDtype(void) {
@@ -463,13 +811,24 @@ void testFoldZeroCheckJudgesValuesPerDtype(void) {
                             quantizationInitAsym(8, HALF_AWAY),
                             quantizationInitBfp(8, 8, HALF_AWAY)};
     for (size_t i = 0; i < sizeof qs / sizeof qs[0]; i++) {
-        /* Fresh, and with the non-zero-byte zero encodings above. */
-        ASSERT_EXITS_WITH_OUTPUT(1, "is not implemented yet", foldWithGrad(qs[i]));
-        ASSERT_EXITS_WITH_OUTPUT(1, "is not implemented yet", foldWithFilledGrad(qs[i], GRAD_ZERO));
-        ASSERT_EXITS_WITH_OUTPUT(1, "gradients must be zero",
-                                 foldWithFilledGrad(qs[i], GRAD_ONE_CODE_OFF));
+        /* The non-zero-byte zero encodings above fold like a fresh grad. */
+        TEST_ASSERT_TRUE_MESSAGE(foldWithFilledGrad(qs[i], GRAD_ZERO),
+                                 quantTypeToString(qs[i]->type));
+        ASSERT_EXITS_WITH_OUTPUT(1, "gradients must be zero", foldWithOneCodeOff(qs[i]));
         freeQuantization(qs[i]);
     }
+}
+
+static void foldBfpWithMomentum(float mu) {
+    quantization_t *gradQ = quantizationInitBfp(8, 8, HALF_AWAY);
+    foldFix_t f;
+    fixInitGrad(&f, SGD_M, 0.1f, mu, 0.0f, gradQ);
+    (void)optimizerSetMomentumFold(f.optim, MFOLD_B);
+}
+
+/* The integer BFP decay has no scalar above 1. */
+void testFoldRejectsBfpMomentumAboveOne(void) {
+    ASSERT_EXITS_WITH_OUTPUT(1, "BFP gradients need 0 < momentum <= 1", foldBfpWithMomentum(1.5f));
 }
 
 static void divisorTwice(size_t first, size_t second) {
@@ -508,13 +867,17 @@ int main(void) {
     RUN_TEST(testFoldTrajectoryMatchesUnfolded);
     RUN_TEST(testFoldUnderSumReductionUsesDivisorOne);
     RUN_TEST(testFoldDecayMultipliesByMomentum);
+    RUN_TEST(testScaleDecayFoldsMomentumIntoScale);
+    RUN_TEST(testBfpDecayMatchesIntegerScalarOnScaleStream);
+    RUN_TEST(testPackedFoldTrajectoryTracksUnfolded);
     RUN_TEST(testFoldRejectsMomentumZero);
     RUN_TEST(testFoldRejectsSecondCall);
     RUN_TEST(testFoldRejectsNonZeroGrad);
     RUN_TEST(testFoldRejectsAdamW);
     RUN_TEST(testFoldRejectsWeightDecay);
-    RUN_TEST(testFoldRejectsNonFloatGradForNow);
+    RUN_TEST(testFoldAcceptsPackedAndBfpGrads);
     RUN_TEST(testFoldZeroCheckJudgesValuesPerDtype);
+    RUN_TEST(testFoldRejectsBfpMomentumAboveOne);
     RUN_TEST(testFoldDivisorChangeFails);
     RUN_TEST(testFoldDivisorZeroFails);
     RUN_TEST(testFoldStepWithoutDivisorFails);

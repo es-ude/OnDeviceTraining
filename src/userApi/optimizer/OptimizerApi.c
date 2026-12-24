@@ -525,8 +525,6 @@ size_t optimizerSetMomentumFold(optimizer_t *optim, momentumFold_t mode) {
             exit(1);
         }
     }
-    /* The zero check runs before the dtype check, so a non-FLOAT32 grad that is zero by value
-     * stops at the dtype message, not here. */
     for (size_t i = 0; i < optim->sizeStates; i++) {
         if (!gradHoldsZero(optim->parameter[i])) {
             PRINT_ERROR("%s: gradients must be zero (call after creation or optimizerZeroGrad); "
@@ -534,12 +532,11 @@ size_t optimizerSetMomentumFold(optimizer_t *optim, momentumFold_t mode) {
                         what, i);
             exit(1);
         }
-    }
-    for (size_t i = 0; i < optim->sizeStates; i++) {
-        qtype_t gradType = optim->parameter[i]->grad->quantization->type;
-        if (gradType != FLOAT32) {
-            PRINT_ERROR("%s: momentum folding for %s gradients is not implemented yet", what,
-                        quantTypeToString(gradType));
+        /* The BFP decay is the integer momentum scalar, which exists only for mu in (0, 1]. */
+        if (optim->parameter[i]->grad->quantization->type == BFP && !groups[0].momentumIntValid) {
+            PRINT_ERROR("%s: BFP gradients need 0 < momentum <= 1 for the integer decay "
+                        "(parameter %zu)",
+                        what, i);
             exit(1);
         }
     }
@@ -576,8 +573,19 @@ void optimizerSetFoldDivisor(optimizer_t *optim, size_t divisor) {
 void optimizerFoldDecay(optimizer_t *optim, const rngKey_t *updateKey) {
     const char *what = "optimizerFoldDecay";
     requireParamIndexFitsKey(optim, updateKey, what);
-    const gradFold_t decay = {.factor = optim->impl->sgd[0].momentumFactor, .divisor = 0};
+    const sgd_t *sgd = optim->impl->sgd;
+    const gradFold_t decay = {.factor = sgd->momentumFactor, .divisor = 0};
     for (size_t i = 0; i < optim->sizeStates; i++) {
-        scaleNonBfpGradient(optim->parameter[i], decay, what);
+        parameter_t *param = optim->parameter[i];
+        if (param->grad->quantization->type != BFP) {
+            scaleNonBfpGradient(param, decay, what);
+            continue;
+        }
+        /* The SCALE stream of this update: the folded loop skips the mean scale that would
+         * otherwise draw from it. */
+        rngStream_t scaleStream;
+        scaleBfpTensorByScalarInPlace(param->grad,
+                                      (bfpScalar_t){.q = sgd->momentumQ, .e = sgd->momentumE},
+                                      optimizerScaleStream(updateKey, (uint32_t)i, &scaleStream));
     }
 }

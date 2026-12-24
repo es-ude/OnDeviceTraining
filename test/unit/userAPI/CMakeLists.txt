@@ -1251,6 +1251,7 @@ target_link_libraries(UnitTestMomentumFold PRIVATE
         Scratch
         CommonLayerLibs
         LinearApi
+        SoftmaxApi
         DataLoader
         DataLoaderApi
         LossFunction
@@ -1261,11 +1262,14 @@ target_link_libraries(UnitTestMomentumFold PRIVATE
         Sgd
         AdamW
         Optimizer
+        OptimizerKeys
         ParameterWalk
         TensorApi
+        TensorConversion
         Tensor
         QuantizationApi
         Quantization
+        DyadicScale
         StorageApi
         RNG
         odt_test_layer_builders

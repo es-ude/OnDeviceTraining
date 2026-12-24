@@ -673,8 +673,9 @@ void testPackedFoldTrajectoryTracksUnfolded(void) {
     quantization_t *sym = quantizationInitSym(12, HALF_AWAY);
     quantization_t *asym = quantizationInitAsym(12, HALF_AWAY);
     quantization_t *bfp = quantizationInitBfp(12, 8, HALF_AWAY);
-    /* The int12 operand default: the SYM12 grid, re-fitted on every add like SYM. */
-    quantization_t *symInt32 = quantizationInitSymInt32(HALF_AWAY);
+    /* A 12-bit SYM_INT32 grid (re-fitted on every add like SYM), pinned here so the 1/2047
+     * bound holds whatever ODT_SYM_OPERAND_QMAXBITS a build sets. */
+    quantization_t *symInt32 = quantizationInitSymInt32WithBits(HALF_AWAY, 12);
     foldTrajectoryCase(sym, 1.0f / 2047.0f);
     foldTrajectoryCase(asym, 2.0f / 4095.0f);
     foldTrajectoryCase(bfp, 2.0f / 2047.0f);

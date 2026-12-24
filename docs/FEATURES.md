@@ -396,8 +396,11 @@ Notes on the qualified cells:
   FLOAT32 grads multiply, SYM_INT32/SYM/ASYM grads fold `μ` into their per-tensor scale,
   BFP grads take the integer momentum scalar on the parameter's SCALE stream; every
   quantized grad's layer must accumulate with `OUT_ACC_DYNAMIC_RESCALE`. The folded step is
-  always the FLOAT32 param op, never the integer BFP parameter update; with BFP grads or
-  ASYM/BFP params it stages full-tensor FLOAT32 copies on the stack. The factory still
+  always the FLOAT32 param op, never the integer BFP parameter update. It keeps
+  `executeUpdateOp`'s fixed-stack chunked path only for a FLOAT32 or SYM param with a
+  FLOAT32, SYM or ASYM grad, at least one of them packed (all-FLOAT32 stages nothing); any
+  other pair (SYM_INT32 or BFP grads, SYM_INT32/ASYM/BFP params) stages full-tensor FLOAT32
+  copies on the stack. The factory still
   allocates the state before the setter frees it. AdamW, momentum 0, weight decay, a BFP
   grad with `μ` outside (0, 1], a BFP param on a BFP grad with a BFP state (the integer
   update), a group added after folding and a changing N fail fast.

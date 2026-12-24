@@ -95,10 +95,12 @@ size_t assignParameterGroup(optimizer_t *optim, const model_t *m, paramSelectFn_
  * to the momentum, so each batch's increments round on that coarser grid (deterministic rounding
  * can absorb small ones).
  * The folded step is always the FLOAT32 param op (updateMath) with the gradient buffer as its
- * operand, never the integer BFP parameter update. With a BFP gradient, or an ASYM or BFP
- * parameter, that op runs outside executeUpdateOp's chunked path and stages full-tensor FLOAT32
- * copies on the stack, so the step's stack grows with the largest parameter tensor and can exceed
- * the unfolded run's.
+ * operand, never the integer BFP parameter update. That op stays on executeUpdateOp's chunked
+ * path (fixed stack) only for a FLOAT32 or SYM parameter with a FLOAT32, SYM or ASYM gradient,
+ * at least one of the two packed; an all-FLOAT32 op runs through executeOp and stages nothing.
+ * Every other pair (a SYM_INT32 or BFP gradient, a SYM_INT32, ASYM or BFP parameter) runs
+ * through executeOp and stages full-tensor FLOAT32 copies on the stack, so the step's stack
+ * grows with the largest parameter tensor and can exceed the unfolded run's.
  * Fold a SYM_INT32/SYM/ASYM/BFP gradient only if its layer accumulates with
  * OUT_ACC_DYNAMIC_RESCALE (re-fits the grid on every add). Under OUT_ACC_FIXED_SCALE the decay
  * shrinks the never re-fitted grid every update, so the codes grow by up to 1/momentum per

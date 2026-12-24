@@ -1068,32 +1068,35 @@ int main(void) {
     const bool nonFinite = result.stoppedOnNonFiniteLoss || !isfinite(testStats.loss);
 
 #ifdef ODT_MEM_PROFILE
-    /* The stack probe runs one real training step on the trained model: after every output the
-     * run reports, and skipped on a diverged model. */
+    /* The stack probe runs one real training step on the trained model, after every output the
+     * run reports. A diverged model's step can stop inside the library (exit 1, cut log), so a
+     * diverged run skips the probe and keeps the rest of the report. */
     memReport_t report = {0};
-    if (!nonFinite) {
-        report.sym_bits = g_cfg.bits;
-        report.storage_dtype = g_cfg.dtypeStr;
-        report.dataset_b = markDataset;
-        report.params_grads_b = markAfterModel - markBeforeModel;
-        report.optstate_b = markAfterOpt - markBeforeOpt;
-        report.params_b = memInstrumentParamBytes(sgd);
-        report.grads_b = memInstrumentGradBytes(sgd);
-        report.optstate_analytic_b = memInstrumentOptStateBytes(sgd);
-        report.io_b = memInstrumentHarIoBytes(MICRO_BATCH);
-        report.pool_backward_b = memInstrumentPoolBackwardBytes(&MODEL_CHAIN(model, MODEL_SIZE));
-        harWireProfile_t outProf[HAR_NUM_LAYERS];
-        harWireProfile_t dxProf[HAR_NUM_LAYERS];
-        fillWireProfiles(outProf, dxProf);
-        const harWireProfile_t *out = g_cfg.packA ? outProf : NULL;
-        const harWireProfile_t *dx = g_cfg.packA ? dxProf : NULL;
-        report.activations_b = memInstrumentHarActivationBytes(MICRO_BATCH, out);
-        report.dx_peak_b = memInstrumentHarDxPeakBytes(MICRO_BATCH, dx);
-        report.wire_overhead_b = memInstrumentHarWireOverheadBytes(MICRO_BATCH, out, dx);
-        report.group_overhead_b = groupInfo.overheadBytes;
-        report.grad_overhead_b = gradMetadataBytes(sgd);
-        report.optstate_overhead_b = stateMetadataBytes(sgd);
+    report.sym_bits = g_cfg.bits;
+    report.storage_dtype = g_cfg.dtypeStr;
+    report.dataset_b = markDataset;
+    report.params_grads_b = markAfterModel - markBeforeModel;
+    report.optstate_b = markAfterOpt - markBeforeOpt;
+    report.params_b = memInstrumentParamBytes(sgd);
+    report.grads_b = memInstrumentGradBytes(sgd);
+    report.optstate_analytic_b = memInstrumentOptStateBytes(sgd);
+    report.io_b = memInstrumentHarIoBytes(MICRO_BATCH);
+    report.pool_backward_b = memInstrumentPoolBackwardBytes(&MODEL_CHAIN(model, MODEL_SIZE));
+    harWireProfile_t outProf[HAR_NUM_LAYERS];
+    harWireProfile_t dxProf[HAR_NUM_LAYERS];
+    fillWireProfiles(outProf, dxProf);
+    const harWireProfile_t *out = g_cfg.packA ? outProf : NULL;
+    const harWireProfile_t *dx = g_cfg.packA ? dxProf : NULL;
+    report.activations_b = memInstrumentHarActivationBytes(MICRO_BATCH, out);
+    report.dx_peak_b = memInstrumentHarDxPeakBytes(MICRO_BATCH, dx);
+    report.wire_overhead_b = memInstrumentHarWireOverheadBytes(MICRO_BATCH, out, dx);
+    report.group_overhead_b = groupInfo.overheadBytes;
+    report.grad_overhead_b = gradMetadataBytes(sgd);
+    report.optstate_overhead_b = stateMetadataBytes(sgd);
 
+    if (nonFinite) {
+        report.stackProbeSkipped = true;
+    } else {
         sample_t *stepSample = getTrainSample(0);
         memStepCtx_t stepCtx = {
             .model = MODEL_CHAIN(model, MODEL_SIZE),
@@ -1107,12 +1110,12 @@ int main(void) {
         };
         report.stack_peak_b = memInstrumentStackPeakBytes(&stepCtx, 1u << 20);
         freeSample(stepSample);
-
-        report.heap_peak_b = memProfilePeakBytes();
-        report.rss_peak_kb = memProfileRssPeakKb();
-        memInstrumentFinalize(&report);
-        memInstrumentPrintReconciliation(&report);
     }
+
+    report.heap_peak_b = memProfilePeakBytes();
+    report.rss_peak_kb = memProfileRssPeakKb();
+    memInstrumentFinalize(&report);
+    memInstrumentPrintReconciliation(&report);
 #endif
 
     if (g_logFile != NULL) {
@@ -1121,10 +1124,8 @@ int main(void) {
                 "\"test_auc\": null}",
                 (double)testStats.loss, (double)testStats.accuracy);
 #ifdef ODT_MEM_PROFILE
-        if (!nonFinite) {
-            fprintf(g_logFile, ",\n  \"memory\": ");
-            memInstrumentEmitJson(g_logFile, &report);
-        }
+        fprintf(g_logFile, ",\n  \"memory\": ");
+        memInstrumentEmitJson(g_logFile, &report);
 #endif
         fprintf(g_logFile, "\n}\n");
         fclose(g_logFile);

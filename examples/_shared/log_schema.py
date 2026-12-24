@@ -178,7 +178,7 @@ class MemoryLog(TypedDict):
     wire_overhead_b: NotRequired[int]  # live forward-wire exponents + peak dx pair
     mcu_total_b: int  # sum of the eleven categories (legacy logs: seven)
     heap_peak_b: int  # instrumented: memProfilePeakBytes()
-    stack_peak_b: int  # instrumented: measurePeakStackBytes() on one step
+    stack_peak_b: int | None  # instrumented: measurePeakStackBytes() on one step; None: a diverged c-sym-packed run, which skips the probe
     rss_peak_kb: int  # instrumented: memProfileRssPeakKb() (KiB)
     reconciliation_gap_b: int  # heap_peak_b - mcu_total_b (signed)
     # Remat scheduler (#4), from rematReport_t; present iff config.remat_storage is.

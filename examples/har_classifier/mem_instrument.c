@@ -302,12 +302,18 @@ void memInstrumentEmitJson(FILE *f, const memReport_t *r) {
         "\"optstate_analytic_b\": %zu, \"optstate_overhead_b\": %zu, "
         "\"activations_b\": %zu, \"wire_overhead_b\": %zu, \"io_b\": %zu, "
         "\"pool_backward_b\": %zu, \"dx_peak_b\": %zu, \"mcu_total_b\": %zu, "
-        "\"heap_peak_b\": %zu, \"stack_peak_b\": %zu, \"rss_peak_kb\": %zu, "
-        "\"reconciliation_gap_b\": %ld",
+        "\"heap_peak_b\": %zu, ",
         r->dataset_b, r->params_grads_b, r->optstate_b, r->params_b, r->group_overhead_b,
         r->grads_b, r->grad_overhead_b, r->optstate_analytic_b, r->optstate_overhead_b,
         r->activations_b, r->wire_overhead_b, r->io_b, r->pool_backward_b, r->dx_peak_b,
-        r->mcu_total_b, r->heap_peak_b, r->stack_peak_b, r->rss_peak_kb, r->reconciliation_gap_b);
+        r->mcu_total_b, r->heap_peak_b);
+    if (r->stackProbeSkipped) {
+        fputs("\"stack_peak_b\": null, ", f);
+    } else {
+        fprintf(f, "\"stack_peak_b\": %zu, ", r->stack_peak_b);
+    }
+    fprintf(f, "\"rss_peak_kb\": %zu, \"reconciliation_gap_b\": %ld", r->rss_peak_kb,
+            r->reconciliation_gap_b);
     if (r->hasRemat) {
         fprintf(f,
                 ", \"wires_peak_b\": %zu, \"activations_peak_b\": %zu, \"arena_b\": %zu, "

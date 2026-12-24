@@ -361,11 +361,16 @@ shape the knobs ask for), `GRAD` (every grad, and its accumulate rounding), `STA
 (every momentum buffer, and the write-back rounding), `INITIAL_LOSS` (untrained loss
 near ln 6, as in `train_c_sym`), and on the first training step `WIRE` (every forward
 and dx wire, the FLOAT32 head included). A non-finite train or test loss exits 3
-after the JSON log is written; a scale that leaves the dyadic range stops in the
-library with exit 1 and an `odtScale...` message (or `not a positive normal float`).
-Such library stops print on stdout, wrapped in ANSI color codes, with stderr empty,
-and leave `LOG_PATH` an incomplete, unparseable JSON: key on the exit code, not on
-stderr or the log. `EPOCHS=0` trains no step, so it prints no `WIRE` line.
+after the JSON log is written. In the memory build (`examples_memprofile`) that log
+keeps its `memory` block with `stack_peak_b` null: the stack probe runs one more
+training step, which a diverged model could stop inside the library, so the run skips
+it. `rss_peak_kb` then lacks the probe's painted stack region; `heap_peak_b` lacks
+the probe step's allocations, which matters only if no training step ran. A scale
+that leaves the dyadic range stops in the library with exit 1 and an `odtScale...`
+message (or `not a positive normal float`). Such library stops print on stdout,
+wrapped in ANSI color codes, with stderr empty, and leave `LOG_PATH` an incomplete,
+unparseable JSON: key on the exit code, not on stderr or the log. `EPOCHS=0` trains
+no step, so it prints no `WIRE` line.
 
 With packed SYM grads and momentum the SGD update runs chunk by chunk on a bounded
 stack; ASYM targets and FLOAT32 grads with FLOAT32 momentum take the full-tensor

@@ -59,7 +59,10 @@ typedef struct memReport {
     /* Instrumented process-level anchors. */
     size_t heap_peak_b;  /* memProfilePeakBytes() */
     size_t stack_peak_b; /* measurePeakStackBytes() on one training step */
-    size_t rss_peak_kb;  /* memProfileRssPeakKb() */
+    size_t rss_peak_kb;  /* memProfileRssPeakKb(); counts the stack probe's painted region */
+    /* Set by a trainer that skips the stack probe (a diverged model, whose training step can
+     * stop inside the library): stack_peak_b is then logged as null. */
+    bool stackProbeSkipped;
 
     /* heap_peak_b - mcu_total_b. RECORDED, never massaged (integrity rule). */
     long reconciliation_gap_b;

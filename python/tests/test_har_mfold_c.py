@@ -1,4 +1,5 @@
-"""train_c's MFOLD knob (momentum folding, optimizerSetMomentumFold).
+"""The MFOLD knob (momentum folding, optimizerSetMomentumFold) of train_c and train_c_bfp
+(train_c_sym_packed's cases live in test_har_sym_packed_c.py).
 
 Runs the `examples` binary (and the `examples_memprofile` one for the memory test); build them
 first, since a stale binary tests old code. Skipped when absent: the Python CI job does not build
@@ -20,6 +21,11 @@ from examples._shared.log_schema import load_log  # noqa: E402
 
 BINARY = REPO_ROOT / "build/examples/examples/har_classifier/train_c_har_classifier"
 MEM_BINARY = REPO_ROOT / "build/examples_memprofile/examples/har_classifier/train_c_har_classifier"
+BFP_BINARY = REPO_ROOT / "build/examples/examples/har_classifier/train_c_har_classifier_bfp"
+BFP_MEM_BINARY = (REPO_ROOT
+                  / "build/examples_memprofile/examples/har_classifier/train_c_har_classifier_bfp")
+# BFP grads with FLOAT32 params' head: the configuration MFOLD=b folds (BFP_STATE stays 0).
+BFP_FOLD = {"BFP_HEAD": "float", "BFP_GRADS": "1"}
 # Train 200 rows at batch 64 = 3 steps (the loader drops the last partial batch).
 ROWS = {"train": 200, "val": 64, "test": 64}
 
@@ -107,3 +113,40 @@ def test_train_c_mfold_b_frees_the_state_in_the_memory_report(run_dir):
     assert unfolded["optstate_analytic_b"] > 0
     # The heap-measured window loses at least the freed payload (plus the state tensors' headers).
     assert unfolded["optstate_b"] - folded["optstate_b"] >= unfolded["optstate_analytic_b"]
+
+
+@pytest.mark.skipif(not BFP_BINARY.exists(), reason=f"{BFP_BINARY} not built")
+def test_bfp_mfold_b_runs(run_dir):
+    r = _run(run_dir, BFP_BINARY, MFOLD="b", EPOCHS="2", **BFP_FOLD)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "STATE GATE PASS: state=folded (no momentum state)" in r.stdout.splitlines()
+    assert "grads=BFP per-tensor" in r.stdout
+    assert _config_line(r.stdout).endswith(" mfold=b")
+    freed = [line for line in r.stdout.splitlines() if line.startswith("MFOLD=b freed_state_bytes=")]
+    assert len(freed) == 1 and int(freed[0].split("=")[-1]) > 0, r.stdout
+    log = load_log(run_dir / "c.json")
+    assert log["config"]["mfold"] == "b"
+    assert len(log["epochs"]) == 2
+    assert all(math.isfinite(e["train_loss"]) for e in log["epochs"])
+    assert math.isfinite(log["final"]["test_loss"])
+
+
+@pytest.mark.skipif(not BFP_BINARY.exists(), reason=f"{BFP_BINARY} not built")
+def test_bfp_mfold_b_rejects_bfp_state(run_dir):
+    r = _run(run_dir, BFP_BINARY, MFOLD="b", BFP_STATE="1", **BFP_FOLD)
+    assert r.returncode == 1, (r.returncode, r.stderr)
+    assert "MFOLD" in r.stderr and "BFP_STATE" in r.stderr, r.stderr
+    assert not (run_dir / "c.json").exists(), "a rejected run must not start a log"
+
+
+@pytest.mark.skipif(not BFP_MEM_BINARY.exists(), reason=f"{BFP_MEM_BINARY} not built")
+def test_bfp_mfold_b_frees_the_state_in_the_memory_report(run_dir):
+    r = _run(run_dir, binary=BFP_MEM_BINARY, MFOLD="b", **BFP_FOLD)
+    assert r.returncode == 0, r.stdout + r.stderr
+    folded = load_log(run_dir / "c.json")["memory"]
+    r = _run(run_dir, binary=BFP_MEM_BINARY, **BFP_FOLD)
+    assert r.returncode == 0, r.stdout + r.stderr
+    unfolded = load_log(run_dir / "c.json")["memory"]
+    assert folded["optstate_analytic_b"] == 0
+    assert unfolded["optstate_analytic_b"] > 0
+    assert folded["optstate_b"] < unfolded["optstate_b"]

@@ -325,13 +325,13 @@ boundary Relu.c                 reluForward                  Comparison.c       
 boundary Relu.c                 reluForward                  Relu.c              reluForwardCodes                       SYM_INT32 arm of the ReLU forward: the wire is BFP
 boundary Sgd.c                  sgdStepM                     UpdateOp.c          executeUpdateOp                        update op of the non-BFP storage arms (FLOAT32 / SYM / ASYM param or state): bfp8full's params, grads and momentum states are BFP, so every parameter takes sgdMomentumStoreBfp then sgdParamUpdateBfp (roots); not in the step trace
 boundary Sgd.c                  sgdStepM                     Sgd.c               sgdRejectIntegerWeightDecay            cold reject of integer weight decay (exits): bfp8full has none (FULL gate optimizer check)
-boundary Sgd.c                  sgdStepM                     Sgd.c               sgdStepFolded                          momentum folding (MFOLD_B): bfp8full never folds, its configs keep the BFP momentum state (BFP_STATE=1)
+boundary Sgd.c                  sgdStepM                     Sgd.c               sgdStepFolded                          momentum folding (MFOLD_B): bfp8full never folds (its configs set BFP_STATE=1, which train_c_bfp rejects with MFOLD=b)
 boundary Softmax.c              softmaxBackward              Softmax.c           bfpRequireNoBfpWire                    standalone Softmax backward: HAR never runs it (CrossEntropy's combined p - y replaces it)
 boundary Softmax.c              softmaxBackward              Softmax.c           softmaxVjpRows                         standalone Softmax backward: HAR never runs it (CrossEntropy's combined p - y replaces it)
 boundary TrainingBatchDefault.c trainingBatchDefault         TrainingBatchDefault.c trainingBatchStacked                   micro-batch m > 1 path: HAR trains at m = 1
 boundary TrainingEpochDefault.c trainingEpochDefault         LrScheduler.c       lrSchedulerStep                        per-optimizer-step LR schedule (perStepLr): NULL unless trainingRunOptions_t.lrStepPerOptimizerStep, which the HAR trainer never sets; bfp8full runs LR_SCHEDULE=none
-boundary TrainingEpochDefault.c trainingEpochDefault         OptimizerApi.c      optimizerFoldDecay                     momentum folding (MFOLD_B): bfp8full never folds, its configs keep the BFP momentum state (BFP_STATE=1)
-boundary TrainingEpochDefault.c trainingEpochDefault         OptimizerApi.c      optimizerSetFoldDivisor                momentum folding (MFOLD_B): bfp8full never folds, its configs keep the BFP momentum state (BFP_STATE=1)
+boundary TrainingEpochDefault.c trainingEpochDefault         OptimizerApi.c      optimizerFoldDecay                     momentum folding (MFOLD_B): bfp8full never folds (its configs set BFP_STATE=1, which train_c_bfp rejects with MFOLD=b)
+boundary TrainingEpochDefault.c trainingEpochDefault         OptimizerApi.c      optimizerSetFoldDivisor                momentum folding (MFOLD_B): bfp8full never folds (its configs set BFP_STATE=1, which train_c_bfp rejects with MFOLD=b)
 #
 # ---- Executed on the step (har_train_step_trace.txt), walked by no root ------
 # The roots file's `trace` line: every <translation unit, function> of the

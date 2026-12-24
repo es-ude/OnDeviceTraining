@@ -439,6 +439,7 @@ target_link_libraries(train_c_sym_packed PRIVATE
 
         Sgd
         SgdApi
+        OptimizerApi
 
         InferenceApi
 
@@ -515,6 +516,7 @@ target_link_libraries(train_c_har_classifier_bfp PRIVATE
 
         Sgd
         SgdApi
+        OptimizerApi
 
         InferenceApi
 

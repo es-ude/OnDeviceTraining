@@ -199,6 +199,7 @@ def test_no_val_never_touches_val_files(val_files, data_dir, tmp_path):
     ("SEED", "-1"),
     ("EPOCHS", "-1"),
     ("LOG_CODE_MOVEMENT", "2"),
+    ("MFOLD", "a"),
 ])
 def test_env_fails_closed(knob, value, data_dir, tmp_path):
     r = _run(tmp_path, data_dir, **{knob: value})
@@ -253,3 +254,66 @@ def test_memory_block_keys(dtype, packing, data_dir, tmp_path):
         assert memory["grad_overhead_b"] > 0 and memory["optstate_overhead_b"] > 0
     else:
         assert memory["grad_overhead_b"] == 0 and memory["optstate_overhead_b"] == 0
+
+
+# MFOLD=b: the momentum lives in the grad buffer, the state is freed (PACK_S=0 required).
+FOLDED_STATE = "GATES PASS: STATE state=folded (no momentum state) "
+
+
+def _freed_state_bytes(stdout: str) -> int:
+    lines = [line for line in stdout.splitlines() if line.startswith("MFOLD=b freed_state_bytes=")]
+    assert len(lines) == 1, stdout
+    return int(lines[0].split("=")[-1])
+
+
+@pytest.mark.parametrize("rounding", ["sr", "det"])
+@pytest.mark.parametrize("dtype", ["sym", "asym"])
+def test_mfold_b_packed_grads(dtype, rounding, data_dir, tmp_path):
+    r = _run(tmp_path, data_dir, PACK_DTYPE=dtype, SYM_BITS="8", PACK_A="1", PACK_G="1",
+             PACK_S="0", MFOLD="b", SYM_ROUNDING=rounding, EPOCHS="2")
+    assert r.returncode == 0, r.stdout + r.stderr
+    for gate in GATES:
+        _gate_line(r.stdout, gate)
+    assert _gate_line(r.stdout, "STATE").startswith(FOLDED_STATE + f"write_back={rounding}")
+    assert f"grads={dtype}@8 per-tensor " in _gate_line(r.stdout, "GRAD")
+    assert _freed_state_bytes(r.stdout) > 0
+    pairs = _config_line(r.stdout)
+    assert [k for k, _ in pairs] == CONFIG_KEYS + ["mfold"]
+    assert dict(pairs)["mfold"] == "b"
+    log = load_log(tmp_path / "run.json")
+    assert log["config"]["mfold"] == "b"
+    assert len(log["epochs"]) == 2
+    assert all(math.isfinite(e["train_loss"]) for e in log["epochs"])
+    assert math.isfinite(log["final"]["test_loss"])
+
+
+def test_mfold_b_float_grads(data_dir, tmp_path):
+    """PACK_G=0 keeps FLOAT32 grads, which fold too."""
+    r = _run(tmp_path, data_dir, PACK_G="0", PACK_S="0", MFOLD="b")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert _gate_line(r.stdout, "STATE").startswith(FOLDED_STATE)
+    assert "grads=FLOAT32 " in _gate_line(r.stdout, "GRAD")
+
+
+@pytest.mark.parametrize("pack_s", [{"PACK_S": "1"}, {}], ids=["given", "default"])
+def test_mfold_b_rejects_pack_s(pack_s, data_dir, tmp_path):
+    """A packed momentum state does not exist under MFOLD=b; PACK_S defaults to 1, so MFOLD=b
+    alone stops too."""
+    r = _run(tmp_path, data_dir, MFOLD="b", **pack_s)
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "MFOLD" in r.stderr and "PACK_S" in r.stderr, r.stderr
+    assert not (tmp_path / "run.json").exists(), "a rejected run must not start a log"
+
+
+@pytest.mark.skipif(not MEM_BINARY.exists(), reason=f"{MEM_BINARY} not built")
+def test_mfold_b_frees_the_state_in_the_memory_report(data_dir, tmp_path):
+    knobs = {"PACK_A": "1", "PACK_G": "1", "PACK_S": "0"}
+    r = _run(tmp_path, data_dir, binary=MEM_BINARY, MFOLD="b", **knobs)
+    assert r.returncode == 0, r.stdout + r.stderr
+    folded = load_log(tmp_path / "run.json")["memory"]
+    r = _run(tmp_path, data_dir, binary=MEM_BINARY, **knobs)
+    assert r.returncode == 0, r.stdout + r.stderr
+    unfolded = load_log(tmp_path / "run.json")["memory"]
+    assert folded["optstate_analytic_b"] == 0
+    assert unfolded["optstate_analytic_b"] > 0
+    assert folded["optstate_b"] < unfolded["optstate_b"]

@@ -14,7 +14,8 @@
  *     logits wire, writes FLOAT32 probabilities, and CrossEntropy's p - y lands on a FLOAT32
  *     loss-grad wire.
  *   - grads (PACK_G) and the momentum state (PACK_S): per tensor in PACK_DTYPE at SYM_BITS, or
- *     FLOAT32.
+ *     FLOAT32. MFOLD=b folds the momentum into the grad buffer (optimizerSetMomentumFold): no
+ *     momentum state, so it needs PACK_S=0.
  *   - rounding (SYM_ROUNDING) reaches every training-side write: the dx packs through
  *     propLossMath, the optimizer write-backs through optimizerSetWriteBackRounding, and the grad
  *     accumulate through the grad template, because the accumulate epilogue rounds by the target
@@ -52,6 +53,7 @@
 #include "LossFunction.h"
 #include "NPYLoaderApi.h"
 #include "Optimizer.h"
+#include "OptimizerApi.h"
 #include "Pool1dApi.h"
 #include "Quantization.h"
 #include "QuantizationApi.h"
@@ -125,6 +127,8 @@ typedef struct packedConfig {
     bool trackMovement;
     const char *logPath;
     bool noVal;
+    momentumFold_t mfold;
+    bool mfoldSet; /* only a given MFOLD calls optimizerSetMomentumFold */
 } packedConfig_t;
 
 static packedConfig_t g_cfg;
@@ -200,6 +204,7 @@ static void requireFixedKnob(const char *name, const char *fixed) {
 
 static void parseConfig(void) {
     g_cfg.noVal = harNoVal();
+    g_cfg.mfold = harMomentumFold(&g_cfg.mfoldSet);
 
     const char *dtype = envValue("PACK_DTYPE");
     if (dtype == NULL || strcmp(dtype, "sym") == 0) {
@@ -235,6 +240,11 @@ static void parseConfig(void) {
     g_cfg.packA = envFlag("PACK_A", true);
     g_cfg.packG = envFlag("PACK_G", true);
     g_cfg.packS = envFlag("PACK_S", true);
+    if (g_cfg.mfold == MFOLD_B && g_cfg.packS) {
+        fprintf(stderr, "ERROR: MFOLD=b keeps the momentum in the gradient buffer; PACK_S has no "
+                        "state to set (PACK_S=0 is required, its default is 1)\n");
+        exit(1);
+    }
 
     const char *rounding = envValue("SYM_ROUNDING");
     if (rounding == NULL || strcmp(rounding, "sr") == 0) {
@@ -569,6 +579,25 @@ static int tensorGate(layer_t **model, bool isGrad) {
 /* STATE: one momentum buffer per param tensor, per tensor in PACK_DTYPE at SYM_BITS under
  * PACK_S=1, FLOAT32 otherwise; the write-backs round by the training rounding. */
 static int stateGate(const optimizer_t *optim) {
+    if (g_cfg.mfold == MFOLD_B) {
+        int fails = 0;
+        if (optim->states != NULL) {
+            fprintf(stderr, "GATE FAIL: MFOLD=b left a momentum state allocated\n");
+            fails++;
+        }
+        if (optim->writeBackRounding != g_cfg.rounding) {
+            fprintf(stderr, "GATE FAIL: optimizer write-back rounding %d, expected %s\n",
+                    (int)optim->writeBackRounding, g_cfg.roundingStr);
+            fails++;
+        }
+        if (fails != 0) {
+            return 2;
+        }
+        fprintf(stdout, "GATES PASS: STATE state=folded (no momentum state) write_back=%s\n",
+                g_cfg.roundingStr);
+        fflush(stdout);
+        return 0;
+    }
     if (optim->states == NULL) {
         fprintf(stderr, "GATE FAIL: the optimizer has no momentum state\n");
         return 2;
@@ -866,12 +895,16 @@ static void writeLogHeader(const groupLogInfo_t *gi, size_t trainRows, size_t st
             "\"train_rows\": %zu, \"steps_per_epoch\": %zu, \"test_rows\": %zu, \"no_val\": %d, "
             "\"groups_resolved\": {\"conv1\": [%zu, %zu], \"conv2\": [%zu, %zu], "
             "\"conv3\": [%zu, %zu], \"linear\": [%zu, %zu]}, "
-            "\"group_overhead_b\": %zu},\n  \"epochs\": [\n",
+            "\"group_overhead_b\": %zu",
             g_cfg.dtypeStr, g_cfg.bits, g_cfg.packA, g_cfg.packG, g_cfg.packS, g_cfg.roundingStr,
             g_cfg.epochs, g_cfg.seed, (double)g_cfg.lr, (double)g_cfg.momentum, BATCH, MICRO_BATCH,
             trainRows, stepsPerEpoch, testRows, g_cfg.noVal ? 1 : 0, gi->conv1.numGroups,
             gi->conv1.groupSize, gi->conv2.numGroups, gi->conv2.groupSize, gi->conv3.numGroups,
             gi->conv3.groupSize, gi->linear.numGroups, gi->linear.groupSize, gi->overheadBytes);
+    if (g_cfg.mfoldSet) {
+        fprintf(g_logFile, ", \"mfold\": \"%s\"", harMomentumFoldName(g_cfg.mfold));
+    }
+    fprintf(g_logFile, "},\n  \"epochs\": [\n");
     fflush(g_logFile);
 }
 
@@ -890,6 +923,9 @@ static size_t gradMetadataBytes(const optimizer_t *o) {
 }
 
 static size_t stateMetadataBytes(const optimizer_t *o) {
+    if (o->states == NULL) {
+        return 0;
+    }
     size_t bytes = 0;
     for (size_t i = 0; i < o->sizeStates; i++) {
         for (size_t j = 0; j < o->states[i]->statesPerParameter; j++) {
@@ -943,10 +979,14 @@ int main(void) {
     fprintf(stdout,
             "CONFIG pack_dtype=%s sym_bits=%d group_mode=%s pack_a=%d pack_g=%d pack_s=%d "
             "sym_rounding=%s epochs=%d seed=%u lr=%.6f momentum=%.3f train_rows=%zu "
-            "steps_per_epoch=%zu test_rows=%zu\n",
+            "steps_per_epoch=%zu test_rows=%zu",
             g_cfg.dtypeStr, g_cfg.bits, "channel", g_cfg.packA, g_cfg.packG, g_cfg.packS,
             g_cfg.roundingStr, g_cfg.epochs, g_cfg.seed, (double)g_cfg.lr, (double)g_cfg.momentum,
             trainRows, stepsPerEpoch, testRows);
+    if (g_cfg.mfoldSet) {
+        fprintf(stdout, " mfold=%s", harMomentumFoldName(g_cfg.mfold));
+    }
+    fprintf(stdout, "\n"); /* keys set only by an optional knob go before this newline */
     fflush(stdout);
 
     layer_t *model[MODEL_SIZE];
@@ -984,11 +1024,17 @@ int main(void) {
         g_cfg.lr, g_cfg.momentum, /*weightDecay*/ 0.0f, &MODEL_CHAIN(model, MODEL_SIZE), momentumQ,
         (arithmetic_t){.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY});
     freeQuantization(momentumQ);
+    /* Inside the optimizer's memory window, so optstate_b excludes the freed state. */
+    size_t foldFreedBytes = g_cfg.mfoldSet ? optimizerSetMomentumFold(sgd, g_cfg.mfold) : 0;
     /* One call covers the param and the momentum-state write-backs. */
     optimizerSetWriteBackRounding(sgd, g_cfg.rounding);
 #ifdef ODT_MEM_PROFILE
     size_t markAfterOpt = memProfileMark();
 #endif
+    if (g_cfg.mfoldSet) {
+        fprintf(stdout, "MFOLD=%s freed_state_bytes=%zu\n", harMomentumFoldName(g_cfg.mfold),
+                foldFreedBytes);
+    }
     if (stateGate(sgd) != 0) {
         return 2;
     }

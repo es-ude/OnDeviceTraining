@@ -35,6 +35,8 @@
  * (both heads) rounds by the loss-grad wire's template, built with the same training-side mode.
  *   - grads / momentum: FLOAT32 by default; BFP_GRADS=1 / BFP_STATE=1 opt
  *     into per-tensor BFP storage (grouped BFP grads are rejected upstream).
+ *     MFOLD=b folds the momentum into the grad buffer (optimizerSetMomentumFold):
+ *     no momentum state, so it is rejected together with BFP_STATE=1.
  *   - optimizer: SGD-M via optimizerStep; updateMath FLOAT32 (#310).
  *   - the full-integer path (native math, BFP wires, BFP_GRADS=1 BFP_STATE=1;
  *     the bfp8full configs): the FULL gate checks at init that every layer
@@ -45,7 +47,7 @@
  * BFP_WEIGHT_BLOCK BFP_WIRE_BLOCK BFP_MATH BFP_GRADS BFP_STATE BFP_ROUNDING
  * (examples/_shared/param_gate.h)
  * + LR MOMENTUM EPOCHS SEED LR_SCHEDULE LR_MIN LOG_PATH
- * LOG_CODE_MOVEMENT (inherited) + NO_VAL HAR_DATA_DIR (har_env.h). The SYM-only
+ * LOG_CODE_MOVEMENT (inherited) + NO_VAL HAR_DATA_DIR MFOLD (har_env.h). The SYM-only
  * knobs are ignored with a WARN. */
 
 #include <errno.h>
@@ -77,6 +79,7 @@
 #include "MaxPool1d.h"
 #include "NPYLoaderApi.h"
 #include "Optimizer.h"
+#include "OptimizerApi.h"
 #include "Pool1dApi.h"
 #include "QuantLayerApi.h"
 #include "Quantization.h"
@@ -144,6 +147,9 @@ static int g_useCosine = 0;         /* LR_SCHEDULE=cosine */
 static float g_lrMin = 0.0f;        /* LR_MIN (cosine floor) */
 static optimizer_t *g_optim = NULL; /* for per-epoch LR logging in epochCallback */
 static bool g_noVal = false;        /* NO_VAL: no val split, no per-epoch evaluation */
+/* MFOLD: off | b; given or not (only a given MFOLD calls optimizerSetMomentumFold). */
+static momentumFold_t g_mfold = MFOLD_OFF;
+static bool g_mfoldSet = false;
 
 static bfpSweepConfig_t g_cfg;
 
@@ -671,6 +677,14 @@ static void paramGateSink(void *ctxVoid, size_t layerIdx, layerType_t layerType,
 /* STATE gate (new for BFP: state dtype is a sweep axis). Every momentum buffer
  * is FLOAT32 (BFP_STATE=0) or per-tensor BFP at (m, e) (BFP_STATE=1); 8 total. */
 static int stateGate(optimizer_t *optim) {
+    if (g_mfold == MFOLD_B) {
+        if (optim->states != NULL) {
+            fprintf(stderr, "GATE FAIL: MFOLD=b left a momentum state allocated\n");
+            return 2;
+        }
+        fprintf(stdout, "STATE GATE PASS: state=folded (no momentum state)\n");
+        return 0;
+    }
     if (optim->states == NULL) {
         fprintf(stderr, "GATE FAIL: optimizer has no momentum state (MOMENTUM must be > 0)\n");
         return 2;
@@ -1280,9 +1294,16 @@ int main(int argc, char **argv) {
         exit(1);
     }
     g_noVal = harNoVal();
+    g_mfold = harMomentumFold(&g_mfoldSet);
     const char *cfgErr = bfpSweepConfigFromEnv(&g_cfg);
     if (cfgErr != NULL) {
         fprintf(stderr, "%s\n", cfgErr);
+        exit(1);
+    }
+    /* This also keeps the full-integer path (it needs BFP_STATE=1) unfolded. */
+    if (g_mfold == MFOLD_B && g_cfg.bfpState) {
+        fprintf(stderr, "ERROR: MFOLD=b keeps the momentum in the gradient buffer; BFP_STATE has "
+                        "no state to set\n");
         exit(1);
     }
     static const struct {
@@ -1360,10 +1381,14 @@ int main(int argc, char **argv) {
     fprintf(stdout,
             "CONFIG mantissa_bits=%u exponent_bits=%u weight_block=%s wire_block=%s bfp_math=%s "
             "bfp_grads=%d bfp_state=%d bfp_rounding=%s bfp_head=%s lr=%.6f momentum=%.6f "
-            "epochs=%d seed=%u train_rows=%zu steps_per_epoch=%zu test_rows=%zu\n",
+            "epochs=%d seed=%u train_rows=%zu steps_per_epoch=%zu test_rows=%zu",
             g_cfg.mantissaBits, g_cfg.exponentBits, g_cfg.weightBlockStr, g_cfg.wireBlockStr,
             mathStr, (int)g_cfg.bfpGrads, (int)g_cfg.bfpState, roundingStr, headStr, (double)g_lr,
             (double)g_momentum, g_epochs, g_seed, trainRows, stepsPerEpoch, testRows);
+    if (g_mfoldSet) {
+        fprintf(stdout, " mfold=%s", harMomentumFoldName(g_mfold));
+    }
+    fprintf(stdout, "\n"); /* keys set only by an optional knob go before this newline */
 
     if (fullIntegerPath() && fullGateDataset() != 0) {
         return 2;
@@ -1445,12 +1470,18 @@ int main(int argc, char **argv) {
         g_lr, g_momentum, /*weightDecay*/ 0.0f, &MODEL_CHAIN(model, g_modelSize), momentumQ,
         (arithmetic_t){.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY});
     freeQuantization(momentumQ);
+    /* Inside the optimizer's memory window, so optstate_b excludes the freed state. */
+    size_t foldFreedBytes = g_mfoldSet ? optimizerSetMomentumFold(sgd, g_mfold) : 0;
     /* ONE call covers the param write-back AND the momentum-state write-back
      * (Sgd.c runs both update ops with writeBackRounding as the op rounding). */
     optimizerSetWriteBackRounding(sgd, trainingSideRounding());
 #ifdef ODT_MEM_PROFILE
     size_t markAfterOpt = memProfileMark(); /* optstate_b = delta */
 #endif
+    if (g_mfoldSet) {
+        fprintf(stdout, "MFOLD=%s freed_state_bytes=%zu\n", harMomentumFoldName(g_mfold),
+                foldFreedBytes);
+    }
     if (stateGate(sgd) != 0) {
         return 2;
     }
@@ -1498,6 +1529,9 @@ int main(int argc, char **argv) {
                     groupInfo.conv1.groupSize, groupInfo.conv2.numGroups, groupInfo.conv2.groupSize,
                     groupInfo.conv3.numGroups, groupInfo.conv3.groupSize,
                     groupInfo.linear.numGroups, groupInfo.linear.groupSize);
+            if (g_mfoldSet) {
+                fprintf(g_log_file, "\"mfold\": \"%s\", ", harMomentumFoldName(g_mfold));
+            }
             if (g_cfg.wireMode != WIRE_BLOCK_FLOAT) {
                 fputs("\"wires_resolved\": ", g_log_file);
                 emitWiresResolved(g_log_file);

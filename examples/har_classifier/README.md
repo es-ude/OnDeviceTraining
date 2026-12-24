@@ -201,7 +201,7 @@ machine-read), and `train_c_har_classifier_bfp --write-bfp-data` prints none eit
 The JSON `config` mirrors the split as `train_rows`, `steps_per_epoch`, `test_rows`
 and `no_val` (0/1).
 
-### Momentum folding (`MFOLD`, `train_c`)
+### Momentum folding (`MFOLD`: `train_c`, `train_c_bfp`, `train_c_sym_packed`)
 
 `MFOLD=b` trains SGD with momentum without a momentum state: the trainer calls
 `optimizerSetMomentumFold(sgd, MFOLD_B)` right after creating the optimizer, which frees
@@ -226,6 +226,26 @@ memory report (`examples_memprofile`) `optstate_analytic_b` is 0 under `MFOLD=b`
 `optstate_b` still counts the optimizer's own bookkeeping. The memory build's stack
 probe steps once after training, so `MFOLD=b EPOCHS=0` stops there: a folded step
 needs the batch divisor that only a trained batch sets.
+
+The same knob works in `train_c_har_classifier_bfp` and `train_c_sym_packed`, with
+their quantized gradient buffers:
+
+- `train_c_bfp` with `BFP_GRADS=1`: the BFP gradient buffer decays by the integer
+  momentum scalar (`MOMENTUM` must lie in (0, 1]), rounded by `BFP_ROUNDING` on the
+  parameter's scale stream; with `BFP_GRADS=0` the FLOAT32 buffer multiplies.
+  `MFOLD=b BFP_STATE=1` stops the run (exit 1): there is no momentum state whose
+  storage `BFP_STATE` could set, so the full-integer path (it needs `BFP_STATE=1`)
+  never folds.
+- `train_c_sym_packed` with `PACK_G=1`: the packed SYM/ASYM gradient buffer decays by
+  folding the momentum into its per-tensor scale (codes untouched); with `PACK_G=0` the
+  FLOAT32 buffer multiplies. `MFOLD=b` needs `PACK_S=0` for the same reason, and since
+  `PACK_S` defaults to `1`, `MFOLD=b` alone stops the run (exit 1).
+
+Both print the same `MFOLD=... freed_state_bytes=...` line, ` mfold=...` CONFIG key and
+JSON `"mfold"`; their STATE gate line reports `state=folded (no momentum state)`
+(`STATE GATE PASS: ...` in `train_c_bfp`, `GATES PASS: STATE ...` in
+`train_c_sym_packed`). Folding a packed gradient relies on its layers accumulating
+with `OUT_ACC_DYNAMIC_RESCALE`, which both trainers use.
 
 ## Packed-SYM weight trainer
 
@@ -274,6 +294,7 @@ FLOAT32 compute. `train_c_sym.c` is unchanged.
 | `SEED`, `EPOCHS` | unsigned int, int >= 0 | `1`, `50` | |
 | `LOG_PATH`, `LOG_CODE_MOVEMENT` | path, `0`/`1` | unset, `0` | JSON log (`"impl": "c-sym-packed"`), `codes_changed_frac` per epoch (`-1.0` at epoch 0) |
 | `NO_VAL`, `HAR_DATA_DIR` | see above | | |
+| `MFOLD` | `off`, `b` | unset | momentum folding (see above); `b` needs `PACK_S=0` |
 
 The batch is fixed at 64 with one sample per forward/backward, one shuffle per run
 and the last partial batch dropped: `BATCH_SIZE`, `MICRO_BATCH`, `RESHUFFLE` and

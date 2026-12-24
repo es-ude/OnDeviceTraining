@@ -7,9 +7,9 @@
 #include "Dataset.h"
 #include "Optimizer.h"
 
-/* The data-split and momentum-folding knobs the HAR SGD trainers share. Each call re-reads the
- * environment, so call harNoVal() and harMomentumFold() once at the top of main(): a bad value
- * then stops the run before any file is opened or any log is started. */
+/* The data-split and momentum-folding knobs the HAR SGD trainers share, and their split check.
+ * Each knob call re-reads the environment, so call harNoVal() and harMomentumFold() once at the
+ * top of main(): a bad value then stops the run before any file is opened or any log is started. */
 
 /* NO_VAL: unset, "" or "0" -> false; "1" -> true; anything else exits 1 naming NO_VAL.
  * True means the run has no val split: it opens no val_* file and evaluates nothing per epoch. */
@@ -34,7 +34,9 @@ const char *harMomentumFoldName(momentumFold_t mode);
 /* Checks one split as npyLoad read it from <split>_x.npy and <split>_y.npy, before its labels are
  * one-hot encoded: both files hold the same number of samples (the loader fetches item and label
  * by one index) and every label is one INT32 in [0, numClasses) (any other value would encode as
- * an all-zero target and train silently). Exits 1 naming the split and the first defect. */
+ * an all-zero target and train silently). Exits 1 naming the split and the first defect. The BFP
+ * trainer's --write-bfp-data calls it before bfpDatasetOneHotLabels, which re-checks the labels;
+ * the duplicate keeps one error message for every trainer. */
 void harRequireSplit(const tensorArray_t *items, const tensorArray_t *labelsRaw, size_t numClasses,
                      const char *split);
 

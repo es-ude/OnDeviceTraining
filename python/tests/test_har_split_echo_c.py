@@ -1,4 +1,5 @@
-"""The HAR SGD trainers' split knobs (NO_VAL, HAR_DATA_DIR) and their CONFIG split echo.
+"""The HAR SGD trainers' split knobs (NO_VAL, HAR_DATA_DIR), their CONFIG split echo and their split
+checks (bad .npy splits, --write-bfp-data, mismatched .odta pairs).
 
 Runs the binaries of the `examples` preset; build them first, since a stale binary tests old code.
 Skipped when they are absent: the Python CI job does not build the examples. Every run reads a

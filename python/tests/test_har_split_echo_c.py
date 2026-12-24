@@ -181,23 +181,27 @@ def test_no_val_full_integer_path_writes_and_reads_no_val_split(run_dir):
     assert all(e["val_loss"] is None for e in log["epochs"])
 
 
-# defect -> (split, label 5 or None for a y file one row short, the error naming it); one defect
-# per split, since each split is checked at its own load. A short y file would make the loader
-# read past the label array; a label outside [0, 6) would train on an all-zero one-hot target.
+# defect -> (split, how its y file breaks, the error naming the split). Each split is checked at
+# its own load, so every split carries a defect. A short y file would make the loader read past
+# the label array; a label outside [0, 6) would train on an all-zero one-hot target; a float y file
+# would be read as int32 bit patterns.
 SPLIT_DEFECTS = {
-    "train_short_y": ("train", None, "train_x.npy has 200 samples but train_y.npy has 199"),
+    "train_short_y": ("train", "short", "train_x.npy has 200 samples but train_y.npy has 199"),
     "val_label_6": ("val", 6, "label 6 of sample 5 is outside [0, 6)"),
     "test_label_-1": ("test", -1, "label -1 of sample 5 is outside [0, 6)"),
+    "train_float_y": ("train", "float32", "sample 0 of train_y.npy is not one INT32 label"),
 }
 
 
 def _break_split(data: Path, defect: str) -> None:
-    split, label, _ = SPLIT_DEFECTS[defect]
+    split, how, _ = SPLIT_DEFECTS[defect]
     y = np.load(data / f"{split}_y.npy")
-    if label is None:
+    if how == "short":
         y = y[:-1]
+    elif how == "float32":
+        y = y.astype(np.float32)
     else:
-        y[5] = label
+        y[5] = how
     np.save(data / f"{split}_y.npy", y)
 
 

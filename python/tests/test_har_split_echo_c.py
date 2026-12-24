@@ -5,6 +5,7 @@ Skipped when they are absent: the Python CI job does not build the examples. Eve
 tiny random data dir through an absolute HAR_DATA_DIR and runs with cwd = a tmp dir, so nothing is
 written into the repository."""
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -90,6 +91,8 @@ def test_config_line_has_split_keys(trainer, run_dir):
     assert len(lines) == 1, lines
     assert [t.split("=", 1)[0] for t in lines[0].split()[1:]] == CONFIG_KEYS[trainer]
     config = _config_line(r.stdout)
+    for key in ("lr", "momentum"):
+        assert re.fullmatch(r"\d+\.\d{6}", config[key]), (key, config[key])
     assert (config["train_rows"], config["steps_per_epoch"], config["test_rows"]) == (
         "200", "3", "64")
     logged = load_log(run_dir / f"{trainer}.json")["config"]

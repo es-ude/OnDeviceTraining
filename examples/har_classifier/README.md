@@ -593,8 +593,9 @@ dtype, BFP config with the group exponents, packed payload). The reader treats t
 untrusted: the count is bounded by the bytes left, each payload by what the file still holds
 and 64 MiB per tensor, both before anything is allocated, and every stored exponent must fit
 its exponent width. A run of this path exits 1 if
-the files are missing, and the FULL gate's data check exits 2 if a sample is not in exactly
-`input.out`'s format or a label is not an exact BFP one-hot. Normalization is unchanged (raw
+the files are missing, and the FULL gate's data check exits 2 if a split's `_x.odta` and
+`_y.odta` hold different sample counts, a sample is not in exactly `input.out`'s format, or a
+label is not an exact BFP one-hot. Normalization is unchanged (raw
 UCI signals, as for every other config).
 
 ```

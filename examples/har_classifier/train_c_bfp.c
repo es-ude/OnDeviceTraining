@@ -418,20 +418,29 @@ static int writeBfpData(void) {
         fprintf(stderr, "--write-bfp-data: cannot create %s\n", dir);
         return 1;
     }
-    quantization_t *labelQ = bfpLabelTemplate();
+    /* Every split is checked before any .odta is written: a bad val or test split must not leave
+     * fresh train files next to stale ones from an earlier write. */
+    tensorArray_t *items[3] = {NULL, NULL, NULL};
+    tensorArray_t *classes[3] = {NULL, NULL, NULL};
+    char path[1024];
     for (size_t s = 0; s < 3; s++) {
         /* NO_VAL writes no val_*.odta; a stale one from an earlier write is never read. */
         if (g_noVal && strcmp(kSplits[s], "val") == 0) {
             continue;
         }
-        char path[1024];
         harSplitPath(path, sizeof(path), kSplits[s], "x");
-        tensorArray_t *items = npyLoad(path);
+        items[s] = npyLoad(path);
         harSplitPath(path, sizeof(path), kSplits[s], "y");
-        tensorArray_t *classes = npyLoad(path);
-        harRequireSplit(items, classes, NUM_CLASSES, kSplits[s]);
-        tensorArray_t *bfpItems = bfpDatasetConvert(items, g_inQ);
-        tensorArray_t *bfpLabels = bfpDatasetOneHotLabels(classes, NUM_CLASSES, labelQ);
+        classes[s] = npyLoad(path);
+        harRequireSplit(items[s], classes[s], NUM_CLASSES, kSplits[s]);
+    }
+    quantization_t *labelQ = bfpLabelTemplate();
+    for (size_t s = 0; s < 3; s++) {
+        if (items[s] == NULL) {
+            continue;
+        }
+        tensorArray_t *bfpItems = bfpDatasetConvert(items[s], g_inQ);
+        tensorArray_t *bfpLabels = bfpDatasetOneHotLabels(classes[s], NUM_CLASSES, labelQ);
         bfpDataPath(path, sizeof(path), kSplits[s], "x");
         tensorArrayWriteFile(path, bfpItems);
         bfpDataPath(path, sizeof(path), kSplits[s], "y");
@@ -440,8 +449,8 @@ static int writeBfpData(void) {
                 bfpItems->size, dir, kSplits[s]);
         freeTensorArray(bfpLabels);
         freeTensorArray(bfpItems);
-        freeTensorArray(classes);
-        freeTensorArray(items);
+        freeTensorArray(classes[s]);
+        freeTensorArray(items[s]);
     }
     freeQuantization(labelQ);
     return 0;
@@ -890,7 +899,12 @@ static void fullGateSplit(fullGateCtx_t *g, const char *split, const dataset_t *
     fullGateExpect(g, 0, what, badItems == 0 && d->items->size > 0);
     snprintf(what, sizeof(what), "dataset %s: %zu of %zu labels not an exact BFP one-hot", split,
              badLabels, d->labels->size);
-    fullGateExpect(g, 0, what, badLabels == 0 && d->labels->size == d->items->size);
+    fullGateExpect(g, 0, what, badLabels == 0);
+    /* The x and y .odta files are read separately and nothing ties their counts; training would
+     * index past the shorter array. */
+    snprintf(what, sizeof(what), "dataset %s: %s_x.odta has %zu samples but %s_y.odta has %zu",
+             split, split, d->items->size, split, d->labels->size);
+    fullGateExpect(g, 0, what, d->labels->size == d->items->size);
 }
 
 static int fullGateDataset(void) {

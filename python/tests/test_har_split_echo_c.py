@@ -218,15 +218,41 @@ def test_bad_split_stops_with_its_name(trainer, defect, run_dir):
     assert f"HAR split {split}: {message}" in r.stderr, r.stderr
 
 
+def _write_bfp_data(data: Path) -> subprocess.CompletedProcess:
+    env = {"PATH": os.environ.get("PATH", ""), "HAR_DATA_DIR": str(data), "BFP_HEAD": "float",
+           **FULL_INTEGER}
+    return subprocess.run([str(BIN_DIR / TRAINERS["bfp"]), "--write-bfp-data"], env=env,
+                          cwd=data.parent, capture_output=True, text=True, timeout=600)
+
+
 @pytest.mark.parametrize("defect", SPLIT_DEFECTS)
 def test_bad_split_stops_bfp_data_write(defect, run_dir):
-    """--write-bfp-data reads the same x/y pairs and must stop before writing a mismatched or
-    mislabelled .odta split."""
+    """--write-bfp-data reads the same x/y pairs and must stop before writing any .odta file: a
+    bad val or test split must not leave fresh train files next to stale ones from an earlier
+    write, since training reads whatever .odta files it finds."""
     _break_split(run_dir / "data", defect)
-    env = {"PATH": os.environ.get("PATH", ""), "HAR_DATA_DIR": str(run_dir / "data"),
-           "BFP_HEAD": "float", **FULL_INTEGER}
-    w = subprocess.run([str(BIN_DIR / TRAINERS["bfp"]), "--write-bfp-data"], env=env,
-                       cwd=run_dir, capture_output=True, text=True, timeout=600)
+    w = _write_bfp_data(run_dir / "data")
     split, _, message = SPLIT_DEFECTS[defect]
     assert w.returncode == 1, w.stdout + w.stderr
     assert f"HAR split {split}: {message}" in w.stderr, w.stderr
+    assert not list((run_dir / "data").glob("bfp_*/*.odta"))
+
+
+def test_full_integer_path_stops_on_mismatched_odta_pair(run_dir):
+    """The full-integer path reads x and y .odta files separately and nothing ties their counts,
+    so the FULL gate stops (exit 2, before training) on a pair whose sample counts differ (the
+    loader fetches item and label by one index) and names both counts."""
+    w = _write_bfp_data(run_dir / "data")
+    assert w.returncode == 0, w.stderr
+    short = run_dir / "short"
+    _write_data(short)
+    for xy in ("x", "y"):
+        np.save(short / f"train_{xy}.npy", np.load(short / f"train_{xy}.npy")[:-1])
+    w = _write_bfp_data(short)
+    assert w.returncode == 0, w.stderr
+    odta = "bfp_m8_e8_w16/train_y.odta"
+    (run_dir / "data" / odta).write_bytes((short / odta).read_bytes())
+    r = _run("bfp", run_dir, **FULL_INTEGER)
+    assert r.returncode == 2, r.stdout + r.stderr
+    assert "dataset train: train_x.odta has 200 samples but train_y.odta has 199" in r.stderr, (
+        r.stderr)

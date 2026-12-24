@@ -504,15 +504,16 @@ void testAccFixedSymIntoSymInt32OverflowAborts(void) {
     initSymInt32QConfig(HALF_AWAY, &arithQC);
     initSymInt32Quantization(&arithQC, &arith);
 
-    ASSERT_EXITS_WITH_FAILURE(executeOp(
-        &(opSpec_t){
-            .kernel = executeOpIdentityKernel,
-            .inputs = (tensor_t *[]){inc},
-            .nInputs = 1,
-            .arithmetic = arithmeticFromQuantization(&arith),
-            .mode = OUT_ACC_FIXED_SCALE,
-        },
-        grad));
+    ASSERT_EXITS_WITH_OUTPUT(1, "SYM int32 accumulator overflow",
+                             executeOp(
+                                 &(opSpec_t){
+                                     .kernel = executeOpIdentityKernel,
+                                     .inputs = (tensor_t *[]){inc},
+                                     .nInputs = 1,
+                                     .arithmetic = arithmeticFromQuantization(&arith),
+                                     .mode = OUT_ACC_FIXED_SCALE,
+                                 },
+                                 grad));
 
     freeTensor(grad);
     freeTensor(inc);

@@ -1389,6 +1389,7 @@ int main(int argc, char **argv) {
         fprintf(stdout, " mfold=%s", harMomentumFoldName(g_mfold));
     }
     fprintf(stdout, "\n"); /* keys set only by an optional knob go before this newline */
+    fflush(stdout);
 
     if (fullIntegerPath() && fullGateDataset() != 0) {
         return 2;
@@ -1442,6 +1443,9 @@ int main(int argc, char **argv) {
     epochStats_t initStats =
         evaluationEpochWithMetrics(&MODEL_CHAIN(model, g_modelSize), CROSS_ENTROPY, gateLoader,
                                    inferenceWithLoss, REDUCTION_MEAN, 0);
+    if (g_noVal) {
+        freeDataLoader(gateLoader);
+    }
     fprintf(stdout, "%s_loss=%.6f %s_acc=%.6f (expected ~%.4f)\n", gateName, (double)initStats.loss,
             gateName, (double)initStats.accuracy, log(6.0));
     fflush(stdout);

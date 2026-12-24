@@ -929,6 +929,11 @@ jobs:
         # (#235) and the legacy v1 trainers silently rot — nothing built them.
         run: cmake --build --preset examples
 
+      - name: HAR trainer env contracts (NO_VAL, HAR_DATA_DIR, CONFIG keys, MFOLD, packed trainer)
+        # The python-test job builds no examples, so these suites skip there. Tiny synthetic data
+        # in tmp dirs; the cases that need the examples_memprofile binaries skip here too.
+        run: uv run pytest python/tests/test_har_split_echo_c.py python/tests/test_har_mfold_c.py python/tests/test_har_sym_packed_c.py
+
       - name: Planner goldens are what the trainers print today
         # python/tests/planner_goldens/ is C output the planner's tests compare against; a C
         # change to plans, ranges or placement leaves a stale or new file, and either fails

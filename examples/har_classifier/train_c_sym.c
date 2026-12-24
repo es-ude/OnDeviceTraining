@@ -36,7 +36,9 @@
  *     serialization truth).
  *
  * SYM_BITS / SYM_WIRES / SYM_BWD / SEED / LR / MOMENTUM / EPOCHS / LOG_PATH
- * / NO_VAL / HAR_DATA_DIR (har_env.h) are env-overridable. */
+ * / NO_VAL / HAR_DATA_DIR (har_env.h) are env-overridable. MFOLD (har_env.h)
+ * accepts only `off`: this trainer keeps its FLOAT32 momentum state, so
+ * MFOLD=b stops the run instead of training unfolded. */
 
 #include <errno.h>
 #include <math.h>
@@ -123,6 +125,7 @@ static int g_useCosine = 0;         /* LR_SCHEDULE=cosine */
 static float g_lrMin = 0.0f;        /* LR_MIN (cosine floor) */
 static optimizer_t *g_optim = NULL; /* for per-epoch LR logging in epochCallback */
 static bool g_noVal = false;        /* NO_VAL: no val split, no per-epoch evaluation */
+static bool g_mfoldSet = false;     /* MFOLD=off given: echoed, changes nothing */
 
 /* Group-quant PR5 axis (#300): GROUP_MODE/GROUP_SIZE/WEIGHT_DTYPE env knobs.
  * groupModeSweep_t / groupShape_t / qShapeView_t and the shape helpers live
@@ -695,6 +698,13 @@ static void runOdtsRoundtrip(layer_t **model, dataLoader_t *testLoader, epochSta
 
 int main(void) {
     g_noVal = harNoVal();
+    if (harMomentumFold(&g_mfoldSet) == MFOLD_B) {
+        fprintf(stderr, "ERROR: MFOLD=b is not supported by train_c_har_classifier_sym (its "
+                        "momentum state stays FLOAT32); momentum folding runs in "
+                        "train_c_har_classifier, train_c_har_classifier_bfp and "
+                        "train_c_sym_packed\n");
+        return 1;
+    }
     g_symBits = envInt("SYM_BITS", g_symBits);
     g_symWires = envInt("SYM_WIRES", g_symWires);
     g_symBwd = envInt("SYM_BWD", g_symBwd);
@@ -831,10 +841,10 @@ int main(void) {
     fprintf(stdout,
             "CONFIG sym_bits=%d sym_wires=%d sym_bwd=%d lr=%.6f momentum=%.6f epochs=%d seed=%u "
             "group_mode=%s group_size=%d weight_dtype=%s sym_rounding=%s train_rows=%zu "
-            "steps_per_epoch=%zu test_rows=%zu\n",
+            "steps_per_epoch=%zu test_rows=%zu%s\n",
             g_symBits, g_symWires, g_symBwd, (double)g_lr, (double)g_momentum, g_epochs, g_seed,
             groupModeStr, groupSizeForLog, weightDtypeStr, symRoundingStr, trainRows, stepsPerEpoch,
-            testRows);
+            testRows, g_mfoldSet ? " mfold=off" : "");
 
     symQuant_t sq = {
         .floatQ = quantizationInitFloat(),
@@ -893,6 +903,9 @@ int main(void) {
     epochStats_t initStats =
         evaluationEpochWithMetrics(&MODEL_CHAIN(model, MODEL_SIZE), CROSS_ENTROPY, gateLoader,
                                    inferenceWithLoss, REDUCTION_MEAN, 0);
+    if (g_noVal) {
+        freeDataLoader(gateLoader);
+    }
     fprintf(stdout, "%s_loss=%.6f %s_acc=%.6f (expected ~%.4f)\n", gateName, (double)initStats.loss,
             gateName, (double)initStats.accuracy, log(6.0));
     fflush(stdout);
@@ -967,17 +980,18 @@ int main(void) {
                     "\"lr_schedule\": \"%s\", \"lr_min\": %.6f, "
                     "\"weight_dtype\": \"%s\", \"group_mode\": \"%s\", \"group_size\": %d, "
                     "\"train_rows\": %zu, \"steps_per_epoch\": %zu, \"test_rows\": %zu, "
-                    "\"no_val\": %d, "
+                    "\"no_val\": %d%s, "
                     "\"groups_resolved\": {\"conv1\": [%zu, %zu], \"conv2\": [%zu, %zu], "
                     "\"conv3\": [%zu, %zu], \"linear\": [%zu, %zu]}, "
                     "\"group_overhead_b\": %zu%s},\n  \"epochs\": [\n",
                     g_symBits, g_symWires, g_symBwd, g_epochs, BATCH, (double)g_lr,
                     (double)g_momentum, g_seed, g_useCosine ? "cosine" : "none", (double)g_lrMin,
                     weightDtypeStr, groupModeStr, groupSizeForLog, trainRows, stepsPerEpoch,
-                    testRows, g_noVal ? 1 : 0, groupInfo.conv1.numGroups, groupInfo.conv1.groupSize,
-                    groupInfo.conv2.numGroups, groupInfo.conv2.groupSize, groupInfo.conv3.numGroups,
-                    groupInfo.conv3.groupSize, groupInfo.linear.numGroups,
-                    groupInfo.linear.groupSize, groupInfo.overheadBytes, odtsRoundtripFrag);
+                    testRows, g_noVal ? 1 : 0, g_mfoldSet ? ", \"mfold\": \"off\"" : "",
+                    groupInfo.conv1.numGroups, groupInfo.conv1.groupSize, groupInfo.conv2.numGroups,
+                    groupInfo.conv2.groupSize, groupInfo.conv3.numGroups, groupInfo.conv3.groupSize,
+                    groupInfo.linear.numGroups, groupInfo.linear.groupSize, groupInfo.overheadBytes,
+                    odtsRoundtripFrag);
         }
     }
 

@@ -42,8 +42,8 @@ optimizer_t *sgdMCreateOptim(float learningRate, float momentumFactor, float wei
  * training; m must be the model the optimizer was built from.
  * Fails fast (exit 1) on a wrong model, a parameter that is already grouped,
  * an empty selection, a 257th group, a non-finite or non-positive
- * lrMultiplier, or a nonzero weightDecay on a parameter that takes the
- * integer BFP update. */
+ * lrMultiplier, a nonzero weightDecay on a parameter that takes the
+ * integer BFP update, or an optimizer already folded (optimizerSetMomentumFold). */
 size_t sgdMAddGroup(optimizer_t *optim, const model_t *m, paramSelectFn_t select, void *ctx,
                     float lrMultiplier, float weightDecay);
 

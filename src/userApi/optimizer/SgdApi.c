@@ -127,6 +127,13 @@ size_t sgdMAddGroup(optimizer_t *optim, const model_t *m, paramSelectFn_t select
         PRINT_ERROR("sgdMAddGroup: the optimizer is not SGD_M");
         exit(1);
     }
+    /* The fold setter vetted only the groups that existed then (a later group's weight decay
+     * would be dropped by the folded step). */
+    if (optim->momentumFold != MFOLD_OFF) {
+        PRINT_ERROR("sgdMAddGroup: momentum folding is on; add parameter groups before "
+                    "optimizerSetMomentumFold");
+        exit(1);
+    }
     const size_t group = assignParameterGroup(optim, m, select, ctx, lrMultiplier, "sgdMAddGroup");
     rejectGroupIntegerWeightDecay(optim, group, weightDecay);
 

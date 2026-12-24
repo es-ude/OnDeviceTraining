@@ -539,6 +539,17 @@ size_t optimizerSetMomentumFold(optimizer_t *optim, momentumFold_t mode) {
                         what, i);
             exit(1);
         }
+        /* The factory's integer update (rejectUnimplementedIntegerSgd): the folded step has only
+         * the FLOAT32 param op, so folding would leave the integer path without a word. */
+        if (optim->parameter[i]->grad->quantization->type == BFP &&
+            optim->parameter[i]->param->quantization->type == BFP &&
+            optim->states[i]->stateBuffers[0]->quantization->type == BFP) {
+            PRINT_ERROR("%s: a BFP parameter on a BFP gradient with a BFP momentum state takes "
+                        "the integer parameter update, which the folded step does not have "
+                        "(parameter %zu)",
+                        what, i);
+            exit(1);
+        }
     }
 
     size_t freed = 0;

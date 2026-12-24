@@ -757,6 +757,9 @@ static int initialLossGate(layer_t **model, dataLoader_t *valLoader) {
     epochStats_t stats =
         evaluationEpochWithMetrics(&MODEL_CHAIN(model, MODEL_SIZE), CROSS_ENTROPY, gateLoader,
                                    inferenceWithLoss, REDUCTION_MEAN, 0);
+    if (g_cfg.noVal) {
+        freeDataLoader(gateLoader);
+    }
     fprintf(stdout, "%s_loss=%.6f %s_acc=%.6f (expected ~%.4f)\n", gateName, (double)stats.loss,
             gateName, (double)stats.accuracy, log(6.0));
     if (!(fabs((double)stats.loss - log(6.0)) < INITIAL_LOSS_TOLERANCE)) {

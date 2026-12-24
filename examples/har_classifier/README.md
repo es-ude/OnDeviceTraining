@@ -208,10 +208,13 @@ and `no_val` (0/1).
 the momentum buffers. The gradient buffer carries the momentum instead: after each step
 it is multiplied by `MOMENTUM` rather than zeroed, the next batch's raw gradient sum is
 added on top, and the step divides the learning rate by the batch's mean divisor. In
-exact arithmetic this is the same SGD-M trajectory; in FLOAT32 it differs only by
-rounding. The contract: weight decay 0 (the trainer's), a nonzero `MOMENTUM`, and a
-constant batch size, so `MFOLD=b` with a `BS_SCHEDULE` other than `none` stops the run
-(exit 1) before it starts.
+exact arithmetic this is the same SGD-M trajectory; with a FLOAT32 gradient buffer it
+differs only by rounding (packed and BFP buffers: see below). The contract: weight decay
+0 (the trainer's), a nonzero `MOMENTUM`, and a constant batch size, so `MFOLD=b` with a
+`BS_SCHEDULE` other than `none` stops the run (exit 1) before it starts. The optimizer
+factory still allocates the state before the setter frees it, so the state must fit at
+creation; the heap peak drops only where the later training transients (activations,
+dx, scratch) outgrow it.
 
 | `MFOLD` | effect |
 |---|---|
@@ -224,8 +227,13 @@ When `MFOLD` is set, stdout gets one `MFOLD=<off|b> freed_state_bytes=<n>` line,
 `CONFIG` line ends with ` mfold=<off|b>` and the JSON `config` gains `"mfold"`. In the
 memory report (`examples_memprofile`) `optstate_analytic_b` is 0 under `MFOLD=b`;
 `optstate_b` still counts the optimizer's own bookkeeping. The memory build's stack
-probe steps once after training, so `MFOLD=b EPOCHS=0` stops there: a folded step
-needs the batch divisor that only a trained batch sets.
+probe steps once after training along the folded path (no zeroing, the decay after the
+step), so `stack_peak_b` covers the step and the decay, and `MFOLD=b EPOCHS=0` works
+too.
+
+`train_c_har_classifier_sym` keeps its FLOAT32 momentum state: it accepts `MFOLD=off`
+(echoed like above, changes nothing) and stops on `MFOLD=b` (exit 1) instead of
+training unfolded.
 
 The same knob works in `train_c_har_classifier_bfp` and `train_c_sym_packed`, with
 their quantized gradient buffers:
@@ -246,6 +254,18 @@ JSON `"mfold"`; their STATE gate line reports `state=folded (no momentum state)`
 (`STATE GATE PASS: ...` in `train_c_bfp`, `GATES PASS: STATE ...` in
 `train_c_sym_packed`). Folding a packed gradient relies on its layers accumulating
 with `OUT_ACC_DYNAMIC_RESCALE`, which both trainers use.
+
+Two consequences of keeping the momentum in a quantized gradient buffer:
+
+- Precision: a packed or BFP buffer holds the momentum at `SYM_BITS` (or BFP mantissa)
+  precision, on a grid sized to the momentum rather than to one batch's gradient, so
+  each sample's increment rounds on that coarser grid and deterministic rounding
+  (`det`, `half_even`) can absorb small increments.
+- Stack: the folded step is always the FLOAT32 parameter update with the gradient
+  buffer as its operand (never the integer BFP parameter update). With BFP grads
+  (`BFP_GRADS=1`) or ASYM parameters (`PACK_DTYPE=asym`) that op stages full-tensor
+  FLOAT32 copies on the stack, so `stack_peak_b` grows with the largest parameter
+  tensor and can exceed the unfolded run's.
 
 ## Packed-SYM weight trainer
 
@@ -312,8 +332,10 @@ shape the knobs ask for), `GRAD` (every grad, and its accumulate rounding), `STA
 near ln 6, as in `train_c_sym`), and on the first training step `WIRE` (every forward
 and dx wire, the FLOAT32 head included). A non-finite train or test loss exits 3
 after the JSON log is written; a scale that leaves the dyadic range stops in the
-library with exit 1 and an `odtScale...` message. `EPOCHS=0` trains no step, so it
-prints no `WIRE` line.
+library with exit 1 and an `odtScale...` message (or `not a positive normal float`).
+Such library stops print on stdout, wrapped in ANSI color codes, with stderr empty,
+and leave `LOG_PATH` an incomplete, unparseable JSON: key on the exit code, not on
+stderr or the log. `EPOCHS=0` trains no step, so it prints no `WIRE` line.
 
 With packed SYM grads and momentum the SGD update runs chunk by chunk on a bounded
 stack; ASYM targets and FLOAT32 grads with FLOAT32 momentum take the full-tensor

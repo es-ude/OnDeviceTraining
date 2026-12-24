@@ -11,6 +11,7 @@
 #include "MaxPool1d.h"
 #include "MemProfile.h"
 #include "Optimizer.h"
+#include "OptimizerApi.h"
 #include "RematScheduler.h"
 #include "Tensor.h"
 #include "param_gate.h"
@@ -233,7 +234,43 @@ static void memOneStepThunk(void *p) {
     fns.zero(c->optim);
 }
 
+/* memOneStepThunk under momentum folding, following trainingEpochDefault's folded path: the
+ * buffer keeps the decayed momentum (no zeroing), the step needs a divisor (EPOCHS=0 never set
+ * one; any value measures the same stack) and the decay replaces the zeroing, so the peak
+ * covers the decay too. A separate thunk, so the unfolded probe's frame stays as it is. */
+static void memOneFoldedStepThunk(void *p) {
+    memStepCtx_t *c = (memStepCtx_t *)p;
+    trainingCall_t next = (c->call != NULL) ? *c->call : (trainingCall_t){0};
+    trainingRng_t *rng = next.rng;
+    rngKey_t callKey;
+    rngKey_t updateKey;
+    next.key = NULL;
+    if (rng != NULL) {
+        callKey = trainingRngCallKey(trainingRngStepKey(rng), 0);
+        next.key = &callKey;
+        updateKey = trainingRngUpdateKey(rng);
+    }
+
+    if (c->optim->foldDivisor == 0) {
+        optimizerSetFoldDivisor(c->optim, 1);
+    }
+    batchView_t itemView;
+    batchView_t labelView;
+    trainingStats_t *stats = calculateGradsSequential(&c->model, c->lossConfig, REDUCTION_MEAN,
+                                                      batchViewOf(&itemView, c->input),
+                                                      batchViewOf(&labelView, c->label), &next);
+    freeTrainingStats(stats);
+    optimizerStep(c->optim, (rng != NULL) ? &updateKey : NULL);
+    if (rng != NULL) {
+        trainingRngAdvance(rng);
+    }
+    optimizerFoldDecay(c->optim, (rng != NULL) ? &updateKey : NULL);
+}
+
 size_t memInstrumentStackPeakBytes(memStepCtx_t *ctx, size_t stackBytes) {
+    if (ctx->optim->momentumFold == MFOLD_B) {
+        return measurePeakStackBytes(memOneFoldedStepThunk, ctx, stackBytes);
+    }
     return measurePeakStackBytes(memOneStepThunk, ctx, stackBytes);
 }
 

@@ -1,5 +1,5 @@
-"""The MFOLD knob (momentum folding, optimizerSetMomentumFold) of train_c and train_c_bfp
-(train_c_sym_packed's cases live in test_har_sym_packed_c.py).
+"""The MFOLD knob (momentum folding, optimizerSetMomentumFold) of train_c, train_c_bfp and
+train_c_sym (train_c_sym_packed's cases live in test_har_sym_packed_c.py).
 
 Runs the `examples` binary (and the `examples_memprofile` one for the memory test); build them
 first, since a stale binary tests old code. Skipped when absent: the Python CI job does not build
@@ -150,3 +150,43 @@ def test_bfp_mfold_b_frees_the_state_in_the_memory_report(run_dir):
     assert folded["optstate_analytic_b"] == 0
     assert unfolded["optstate_analytic_b"] > 0
     assert folded["optstate_b"] < unfolded["optstate_b"]
+
+
+@pytest.mark.parametrize("binary, knobs", [(MEM_BINARY, {}), (BFP_MEM_BINARY, BFP_FOLD)],
+                         ids=["train_c", "train_c_bfp"])
+def test_mfold_b_zero_epochs_still_measures_the_step(run_dir, binary, knobs):
+    """The memory build's stack probe steps once after training; with EPOCHS=0 no batch has set
+    the folded step's divisor, and the probe must still finish and close the log."""
+    if not binary.exists():
+        pytest.skip(f"{binary} not built")
+    r = _run(run_dir, binary=binary, MFOLD="b", EPOCHS="0", **knobs)
+    assert r.returncode == 0, r.stdout[-2000:] + r.stderr
+    memory = load_log(run_dir / "c.json")["memory"]
+    assert memory["optstate_analytic_b"] == 0
+    assert memory["stack_peak_b"] > 0
+
+
+SYM_BINARY = REPO_ROOT / "build/examples/examples/har_classifier/train_c_har_classifier_sym"
+
+
+@pytest.mark.skipif(not SYM_BINARY.exists(), reason=f"{SYM_BINARY} not built")
+@pytest.mark.parametrize("value", ["b", "garbage"])
+def test_sym_rejects_mfold_it_cannot_honour(run_dir, value):
+    """train_c_sym keeps its FLOAT32 momentum state: a requested fold stops the run instead of
+    training unfolded under a folded run's name."""
+    r = _run(run_dir, SYM_BINARY, MFOLD=value)
+    assert r.returncode == 1, (r.returncode, r.stderr)
+    assert "MFOLD" in r.stderr, r.stderr
+    assert not (run_dir / "c.json").exists(), "a rejected run must not start a log"
+
+
+@pytest.mark.skipif(not SYM_BINARY.exists(), reason=f"{SYM_BINARY} not built")
+def test_sym_mfold_off_is_echoed(run_dir):
+    r = _run(run_dir, SYM_BINARY, MFOLD="off")
+    assert r.returncode == 0, r.stderr
+    assert _config_line(r.stdout).endswith(" mfold=off")
+    assert load_log(run_dir / "c.json")["config"]["mfold"] == "off"
+    r = _run(run_dir, SYM_BINARY)
+    assert r.returncode == 0, r.stderr
+    assert "mfold" not in _config_line(r.stdout)
+    assert "mfold" not in load_log(run_dir / "c.json")["config"]

@@ -81,29 +81,43 @@ size_t assignParameterGroup(optimizer_t *optim, const model_t *m, paramSelectFn_
                             float lrMultiplier, const char *what);
 
 /* Momentum folding: MFOLD_B frees the SGD-M momentum state and lets the gradient buffer carry
- * the momentum, for a training loop that cannot afford a state tensor per parameter. Call once,
- * after creating the optimizer and adding all parameter groups, before the first step, on zero
- * gradients (fresh, or after optimizerZeroGrad). Returns the freed state payload bytes (0 for
- * MFOLD_OFF, which changes nothing: an explicit OFF trains bit-identically to never calling).
+ * the momentum, for a training loop that cannot afford a state tensor per parameter. The factory
+ * allocates the state first and this setter frees it, so the state must still fit at creation:
+ * the heap peak drops only where the training transients that come later (activations, dx,
+ * scratch) outgrow the state. Call once, after creating the optimizer and adding all parameter
+ * groups, before the first step, on zero gradients (fresh, or after optimizerZeroGrad). Returns
+ * the freed state payload bytes (0 for MFOLD_OFF, which changes nothing: an explicit OFF trains
+ * bit-identically to never calling).
  * Every gradient dtype folds: FLOAT32 (the decay multiplies), SYM_INT32, SYM and ASYM (the decay
  * folds the momentum into the per-tensor scale; codes and zero point stay), BFP (the integer
  * momentum scalar on the parameter's SCALE stream, the stream the skipped mean scale leaves
- * unused). Fold a SYM_INT32/SYM/ASYM gradient only if its layer accumulates with
+ * unused). A packed or BFP buffer holds the momentum at the gradient's precision, on a grid sized
+ * to the momentum, so each batch's increments round on that coarser grid (deterministic rounding
+ * can absorb small ones).
+ * The folded step is always the FLOAT32 param op (updateMath) with the gradient buffer as its
+ * operand, never the integer BFP parameter update. With a BFP gradient, or an ASYM or BFP
+ * parameter, that op runs outside executeUpdateOp's chunked path and stages full-tensor FLOAT32
+ * copies on the stack, so the step's stack grows with the largest parameter tensor and can exceed
+ * the unfolded run's.
+ * Fold a SYM_INT32/SYM/ASYM/BFP gradient only if its layer accumulates with
  * OUT_ACC_DYNAMIC_RESCALE (re-fits the grid on every add). Under OUT_ACC_FIXED_SCALE the decay
- * shrinks the never re-fitted scale every update, so the codes grow by up to 1/momentum per
+ * shrinks the never re-fitted grid every update, so the codes grow by up to 1/momentum per
  * update until a check stops the run: a SYM_INT32 gradient at the int32 accumulator check in
- * executeOp, a packed SYM gradient at the pack's range check, and an ASYM gradient at once
- * (executeOp rejects FIXED_SCALE for ASYM). The accumulate mode lives in the layer, out of the
- * optimizer's sight, so the setter does not check it.
+ * executeOp, a packed SYM gradient at the pack's range check, an ASYM gradient at once (executeOp
+ * rejects FIXED_SCALE for ASYM), and a BFP gradient at the fixed-grid accumulate's mantissa
+ * overflow check (it carries the exponents the decay re-derived). The accumulate mode lives in
+ * the layer, out of the optimizer's sight, so the setter does not check it.
  * Fails fast (exit 1) for MFOLD_B on: an optimizer that is not SGD_M, momentum 0 (no state to
- * fold), a nonzero weight decay in any group, a second call, a nonzero gradient, and a BFP
- * gradient with a momentum outside (0, 1] (no integer decay scalar). MFOLD_OFF on a folded
- * optimizer fails as a second call.
+ * fold), a nonzero weight decay in any group, a second call, a nonzero gradient, a BFP gradient
+ * with a momentum outside (0, 1] (no integer decay scalar), and a BFP parameter on a BFP
+ * gradient with a BFP state (the factory's integer update, which the folded step does not have).
+ * MFOLD_OFF on a folded optimizer fails as a second call; sgdMAddGroup on a folded optimizer
+ * fails too.
  * The batch's mean divisor N must stay constant for the run (optimizerSetFoldDivisor checks it).
  * Out of contract once folded, and not checked: optimizerClipGradNorm and
- * scaleOptimizerGradients(Mean) on the folded buffer, optimizerZeroGrad (it drops the momentum),
- * sgdMAddGroup. trainingEpochDefault drives the folded loop; a direct caller accumulates the
- * raw gradient sum, calls optimizerSetFoldDivisor, optimizerStep, then optimizerFoldDecay. */
+ * scaleOptimizerGradients(Mean) on the folded buffer, optimizerZeroGrad (it drops the momentum).
+ * trainingEpochDefault drives the folded loop; a direct caller accumulates the raw gradient sum,
+ * calls optimizerSetFoldDivisor, optimizerStep, then optimizerFoldDecay. */
 size_t optimizerSetMomentumFold(optimizer_t *optim, momentumFold_t mode);
 
 /* The batch's mean divisor N of a folded optimizer, called before every step (the folded step

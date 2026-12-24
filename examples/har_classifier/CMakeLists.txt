@@ -12,6 +12,7 @@ target_link_libraries(har_mem_instrument PUBLIC
         Tensor
         Quantization
         Optimizer
+        OptimizerApi
         CalculateGradsSequential
         TrainingLoopApi
         RNG

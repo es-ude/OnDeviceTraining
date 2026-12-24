@@ -673,12 +673,16 @@ void testPackedFoldTrajectoryTracksUnfolded(void) {
     quantization_t *sym = quantizationInitSym(12, HALF_AWAY);
     quantization_t *asym = quantizationInitAsym(12, HALF_AWAY);
     quantization_t *bfp = quantizationInitBfp(12, 8, HALF_AWAY);
+    /* The int12 operand default: the SYM12 grid, re-fitted on every add like SYM. */
+    quantization_t *symInt32 = quantizationInitSymInt32(HALF_AWAY);
     foldTrajectoryCase(sym, 1.0f / 2047.0f);
     foldTrajectoryCase(asym, 2.0f / 4095.0f);
     foldTrajectoryCase(bfp, 2.0f / 2047.0f);
+    foldTrajectoryCase(symInt32, 1.0f / 2047.0f);
     freeQuantization(sym);
     freeQuantization(asym);
     freeQuantization(bfp);
+    freeQuantization(symInt32);
 }
 
 /* ---- Contracts at the public entry (each death pins one documented rejection) -------------- */
@@ -831,6 +835,61 @@ void testFoldRejectsBfpMomentumAboveOne(void) {
     ASSERT_EXITS_WITH_OUTPUT(1, "BFP gradients need 0 < momentum <= 1", foldBfpWithMomentum(1.5f));
 }
 
+/* BFP m8/e8 parameters on BFP m8/e8 gradients, the momentum state in momentQ's dtype. */
+static void fixInitBfpParams(foldFix_t *f, quantization_t *momentQ) {
+    tensor_t *wp = floatTensor(OUT_F, IN_F, W0);
+    tensor_t *bp = floatTensor(1, OUT_F, B0);
+    quantization_t *bfp = quantizationInitBfp(8, 8, HALF_AWAY);
+    requantizeTensorInPlace(wp, bfp);
+    requantizeTensorInPlace(bp, bfp);
+    f->w = parameterInit(wp, gradInit(wp, bfp, NULL));
+    f->b = parameterInit(bp, gradInit(bp, bfp, NULL));
+    freeQuantization(bfp);
+    initFloat32Quantization(&f->q);
+    f->layer[0] = buildBorrowedLinearLayer(f->w, f->b, &f->q);
+    f->optim = sgdMCreateOptim(0.1f, 0.9f, 0.0f, &MODEL_CHAIN(f->layer, 1), momentQ,
+                               (arithmetic_t){.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY});
+}
+
+static bool foldBfpParams(quantization_t *momentQ) {
+    foldFix_t f;
+    fixInitBfpParams(&f, momentQ);
+    (void)optimizerSetMomentumFold(f.optim, MFOLD_B);
+    const bool folded = f.optim->states == NULL;
+    fixFree(&f);
+    return folded;
+}
+
+static void foldIntegerBfpUpdate(void) {
+    quantization_t *bfpState = quantizationInitBfp(8, 8, HALF_AWAY);
+    (void)foldBfpParams(bfpState);
+}
+
+/* A BFP state on a BFP grad of a BFP parameter is the integer update (momentum store, then the
+ * integer parameter update). The folded step has only the FLOAT32 param op, so folding it would
+ * leave the integer path silently: it stops. With a FLOAT32 state the unfolded param op is the
+ * FLOAT32 one already, so that configuration folds. */
+void testFoldRejectsIntegerBfpParamUpdate(void) {
+    ASSERT_EXITS_WITH_OUTPUT(1, "integer parameter update", foldIntegerBfpUpdate());
+    quantization_t *floatState = quantizationInitFloat();
+    TEST_ASSERT_TRUE(foldBfpParams(floatState));
+    freeQuantization(floatState);
+}
+
+static void addGroupAfterFold(void) {
+    foldFix_t f;
+    fixInit(&f, 0.1f, 0.9f, 0.0f);
+    (void)optimizerSetMomentumFold(f.optim, MFOLD_B);
+    (void)sgdMAddGroup(f.optim, &MODEL_CHAIN(f.layer, 1), selectBias, NULL, 1.0f, 0.01f);
+}
+
+/* The setter checks weight decay only in the groups that exist when it runs; a later group's
+ * decay would be dropped by the folded step, so a group added after folding stops. */
+void testAddGroupAfterFoldFails(void) {
+    ASSERT_EXITS_WITH_OUTPUT(1, "add parameter groups before optimizerSetMomentumFold",
+                             addGroupAfterFold());
+}
+
 static void divisorTwice(size_t first, size_t second) {
     foldFix_t f;
     fixInit(&f, 0.1f, 0.9f, 0.0f);
@@ -878,6 +937,8 @@ int main(void) {
     RUN_TEST(testFoldAcceptsPackedAndBfpGrads);
     RUN_TEST(testFoldZeroCheckJudgesValuesPerDtype);
     RUN_TEST(testFoldRejectsBfpMomentumAboveOne);
+    RUN_TEST(testFoldRejectsIntegerBfpParamUpdate);
+    RUN_TEST(testAddGroupAfterFoldFails);
     RUN_TEST(testFoldDivisorChangeFails);
     RUN_TEST(testFoldDivisorZeroFails);
     RUN_TEST(testFoldStepWithoutDivisorFails);

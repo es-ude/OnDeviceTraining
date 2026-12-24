@@ -393,10 +393,14 @@ Notes on the qualified cells:
 - **Momentum folding** (`optimizerSetMomentumFold(optim, MFOLD_B)`, SGD_M): frees the
   momentum state; the gradient buffer carries the momentum (`trainingEpochDefault` decays it
   by `μ` instead of zeroing it and the step uses `lr / N`, N the constant mean divisor).
-  FLOAT32 grads multiply, SYM_INT32/SYM/ASYM grads fold `μ` into their per-tensor scale
-  (their layers must accumulate with `OUT_ACC_DYNAMIC_RESCALE`), BFP grads take the integer
-  momentum scalar on the parameter's SCALE stream. AdamW, momentum 0, weight decay, a BFP
-  grad with `μ` outside (0, 1] and a changing N fail fast.
+  FLOAT32 grads multiply, SYM_INT32/SYM/ASYM grads fold `μ` into their per-tensor scale,
+  BFP grads take the integer momentum scalar on the parameter's SCALE stream; every
+  quantized grad's layer must accumulate with `OUT_ACC_DYNAMIC_RESCALE`. The folded step is
+  always the FLOAT32 param op, never the integer BFP parameter update; with BFP grads or
+  ASYM/BFP params it stages full-tensor FLOAT32 copies on the stack. The factory still
+  allocates the state before the setter frees it. AdamW, momentum 0, weight decay, a BFP
+  grad with `μ` outside (0, 1], a BFP param on a BFP grad with a BFP state (the integer
+  update), a group added after folding and a changing N fail fast.
 - **Global-norm gradient clipping** (`optimizerClipGradNorm(optim, maxNorm)`, #382,
   `torch.nn.utils.clip_grad_norm_` parity): ONE joint L2 norm over every element of
   every tracked grad (as if concatenated into a single vector, not a per-tensor

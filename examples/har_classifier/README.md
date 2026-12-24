@@ -192,7 +192,7 @@ Each trainer prints exactly one machine-readable `CONFIG` line (keys in this ord
 | `train_c_har_classifier` | `lr momentum batch_size reshuffle epochs seed train_rows steps_per_epoch test_rows` |
 | `train_c_har_classifier_sym` | `sym_bits sym_wires sym_bwd lr momentum epochs seed group_mode group_size weight_dtype sym_rounding train_rows steps_per_epoch test_rows` |
 | `train_c_har_classifier_bfp` | `mantissa_bits exponent_bits weight_block wire_block bfp_math bfp_grads bfp_state bfp_rounding bfp_head lr momentum epochs seed train_rows steps_per_epoch test_rows` |
-| `train_c_sym_packed` | `pack_dtype sym_bits group_mode pack_a pack_g pack_s sym_rounding epochs seed lr momentum train_rows steps_per_epoch test_rows` (`momentum` with three decimals) |
+| `train_c_sym_packed` | `pack_dtype sym_bits group_mode pack_a pack_g pack_s sym_rounding epochs seed lr momentum train_rows steps_per_epoch test_rows` |
 
 `steps_per_epoch = train_rows / batch` (integer division: the train loader drops the
 last partial batch; `train_c` uses the initial `BATCH_SIZE`). `train_c` prints no
@@ -200,6 +200,14 @@ last partial batch; `train_c` uses the initial `BATCH_SIZE`). `train_c` prints n
 machine-read), and `train_c_har_classifier_bfp --write-bfp-data` prints none either.
 The JSON `config` mirrors the split as `train_rows`, `steps_per_epoch`, `test_rows`
 and `no_val` (0/1).
+
+A script that drives these trainers should detect a failed run by its non-zero exit
+code, not by a word in the output such as `underflow`: the messages differ by source.
+The trainers' own rejections and gate failures go to stderr, most with an `ERROR:` or
+`GATE FAIL` prefix; a stop inside the library (for example a scale that leaves its
+range) exits 1 with a colored `[<file>: <function>] ...` line on stdout and no prefix,
+and can leave `LOG_PATH` a truncated, unparseable file. `train_c_sym_packed` exits 3 on
+a non-finite loss, after the log is written.
 
 ### Momentum folding (`MFOLD`: `train_c`, `train_c_bfp`, `train_c_sym_packed`)
 
@@ -224,15 +232,19 @@ dx, scratch) outgrow it.
 | anything else | stops the run (exit 1) |
 
 When `MFOLD` is set, stdout gets one `MFOLD=<off|b> freed_state_bytes=<n>` line, the
-`CONFIG` line ends with ` mfold=<off|b>` and the JSON `config` gains `"mfold"`. In the
-memory report (`examples_memprofile`) `optstate_analytic_b` is 0 under `MFOLD=b`;
-`optstate_b` still counts the optimizer's own bookkeeping. The memory build's stack
+`CONFIG` line ends with ` mfold=<off|b>` and the JSON `config` gains `"mfold"`. To
+confirm that the momentum state is gone, read `memory.optstate_analytic_b` in the memory
+report (`examples_memprofile`): it is 0 under `MFOLD=b`. `memory.optstate_b` is the heap
+delta across the optimizer's creation and the fold call, so it keeps the optimizer's own
+allocations (its struct and parameter slots) and stays above 0. The memory build's stack
 probe steps once after training along the folded path (no zeroing, the decay after the
 step), so `stack_peak_b` covers the step and the decay, and `MFOLD=b EPOCHS=0` works
 too.
 
 `train_c_har_classifier_sym` keeps its FLOAT32 momentum state: it accepts `MFOLD=off`
-(echoed like above, changes nothing) and stops on `MFOLD=b` (exit 1) instead of
+(changes nothing; the `CONFIG` line ends with ` mfold=off` and the JSON `config` gains
+`"mfold": "off"`, but it makes no fold call and prints no
+`MFOLD=off freed_state_bytes=...` line) and stops on `MFOLD=b` (exit 1) instead of
 training unfolded.
 
 The same knob works in `train_c_har_classifier_bfp` and `train_c_sym_packed`, with
@@ -262,10 +274,14 @@ Two consequences of keeping the momentum in a quantized gradient buffer:
   each sample's increment rounds on that coarser grid and deterministic rounding
   (`det`, `half_even`) can absorb small increments.
 - Stack: the folded step is always the FLOAT32 parameter update with the gradient
-  buffer as its operand (never the integer BFP parameter update). With BFP grads
-  (`BFP_GRADS=1`) or ASYM parameters (`PACK_DTYPE=asym`) that op stages full-tensor
-  FLOAT32 copies on the stack, so `stack_peak_b` grows with the largest parameter
-  tensor and can exceed the unfolded run's.
+  buffer as its operand (never the integer BFP parameter update). It stays on the
+  fixed-stack chunked update (`executeUpdateOp`) only for a FLOAT32 or SYM parameter with
+  a FLOAT32, SYM or ASYM gradient, at least one of them packed (`train_c_sym_packed`
+  with `PACK_DTYPE=sym`); `train_c`'s all-FLOAT32 step stages nothing. Every other pair
+  stages full-tensor FLOAT32 copies on the stack: SYM_INT32 or BFP gradients, and
+  SYM_INT32, ASYM or BFP parameters, so `train_c_bfp` (BFP parameters, either
+  `BFP_GRADS`) and `train_c_sym_packed` with `PACK_DTYPE=asym`. There `stack_peak_b`
+  grows with the largest parameter tensor and can exceed the unfolded run's.
 
 ## Packed-SYM weight trainer
 

@@ -981,7 +981,7 @@ int main(void) {
     const size_t testRows = getTestSize();
     fprintf(stdout,
             "CONFIG pack_dtype=%s sym_bits=%d group_mode=%s pack_a=%d pack_g=%d pack_s=%d "
-            "sym_rounding=%s epochs=%d seed=%u lr=%.6f momentum=%.3f train_rows=%zu "
+            "sym_rounding=%s epochs=%d seed=%u lr=%.6f momentum=%.6f train_rows=%zu "
             "steps_per_epoch=%zu test_rows=%zu",
             g_cfg.dtypeStr, g_cfg.bits, "channel", g_cfg.packA, g_cfg.packG, g_cfg.packS,
             g_cfg.roundingStr, g_cfg.epochs, g_cfg.seed, (double)g_cfg.lr, (double)g_cfg.momentum,

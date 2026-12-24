@@ -102,8 +102,8 @@ def test_packed_configs_pass_gates(dtype, packing, rounding, data_dir, tmp_path)
     assert config["sym_rounding"] == rounding
     assert (config["train_rows"], config["steps_per_epoch"], config["test_rows"]) == (
         "200", "3", "64")
-    assert re.fullmatch(r"\d+\.\d{6}", config["lr"]) and re.fullmatch(r"\d+\.\d{3}",
-                                                                       config["momentum"])
+    assert re.fullmatch(r"\d+\.\d{6}", config["lr"])
+    assert re.fullmatch(r"\d+\.\d{6}", config["momentum"])
 
     log = load_log(tmp_path / "run.json")
     assert log["impl"] == "c-sym-packed"
@@ -317,3 +317,15 @@ def test_mfold_b_frees_the_state_in_the_memory_report(data_dir, tmp_path):
     assert folded["optstate_analytic_b"] == 0
     assert unfolded["optstate_analytic_b"] > 0
     assert folded["optstate_b"] < unfolded["optstate_b"]
+
+
+@pytest.mark.skipif(not MEM_BINARY.exists(), reason=f"{MEM_BINARY} not built")
+def test_mfold_b_zero_epochs_still_measures_the_step(data_dir, tmp_path):
+    """The memory build's stack probe steps once after training; with EPOCHS=0 no batch has set
+    the folded step's divisor, and the probe must still finish and close the log."""
+    r = _run(tmp_path, data_dir, binary=MEM_BINARY, MFOLD="b", EPOCHS="0", PACK_G="1",
+             PACK_S="0")
+    assert r.returncode == 0, r.stdout[-2000:] + r.stderr
+    memory = load_log(tmp_path / "run.json")["memory"]
+    assert memory["optstate_analytic_b"] == 0
+    assert memory["stack_peak_b"] > 0

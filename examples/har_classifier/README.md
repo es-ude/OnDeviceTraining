@@ -203,8 +203,8 @@ and `no_val` (0/1).
 
 A script that drives these trainers should detect a failed run by its non-zero exit
 code, not by a word in the output such as `underflow`: the messages differ by source.
-The trainers' own rejections and gate failures go to stderr, most with an `ERROR:` or
-`GATE FAIL` prefix; a stop inside the library (for example a scale that leaves its
+The trainers' own rejections and gate failures go to stderr with trainer-specific
+wording; a stop inside the library (for example a scale that leaves its
 range) exits 1 with a colored `[<source tag>: <function>] ...` line on stdout and no
 prefix (the tag is the source file's `SOURCE_FILE` name, which is not always its file
 name), and can leave `LOG_PATH` a truncated, unparseable file.

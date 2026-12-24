@@ -219,10 +219,10 @@ static void parseConfig(void) {
 
     /* The upper bound is the SYM_INT32 GEMM operand cap (ODT_SYM_OPERAND_QMAXBITS): packed
      * weights and wires convert to that operand every step. SYM has no 1-bit grid (its qMax is
-     * 0 at one bit); ASYM keeps 1. */
+     * 0 at one bit). ASYM has a 1-bit grid, but the grouped kernels reject it (below). */
     const long minBits = (g_cfg.dtype == ASYM) ? 1 : 2;
     g_cfg.bits = (int)envLong("SYM_BITS", 8, minBits, ODT_SYM_OPERAND_QMAXBITS,
-                              (g_cfg.dtype == ASYM) ? "an integer in [1, 12] for PACK_DTYPE=asym"
+                              (g_cfg.dtype == ASYM) ? "an integer in [2, 12] for PACK_DTYPE=asym"
                                                     : "an integer in [2, 12] for PACK_DTYPE=sym");
     /* The grouped SYM_INT32 GEMM kernels check per-channel ASYM weight groups with the SYM grid
      * rule, which starts at 2 bits, so a 1-bit ASYM weight would stop mid-forward. */

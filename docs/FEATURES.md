@@ -400,10 +400,10 @@ Notes on the qualified cells:
   `executeUpdateOp`'s fixed-stack chunked path only for a FLOAT32 or SYM param with a
   FLOAT32, SYM or ASYM grad, at least one of them packed (all-FLOAT32 stages nothing); any
   other pair (SYM_INT32 or BFP grads, SYM_INT32/ASYM/BFP params) stages full-tensor FLOAT32
-  copies on the stack. The factory still
-  allocates the state before the setter frees it. AdamW, momentum 0, weight decay, a BFP
-  grad with `μ` outside (0, 1], a BFP param on a BFP grad with a BFP state (the integer
-  update), a group added after folding and a changing N fail fast.
+  copies on the stack. The factory still allocates the state before the setter frees it.
+  AdamW, momentum 0, weight decay, a BFP grad with `μ` outside (0, 1], a BFP param on a BFP
+  grad with a BFP state (the integer update), a group added after folding and a changing N
+  fail fast.
 - **Global-norm gradient clipping** (`optimizerClipGradNorm(optim, maxNorm)`, #382,
   `torch.nn.utils.clip_grad_norm_` parity): ONE joint L2 norm over every element of
   every tracked grad (as if concatenated into a single vector, not a per-tensor

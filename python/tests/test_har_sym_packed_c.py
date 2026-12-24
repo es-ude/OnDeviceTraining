@@ -134,7 +134,7 @@ def test_pack_s_without_pack_g_runs(data_dir, tmp_path):
 
 # (PACK_DTYPE, SYM_BITS): each edge of the accepted range plus the widths in between.
 EDGES = [("sym", "2"), ("sym", "6"), ("sym", "10"), ("sym", "12"),
-         ("asym", "1"), ("asym", "6"), ("asym", "10"), ("asym", "12")]
+         ("asym", "1"), ("asym", "2"), ("asym", "6"), ("asym", "10"), ("asym", "12")]
 # The edges the env rejects with a reason, because the runtime cannot run them: the grouped
 # SYM_INT32 GEMM kernels check per-channel ASYM weights with the SYM grid rule (2 bits and up).
 EDGE_REJECTIONS: dict[tuple[str, str, str], str] = {

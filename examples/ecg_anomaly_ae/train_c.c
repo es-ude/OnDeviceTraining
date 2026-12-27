@@ -360,6 +360,12 @@ int main(void) {
         fprintf(stderr, "ERROR: c_reconstructions.npy write failed (rc=%d)\n", rc);
         status = 1;
     }
+    rc = writeAllReconstructions(model, MODEL_SIZE, getTrainSample, getTrainSize(),
+                                 "examples/ecg_anomaly_ae/outputs/c_train_recons.npy");
+    if (rc != 0) {
+        fprintf(stderr, "ERROR: c_train_recons.npy write failed (rc=%d)\n", rc);
+        status = 1;
+    }
 
     return status;
 }

@@ -11,6 +11,7 @@
 #include "LayerCommon.h"
 #include "LayerQuant.h"
 #include "Model.h"
+#include "OdtAssert.h"
 #include "Optimizer.h"
 #include "OptimizerApi.h"
 #include "QuantizationApi.h"
@@ -52,7 +53,7 @@ void testConv2dLayerInitDepthwiseWeightShapeIsCx1xKxK(void) {
 
     const shape_t *w = layer->config->conv2d->weights->param->shape;
     TEST_ASSERT_EQUAL_size_t(4, w->numberOfDimensions);
-    TEST_ASSERT_EQUAL_size_t_ARRAY(((size_t[]){8, 1, 3, 3}), w->dimensions, 4);
+    ODT_ASSERT_EQUAL_size_t_ARRAY(((size_t[]){8, 1, 3, 3}), w->dimensions, 4);
     TEST_ASSERT_EQUAL_size_t(8, layer->config->conv2d->groups);
 
     freeConv2dLayer(layer);

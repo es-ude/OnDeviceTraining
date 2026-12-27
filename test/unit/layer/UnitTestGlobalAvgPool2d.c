@@ -10,6 +10,7 @@
 #include "GlobalPool2dApi.h"
 #include "Layer.h"
 #include "LayerQuant.h"
+#include "OdtAssert.h"
 #include "Quantization.h"
 #include "QuantizationApi.h"
 #include "ScaleCanon.h"
@@ -54,7 +55,7 @@ void testGlobalAvgPool2dForwardFloat32MeansEachPlane(void) {
     globalAvgPool2dForward(layer, input, output, NULL);
 
     TEST_ASSERT_EQUAL_size_t(4, outShape.numberOfDimensions);
-    TEST_ASSERT_EQUAL_size_t_ARRAY(((size_t[]){2, 3, 1, 1}), outDims, 4);
+    ODT_ASSERT_EQUAL_size_t_ARRAY(((size_t[]){2, 3, 1, 1}), outDims, 4);
     const float *y = (const float *)output->data;
     for (size_t k = 0; k < 6; k++) {
         TEST_ASSERT_EQUAL_FLOAT(9.5f + 20.0f * (float)k, y[k]);

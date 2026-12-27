@@ -23,6 +23,7 @@
 #include "LayerWeightsApi.h"
 #include "Linear.h"
 #include "LinearApi.h"
+#include "OdtAssert.h"
 #include "Optimizer.h"
 #include "OptimizerApi.h"
 #include "QuantizationApi.h"
@@ -3593,8 +3594,8 @@ void testLinearCalcOutputShapeUsesLogicalBatchOfTransposedInput(void) {
     freeLinearLayer(layer);
 
     TEST_ASSERT_EQUAL_size_t(2, outShape.numberOfDimensions);
-    TEST_ASSERT_EQUAL_size_t_ARRAY(((size_t[]){2, 2}), outDims, 2);
-    TEST_ASSERT_EQUAL_size_t_ARRAY(((size_t[]){0, 1}), outOrder, 2);
+    ODT_ASSERT_EQUAL_size_t_ARRAY(((size_t[]){2, 2}), outDims, 2);
+    ODT_ASSERT_EQUAL_size_t_ARRAY(((size_t[]){0, 1}), outOrder, 2);
 }
 
 /* User-visible consequence: the forward output gate takes its expected shape

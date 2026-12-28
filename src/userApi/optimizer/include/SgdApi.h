@@ -4,6 +4,7 @@
 #include "Sgd.h"
 
 /*! Builds an SGD(+momentum) optimizer over a model's trainable parameters.
+ * The optimizer borrows them; the layers keep owning them (freeOptim in OptimizerApi.h).
  *
  * Each parameter's momentum state buffer is allocated at the PARAMETER'S
  * SHAPE but with its OWN quantization config (`momentumQuant`, deep-cloned

@@ -179,57 +179,41 @@ static void buildKwt(kwt_t *f, quantization_t *q) {
     walkParams(&f->m, (paramCursor_t){.src = kwtInit});
 }
 
-/* freeOptim has already freed every parameter: free what each layer owns besides them. */
-static void freeKwtShells(kwt_t *f) {
+static void freeKwt(kwt_t *f) {
     for (size_t j = 0; j < f->m.numLayers; j++) {
         layer_t *layer = f->layers[j];
         switch (layer->type) {
         case CONV1D:
-            layer->config->conv1d->weights = NULL;
-            layer->config->conv1d->bias = NULL;
             freeConv1dLayer(layer);
-            continue;
+            break;
         case CLS_POS_EMBED:
-            freeReservedMemory(layer->config->clsPosEmbed);
+            freeClsPosEmbedLayer(layer);
             break;
-        case MULTI_HEAD_ATTENTION: {
-            mhaConfig_t *c = layer->config->mha;
-            freeTensor(c->qkv);
-            freeTensor(c->probs);
-            freeTensor(c->context);
-            freeReservedMemory(c);
+        case MULTI_HEAD_ATTENTION:
+            freeMhaLayer(layer);
             break;
-        }
         case LAYERNORM:
-            freeReservedMemory(layer->config->layerNorm->normalizedShape);
-            freeReservedMemory(layer->config->layerNorm);
+            freeLayerNormLayer(layer);
             break;
         case LINEAR:
-            freeLinearLayerShellOnly(layer);
-            continue;
+            freeLinearLayer(layer);
+            break;
         case GELU:
             freeGeluLayer(layer);
-            continue;
+            break;
         case ADD:
             freeAddLayer(layer);
-            continue;
+            break;
         case SELECT_TOKEN:
             freeSelectTokenLayer(layer);
-            continue;
+            break;
         case SOFTMAX:
             freeSoftmaxLayer(layer);
-            continue;
+            break;
         default:
-            TEST_FAIL_MESSAGE("freeKwtShells: a layer type TK does not build");
+            TEST_FAIL_MESSAGE("freeKwt: a layer type TK does not build");
         }
-        freeReservedMemory(layer->config);
-        freeReservedMemory(layer);
     }
-}
-
-static void freeParam(const paramRef_t *ref, void *ctx) {
-    (void)ctx;
-    freeParameter(ref->parameter);
 }
 
 /* An evaluation tail through every KWT layer: an ARENA and a HEAP scheduler keyed to the
@@ -265,8 +249,7 @@ void testTinyKwtEvaluatesATailChunkOnTheSchedulerAsWithoutIt(void) {
     freeTensor(y);
     freeTensor(x);
     freeTensor(chunkLike);
-    forEachTrainableParameter(&f.m, freeParam, NULL);
-    freeKwtShells(&f);
+    freeKwt(&f);
     freeQuantization(q);
 }
 
@@ -407,7 +390,7 @@ static void runKwt(rematSchedulerType_t type, const rematPlanSpec_t *spec, calcu
     freeQuantization(momentQ);
     freeDataLoader(evalDl);
     freeDataLoader(trainDl);
-    freeKwtShells(&f);
+    freeKwt(&f);
     freeQuantization(q);
     for (size_t i = 0; i < KWT_SAMPLES; i++) {
         freeTensor(g_labels[i]);

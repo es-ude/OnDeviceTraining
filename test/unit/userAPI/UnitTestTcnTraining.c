@@ -293,31 +293,19 @@ static void buildTinyTcn(tinyTcn_t *t, tinyNorm_t norm, tinyRecipe_t recipe) {
     }
 }
 
-/* freeOptim has already freed every parameter: free the layer shells and the templates. */
+/* Frees the layers (after freeOptim) and the quantization templates. */
 static void freeTinyTcn(tinyTcn_t *t) {
     for (size_t j = 0; j < t->m.numLayers; j++) {
         layer_t *layer = t->layers[j];
         switch (layer->type) {
-        case CONV1D: {
-            conv1dConfig_t *c = layer->config->conv1d;
-            if (c->weightNorm != NULL) {
-                /* the optimizer held v and g, not the derived w: the layer frees w */
-                freeReservedMemory(c->weightNorm);
-                c->weightNorm = NULL;
-            } else {
-                c->weights = NULL;
-            }
-            c->bias = NULL;
+        case CONV1D:
             freeConv1dLayer(layer);
             break;
-        }
         case GROUPNORM:
-            freeReservedMemory(layer->config->groupNorm);
-            freeReservedMemory(layer->config);
-            freeReservedMemory(layer);
+            freeGroupNormLayer(layer);
             break;
         case LINEAR:
-            freeLinearLayerShellOnly(layer);
+            freeLinearLayer(layer);
             break;
         case RELU:
             freeReluLayer(layer);

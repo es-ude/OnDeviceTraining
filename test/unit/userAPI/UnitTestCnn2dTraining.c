@@ -164,27 +164,15 @@ static void buildT2d(t2d_t *f, const arm_t *a) {
     f->m = graphFinish(&f->g);
 }
 
-/* After freeOptim has freed every trainable parameter, the conv and linear layers go as shells. */
-static void freeT2d(t2d_t *f, bool paramsFreed) {
+static void freeT2d(t2d_t *f) {
     for (size_t j = 0; j < f->m.numLayers; j++) {
         layer_t *layer = f->layers[j];
         switch (layer->type) {
         case CONV2D:
-            if (paramsFreed) {
-                freeReservedMemory(layer->config->conv2d->kernel);
-                freeReservedMemory(layer->config->conv2d);
-                freeReservedMemory(layer->config);
-                freeReservedMemory(layer);
-            } else {
-                freeConv2dLayer(layer);
-            }
+            freeConv2dLayer(layer);
             break;
         case LINEAR:
-            if (paramsFreed) {
-                freeLinearLayerShellOnly(layer);
-            } else {
-                freeLinearLayer(layer);
-            }
+            freeLinearLayer(layer);
             break;
         case RELU6:
             freeReluLayer(layer);
@@ -396,7 +384,7 @@ static void runArm(const arm_t *a, const cell_t *c, size_t epochs, armRun_t *r) 
     freeQuantization(momentumQ);
     freeDataLoader(evalDl);
     freeDataLoader(trainDl);
-    freeT2d(&f, true);
+    freeT2d(&f);
     for (size_t i = 0; i < T2D_SAMPLES; i++) {
         freeTensor(g_labels[i]);
         freeTensor(g_items[i]);
@@ -648,7 +636,7 @@ static size_t activationWireBytes(const arm_t *a) {
         total += s.wires->wires[j].bytes;
     }
     rematSchedulerDeinit(&s);
-    freeT2d(&f, false);
+    freeT2d(&f);
     freeTensor(x);
     return total;
 }

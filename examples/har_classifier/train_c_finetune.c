@@ -217,6 +217,20 @@ static void buildModel(layer_t **model, layerQuant_t *lq, bool freezeConv,
     model[11] = softmaxLayerInit(lq);
 }
 
+/* Frees what buildModel built; call after freeOptim of any optimizer over the model. */
+static void freeModel(layer_t **model) {
+    for (size_t i = 0; i < 9; i += 3) {
+        freeConv1dLayer(model[i]);
+        freeReluLayer(model[i + 1]);
+    }
+    freeMaxPool1dLayer(model[2]);
+    freeMaxPool1dLayer(model[5]);
+    freeAvgPool1dLayer(model[8]);
+    freeFlattenLayer(model[9]);
+    freeLinearLayer(model[10]);
+    freeSoftmaxLayer(model[11]);
+}
+
 static FILE *g_log_file = NULL;
 static int g_first_epoch = 1;
 static int g_currentStage = 1;
@@ -458,14 +472,10 @@ int main(void) {
     serializeModel(&MODEL_CHAIN(model, MODEL_SIZE), fOut);
     fclose(fOut);
 
-    /* Teardown: freeOptim frees the tensor data/grad it collected (every
-     * layer is trainable in stage 1, so this is all four param layers'
-     * weight+bias buffers -- the bulk of stage 1's footprint). The layer
-     * shells (layer_t/config structs) are left unfreed, matching every other
-     * HAR example binary (none tear down the model; the process exit
-     * reclaims it) -- they are a few pointers each, negligible next to the
-     * tensor data freeOptim just released. */
+    /* Teardown of stage 1 before stage 2 builds its model, so stage 2's heap
+     * figures do not carry stage 1's parameters. */
     freeOptim(sgd1);
+    freeModel(model);
 
     /* ---- Stage 2: frozen backbone, head-only finetune --------------------- */
 

@@ -1979,13 +1979,9 @@ void testLinearSymInt32GradAccumulatesOverTwoMicrobatchesAndSteps(void) {
     freeQuantization(bwd2);
     freeQuantization(fwd2);
 
-    /* freeOptim frees the SYM layer's parameters; do NOT also freeLinearLayer(symLayer)
-     * (double-free). Free the layer/config shell manually (borrowing factory: caller owns
-     * the quantizations, freed separately below). */
+    /* Borrowing factory: the caller owns the quantizations, freed separately below. */
     freeOptim(symOptim);
-    freeReservedMemory(symLayer->config->linear);
-    freeReservedMemory(symLayer->config);
-    freeReservedMemory(symLayer);
+    freeLinearLayer(symLayer);
     freeTensor(symProp2);
     freeTensor(symLoss2);
     freeTensor(symIn2);
@@ -3718,9 +3714,8 @@ static float linearForwardDot(tensor_t *weightsTensor, tensor_t *input) {
     linearForward(layer, input, output, NULL);
     float y = ((float *)output->data)[0];
     freeTensor(output);
-    freeLinearLayerShellOnly(layer);
+    freeLinearLayer(layer);
     freeQuantization(q);
-    freeParameter(weights);
     freeTensor(input);
     return y;
 }
@@ -5117,18 +5112,11 @@ void testLinearRank3AtMicroBatch4ThroughTrainingRun(void) {
     freeDataLoader(trainDl);
     freeOptim(sgd);
     freeQuantization(momentumQ);
-    /* freeOptim freed every parameter: tear the layers down shell-only. */
     freeSoftmaxLayer(model[4]);
-    for (size_t i = 0; i < 4; i += 3) {
-        freeReservedMemory(model[i]->config->linear);
-        freeReservedMemory(model[i]->config);
-        freeReservedMemory(model[i]);
-    }
+    freeLinearLayer(model[3]);
     freeFlattenLayer(model[2]);
-    freeReservedMemory(model[1]->config->layerNorm->normalizedShape);
-    freeReservedMemory(model[1]->config->layerNorm);
-    freeReservedMemory(model[1]->config);
-    freeReservedMemory(model[1]);
+    freeLayerNormLayer(model[1]);
+    freeLinearLayer(model[0]);
     freeQuantization(q);
     for (size_t s = 0; s < TR_SAMPLES; s++) {
         freeTensor(tokLabels[s]);

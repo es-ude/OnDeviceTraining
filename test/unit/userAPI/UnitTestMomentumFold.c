@@ -16,6 +16,7 @@
 #include "DeathTest.h"
 #include "Layer.h"
 #include "Linear.h"
+#include "LinearApi.h"
 #include "LossFunction.h"
 #include "Optimizer.h"
 #include "OptimizerApi.h"
@@ -105,7 +106,7 @@ static void fixInit(foldFix_t *f, float lr, float mu, float wd) {
 
 static void fixFree(foldFix_t *f) {
     freeOptim(f->optim);
-    freeLinearLayerShellOnly(f->layer[0]);
+    freeLinearLayer(f->layer[0]);
 }
 
 static void setGrads(foldFix_t *f, const float *wGrad, const float *bGrad) {
@@ -578,7 +579,7 @@ static void ceFixInit(ceFix_t *f, float mu, quantization_t *gradQ) {
 
 static void ceFixFree(ceFix_t *f) {
     freeOptim(f->optim);
-    freeLinearLayerShellOnly(f->layer[0]);
+    freeLinearLayer(f->layer[0]);
     freeSoftmaxLayer(f->layer[1]);
 }
 

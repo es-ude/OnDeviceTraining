@@ -557,25 +557,6 @@ void testTrainingRunRejectsUntrackedRank3SingleStep(void) {
     freeTensor(pfItem);
 }
 
-/* The optimizer built over `model` already freed gamma/beta (collected as
- * trainable parameters) and Linear's weights/bias -- freeBatchNorm1dLayer /
- * freeLinearLayer would double-free them. This frees only what freeOptim
- * does not own: BatchNorm1d's running buffers (never parameters) and the
- * layer/config shells (mirrors BorrowedLayer.h's freeLinearLayerShellOnly,
- * extended to BatchNorm1d, which has no such helper there yet). */
-static void freeBatchNorm1dLayerAfterOptim(layer_t *layer) {
-    batchNorm1dConfig_t *cfg = layer->config->batchNorm1d;
-    if (cfg->runningMean != NULL) {
-        freeTensor(cfg->runningMean);
-    }
-    if (cfg->runningVar != NULL) {
-        freeTensor(cfg->runningVar);
-    }
-    freeReservedMemory(cfg);
-    freeReservedMemory(layer->config);
-    freeReservedMemory(layer);
-}
-
 /* Tracked rank-2 BN evaluates on running statistics: must not be rejected. */
 void testTrainingRunAcceptsTrackedRank2BatchNorm(void) {
     g_pfDatasetSize = 2;
@@ -608,8 +589,8 @@ void testTrainingRunAcceptsTrackedRank2BatchNorm(void) {
     freeQuantization(momentumQ);
     freeDataLoader(evalDl);
     freeDataLoader(trainDl);
-    freeLinearLayerShellOnly(model[1]);
-    freeBatchNorm1dLayerAfterOptim(model[0]);
+    freeLinearLayer(model[1]);
+    freeBatchNorm1dLayer(model[0]);
     freeTensor(pfLabel);
     freeTensor(pfItem);
 
@@ -650,9 +631,9 @@ static size_t acceptUntrackedRank3(size_t evalMicroBatchSize) {
     freeQuantization(momentumQ);
     freeDataLoader(evalDl);
     freeDataLoader(trainDl);
-    freeLinearLayerShellOnly(model[2]);
+    freeLinearLayer(model[2]);
     freeFlattenLayer(model[1]);
-    freeBatchNorm1dLayerAfterOptim(model[0]);
+    freeBatchNorm1dLayer(model[0]);
     freeTensor(pfLabel);
     freeTensor(pfItem);
     return epochsCompleted;
@@ -943,8 +924,8 @@ void testTrainingRunTrainsAndEvaluatesUntrackedRank2BatchNorm(void) {
     freeQuantization(momentumQ);
     freeDataLoader(evalDl);
     freeDataLoader(trainDl);
-    freeLinearLayerShellOnly(model[1]);
-    freeBatchNorm1dLayerAfterOptim(model[0]);
+    freeLinearLayer(model[1]);
+    freeBatchNorm1dLayer(model[0]);
     for (size_t i = 0; i < 4; i++) {
         freeTensor(e2eLabels[i]);
         freeTensor(e2eItems[i]);

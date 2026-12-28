@@ -96,7 +96,7 @@ void testSgdTwoGroupsOneStepMomentumZero(void) {
         b[i] = paramAt(lin->config->linear->bias, i);
     }
     freeOptim(optim);
-    freeLinearLayerShellOnly(lin);
+    freeLinearLayer(lin);
     freeQuantization(momentumQ);
     freeQuantization(layerQ);
 
@@ -129,7 +129,7 @@ void testSgdTwoGroupsOneStepMomentum(void) {
         b[i] = paramAt(lin->config->linear->bias, i);
     }
     freeOptim(optim);
-    freeLinearLayerShellOnly(lin);
+    freeLinearLayer(lin);
     freeQuantization(momentumQ);
     freeQuantization(layerQ);
 
@@ -187,7 +187,7 @@ void testAdamWTwoGroupsFirstStep(void) {
         b[i] = paramAt(lin->config->linear->bias, i);
     }
     freeOptim(optim);
-    freeLinearLayerShellOnly(lin);
+    freeLinearLayer(lin);
     freeQuantization(momentQ);
     freeQuantization(layerQ);
 
@@ -223,7 +223,7 @@ void testSetLrScalesEveryGroupAndGetLrReturnsBase(void) {
     float group1AfterSched = optim->impl->sgd[1].learningRate;
 
     freeOptim(optim);
-    freeLinearLayerShellOnly(lin);
+    freeLinearLayer(lin);
     freeQuantization(momentumQ);
     freeQuantization(layerQ);
 
@@ -256,11 +256,9 @@ void testAddGroupWithFrozenLayerSelectsRightParameters(void) {
     }
 
     freeOptim(optim);
-    freeParameter(frozen->config->linear->weights);
-    freeParameter(frozen->config->linear->bias);
-    freeLinearLayerShellOnly(first);
-    freeLinearLayerShellOnly(frozen);
-    freeLinearLayerShellOnly(last);
+    freeLinearLayer(first);
+    freeLinearLayer(frozen);
+    freeLinearLayer(last);
     freeQuantization(momentumQ);
     freeQuantization(layerQ);
 
@@ -309,7 +307,7 @@ static void runSrSteps(bool addGroup, uint64_t seed, int32_t *codes, float *scal
     memcpy(codes, b->data, SR_LEN * sizeof(int32_t));
     *scale = odtScaleToFloat(((symInt32QConfig_t *)b->quantization->qConfig)->scale);
     freeOptim(optim);
-    freeLinearLayerShellOnly(lin);
+    freeLinearLayer(lin);
     freeQuantization(momentumQ);
     freeQuantization(layerQ);
 }
@@ -325,13 +323,6 @@ void testSingleGroupSrStreamUnchanged(void) {
     TEST_ASSERT_EQUAL_MEMORY(&plainScale, &groupedScale, sizeof(float));
     /* Control: the codes do depend on the draws. */
     TEST_ASSERT_TRUE(memcmp(plain, otherKeys, sizeof plain) != 0);
-}
-
-/* freeOptim has freed the parameters; what is left of a factory layer is its config wrappers. */
-static void freeConfigShell(layer_t *layer, void *cfg) {
-    freeReservedMemory(cfg);
-    freeReservedMemory(layer->config);
-    freeReservedMemory(layer);
 }
 
 /* KWT's two AdamW groups: decay on the weight matrices only. The no-decay rule takes the
@@ -361,10 +352,9 @@ void testAdamWNoDecayGroupHoldsBiasNormAndEmbedding(void) {
     bool weightDecayed =
         groupOfSlot(optim, 0) == 0 && optim->parameter[0] == layers[0]->config->linear->weights;
     freeOptim(optim);
-    freeConfigShell(layers[2], layers[2]->config->clsPosEmbed);
-    freeReservedMemory(layers[1]->config->layerNorm->normalizedShape);
-    freeConfigShell(layers[1], layers[1]->config->layerNorm);
-    freeLinearLayerShellOnly(layers[0]);
+    freeClsPosEmbedLayer(layers[2]);
+    freeLayerNormLayer(layers[1]);
+    freeLinearLayer(layers[0]);
     freeQuantization(q);
 
     TEST_ASSERT_EQUAL_size_t(6, sizeStates);

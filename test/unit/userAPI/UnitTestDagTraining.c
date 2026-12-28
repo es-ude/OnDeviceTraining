@@ -945,8 +945,7 @@ static inferenceStats_t *forwardingInference(const model_t *model, tensor_t *inp
  * eval batch 1) through countingGrads; micro == 0 passes no micro-batch size (options NULL
  * without a scheduler). s == NULL trains without a scheduler. Otherwise s is initialised as cell
  * on the built model, keyed to the [1, 4] view of one sample, and is left for the caller to
- * report on and deinit. Everything else it builds is freed before it returns; freeOptim owns the
- * parameters, so the Linears go as shells. */
+ * report on and deinit. Everything else it builds is freed before it returns. */
 static runOut_t runResidualTraining(rematScheduler_t *s, const dagCell_t *cell,
                                     inferenceWithLossFn_t fn, size_t trainBatch, size_t micro) {
     for (size_t i = 0; i < RUN_N; i++) {
@@ -1005,7 +1004,7 @@ static runOut_t runResidualTraining(rematScheduler_t *s, const dagCell_t *cell,
     for (size_t j = 0; j < f.m.numLayers; j++) {
         layer_t *layer = f.layers[j];
         if (layer->type == LINEAR) {
-            freeLinearLayerShellOnly(layer);
+            freeLinearLayer(layer);
         } else if (layer->type == RELU) {
             freeReluLayer(layer);
         } else {

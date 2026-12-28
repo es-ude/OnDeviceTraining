@@ -11,6 +11,7 @@ add_elastic_ai_unit_test(
         QuantizationApi
         StorageApi
         LinearApi
+        LayerNormApi
         ReluApi
         LayerQuant
         ArithmeticType

@@ -147,23 +147,6 @@ static layer_t *buildQuantLayer(quantization_t *forwardQ, quantization_t *backwa
     return layer;
 }
 
-static void freeQuantLayerShell(layer_t *layer) {
-    freeReservedMemory(layer->config->quantization);
-    freeReservedMemory(layer->config);
-    freeReservedMemory(layer);
-}
-
-/* freeOptim cascades into freeParameter for every registered parameter_t —
- * the SAME objects the layers reference; layers are torn down shell-only
- * afterwards (UnitTestLayerNormIntegration pattern). Linear shells go
- * through the shared freeLinearLayerShellOnly (BorrowedLayer.h). */
-static void freeLayerNormLayerShell(layer_t *layer) {
-    freeReservedMemory(layer->config->layerNorm->normalizedShape);
-    freeReservedMemory(layer->config->layerNorm);
-    freeReservedMemory(layer->config);
-    freeReservedMemory(layer);
-}
-
 void testSgdMCreateOptimSkipsQuantizationLayer(void) {
     quantization_t *symQ = quantizationInitSymInt32(HALF_AWAY);
     layer_t *linear = buildTrainableLinear(4, 3, W0_VALS, B0_VALS, symQ, true);
@@ -176,9 +159,9 @@ void testSgdMCreateOptimSkipsQuantizationLayer(void) {
                         (arithmetic_t){.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY});
     size_t sizeStates = optim->sizeStates;
 
-    freeOptim(optim); /* frees the Linear weights/bias parameter_t */
-    freeQuantLayerShell(quant);
-    freeLinearLayerShellOnly(linear);
+    freeOptim(optim);
+    freeQuantLayer(quant);
+    freeLinearLayer(linear);
     freeQuantization(momentumQ);
     freeQuantization(symQ);
 
@@ -213,10 +196,8 @@ void testTrainingStepLinearSymThenQuantRequantsOutputAndFiniteLoss(void) {
     freeTrainingStats(stats);
     freeTensor(label);
     freeTensor(input);
-    freeParameter(linear->config->linear->weights); /* no optimizer in this test */
-    freeParameter(linear->config->linear->bias);
-    freeQuantLayerShell(quant);
-    freeLinearLayerShellOnly(linear);
+    freeQuantLayer(quant);
+    freeLinearLayer(linear);
     freeQuantization(symQ);
 
     TEST_ASSERT_TRUE(statsNotNull);
@@ -255,10 +236,8 @@ void testInferenceLinearSymThenQuantOutputsInt16RangeMantissas(void) {
 
     freeTensor(predicted);
     freeTensor(input);
-    freeParameter(linear->config->linear->weights);
-    freeParameter(linear->config->linear->bias);
-    freeQuantLayerShell(quant);
-    freeLinearLayerShellOnly(linear);
+    freeQuantLayer(quant);
+    freeLinearLayer(linear);
     freeQuantization(symQ);
 
     TEST_ASSERT_TRUE(predictedNotNull);
@@ -390,16 +369,16 @@ void testFullSymChainTrainingStepMatchesFloatTwin(void) {
     freeTensor(inF);
     freeTensor(labelS);
     freeTensor(inS);
-    freeOptim(optimF); /* frees w0F/b0F, gammaF/betaF, w1F/b1F parameter_t */
+    freeOptim(optimF);
     freeOptim(optimS);
-    freeLinearLayerShellOnly(lin1F);
-    freeLayerNormLayerShell(lnF);
-    freeLinearLayerShellOnly(lin0F);
-    freeLinearLayerShellOnly(lin1S);
+    freeLinearLayer(lin1F);
+    freeLayerNormLayer(lnF);
+    freeLinearLayer(lin0F);
+    freeLinearLayer(lin1S);
     freeQuantLayer(quant2);
-    freeLayerNormLayerShell(lnS);
+    freeLayerNormLayer(lnS);
     freeQuantLayer(quant1);
-    freeLinearLayerShellOnly(lin0S);
+    freeLinearLayer(lin0S);
     freeQuantization(momentumQF);
     freeQuantization(momentumQS);
     freeQuantization(fQ);
@@ -498,8 +477,11 @@ void testConv1dTransposedSymChainTrains(void) {
     bool decreased = lastLoss < firstLoss;
     bool finite = isfinite(firstLoss) && isfinite(lastLoss);
 
-    freeOptim(opt); /* frees cw/cb parameter_t */
-    freeQuantLayerShell(quant);
+    /* The ConvT layer is static, so the test frees its parameters itself. */
+    freeOptim(opt);
+    freeParameter(cb);
+    freeParameter(cw);
+    freeQuantLayer(quant);
     freeQuantization(momentumQ2);
     freeQuantization(symQ);
 
@@ -528,13 +510,9 @@ void testValidatorAcceptsChainWithoutQuantLayers(void) {
      * directly — no Quant layer needed between them. */
     bool valid = validateModelQuantization(&MODEL_CHAIN(model, 3));
 
-    freeParameter(lin1->config->linear->weights);
-    freeParameter(lin1->config->linear->bias);
-    freeLinearLayerShellOnly(lin1);
-    freeLayerNormLayer(ln); /* factory free: gamma/beta not registered with any optimizer */
-    freeParameter(lin0->config->linear->weights);
-    freeParameter(lin0->config->linear->bias);
-    freeLinearLayerShellOnly(lin0);
+    freeLinearLayer(lin1);
+    freeLayerNormLayer(ln);
+    freeLinearLayer(lin0);
     freeQuantization(symQ);
 
     TEST_ASSERT_TRUE_MESSAGE(valid, "a SYM-producer chain without Quant layers between "
@@ -594,7 +572,7 @@ void testQuantLayerAcceptsSameDtypeBfpPairForward(void) {
 
     layer_t *quant = buildQuantLayer(&outQ, &inQ); /* documents the config contract */
     quantizationForward(quant, &input, &output, NULL);
-    freeQuantLayerShell(quant);
+    freeQuantLayer(quant);
 
     TEST_ASSERT_EQUAL_UINT8(131, outQC.exponents[0]);
     int32_t mant[4];

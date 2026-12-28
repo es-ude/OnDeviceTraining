@@ -157,34 +157,6 @@ static void captureEpoch(epochInfo_t info, epochStats_t evalStats, void *ctx) {
     cbInvocations++;
 }
 
-/* After freeOptim frees every registered parameter_t (conv weight,
- * groupNorm gamma/beta, linear weight/bias), the owning layers must be torn
- * down SHELL-ONLY — a factory free would freeParameter the same objects again
- * (double-free). All three layers come from Borrowing factories
- * (ownsQuantizations=false), so the shared math quantization is freed once by
- * the test, not by the shells. Pattern: UnitTestBiaslessConvOptim.c /
- * UnitTestLayerNormIntegration.c. */
-static void freeConv1dLayerShell(layer_t *layer) {
-    freeReservedMemory(layer->config->conv1d->kernel);
-    freeReservedMemory(layer->config->conv1d);
-    freeReservedMemory(layer->config);
-    freeReservedMemory(layer);
-}
-
-static void freeGroupNormLayerShell(layer_t *layer) {
-    /* GroupNorm carries no normalizedShape array (unlike LayerNorm): the config
-     * struct + wrappers are all that remain once gamma/beta are optimizer-owned. */
-    freeReservedMemory(layer->config->groupNorm);
-    freeReservedMemory(layer->config);
-    freeReservedMemory(layer);
-}
-
-static void freeLinearLayerShell(layer_t *layer) {
-    freeReservedMemory(layer->config->linear);
-    freeReservedMemory(layer->config);
-    freeReservedMemory(layer);
-}
-
 static void buildModel(layer_t **model, quantization_t *q) {
     layerQuant_t lq;
     layerQuantInitUniform(&lq, q);
@@ -352,14 +324,14 @@ void testGroupNormClassifierTrainsAndRoundTrips(void) {
 
     freeTensor(probeB);
     freeTensor(probeA);
-    freeOptim(optim); /* frees conv weight, gamma/beta, linear weight/bias */
+    freeOptim(optim);
     freeSoftmaxLayer(model[6]);
-    freeLinearLayerShell(model[5]);
+    freeLinearLayer(model[5]);
     freeFlattenLayer(model[4]);
     freeAdaptiveAvgPool1dLayer(model[3]);
     freeReluLayer(model[2]);
-    freeGroupNormLayerShell(model[1]);
-    freeConv1dLayerShell(model[0]);
+    freeGroupNormLayer(model[1]);
+    freeConv1dLayer(model[0]);
     freeDataLoader(evalDl);
     freeDataLoader(trainDl);
     freeQuantization(momentumQ);

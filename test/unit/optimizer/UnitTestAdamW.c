@@ -373,10 +373,9 @@ void testAdamWCreateOptimAllocatesTwoZeroMomentBuffersPerParameter(void) {
         vSum += fabsf(v0[i]);
     }
 
-    /* teardown (freeOptim owns params + states; layer shell freed separately;
-     * momentQ template stays caller-owned) */
+    /* teardown (the momentQ template stays caller-owned) */
     freeOptim(optim);
-    freeLinearLayerShellOnly(linear);
+    freeLinearLayer(linear);
     freeQuantization(momentQ);
     freeQuantization(layerQ);
 
@@ -433,7 +432,7 @@ void testAdamWCreateOptimStepMatchesHandAssembledGold(void) {
 
     /* free */
     freeOptim(optim);
-    freeLinearLayerShellOnly(linear);
+    freeLinearLayer(linear);
     freeQuantization(momentQ);
     freeQuantization(layerQ);
 
@@ -478,9 +477,8 @@ void testAdamWCreateOptimSymMomentSmoke(void) {
         adamWCreateOptim(0.001f, 0.9, 0.999, 1e-8, 0.01, &MODEL_CHAIN(modelF, 1), momentQF,
                          (arithmetic_t){.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY});
 
-    /* SYM@12-moment run: separate parameters (freeOptim frees each
-     * optimizer's own registered parameters -- sharing across two
-     * optimizers would double-free). */
+    /* SYM@12-moment run: separate parameters (each layer frees the
+     * parameters it was given -- sharing them would double-free). */
     size_t *wDimsS = reserveMemory(2 * sizeof(size_t));
     wDimsS[0] = 1;
     wDimsS[1] = 32;
@@ -577,8 +575,8 @@ void testAdamWCreateOptimSymMomentSmoke(void) {
     freeTensor(vSDecoded);
     freeOptim(optimF);
     freeOptim(optimS);
-    freeLinearLayerShellOnly(linearF);
-    freeLinearLayerShellOnly(linearS);
+    freeLinearLayer(linearF);
+    freeLinearLayer(linearS);
     freeQuantization(momentQF);
     freeQuantization(momentQS);
     freeQuantization(layerQ);
@@ -597,12 +595,8 @@ void testAdamWCreateOptimSymMomentSmoke(void) {
 }
 
 void testAdamWCreateOptimRejectsInt32GradStorage(void) {
-    /* validateOptimizerGradStorage wiring: the weight grad tensor carries a
-     * raw-stack quantization_t {.type = INT32} (UnitTestMatmul.c/
-     * UnitTestAdd.c idiom) -- an unsupported grad dtype the factory must
-     * reject before ever touching grad->data. The grad tensor and its
-     * quantization/shape backing are entirely stack-local (no *Init* call),
-     * so nothing but the Rule-1 weight tensor needs freeing afterward. */
+    /* validateOptimizerGradStorage wiring: the weight grad is raw INT32 --
+     * an unsupported grad dtype the factory must reject. */
     quantization_t *layerQ = quantizationInitFloat();
 
     size_t *wDims = reserveMemory(2 * sizeof(size_t));
@@ -615,17 +609,9 @@ void testAdamWCreateOptimRejectsInt32GradStorage(void) {
     tensor_t *wParam = initTensor(wShape, quantizationInitFloat(), NULL);
     tensorFillFromFloatBuffer(wParam, adamw_step1_default_p0, 32);
 
-    quantization_t int32GradQ = {.type = INT32, .qConfig = NULL};
-    size_t gDims[2] = {1, 32};
-    size_t gOrder[2];
-    setOrderOfDimsForNewTensor(2, gOrder);
-    shape_t gShape;
-    setShape(&gShape, gDims, 2, gOrder);
-    tensor_t gradTensor = {
-        .data = NULL, .shape = &gShape, .quantization = &int32GradQ, .sparsity = NULL};
-    parameter_t weightsParam = {.param = wParam, .grad = &gradTensor};
+    parameter_t *weights = parameterInit(wParam, gradInitInt32(wParam, NULL));
 
-    layer_t *linear = buildBorrowedLinearLayer(&weightsParam, NULL, layerQ);
+    layer_t *linear = buildBorrowedLinearLayer(weights, NULL, layerQ);
     layer_t *model[] = {linear};
 
     quantization_t *momentQ = quantizationInitFloat();
@@ -634,11 +620,8 @@ void testAdamWCreateOptimRejectsInt32GradStorage(void) {
         adamWCreateOptim(0.001f, 0.9, 0.999, 1e-8, 0.01, &MODEL_CHAIN(model, 1), momentQ,
                          (arithmetic_t){.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY}));
 
-    /* Teardown (parent continues after the fork-based assert; file
-     * convention). weightsParam/gradTensor/int32GradQ/gShape are
-     * stack-local: only wParam (Rule-1 heap tensor) needs freeing. */
-    freeTensor(wParam);
-    freeLinearLayerShellOnly(linear);
+    /* Teardown (parent continues after the fork-based assert; file convention). */
+    freeLinearLayer(linear);
     freeQuantization(momentQ);
     freeQuantization(layerQ);
 }
@@ -672,7 +655,7 @@ void testAdamWCreateOptimDefaultsWriteBackRoundingToSr(void) {
     roundingMode_t capturedDefault = optim->writeBackRounding;
 
     freeOptim(optim);
-    freeLinearLayerShellOnly(linear);
+    freeLinearLayer(linear);
     freeQuantization(momentQ);
     freeQuantization(layerQ);
 
@@ -852,9 +835,9 @@ void testAdamWOptimizerSkipsFrozenLayerInCountAndCollection(void) {
     bool slot0IsTrainWeights = optim->parameter[0] == trainL->config->linear->weights;
     bool slot1IsTrainBias = optim->parameter[1] == trainL->config->linear->bias;
 
-    freeOptim(optim);                 /* frees ONLY the collected (trainable) params */
-    freeLinearLayerShellOnly(trainL); /* BorrowedLayer.h helper — params already freed */
-    freeLinearLayer(frozenL);         /* frozen params NOT collected — full free */
+    freeOptim(optim);
+    freeLinearLayer(trainL);
+    freeLinearLayer(frozenL);
     freeQuantization(momentQ);
 
     TEST_ASSERT_EQUAL_size_t(2, count);
@@ -987,7 +970,7 @@ void testAdamWCreateAdmitsPerTensorBfpMoments(void) {
         }
     }
     freeOptim(optim);
-    freeLinearLayerShellOnly(linear);
+    freeLinearLayer(linear);
     freeQuantization(momentQ);
     freeQuantization(layerQ);
 
@@ -1204,8 +1187,8 @@ void testAdamWStepBfpMomentsRunAndRequantize(void) {
         adamWStep(optim, NULL);
     }
 
-    /* CAPTURE -> free -> assert (file convention; freeOptim's cascade frees
-     * the registered parameters, so params are copied out first). */
+    /* CAPTURE -> free -> assert (file convention; the layer frees its
+     * parameters, so params are copied out first). */
     float params[8];
     memcpy(params, wParam->data, sizeof params);
     qtype_t momentTypes[2];
@@ -1226,7 +1209,7 @@ void testAdamWStepBfpMomentsRunAndRequantize(void) {
         }
     }
     freeOptim(optim);
-    freeLinearLayerShellOnly(linear);
+    freeLinearLayer(linear);
     freeQuantization(momentQ);
     freeQuantization(layerQ);
 

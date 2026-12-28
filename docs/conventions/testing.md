@@ -220,15 +220,19 @@ consumed by `initTensor` — that is a double-free. The cascade table:
 | `initTensor(s, q, sp)`                    | `freeTensor(t)`      | data, shape (+dims, +order), q      |
 | `parameterInit(p, g)`                     | `freeParameter(par)` | param tensor + grad (if non-NULL)   |
 | `softmaxLayerInit(...)`                   | `freeSoftmaxLayer(l)`| layer config wrapper only           |
-| `sgdMCreateOptim(...)`                    | `freeOptim(o)`       | all registered parameters + states  |
+| `sgdMCreateOptim(...)`                    | `freeOptim(o)`       | its states + arrays, no parameter   |
 | `inference(...)` (returns `tensor_t *`)   | `freeTensor(out)`    | as above                            |
 | `inferenceWithLoss(...)`                  | `freeInferenceStats` | stats struct + output tensor        |
 | `calculateGradsSequential(...)`           | `freeTrainingStats`  | stats struct                        |
 
-Layer free-functions release only the config wrapper, not the parameters
-they reference. When an optimizer is in play, `freeOptim` takes
-ownership of the parameter cleanup — do not also call `freeParameter` on
-the same pointers.
+A layer owns its parameters: its `free<Type>Layer` frees them (and a
+`BorrowedLayer.h` builder hands the fixture's parameters to the layer the
+same way). An optimizer only borrows the trainable ones, so tear down with
+`freeOptim` first, then `free<Type>Layer` for every layer, frozen or not —
+never `freeParameter` on a parameter a layer holds. The exception is a
+fixture that hand-wires a layer around a stack kernel or static config (the
+conv free functions free the kernel): it frees the parameters and wrappers
+itself.
 
 ### Rule 3 — Assert-last (capture, free, assert)
 

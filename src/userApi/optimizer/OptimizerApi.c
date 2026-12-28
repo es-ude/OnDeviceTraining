@@ -422,16 +422,13 @@ void freeState(states_t *state) {
 }
 
 void freeOptim(optimizer_t *optim) {
-    for (size_t i = 0; i < optim->sizeStates; i++) {
-        freeParameter(optim->parameter[i]);
-        if (optim->states != NULL) {
+    if (optim->states != NULL) {
+        for (size_t i = 0; i < optim->sizeStates; i++) {
             freeState(optim->states[i]);
         }
-    }
-    freeReservedMemory(optim->parameter);
-    if (optim->states != NULL) {
         freeReservedMemory(optim->states);
     }
+    freeReservedMemory(optim->parameter);
     freeReservedMemory(optim->groupOf);
     /* optimImpl_t is a union of pointers: freeing through any member names
      * the same reserveMemory block, so this is type-agnostic by layout. */

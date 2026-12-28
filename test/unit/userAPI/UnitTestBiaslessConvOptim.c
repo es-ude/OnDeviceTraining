@@ -23,43 +23,9 @@
 void setUp(void) {}
 void tearDown(void) {}
 
-/* freeOptim cascades into freeParameter for every registered parameter_t
- * (here: the conv's weights -- its bias slot is NULL and never registered).
- * freeConv1dLayer would free cfg->weights again (double-free), so after
- * freeOptim the layer must be torn down shell-only: kernel + config +
- * layer wrapper, matching the pattern in UnitTestLayerNormIntegration.c
- * (freeLinearLayerShell / freeLayerNormLayerShell). This layer comes from the
- * Borrowing factory (ownsQuantizations=false), so outputQ/propLossQ are not
- * factory-owned either. */
-static void freeConv1dLayerShell(layer_t *layer) {
-    freeReservedMemory(layer->config->conv1d->kernel);
-    freeReservedMemory(layer->config->conv1d);
-    freeReservedMemory(layer->config);
-    freeReservedMemory(layer);
-}
-
-/* Conv1dTransposed counterpart of freeConv1dLayerShell (same shell-only teardown
- * after freeOptim has already freed the registered weight parameter_t). */
-static void freeConv1dTransposedLayerShell(layer_t *layer) {
-    freeReservedMemory(layer->config->conv1dTransposed->kernel);
-    freeReservedMemory(layer->config->conv1dTransposed);
-    freeReservedMemory(layer->config);
-    freeReservedMemory(layer);
-}
-
-/* Linear counterpart of freeConv1dLayerShell: freeOptim already freed the
- * linear's weights parameter_t (its bias slot is NULL and never registered),
- * so this only tears down the config/layer wrapper. Linear has no kernel
- * (unlike Conv1d/Conv1dTransposed), so there is one fewer level to free. */
-static void freeLinearLayerShell(layer_t *layer) {
-    freeReservedMemory(layer->config->linear);
-    freeReservedMemory(layer->config);
-    freeReservedMemory(layer);
-}
-
 /* A bias-less Conv1d (BIAS_FALSE, header-sanctioned, cfg->bias == NULL) has
  * one trainable parameter: both the COUNT (calcTotalNumberOfStates) and the
- * COLLECTION (sgdMCreateOptim + freeOptim) sites must skip the missing bias
+ * COLLECTION (sgdMCreateOptim) sites must skip the missing bias
  * instead of dereferencing conv1dCfg->bias. */
 void testOptimizer_OneStateForBiaslessConv1d(void) {
     quantization_t *q = quantizationInitFloat();
@@ -86,8 +52,8 @@ void testOptimizer_OneStateForBiaslessConv1d(void) {
                         (arithmetic_t){.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY});
     bool optimNotNull = (optim != NULL);
 
-    freeOptim(optim); /* frees the conv's weights parameter_t */
-    freeConv1dLayerShell(conv);
+    freeOptim(optim);
+    freeConv1dLayer(conv);
     freeQuantization(momentumQuant);
     freeQuantization(q);
 
@@ -97,9 +63,7 @@ void testOptimizer_OneStateForBiaslessConv1d(void) {
 
 /* Companion coverage for the WEIGHT+BIAS path (bias != NULL): a bias-present
  * Conv1d must count 2 states, and sgdMCreateOptim must build BOTH the weight and
- * bias momentum states (the collection site the bias-less test cannot exercise).
- * freeOptim then frees both registered parameter_t (weights + bias), so the
- * layer is torn down shell-only afterwards. */
+ * bias momentum states (the collection site the bias-less test cannot exercise). */
 void testOptimizer_TwoStatesForBiasedConv1d(void) {
     quantization_t *q = quantizationInitFloat();
     layerQuant_t lq;
@@ -125,8 +89,8 @@ void testOptimizer_TwoStatesForBiasedConv1d(void) {
                         (arithmetic_t){.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY});
     bool optimNotNull = (optim != NULL);
 
-    freeOptim(optim); /* frees the conv's weights AND bias parameter_t */
-    freeConv1dLayerShell(conv);
+    freeOptim(optim);
+    freeConv1dLayer(conv);
     freeQuantization(momentumQuant);
     freeQuantization(q);
 
@@ -163,8 +127,8 @@ void testOptimizer_OneStateForBiaslessConv1dTransposed(void) {
                         (arithmetic_t){.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY});
     bool optimNotNull = (optim != NULL);
 
-    freeOptim(optim); /* frees the convT's weights parameter_t (bias slot NULL) */
-    freeConv1dTransposedLayerShell(convT);
+    freeOptim(optim);
+    freeConv1dTransposedLayer(convT);
     freeQuantization(momentumQuant);
     freeQuantization(q);
 
@@ -200,8 +164,8 @@ void testBiaslessLinearCountsOneStateAndOptimizerSurvives(void) {
                         (arithmetic_t){.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY});
     bool optimNotNull = (optim != NULL);
 
-    freeOptim(optim); /* frees the linear's weights parameter_t */
-    freeLinearLayerShell(linear);
+    freeOptim(optim);
+    freeLinearLayer(linear);
     freeQuantization(momentumQuant);
     freeQuantization(q);
 

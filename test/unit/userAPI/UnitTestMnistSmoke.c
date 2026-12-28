@@ -174,14 +174,12 @@ void testMnistSmoke_FullTrainingPipelineReducesLoss() {
     float capturedFirstTrainLoss = firstTrainLoss;
     float capturedLastTrainLoss = lastTrainLoss;
 
-    /* FREE in reverse-init order.
-     * NOTE: freeOptim cascades to all model parameters via freeParameter.
-     * Do NOT also call freeParameter on w0/b0/w1/b1 — would be a double-free. */
+    /* FREE in reverse-init order. */
     freeOptim(sgd);
     freeSoftmaxLayer(model[3]);
-    freeLinearLayerShellOnly(model[2]);
+    freeLinearLayer(model[2]);
     freeReluLayer(model[1]);
-    freeLinearLayerShellOnly(model[0]);
+    freeLinearLayer(model[0]);
     freeDataLoader(evalDl);
     freeDataLoader(trainDl);
     freeQuantization(momentumQ);
@@ -245,9 +243,9 @@ void testMnistSmoke_SnprintfGmtimeRBetweenSetupAndTrainingRun_NoSilentExit() {
 
     freeOptim(sgd);
     freeSoftmaxLayer(model[3]);
-    freeLinearLayerShellOnly(model[2]);
+    freeLinearLayer(model[2]);
     freeReluLayer(model[1]);
-    freeLinearLayerShellOnly(model[0]);
+    freeLinearLayer(model[0]);
     freeDataLoader(evalDl);
     freeDataLoader(trainDl);
     freeQuantization(momentumQ);

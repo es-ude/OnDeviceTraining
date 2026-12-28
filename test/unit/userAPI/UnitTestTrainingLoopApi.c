@@ -116,8 +116,7 @@ void testCalculateGradsSequential_MatchesPyTorch() {
                         (arithmetic_t){.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY});
     optimizerFunctions_t sgdFns = optimizerFunctions[SGD_M];
     /* Pre-existing test hack: only step weights, leaving bias unchanged across
-     * iterations. freeOptim frees the registered parameters; no state
-     * buffers exist at momentum==0 (#308). */
+     * iterations; no state buffers exist at momentum==0. */
     sgd->sizeStates = 1;
 
     for (size_t i = 0; i < 23; i++) {
@@ -160,9 +159,6 @@ void testCalculateGradsSequential_MatchesPyTorch() {
         }
     }
 
-    /* FREE in reverse-init order. Restore sizeStates so freeOptim cascades
-     * to both weights and bias parameters + their state buffers. */
-    sgd->sizeStates = 2;
     freeOptim(sgd);
     freeQuantization(momentumQ);
     freeTensor(label2);
@@ -171,7 +167,7 @@ void testCalculateGradsSequential_MatchesPyTorch() {
     freeTensor(input2);
     freeTensor(input1);
     freeTensor(input0);
-    freeLinearLayerShellOnly(linear);
+    freeLinearLayer(linear);
 
     /* ASSERT on captured. */
     const float errorPercent = 0.03f;
@@ -241,9 +237,7 @@ void testEvaluationBatch_ReturnsAverageLoss() {
     freeTensor(input1);
     freeTensor(label0);
     freeTensor(input0);
-    freeLinearLayerShellOnly(linear);
-    freeParameter(b);
-    freeParameter(w);
+    freeLinearLayer(linear);
 
     /* ASSERT on captured. */
     TEST_ASSERT_FLOAT_WITHIN(1e-5f, capturedExpected, capturedActual);
@@ -341,9 +335,7 @@ void testEvaluationEpoch_ReturnsAverageLossAcrossBatches() {
 
     /* FREE. */
     freeDataLoader(dl);
-    freeLinearLayerShellOnly(linear);
-    freeParameter(b);
-    freeParameter(w);
+    freeLinearLayer(linear);
     freeEpochDataset();
 
     /* Identity model output = input, so loss = MSE(input, label)
@@ -386,9 +378,7 @@ void testEvaluationEpoch_MinibatchMatchesMicrobatchAverage() {
 
     /* FREE. */
     freeDataLoader(dl);
-    freeLinearLayerShellOnly(linear);
-    freeParameter(b);
-    freeParameter(w);
+    freeLinearLayer(linear);
     freeEpochDataset();
 
     /* ASSERT. */
@@ -464,9 +454,7 @@ void testTrainingBatchDefault_ReturnsAverageLossAndAccumulatesGrads() {
     freeTensor(in1);
     freeTensor(lb0);
     freeTensor(in0);
-    freeLinearLayerShellOnly(linear);
-    freeParameter(b);
-    freeParameter(w);
+    freeLinearLayer(linear);
 
     /* ASSERT. */
     TEST_ASSERT_FLOAT_WITHIN(1e-5f, capturedExpected, capturedActual);
@@ -532,9 +520,7 @@ void testTrainingBatchDefault_SumAggregatesWithoutDivision() {
     freeTensor(in1);
     freeTensor(lb0);
     freeTensor(in0);
-    freeLinearLayerShellOnly(linear);
-    freeParameter(b);
-    freeParameter(w);
+    freeLinearLayer(linear);
 
     TEST_ASSERT_FLOAT_WITHIN(1e-3f, capturedExpected, capturedActual);
 }
@@ -591,12 +577,10 @@ void testTrainingEpochDefault_DoesOptimizerStepPerBatch() {
     }
     float capturedEpochLoss = epochLoss;
 
-    /* FREE. freeOptim cascades to w and b parameters; do NOT also free
-     * those (would double-free). */
     freeOptim(sgd);
     freeQuantization(momentumQ);
     freeDataLoader(dl);
-    freeLinearLayerShellOnly(linear);
+    freeLinearLayer(linear);
     freeEpochDataset();
 
     /* ASSERT. */
@@ -661,7 +645,7 @@ void testTrainingEpochDefault_MinibatchStepsOncePerMinibatch() {
     freeOptim(sgd);
     freeQuantization(momentumQ);
     freeDataLoader(dl);
-    freeLinearLayerShellOnly(linear);
+    freeLinearLayer(linear);
     freeEpochDataset();
 
     /* ASSERT. */
@@ -708,7 +692,7 @@ void testTrainingRun_ReturnsResult() {
     freeQuantization(momentumQ);
     freeDataLoader(evalDl);
     freeDataLoader(trainDl);
-    freeLinearLayerShellOnly(linear);
+    freeLinearLayer(linear);
     freeEpochDataset();
 
     /* ASSERT. */
@@ -782,7 +766,7 @@ void testTrainingRun_CallsCallbackEachEpochWithStats() {
     freeQuantization(momentumQ);
     freeDataLoader(evalDl);
     freeDataLoader(trainDl);
-    freeLinearLayerShellOnly(linear);
+    freeLinearLayer(linear);
     freeEpochDataset();
 
     /* ASSERT. Callback was invoked once per epoch, in order. */
@@ -831,7 +815,7 @@ static void runTinyLinearModel(size_t numberOfEpochs, const trainingRunOptions_t
     freeQuantization(momentumQ);
     freeDataLoader(evalDl);
     freeDataLoader(trainDl);
-    freeLinearLayerShellOnly(linear);
+    freeLinearLayer(linear);
     freeEpochDataset();
 }
 
@@ -948,9 +932,7 @@ void testEvaluationEpochWithMetrics_SymOutputWire() {
     float capturedAccuracy = stats.accuracy;
 
     freeDataLoader(dl);
-    freeLinearLayerShellOnly(linear);
-    freeParameter(b);
-    freeParameter(w);
+    freeLinearLayer(linear);
     freeQuantization(symQ);
     freeSymMetricsDataset();
 
@@ -989,9 +971,7 @@ void testEvaluationEpochWithMetrics_AllCorrect() {
 
     /* FREE. */
     freeDataLoader(dl);
-    freeLinearLayerShellOnly(linear);
-    freeParameter(b);
-    freeParameter(w);
+    freeLinearLayer(linear);
     freeEpochDataset();
 
     /* ASSERT. */
@@ -1102,7 +1082,7 @@ void testTrainingEpochDefault_MeanScalesGradByOneOverNF() {
     freeOptim(sgd);
     freeQuantization(momentumQ);
     freeDataLoader(dl);
-    freeLinearLayerShellOnly(linear);
+    freeLinearLayer(linear);
     freeSingleSampleDataset();
 
     TEST_ASSERT_FLOAT_WITHIN(1e-4f, 0.995f, capturedW00);
@@ -1198,9 +1178,7 @@ void testEvaluationEpochWithMetrics_PartiallyCorrect() {
 
     /* FREE. */
     freeDataLoader(dl);
-    freeLinearLayerShellOnly(linear);
-    freeParameter(b);
-    freeParameter(w);
+    freeLinearLayer(linear);
     freePartialDataset();
 
     /* ASSERT.
@@ -1303,9 +1281,7 @@ void testEvaluationEpochWithMetrics_HandlesZeroPredictionClass() {
 
     /* FREE. */
     freeDataLoader(dl);
-    freeLinearLayerShellOnly(linear);
-    freeParameter(b);
-    freeParameter(w);
+    freeLinearLayer(linear);
     freeZeroPredDataset();
 
     /* ASSERT.
@@ -1362,9 +1338,7 @@ void testEvaluationEpochWithReport_ReturnsConfusionMatrix() {
 
     /* FREE. */
     freeDataLoader(dl);
-    freeLinearLayerShellOnly(linear);
-    freeParameter(b);
-    freeParameter(w);
+    freeLinearLayer(linear);
     freePartialDataset();
 
     /* ASSERT.
@@ -1412,9 +1386,7 @@ void testInferenceWithLoss_PropagatesForwardReductionSum() {
     freeInferenceStats(meanStats);
     freeTensor(label);
     freeTensor(input);
-    freeLinearLayerShellOnly(linear);
-    freeParameter(b);
-    freeParameter(w);
+    freeLinearLayer(linear);
 
     TEST_ASSERT_FLOAT_WITHIN(1e-4f, 17.0f, capturedSum);
     TEST_ASSERT_FLOAT_WITHIN(1e-4f, 8.5f, capturedMean);
@@ -1473,7 +1445,7 @@ void testTrainingEpochDefault_SumBackwardSkipsOptimizerScaling() {
     freeOptim(sgd);
     freeQuantization(momentumQ);
     freeDataLoader(dl);
-    freeLinearLayerShellOnly(linear);
+    freeLinearLayer(linear);
     freeEpochDataset();
 
     TEST_ASSERT_TRUE(capturedChanged);
@@ -1532,7 +1504,7 @@ void testTrainingEpochDefault_MeanForwardSumBackward_MixedCombination() {
     freeOptim(sgd);
     freeQuantization(momentumQ);
     freeDataLoader(dl);
-    freeLinearLayerShellOnly(linear);
+    freeLinearLayer(linear);
     freeEpochDataset();
 
     TEST_ASSERT_TRUE(capturedChanged);
@@ -1572,9 +1544,7 @@ void testEvaluationEpoch_FlatAggregator_DivisionByTotalSamples() {
     float capturedMean = meanLoss;
 
     freeDataLoader(dl);
-    freeLinearLayerShellOnly(linear);
-    freeParameter(b);
-    freeParameter(w);
+    freeLinearLayer(linear);
     freeEpochDataset();
 
     TEST_ASSERT_FLOAT_WITHIN(0.01f, 5.5f, capturedMean);
@@ -1606,9 +1576,7 @@ void testEvaluationEpoch_SumPath_ReturnsRawTotal() {
     float capturedSum = sumLoss;
 
     freeDataLoader(dl);
-    freeLinearLayerShellOnly(linear);
-    freeParameter(b);
-    freeParameter(w);
+    freeLinearLayer(linear);
     freeEpochDataset();
 
     TEST_ASSERT_FLOAT_WITHIN(0.01f, 17.f + 17.f + 5.f + 5.f, capturedSum);
@@ -1660,7 +1628,7 @@ void testTrainingRun_HardcodesForwardReductionMean() {
     freeQuantization(momentumQ);
     freeDataLoader(evalDl);
     freeDataLoader(trainDl);
-    freeLinearLayerShellOnly(linear);
+    freeLinearLayer(linear);
     freeEpochDataset();
 
     TEST_ASSERT_TRUE(capturedTrain > 0.0f && capturedTrain < 100.0f);
@@ -1723,7 +1691,7 @@ void testTrainingRunStepsSchedulerOncePerEpoch(void) {
     freeQuantization(momentumQ);
     freeDataLoader(evalDl);
     freeDataLoader(trainDl);
-    freeLinearLayerShellOnly(linear);
+    freeLinearLayer(linear);
     freeEpochDataset();
 }
 
@@ -1763,7 +1731,7 @@ void testTrainingRunNullSchedulerKeepsLrConstant(void) {
     freeQuantization(momentumQ);
     freeDataLoader(evalDl);
     freeDataLoader(trainDl);
-    freeLinearLayerShellOnly(linear);
+    freeLinearLayer(linear);
     freeEpochDataset();
 }
 
@@ -1810,7 +1778,7 @@ void testTrainingRunRejectsSchedulerWiredToDifferentOptimizer(void) {
     freeQuantization(momentumQ);
     freeDataLoader(evalDl);
     freeDataLoader(trainDl);
-    freeLinearLayerShellOnly(linear);
+    freeLinearLayer(linear);
     freeEpochDataset();
 }
 
@@ -1863,7 +1831,7 @@ void testTrainingRunCallbackObservesTheEpochsOwnLr(void) {
     freeQuantization(momentumQ);
     freeDataLoader(evalDl);
     freeDataLoader(trainDl);
-    freeLinearLayerShellOnly(linear);
+    freeLinearLayer(linear);
     freeEpochDataset();
 }
 
@@ -1926,7 +1894,7 @@ void testTrainingRunZeroOptionsBehavesLikeNull(void) {
     freeQuantization(momentumQ);
     freeDataLoader(evalDl);
     freeDataLoader(trainDl);
-    freeLinearLayerShellOnly(linear);
+    freeLinearLayer(linear);
     freeEpochDataset();
 
     /* ASSERT. */
@@ -1987,7 +1955,7 @@ void testTrainingRunStepsBsSchedulerOncePerEpochAndCallbackSeesTheEpochsBatch(vo
     freeQuantization(momentumQ);
     freeDataLoader(evalDl);
     freeDataLoader(trainDl);
-    freeLinearLayerShellOnly(linear);
+    freeLinearLayer(linear);
     freeEpochDataset();
 
     /* ASSERT. */
@@ -2059,7 +2027,7 @@ void testTrainingRunCallbackObservesTheEpochsOwnLrAndBatchWithBothSchedulers(voi
     freeQuantization(momentumQ);
     freeDataLoader(evalDl);
     freeDataLoader(trainDl);
-    freeLinearLayerShellOnly(linear);
+    freeLinearLayer(linear);
     freeEpochDataset();
 
     /* ASSERT. halving is exponent-only: exact floats. */
@@ -2124,7 +2092,7 @@ void testTrainingRunCompensatingBsSchedulerWritesTheLrEachEpoch(void) {
     freeQuantization(momentumQ);
     freeDataLoader(evalDl);
     freeDataLoader(trainDl);
-    freeLinearLayerShellOnly(linear);
+    freeLinearLayer(linear);
     freeEpochDataset();
 
     /* ASSERT. */
@@ -2168,7 +2136,7 @@ void testTrainingEpochDefaultRejectsBatchLargerThanDataset(void) {
     freeOptim(sgd);
     freeQuantization(momentumQ);
     freeDataLoader(trainDl);
-    freeLinearLayerShellOnly(linear);
+    freeLinearLayer(linear);
     freeEpochDataset();
 }
 
@@ -2248,7 +2216,7 @@ void testTrainingRunRejectsBsSchedulerWiredToAnotherLoader(void) {
     freeQuantization(momentumQ);
     freeDataLoader(evalDl);
     freeDataLoader(trainDl);
-    freeLinearLayerShellOnly(linear);
+    freeLinearLayer(linear);
     freeEpochDataset();
 }
 
@@ -2295,7 +2263,7 @@ void testTrainingRunRejectsBsCompensationWiredToAnotherOptimizer(void) {
     freeQuantization(momentumQ);
     freeDataLoader(evalDl);
     freeDataLoader(trainDl);
-    freeLinearLayerShellOnly(linear);
+    freeLinearLayer(linear);
     freeEpochDataset();
 }
 
@@ -2339,7 +2307,7 @@ void testTrainingRunRejectsLrSchedulerNextToCompensatingBsScheduler(void) {
     freeQuantization(momentumQ);
     freeDataLoader(evalDl);
     freeDataLoader(trainDl);
-    freeLinearLayerShellOnly(linear);
+    freeLinearLayer(linear);
     freeEpochDataset();
 }
 
@@ -2377,7 +2345,7 @@ void testTrainingRunRejectsOneLoaderPassedAsTrainAndEvalLoader(void) {
     freeOptim(sgd);
     freeQuantization(momentumQ);
     freeDataLoader(dl);
-    freeLinearLayerShellOnly(linear);
+    freeLinearLayer(linear);
     freeEpochDataset();
 }
 
@@ -2438,7 +2406,7 @@ static void freeShuffleRunFixture(shuffleRunFixture_t *f) {
     freeQuantization(f->momentumQ);
     freeDataLoader(f->evalDl);
     freeDataLoader(f->trainDl);
-    freeLinearLayerShellOnly(f->linear);
+    freeLinearLayer(f->linear);
     freeEpochDataset();
 }
 
@@ -2841,7 +2809,7 @@ void testTrainingRun_DefaultRunsAllEpochsThroughNonFiniteLoss(void) {
     freeQuantization(momentumQ);
     freeDataLoader(evalDl);
     freeDataLoader(trainDl);
-    freeLinearLayerShellOnly(linear);
+    freeLinearLayer(linear);
     freeEpochDataset();
 
     TEST_ASSERT_EQUAL_size_t(6, capturedEpochs);
@@ -2884,7 +2852,7 @@ void testTrainingRun_StopsOnNonFiniteLossWhenRequested(void) {
     freeQuantization(momentumQ);
     freeDataLoader(evalDl);
     freeDataLoader(trainDl);
-    freeLinearLayerShellOnly(linear);
+    freeLinearLayer(linear);
     freeEpochDataset();
 
     TEST_ASSERT_TRUE(capturedStopped);
@@ -2932,7 +2900,7 @@ void testTrainingRun_StopOnNonFiniteLoss_LastEpochStillCountsAsCompleted(void) {
     freeQuantization(momentumQ);
     freeDataLoader(evalDl);
     freeDataLoader(trainDl);
-    freeLinearLayerShellOnly(linear);
+    freeLinearLayer(linear);
     freeEpochDataset();
 
     TEST_ASSERT_TRUE(capturedStopped);
@@ -2980,7 +2948,7 @@ void testTrainingRun_StopOnNonFiniteLoss_DoesNotStepSchedulersOnTheStoppingEpoch
     freeQuantization(momentumQ);
     freeDataLoader(evalDl);
     freeDataLoader(trainDl);
-    freeLinearLayerShellOnly(linear);
+    freeLinearLayer(linear);
     freeEpochDataset();
 
     TEST_ASSERT_TRUE(result.stoppedOnNonFiniteLoss);
@@ -3306,10 +3274,10 @@ void testTrainingEpochDefaultMeanScaleSeesLabelBatchAxis(void) {
 
     float capturedW = ((float *)wParam->data)[0];
 
-    freeOptim(sgd); /* frees w and b */
+    freeOptim(sgd);
     freeQuantization(momentumQ);
     freeDataLoader(dl);
-    freeLinearLayerShellOnly(linear);
+    freeLinearLayer(linear);
     freeTensor(probeDatasetLabel);
     freeTensor(probeDatasetItem);
 
@@ -3401,11 +3369,11 @@ static float runPerStepWarmupCosine(perStepRun_t run, lrScheduler_t *sched) {
 
     g_probeGrad = NULL;
     g_traceParam = NULL;
-    freeOptim(sgd); /* frees w and b */
+    freeOptim(sgd);
     freeQuantization(momentumQ);
     freeDataLoader(evalDl);
     freeDataLoader(trainDl);
-    freeLinearLayerShellOnly(linear);
+    freeLinearLayer(linear);
     freeTensor(probeDatasetLabel);
     freeTensor(probeDatasetItem);
     return finalW;
@@ -3506,7 +3474,7 @@ static remRun_t runTwoEpochs(bool withScheduler, bool deinitBeforeTheRun,
     freeQuantization(momentumQ);
     freeDataLoader(evalDl);
     freeDataLoader(trainDl);
-    freeLinearLayerShellOnly(linear);
+    freeLinearLayer(linear);
     freeEpochDataset();
     return run;
 }
@@ -3672,7 +3640,7 @@ static remRun_t runMicroBatchedEvaluating(getSampleFn_t getEvalSample, size_t m,
                                .trainBatchLike = buildFloatTensor2D(m, 2, (float[8]){0}, 2 * m)};
     remRun_t run = runFixtureMicroBatched(&f, m, mEval, evalCount, inferenceFn, withScheduler);
     freeTensor(f.trainBatchLike);
-    freeLinearLayerShellOnly(model[0]);
+    freeLinearLayer(model[0]);
     freeEpochDataset();
     return run;
 }
@@ -3756,7 +3724,7 @@ static remRun_t runRank0FlattenEvaluating(bool evalAsRank1, size_t m, size_t mEv
                                .trainBatchLike = buildFloatTensor1D(m, (float[RANK0_SAMPLES]){0})};
     remRun_t run = runFixtureMicroBatched(&f, m, mEval, evalCount, inferenceFn, withScheduler);
     freeTensor(f.trainBatchLike);
-    freeLinearLayerShellOnly(model[1]);
+    freeLinearLayer(model[1]);
     freeFlattenLayer(model[0]);
     for (size_t i = 0; i < RANK0_SAMPLES; i++) {
         if (evalAsRank1) {
@@ -3847,13 +3815,10 @@ static remRun_t runLengthAgnosticEvaluating(size_t firstLong, size_t m, size_t m
                                .trainBatchLike = buildZeroFloatTensor3D(m, 1, LA_TRAIN_LENGTH)};
     remRun_t run = runFixtureMicroBatched(&f, m, mEval, evalCount, inferenceFn, withScheduler);
     freeTensor(f.trainBatchLike);
-    /* freeOptim has freed the parameters: free the rest of each layer. */
-    model[0]->config->conv1d->weights = NULL;
-    model[0]->config->conv1d->bias = NULL;
     freeConv1dLayer(model[0]);
     freeAdaptiveAvgPool1dLayer(model[1]);
     freeFlattenLayer(model[2]);
-    freeLinearLayerShellOnly(model[3]);
+    freeLinearLayer(model[3]);
     for (size_t i = 0; i < LA_SAMPLES; i++) {
         freeTensor(laTrainItems[i]);
         freeTensor(laEvalItems[i]);
@@ -3941,7 +3906,7 @@ static remRun_t runTransposedEval(size_t m, size_t mEval, size_t evalCount,
                                .trainBatchLike = buildZeroFloatTensor3D(m, 2, 2)};
     remRun_t run = runFixtureMicroBatched(&f, m, mEval, evalCount, inferenceFn, withScheduler);
     freeTensor(f.trainBatchLike);
-    freeLinearLayerShellOnly(model[1]);
+    freeLinearLayer(model[1]);
     freeFlattenLayer(model[0]);
     for (size_t i = 0; i < TR_SAMPLES; i++) {
         freeTensor(trItems[i]);
@@ -4190,9 +4155,9 @@ static remRun_t runArenaMlp(size_t evalCount, inferenceWithLossFn_t inferenceFn,
     freeQuantization(momentumQ);
     freeDataLoader(evalDl);
     freeDataLoader(trainDl);
-    freeLinearLayerShellOnly(model[0]);
+    freeLinearLayer(model[0]);
     freeReluLayer(model[1]);
-    freeLinearLayerShellOnly(model[2]);
+    freeLinearLayer(model[2]);
     freeEpochDataset();
     memProfileReset();
     return run;
@@ -4723,7 +4688,7 @@ static void freeKeyedFixture(keyedFixture_t *f) {
     freeQuantization(f->momentumQ);
     freeDataLoader(f->evalDl);
     freeDataLoader(f->trainDl);
-    freeLinearLayerShellOnly(f->linear);
+    freeLinearLayer(f->linear);
     freeEpochDataset();
 }
 
@@ -4922,8 +4887,8 @@ static void freeSrEvalFixture(srEvalFixture_t *f) {
     freeQuantization(f->momentumQ);
     freeDataLoader(f->evalDl);
     freeDataLoader(f->trainDl);
-    freeLinearLayerShellOnly(f->model[1]);
-    freeLinearLayerShellOnly(f->model[0]);
+    freeLinearLayer(f->model[1]);
+    freeLinearLayer(f->model[0]);
     freeQuantization(f->wireQ);
     freeEpochDataset();
 }
@@ -5151,7 +5116,7 @@ static void runMeanScaleEpoch(size_t batch, bool bfpGrads) {
 
     freeOptim(sgd);
     freeDataLoader(dl);
-    freeLinearLayerShellOnly(linear);
+    freeLinearLayer(linear);
     for (size_t i = 0; i < msCount; i++) {
         freeTensor(msItems[i]);
         freeTensor(msLabels[i]);

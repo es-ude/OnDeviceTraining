@@ -12,6 +12,7 @@
 #include "ExecuteOp.h"
 #include "Layer.h"
 #include "LayerNorm.h"
+#include "LayerNormApi.h"
 #include "LayerQuant.h"
 #include "Linear.h"
 #include "LinearApi.h"
@@ -70,17 +71,92 @@ void tearDown() {}
 /* Local copy of the Task-1 helper (test/unit/layer/UnitTestLinear.c:355) --
  * tests are independent binaries, so this file builds its own frozen/
  * trainable Linear layer instead of including across test directories. */
-static layer_t *buildFloatLinearWithTrainable(trainable_t trainable) {
+static layer_t *buildFloatLinear(size_t inFeatures, size_t outFeatures, trainable_t trainable) {
     quantization_t *q = quantizationInitFloat();
     layerQuant_t lq;
     layerQuantInitUniform(&lq, q);
     const rngKey_t initKey = rngFold(rngKeyFromSeed(1u), RNG_TAG_INIT, 0u);
-    layer_t *layer = linearLayerInitOwning(
-        &(linearInit_t){
-            .inFeatures = 3, .outFeatures = 2, .trainable = trainable, .weightInit.key = &initKey},
-        &lq);
+    layer_t *layer = linearLayerInitOwning(&(linearInit_t){.inFeatures = inFeatures,
+                                                           .outFeatures = outFeatures,
+                                                           .trainable = trainable,
+                                                           .weightInit.key = &initKey},
+                                           &lq);
     freeQuantization(q);
     return layer;
+}
+
+static layer_t *buildFloatLinearWithTrainable(trainable_t trainable) {
+    return buildFloatLinear(3, 2, trainable);
+}
+
+static void fillFloatGrad(parameter_t *p, float value) {
+    float *g = (float *)p->grad->data;
+    for (size_t i = 0; i < calcNumberOfElementsByParameter(p); i++) {
+        g[i] = value;
+    }
+}
+
+/* One plain-SGD step (lr 0.5, every grad 1) over both layers of model, then freeOptim. */
+static void stepOnceAndFreeOptim(layer_t **model) {
+    for (size_t l = 0; l < 2; l++) {
+        fillFloatGrad(model[l]->config->linear->weights, 1.0f);
+        fillFloatGrad(model[l]->config->linear->bias, 1.0f);
+    }
+    optimizer_t *optim = sgdMCreateOptim(0.5f, 0.0f, 0.0f, &MODEL_CHAIN(model, 2), NULL,
+                                         (arithmetic_t){.type = ARITH_FLOAT32});
+    optimizerStep(optim, NULL);
+    freeOptim(optim);
+}
+
+/* The teardown generated code relies on: the layers own their parameters and the optimizer only
+ * borrows them, so freeOptim leaves the trained model intact and a second optimizer can train
+ * it further before the layers free their own parameters. */
+void testModelStaysUsableAfterFreeOptim(void) {
+    layer_t *model[] = {buildFloatLinear(3, 2, TRAINABLE_DEFAULT),
+                        buildFloatLinear(2, 1, TRAINABLE_DEFAULT)};
+    const float *w0 = (const float *)model[0]->config->linear->weights->param->data;
+    const float *b1 = (const float *)model[1]->config->linear->bias->param->data;
+    float w0Before[6];
+    memcpy(w0Before, w0, sizeof(w0Before));
+    const float b1Before = b1[0];
+
+    stepOnceAndFreeOptim(model);
+    float w0AfterFirst[6];
+    memcpy(w0AfterFirst, w0, sizeof(w0AfterFirst));
+    const float b1AfterFirst = b1[0];
+
+    stepOnceAndFreeOptim(model);
+    float w0AfterSecond[6];
+    memcpy(w0AfterSecond, w0, sizeof(w0AfterSecond));
+    const float b1AfterSecond = b1[0];
+
+    freeLinearLayer(model[1]);
+    freeLinearLayer(model[0]);
+
+    for (size_t i = 0; i < 6; i++) {
+        TEST_ASSERT_EQUAL_FLOAT(w0Before[i] - 0.5f, w0AfterFirst[i]);
+        TEST_ASSERT_EQUAL_FLOAT(w0Before[i] - 1.0f, w0AfterSecond[i]);
+    }
+    TEST_ASSERT_EQUAL_FLOAT(b1Before - 0.5f, b1AfterFirst);
+    TEST_ASSERT_EQUAL_FLOAT(b1Before - 1.0f, b1AfterSecond);
+}
+
+/* A frozen layer's parameters never reach the optimizer, so the same public teardown must free
+ * frozen and trainable layers alike (no leak, no double free under ASan), momentum state too. */
+void testFrozenAndTrainableLayersTearDownWithPublicCalls(void) {
+    layer_t *model[] = {buildFloatLinear(3, 2, TRAINABLE_FALSE),
+                        buildFloatLinear(2, 1, TRAINABLE_DEFAULT)};
+    quantization_t *momentumQ = quantizationInitFloat();
+    optimizer_t *optim = sgdMCreateOptim(0.1f, 0.9f, 0.0f, &MODEL_CHAIN(model, 2), momentumQ,
+                                         (arithmetic_t){.type = ARITH_FLOAT32});
+    freeQuantization(momentumQ);
+    const size_t sizeStates = optim->sizeStates;
+
+    freeOptim(optim);
+    freeLinearLayer(model[1]);
+    freeLinearLayer(model[0]);
+
+    TEST_ASSERT_EQUAL_size_t(2, sizeStates);
 }
 
 /* #380 PR1 Task 4: frozen layers must contribute zero states and never be
@@ -100,9 +176,9 @@ void testOptimizerSkipsFrozenLayerInCountAndCollection(void) {
     bool slot1IsTrainBias = optim->parameter[1] == trainL->config->linear->bias;
     bool statesAllocated = optim->states != NULL;
 
-    freeOptim(optim);                 /* frees ONLY the collected (trainable) params */
-    freeLinearLayerShellOnly(trainL); /* BorrowedLayer.h helper — params already freed */
-    freeLinearLayer(frozenL);         /* frozen params NOT collected — full free */
+    freeOptim(optim);
+    freeLinearLayer(trainL);
+    freeLinearLayer(frozenL);
     freeQuantization(momentumQ);
 
     TEST_ASSERT_EQUAL_size_t(2, count);
@@ -156,12 +232,8 @@ void testSgdMCreateOptim() {
     tensorFillFromFloatBuffer(b0Grad, (float[]){0.f}, 1);
     parameter_t *bias0 = parameterInit(b0Param, b0Grad);
 
-    /* linear1 needs its OWN weights/bias parameters (Bug 1 fix): freeOptim
-     * will walk optim->parameter[] and freeParameter each entry once. Sharing
-     * the same parameter_t pointers across linear0 and linear1 would cause a
-     * double-free. The pointer-equality assertions below still hold because
-     * they compare layer config slots against optim->parameter slots, both
-     * of which now point to whichever parameter object the layer was given. */
+    /* linear1 needs its OWN weights/bias parameters: each layer frees the
+     * parameters it was given, so sharing them would double-free. */
     size_t *w1Dims = reserveMemory(2 * sizeof(size_t));
     w1Dims[0] = 1;
     w1Dims[1] = 3;
@@ -257,13 +329,11 @@ void testSgdMCreateOptim() {
         capturedL1BState[i] = ((float *)optim->states[3]->stateBuffers[0]->data)[i];
     }
 
-    /* FREE in reverse-init order. freeOptim cascades to all parameters
-     * (and their grads) registered with the optimizer (per SgdApi.c:85-93,
-     * mirroring the post-#110 ownership contract). */
+    /* FREE in reverse-init order: the optimizer first, then the layers that own the parameters. */
     freeOptim(optim);
-    freeLinearLayerShellOnly(linear1);
+    freeLinearLayer(linear1);
     freeReluLayer(relu0);
-    freeLinearLayerShellOnly(linear0);
+    freeLinearLayer(linear0);
     freeQuantization(momentumQ);
     freeQuantization(layerQ);
 
@@ -354,10 +424,8 @@ void testSGDStep() {
         capturedBAfterStep2[i] = ((float *)linear->config->linear->bias->param->data)[i];
     }
 
-    /* FREE in reverse-init order. freeOptim already frees the registered
-     * weights/bias — freeLinearLayer would double-free them. */
     freeOptim(sgd);
-    freeLinearLayerShellOnly(linear);
+    freeLinearLayer(linear);
     freeQuantization(momentumQ);
     freeQuantization(layerQ);
 
@@ -432,10 +500,8 @@ void testSGDZeroGrad() {
         capturedBGrad[i] = ((float *)bias->grad->data)[i];
     }
 
-    /* FREE in reverse-init order. freeOptim already frees the registered
-     * weights/bias — freeLinearLayer would double-free them. */
     freeOptim(sgd);
-    freeLinearLayerShellOnly(linear);
+    freeLinearLayer(linear);
     freeQuantization(momentumQ);
     freeQuantization(layerQ);
 
@@ -503,10 +569,8 @@ void testSgdZeroGradOnSymInt32GradZeroesMantissasAndResetsScale(void) {
     ((int32_t *)wGrad->data)[0] = 5;
     int accumWorks = (((int32_t *)wGrad->data)[0] == 5);
 
-    freeOptim(optim); /* frees the layer's parameters */
-    freeReservedMemory(layer->config->linear);
-    freeReservedMemory(layer->config);
-    freeReservedMemory(layer);
+    freeOptim(optim);
+    freeLinearLayer(layer);
     freeQuantization(momentumQ);
     freeQuantization(bwd);
     freeQuantization(fwd);
@@ -576,10 +640,8 @@ void testSgdZeroGradBfpResetsExponentsToZeroState(void) {
     wGrad->data[0] = 5;
     int accumWorks = (wGrad->data[0] == 5);
 
-    freeOptim(optim); /* frees the layer's parameters */
-    freeReservedMemory(layer->config->linear);
-    freeReservedMemory(layer->config);
-    freeReservedMemory(layer);
+    freeOptim(optim);
+    freeLinearLayer(layer);
     freeQuantization(momentumQ);
     freeQuantization(bwd);
     freeQuantization(fwd);
@@ -639,7 +701,7 @@ void testSgdMCreateOptimMomentumStateIsFloatIndependentOfSymInt32ParamDtype(void
     qtype_t capturedBiasStateType = optim->states[1]->stateBuffers[0]->quantization->type;
 
     freeOptim(optim);
-    freeLinearLayerShellOnly(layer);
+    freeLinearLayer(layer);
     freeQuantization(momentumQ);
     freeQuantization(symQ);
 
@@ -715,16 +777,11 @@ void testSgdMCreateOptimRegistersLayerNormGammaAndBeta(void) {
     size_t capturedGammaStateN = calcNumberOfElementsByTensor(optim->states[0]->stateBuffers[0]);
     size_t capturedBetaStateN = calcNumberOfElementsByTensor(optim->states[1]->stateBuffers[0]);
 
-    /* FREE: freeOptim frees the two registered parameter_t* (gamma, beta)
-     * and their state buffers. Then free the layer wrapper structs. */
     freeOptim(optim);
-    freeReservedMemory(lnLayer);
-    freeReservedMemory(lcfg);
-    freeReservedMemory(normShape);
+    freeLayerNormLayer(lnLayer);
     freeQuantization(momentumQ);
     freeQuantization(bq);
     freeQuantization(fq);
-    freeReservedMemory(lnCfg);
 
     /* ASSERT. */
     TEST_ASSERT_EQUAL_size_t(2, capturedSizeStates);
@@ -1010,9 +1067,8 @@ void testSgdMCreateOptimAdmitsPackedSymGradStorage(void) {
     qtype_t capturedWGradType = weights->grad->quantization->type;
     size_t capturedSizeStates = optim->sizeStates;
 
-    /* freeOptim cascades to the registered parameters (weights, bias). */
     freeOptim(optim);
-    freeLinearLayerShellOnly(layer);
+    freeLinearLayer(layer);
     freeQuantization(momentumQ);
     freeQuantization(fQ);
 
@@ -1065,9 +1121,8 @@ void testSgdMCreateOptimAdmitsBfpGradStorage(void) {
     qtype_t capturedWGradType = weights->grad->quantization->type;
     size_t capturedSizeStates = optim->sizeStates;
 
-    /* freeOptim cascades to the registered parameters (weights, bias). */
     freeOptim(optim);
-    freeLinearLayerShellOnly(layer);
+    freeLinearLayer(layer);
     freeQuantization(momentumQ);
     freeQuantization(fQ);
 
@@ -1114,9 +1169,7 @@ void testSgdMCreateOptimRejectsBoolGradStorage(void) {
                         (arithmetic_t){.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY}));
 
     /* Teardown (parent continues after the fork-based assert; file convention). */
-    freeLinearLayerShellOnly(layer);
-    freeParameter(weights);
-    freeParameter(bias);
+    freeLinearLayer(layer);
     freeQuantization(momentumQ);
     freeQuantization(fQ);
 }
@@ -1136,10 +1189,10 @@ void testSgdMCreateOptimRejectsNullGradSlot(void) {
     setShape(wShape, wDims, 2, wOrder);
     tensor_t *wParam = initTensor(wShape, quantizationInitFloat(), NULL);
     tensorFillFromFloatBuffer(wParam, (float[]){0.f, 0.f, 0.f, 0.f, 0.f, 0.f}, 6);
-    parameter_t weights = {.param = wParam, .grad = NULL};
+    parameter_t *weights = parameterInit(wParam, NULL);
 
     quantization_t *fQ = quantizationInitFloat();
-    layer_t *layer = buildBorrowedLinearLayer(&weights, NULL, fQ);
+    layer_t *layer = buildBorrowedLinearLayer(weights, NULL, fQ);
     layer_t *model[1] = {layer};
 
     quantization_t *momentumQ = quantizationInitFloat();
@@ -1147,10 +1200,8 @@ void testSgdMCreateOptimRejectsNullGradSlot(void) {
         sgdMCreateOptim(0.1f, 0.0f, 0.0f, &MODEL_CHAIN(model, 1), momentumQ,
                         (arithmetic_t){.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY}));
 
-    /* Teardown (parent continues after the fork-based assert; weights is
-     * stack-local, only the heap tensor + shells need freeing). */
-    freeLinearLayerShellOnly(layer);
-    freeTensor(wParam);
+    /* Teardown (parent continues after the fork-based assert; file convention). */
+    freeLinearLayer(layer);
     freeQuantization(momentumQ);
     freeQuantization(fQ);
 }
@@ -1181,8 +1232,7 @@ void testSgdMCreateOptimRejectsNonFloat32UpdateMath(void) {
         sgdMCreateOptim(0.1f, 0.0f, 0.0f, &MODEL_CHAIN(model, 1), momentumQ,
                         (arithmetic_t){.type = ARITH_SYM_INT32, .roundingMode = HALF_AWAY}));
 
-    freeParameter(weights);
-    freeLinearLayerShellOnly(linear);
+    freeLinearLayer(linear);
     freeQuantization(momentumQ);
     freeQuantization(layerQ);
 }
@@ -1650,7 +1700,7 @@ void testSgdMCreateOptimMomentumZeroAllocatesNoStates(void) {
     /* momentumFactor == 0 must not allocate momentum-state buffers
      * (real RAM on an MCU for a configuration that has no state), and it
      * never inspects the unused momentum template: a grouped one is accepted.
-     * Contract: optim->states == NULL; freeOptim still frees all parameters. */
+     * Contract: optim->states == NULL. */
     quantization_t *layerQ = quantizationInitFloat();
 
     size_t *wDims = reserveMemory(2 * sizeof(size_t));
@@ -1678,7 +1728,7 @@ void testSgdMCreateOptimMomentumZeroAllocatesNoStates(void) {
     size_t capturedSizeStates = optim->sizeStates;
 
     freeOptim(optim);
-    freeLinearLayerShellOnly(linear);
+    freeLinearLayer(linear);
     freeQuantization(momentumQ);
     freeQuantization(layerQ);
 
@@ -1740,7 +1790,7 @@ void testSgdMCreateOptimDefaultsWriteBackRoundingToSr(void) {
     roundingMode_t capturedDefault = optim->writeBackRounding;
 
     freeOptim(optim);
-    freeLinearLayerShellOnly(linear);
+    freeLinearLayer(linear);
     freeQuantization(momentumQ);
     freeQuantization(layerQ);
 
@@ -1781,7 +1831,7 @@ void testOptimizerSetWriteBackRoundingOptsOutToDeterministic(void) {
     roundingMode_t capturedAfterOptOut = optim->writeBackRounding;
 
     freeOptim(optim);
-    freeLinearLayerShellOnly(linear);
+    freeLinearLayer(linear);
     freeQuantization(momentumQ);
     freeQuantization(layerQ);
 
@@ -2122,7 +2172,7 @@ void testSgdCreateAdmitsPerTensorBfpMomentum(void) {
         }
     }
     freeOptim(optim);
-    freeLinearLayerShellOnly(linear);
+    freeLinearLayer(linear);
     freeQuantization(momentumQ);
     freeQuantization(layerQ);
 
@@ -4124,6 +4174,8 @@ void testSgdPackedSymStepStackDoesNotGrowWithLength(void) {
 int main() {
     UNITY_BEGIN();
     RUN_TEST(testOptimizerSkipsFrozenLayerInCountAndCollection);
+    RUN_TEST(testModelStaysUsableAfterFreeOptim);
+    RUN_TEST(testFrozenAndTrainableLayersTearDownWithPublicCalls);
     RUN_TEST(testSgdCreateAllFrozenModelExits);
     RUN_TEST(testSgdMCreateOptim);
     RUN_TEST(testSGDStep);

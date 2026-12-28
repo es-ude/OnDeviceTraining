@@ -60,9 +60,6 @@ typedef struct mbv2Model {
     size_t ownedQElems[MBV2_MAX_OWNED_Q]; /* the BFP templates' element count, else 0 */
     roundingMode_t ownedQRounding[MBV2_MAX_OWNED_Q];
     size_t numOwnedQ;
-    /* Set it once freeOptim has freed the trainable parameters; mbv2Free then frees only the
-     * frozen layers' parameters. */
-    bool trainableParamsFreed;
 } mbv2Model_t;
 
 /*! Reads and validates arch.txt once; any malformed or inconsistent line exits 1 with

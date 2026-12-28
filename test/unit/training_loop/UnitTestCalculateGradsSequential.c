@@ -475,18 +475,14 @@ void testDxWireHonorsProducerPropLossQ(void) {
     freeTrainingStats(stats);
     freeTensor(x);
     freeTensor(label);
-    freeLinearLayerShellOnly(linear0);
-    freeLinearLayerShellOnly(linear1);
+    freeLinearLayer(linear0);
+    freeLinearLayer(linear1);
     freeReservedMemory(qCfg0);
     freeReservedMemory(lc0);
     freeReservedMemory(quant0);
     freeReservedMemory(qCfg1);
     freeReservedMemory(lc1);
     freeReservedMemory(quant1);
-    freeParameter(w0);
-    freeParameter(b0);
-    freeParameter(w1);
-    freeParameter(b1);
     freeQuantization(symQ);
     freeQuantization(symQSr);
 
@@ -589,18 +585,14 @@ void testDxWireHonorsProducerPropLossQMaxBits(void) {
     freeTrainingStats(stats);
     freeTensor(x);
     freeTensor(label);
-    freeLinearLayerShellOnly(linear0);
-    freeLinearLayerShellOnly(linear1);
+    freeLinearLayer(linear0);
+    freeLinearLayer(linear1);
     freeReservedMemory(qCfg0);
     freeReservedMemory(lc0);
     freeReservedMemory(quant0);
     freeReservedMemory(qCfg1);
     freeReservedMemory(lc1);
     freeReservedMemory(quant1);
-    freeParameter(w0);
-    freeParameter(b0);
-    freeParameter(w1);
-    freeParameter(b1);
     freeQuantization(symQ);
     freeQuantization(symQ8);
 
@@ -679,9 +671,7 @@ void testForwardWireHonorsDeclaredOutputQMaxBits(void) {
     freeTrainingStats(stats);
     freeTensor(x);
     freeTensor(label);
-    freeLinearLayerShellOnly(linear0);
-    freeParameter(w0);
-    freeParameter(b0);
+    freeLinearLayer(linear0);
     freeQuantization(symQ);
     freeQuantization(symQ8);
 
@@ -699,10 +689,7 @@ void testForwardWireHonorsDeclaredOutputQMaxBits(void) {
  * trainable layer's weight grad (x=0 through a dead ReLU would zero the
  * outer-product weight grad regardless of freezing). Both Linear layers use
  * the Borrowing factory (linearLayerInit, not …Owning): they share one
- * long-lived quantization_t (freed once at the end), which is what lets the
- * frozen layer take a FULL freeLinearLayer teardown while the trainable
- * layer takes freeOptim + freeLinearLayerShellOnly (freeOptim already frees
- * its param/bias tensors) without leaking an Owning-cloned outputQ/propLossQ.
+ * long-lived quantization_t, freed once at the end.
  */
 void testFrozenLayerSurvivesTrainingUntouched(void) {
     quantization_t *q = quantizationInitFloat();
@@ -796,17 +783,14 @@ void testFrozenLayerSurvivesTrainingUntouched(void) {
     float capturedFirstLoss = firstLoss;
     float capturedLastLoss = lastLoss;
 
-    /* FREE. freeOptim frees only the COLLECTED (trainable-layer) parameters
-     * (trainL's weights+bias) -- frozenL was never collected (#380), so it
-     * needs a full teardown here; trainL gets shell-only (its param/bias
-     * parameter_t's are already gone via freeOptim's cascade). */
+    /* FREE. The same public teardown for the frozen and the trainable layer. */
     freeReservedMemory(beforeFrozenW);
     freeReservedMemory(beforeFrozenB);
     freeReservedMemory(beforeTrainW);
     freeTensor(input);
     freeTensor(label);
     freeOptim(optim);
-    freeLinearLayerShellOnly(trainL);
+    freeLinearLayer(trainL);
     freeLinearLayer(frozenL);
     freeReluLayer(reluL);
     freeQuantization(momentumQ);

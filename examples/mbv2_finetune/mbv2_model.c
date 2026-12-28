@@ -558,28 +558,6 @@ void mbv2LoadParams(mbv2Model_t *mm, const char *backboneDir, const char *headDi
 
 /* ---- teardown ---------------------------------------------------------------------------- */
 
-static void freeConv(mbv2Model_t *mm, layer_t *layer) {
-    conv2dConfig_t *cfg = layer->config->conv2d;
-    if (!mm->trainableParamsFreed || cfg->frozen) {
-        freeConv2dLayer(layer);
-        return;
-    }
-    freeReservedMemory(cfg->kernel);
-    freeReservedMemory(cfg);
-    freeReservedMemory(layer->config);
-    freeReservedMemory(layer);
-}
-
-static void freeHead(mbv2Model_t *mm, layer_t *layer) {
-    if (!mm->trainableParamsFreed) {
-        freeLinearLayer(layer);
-        return;
-    }
-    freeReservedMemory(layer->config->linear);
-    freeReservedMemory(layer->config);
-    freeReservedMemory(layer);
-}
-
 static void countElements(const paramRef_t *ref, void *ctx) {
     *(size_t *)ctx += calcNumberOfElementsByParameter(ref->parameter);
 }
@@ -598,7 +576,7 @@ void mbv2Free(mbv2Model_t *mm) {
             freeQuantLayer(layer);
             break;
         case CONV2D:
-            freeConv(mm, layer);
+            freeConv2dLayer(layer);
             break;
         case RELU6:
             freeReluLayer(layer);
@@ -616,7 +594,7 @@ void mbv2Free(mbv2Model_t *mm) {
             freeDropoutLayer(layer);
             break;
         case LINEAR:
-            freeHead(mm, layer);
+            freeLinearLayer(layer);
             break;
         case SOFTMAX:
             freeSoftmaxLayer(layer);

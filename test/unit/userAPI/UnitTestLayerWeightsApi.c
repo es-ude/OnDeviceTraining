@@ -153,9 +153,7 @@ void testLayerLoadWeightsLinearQuantizesForSymStorage(void) {
     float goldBiasScale =
         odtScaleToFloat(((symInt32QConfig_t *)biasGold->quantization->qConfig)->scale);
 
-    freeParameter(weights);
-    freeParameter(bias);
-    freeLinearLayerShellOnly(layer);
+    freeLinearLayer(layer);
     freeTensor(weightGold);
     freeTensor(biasGold);
 

@@ -2336,14 +2336,9 @@ static void testRoundTripLinearSymPackedWeights(void) {
         capturedDeserialBias[i] = ((float *)deserialBiasParam->data)[i];
     }
 
-    /* FREE in reverse-init order (BorrowedLayer.h contract: shell-only free,
-     * parameters freed explicitly). */
-    freeParameter(deserialBias);
-    freeParameter(deserialWeights);
-    freeLinearLayerShellOnly(deserialLayer);
-    freeParameter(serialBias);
-    freeParameter(serialWeights);
-    freeLinearLayerShellOnly(serialLayer);
+    /* FREE in reverse-init order (each layer frees the parameters it was given). */
+    freeLinearLayer(deserialLayer);
+    freeLinearLayer(serialLayer);
     freeQuantization(floatQ);
 
     /* ASSERT on captured. */

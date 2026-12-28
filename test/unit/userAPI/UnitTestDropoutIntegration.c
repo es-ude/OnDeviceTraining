@@ -340,16 +340,15 @@ static void captureResumeParams(resumeRun_t *r, float params[RESUME_PARAMS]) {
     }
 }
 
-/* freeOptim frees every model parameter, so the Linears go as shells. */
 static void freeResumeRun(resumeRun_t *r) {
     freeOptim(r->sgd);
     freeQuantization(r->momentumQ);
     freeDataLoader(r->evalDl);
     freeDataLoader(r->trainDl);
-    freeLinearLayerShellOnly(r->model[2]);
+    freeLinearLayer(r->model[2]);
     freeDropoutLayer(r->model[1]);
     freeTensor(r->mask);
-    freeLinearLayerShellOnly(r->model[0]);
+    freeLinearLayer(r->model[0]);
     freeQuantization(r->q);
 }
 

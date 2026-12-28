@@ -6,7 +6,6 @@
 #include <string.h>
 
 #include "ArithmeticType.h"
-#include "BorrowedLayer.h" /* freeLinearLayerShellOnly (static inline, test support) */
 #include "CalculateGradsSequential.h"
 #include "Common.h"
 #include "DataLoaderApi.h"
@@ -250,8 +249,8 @@ void testSixEventsFireInOrderForOneGradsCallPlusOneStep(void) {
     freeTrainingStats(stats);
     freeTensor(x);
     freeTensor(label);
-    freeOptim(optim); /* frees the collected Linear params -> shell-only below */
-    freeLinearLayerShellOnly(model[0]);
+    freeOptim(optim);
+    freeLinearLayer(model[0]);
     freeSoftmaxLayer(model[1]);
     freeQuantization(momentumQ);
     freeQuantization(q);
@@ -290,7 +289,7 @@ void testNothingFiresWhenHookUnset(void) {
     freeTensor(x);
     freeTensor(label);
     freeOptim(optim);
-    freeLinearLayerShellOnly(model[0]);
+    freeLinearLayer(model[0]);
     freeSoftmaxLayer(model[1]);
     freeQuantization(momentumQ);
     freeQuantization(q);
@@ -348,7 +347,7 @@ void testTrainingEpochDefaultStepsThroughOptimizerStep(void) {
     bool lossPositive = epochLoss > 0.0f;
     freeDataLoader(dl);
     freeOptim(optim);
-    freeLinearLayerShellOnly(model[0]);
+    freeLinearLayer(model[0]);
     freeSoftmaxLayer(model[1]);
     freeQuantization(momentumQ);
     freeQuantization(q);
@@ -410,7 +409,7 @@ void testTrainingEpochDefaultFiresOneQuadPerMicroBatchChunk(void) {
     bool lossPositive = epochLoss > 0.0f;
     freeDataLoader(dl);
     freeOptim(optim);
-    freeLinearLayerShellOnly(model[0]);
+    freeLinearLayer(model[0]);
     freeSoftmaxLayer(model[1]);
     freeQuantization(momentumQ);
     freeQuantization(q);

@@ -924,16 +924,11 @@ static void buildModelD(layer_t **model, layerQuant_t *lq, quantization_t *q, te
     model[3] = softmaxLayerInit(lq);
 }
 
-/* freeOptim owns the parameters; the Linear layers are torn down shell-only. */
-static void freeModelDShells(layer_t **model) {
+static void freeModelD(layer_t **model) {
     freeSoftmaxLayer(model[3]);
-    freeReservedMemory(model[2]->config->linear);
-    freeReservedMemory(model[2]->config);
-    freeReservedMemory(model[2]);
+    freeLinearLayer(model[2]);
     freeDropoutLayer(model[1]);
-    freeReservedMemory(model[0]->config->linear);
-    freeReservedMemory(model[0]->config);
-    freeReservedMemory(model[0]);
+    freeLinearLayer(model[0]);
 }
 
 static size_t g_dRecCalls;
@@ -1009,7 +1004,7 @@ void testStackedDropoutTrainsWithMicroBatchMask(void) {
     }
     freeOptim(sgd);
     freeQuantization(momentumQ);
-    freeModelDShells(model);
+    freeModelD(model);
     freeTensor(mask);
     freeQuantization(q);
     freeModelDData();
@@ -1050,7 +1045,7 @@ void testStackedDropoutEvalIgnoresMaskWithShortLastChunk(void) {
 
     freeOptim(sgd);
     freeQuantization(momentumQ);
-    freeModelDShells(model);
+    freeModelD(model);
     freeTensor(mask);
     freeQuantization(q);
     freeModelDData();
@@ -1553,16 +1548,11 @@ static void buildClassifier(layer_t **model, layerQuant_t *lq) {
     model[3] = softmaxLayerInit(lq);
 }
 
-/* freeOptim owns the parameters; the Linear layers are torn down shell-only. */
-static void freeClassifierShells(layer_t **model) {
+static void freeClassifier(layer_t **model) {
     freeSoftmaxLayer(model[3]);
-    freeReservedMemory(model[2]->config->linear);
-    freeReservedMemory(model[2]->config);
-    freeReservedMemory(model[2]);
+    freeLinearLayer(model[2]);
     freeReluLayer(model[1]);
-    freeReservedMemory(model[0]->config->linear);
-    freeReservedMemory(model[0]->config);
-    freeReservedMemory(model[0]);
+    freeLinearLayer(model[0]);
 }
 
 static optimizer_t *buildSgd(layer_t **model, quantization_t *momentumQ) {
@@ -1610,7 +1600,7 @@ static float runClassifierEpoch(uint16_t batchSize, size_t microBatchSize,
     freeDataLoader(dl);
     freeOptim(sgd);
     freeQuantization(momentumQ);
-    freeClassifierShells(model);
+    freeClassifier(model);
     freeQuantization(q);
     return loss;
 }
@@ -1758,7 +1748,7 @@ static trainingRunResult_t runClassifier(getSampleFn_t getSample, uint16_t batch
     freeDataLoader(trainDl);
     freeOptim(sgd);
     freeQuantization(momentumQ);
-    freeClassifierShells(model);
+    freeClassifier(model);
     freeQuantization(q);
     return result;
 }
@@ -2014,7 +2004,7 @@ void testTrainingEpochDefaultHandsTheCallToItsBatches(void) {
     freeDataLoader(dl);
     freeOptim(sgd);
     freeQuantization(momentumQ);
-    freeClassifierShells(model);
+    freeClassifier(model);
     freeQuantization(q);
     freeClassifierData();
     assertRanOnTheScheduler(&r);

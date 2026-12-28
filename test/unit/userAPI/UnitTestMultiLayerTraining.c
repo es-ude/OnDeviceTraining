@@ -171,13 +171,9 @@ void testMultiLayerBackward_WithCrossEntropy_DoesNotCrash() {
     freeTensor(label);
     freeTensor(input);
     freeSoftmaxLayer(softmax);
-    freeLinearLayerShellOnly(linear1);
-    freeParameter(b1);
-    freeParameter(w1);
+    freeLinearLayer(linear1);
     freeReluLayer(relu);
-    freeLinearLayerShellOnly(linear0);
-    freeParameter(b0);
-    freeParameter(w0);
+    freeLinearLayer(linear0);
     freeQuantization(q);
 
     /* ASSERT on captured. */
@@ -285,7 +281,7 @@ void testMultiLayerBackward_WithManualInit_DoesNotCrash() {
 
     /* CAPTURE. The original test checks that b1Grad has at least one nonzero
      * value AFTER the backward pass; we capture that boolean before frees so
-     * the post-free freeParameter(b1) doesn't zero or invalidate b1Grad. */
+     * freeing linear1 (and b1 with it) does not zero or invalidate b1Grad. */
     bool capturedNotNull = (stats != NULL);
     float capturedLoss = stats ? stats->loss : -1.0f;
     bool capturedAnyNonZero = false;
@@ -304,13 +300,9 @@ void testMultiLayerBackward_WithManualInit_DoesNotCrash() {
     freeTensor(label);
     freeTensor(input);
     freeSoftmaxLayer(softmax);
-    freeLinearLayerShellOnly(linear1);
-    freeParameter(b1);
-    freeParameter(w1);
+    freeLinearLayer(linear1);
     freeReluLayer(relu);
-    freeLinearLayerShellOnly(linear0);
-    freeParameter(b0);
-    freeParameter(w0);
+    freeLinearLayer(linear0);
     freeQuantization(q);
 
     /* ASSERT on captured. */
@@ -387,7 +379,7 @@ void testMultiLayerTraining_MultipleSteps_GradsAccumulate() {
     layer_t *model[] = {linear0, relu, linear1, softmax};
     size_t sizeModel = 4;
 
-    /* Optimizer takes references to w0/b0/w1/b1 — its free will cascade. */
+    /* The optimizer borrows w0/b0/w1/b1; the layers free them. */
     quantization_t *momentumQ = quantizationInitFloat();
     optimizer_t *sgd =
         sgdMCreateOptim(0.01f, 0.f, 0.f, &MODEL_CHAIN(model, sizeModel), momentumQ,
@@ -433,17 +425,14 @@ void testMultiLayerTraining_MultipleSteps_GradsAccumulate() {
         sgdFns.zero(sgd);
     }
 
-    /* FREE in reverse-init order.
-     * NOTE: freeOptim cascades to w0, b0, w1, b1 via freeParameter (per
-     * SgdApi.c:85-93). Do NOT also call freeParameter(w0/b0/w1/b1) here — it
-     * would be a double-free. */
+    /* FREE in reverse-init order. */
     freeTensor(label);
     freeTensor(input);
     freeOptim(sgd);
     freeSoftmaxLayer(softmax);
-    freeLinearLayerShellOnly(linear1);
+    freeLinearLayer(linear1);
     freeReluLayer(relu);
-    freeLinearLayerShellOnly(linear0);
+    freeLinearLayer(linear0);
     freeQuantization(momentumQ);
     freeQuantization(q);
 
@@ -552,7 +541,7 @@ void testBfpFakeQuantTrainingLossDecreasesAndGridMoves(void) {
     memcpy(w0ExpBefore, ((bfpQConfig_t *)w0Param->quantization->qConfig)->exponents, 4);
     memcpy(w1ExpBefore, ((bfpQConfig_t *)w1Param->quantization->qConfig)->exponents, 2);
 
-    /* Optimizer takes references to w0/b0/w1/b1 — its free will cascade. */
+    /* The optimizer borrows w0/b0/w1/b1; the layers free them. */
     quantization_t *momentumQ = quantizationInitFloat();
     optimizer_t *sgd =
         sgdMCreateOptim(0.002f, 0.f, 0.f, &MODEL_CHAIN(model, sizeModel), momentumQ,
@@ -625,18 +614,15 @@ void testBfpFakeQuantTrainingLossDecreasesAndGridMoves(void) {
     bool gradsStillFloat =
         w0Grad->quantization->type == FLOAT32 && w1Grad->quantization->type == FLOAT32;
 
-    /* FREE in reverse-init order.
-     * NOTE: freeOptim cascades to w0, b0, w1, b1 via freeParameter (per
-     * SgdApi.c:85-93). Do NOT also call freeParameter(w0/b0/w1/b1) here — it
-     * would be a double-free. freeParameter->freeTensor->freeQuantization
-     * already has a BFP arm (Task 6), so the requantized weight tensors free
-     * cleanly through the ordinary cascade. */
+    /* FREE in reverse-init order. freeParameter->freeTensor->freeQuantization
+     * has a BFP arm, so the requantized weight tensors free cleanly through
+     * freeLinearLayer. */
     freeTensor(label);
     freeTensor(input);
     freeOptim(sgd);
-    freeLinearLayerShellOnly(linear1);
+    freeLinearLayer(linear1);
     freeReluLayer(relu);
-    freeLinearLayerShellOnly(linear0);
+    freeLinearLayer(linear0);
     freeQuantization(momentumQ);
     freeQuantization(q);
 
@@ -812,14 +798,13 @@ static void buildBfpWireFixture(bfpWireFixture_t *f, size_t hidden, size_t templ
     f->label = buildFloatTensor2D(1, 2, (float[]){0.2f, -0.3f});
 }
 
-/* Reverse-init order; freeOptim cascades into w0/b0/w1/b1 (SgdApi), so the
- * layers are torn down shell-only. */
+/* Reverse-init order: the optimizer, then the layers that own w0/b0/w1/b1. */
 static void freeBfpWireFixture(bfpWireFixture_t *f) {
     freeTensor(f->label);
     freeTensor(f->input);
     freeOptim(f->sgd);
-    freeLinearLayerShellOnly(f->linear1);
-    freeLinearLayerShellOnly(f->linear0);
+    freeLinearLayer(f->linear1);
+    freeLinearLayer(f->linear0);
     freeQuantization(f->momentumQ);
     freeQuantization(f->bfpWireQ);
     freeQuantization(f->floatQ);
@@ -865,7 +850,7 @@ void testCanonicalizationLeavesFloat32PathsUntouched(void) {
     freeTensor(label);
     freeTensor(input);
     freeOptim(sgd);
-    freeLinearLayerShellOnly(linear);
+    freeLinearLayer(linear);
     freeQuantization(momentumQ);
     freeQuantization(q);
 
@@ -1366,16 +1351,15 @@ static void buildBfpNativeFixture(bfpNativeFixture_t *f, bool pinWeightGradMath,
     f->label = buildFloatTensor2D(1, 2, (float[]){0.2f, -0.3f});
 }
 
-/* Reverse-init order; freeOptim cascades into every parameter the factories
- * allocated (SgdApi), so the layers are torn down shell-only. Both layers
- * BORROW their wire configs (linearLayerInit, ownsQuantizations == false), so
- * the templates are freed here exactly once. */
+/* Reverse-init order: the optimizer, then the layers that own their parameters.
+ * Both layers BORROW their wire configs (linearLayerInit, ownsQuantizations ==
+ * false), so the templates are freed here exactly once. */
 static void freeBfpNativeFixture(bfpNativeFixture_t *f) {
     freeTensor(f->label);
     freeTensor(f->input);
     freeOptim(f->sgd);
-    freeLinearLayerShellOnly(f->linear1);
-    freeLinearLayerShellOnly(f->linear0);
+    freeLinearLayer(f->linear1);
+    freeLinearLayer(f->linear0);
     freeQuantization(f->momentumQ);
     freeQuantization(f->bfpWireQ);
     freeQuantization(f->floatQ);
@@ -2120,18 +2104,6 @@ static sample_t *getBfpConvEpochSample(size_t id, void *ctx) {
     return s;
 }
 
-/* Conv1d comes from a BORROWING factory but its parameters are registered with
- * the optimizer, which frees them in freeOptim's cascade -- so the layer is
- * torn down shell-only (the GroupNorm/BiaslessConv integration-test pattern).
- * The kernel_t is factory-allocated and optimizer-invisible, so it is freed
- * here explicitly. */
-static void freeConv1dLayerShellOnly(layer_t *layer) {
-    freeReservedMemory(layer->config->conv1d->kernel);
-    freeReservedMemory(layer->config->conv1d);
-    freeReservedMemory(layer->config);
-    freeReservedMemory(layer);
-}
-
 void testBfpConvGradStorageTrainsUnderDefaultEpoch(void) {
     quantization_t *floatQ = quantizationInitFloat();
     quantization_t *gradKnob = quantizationInitBfp(8, 8, HALF_AWAY);
@@ -2233,9 +2205,9 @@ void testBfpConvGradStorageTrainsUnderDefaultEpoch(void) {
 
     /* CAPTURE -> FREE (reverse init order) -> assert. */
     freeOptim(sgd);
-    freeLinearLayerShellOnly(head);
+    freeLinearLayer(head);
     freeFlattenLayer(flat);
-    freeConv1dLayerShellOnly(conv);
+    freeConv1dLayer(conv);
     freeQuantization(momentumQ);
     freeDataLoader(dl);
     freeTensor(bfpConvEpochLabels[1]);
@@ -2395,8 +2367,7 @@ void testBfpUniformPoolActivationModelTrains(void) {
     layerQuantInitUniform(&lq, bfpWireQ);
 
     /* conv1d [1, 1, 8] -> [1, 2, 6] (K=3, VALID, stride 1), no bias. The
-     * kernel_t is heap-allocated because freeConv1dLayerShellOnly (above)
-     * frees it; buildBorrowedConv1dLayer only borrows the pointer. */
+     * kernel_t is heap-allocated because freeConv1dLayer frees it. */
     parameter_t *convW = buildRampParam3D(2, 1, 3, 0.20f, 0.05f);
     quantization_t *convWQ = quantizationInitBfp(8, 8, HALF_AWAY);
     requantizeTensorInPlace(getParamFromParameter(convW), convWQ);
@@ -2520,11 +2491,11 @@ void testBfpUniformPoolActivationModelTrains(void) {
     freeTensor(input);
     freeOptim(sgd);
     freeSoftmaxLayer(softmax);
-    freeLinearLayerShellOnly(linear);
+    freeLinearLayer(linear);
     freeFlattenLayer(flatten);
     freeMaxPool1dLayer(pool);
     freeReluLayer(relu);
-    freeConv1dLayerShellOnly(conv);
+    freeConv1dLayer(conv);
     freeQuantization(momentumQ);
     freeQuantization(bfpWireQ);
 
@@ -2642,24 +2613,6 @@ static parameter_t *buildFloatParam2D(size_t d0, size_t d1, const float *values)
     return parameterInit(param, gradInitFloat(param, NULL));
 }
 
-/* Both norm factories ALWAYS free gamma/beta, and freeOptim already freed every
- * parameter it registered -- so after freeOptim the layers must come down
- * shell-only (the UnitTestGroupNormIntegration.c / UnitTestLayerNormIntegration.c
- * pattern). Both are Borrowing factories (ownsQuantizations == false), so the
- * shared wire config is freed once by the test, not by the shells. */
-static void freeLayerNormLayerShellOnly(layer_t *layer) {
-    freeReservedMemory(layer->config->layerNorm->normalizedShape);
-    freeReservedMemory(layer->config->layerNorm);
-    freeReservedMemory(layer->config);
-    freeReservedMemory(layer);
-}
-
-static void freeGroupNormLayerShellOnly(layer_t *layer) {
-    freeReservedMemory(layer->config->groupNorm);
-    freeReservedMemory(layer->config);
-    freeReservedMemory(layer);
-}
-
 /*! BFP epic PR5 capstone: the whole NORM topology on ONE uniform BFP wire
  *  profile (`quantizationInitBfpGrouped(8, 8, SR_HALF_AWAY, 2, 2)` through
  *  layerQuantInitUniform), trained with SGD+momentum through CrossEntropy.
@@ -2691,7 +2644,7 @@ void testBfpUniformNormModelTrainsAndGridsMove(void) {
     layerQuantInitUniform(&lq, bfpWireQ);
 
     /* conv1d [1, 2, 8] -> [1, 4, 8]; SAME padding, stride 1, bias-less. The
-     * kernel_t is heap-allocated because freeConv1dLayerShellOnly frees it. */
+     * kernel_t is heap-allocated because freeConv1dLayer frees it. */
     static const float convWValues[BFP_NORM_CONV_W_COUNT] = {
         0.35f,  -0.20f, 0.15f,  -0.30f, 0.25f, -0.10f, -0.25f, 0.40f,
         -0.15f, 0.20f,  -0.35f, 0.30f,  0.10f, 0.30f,  -0.45f, -0.15f,
@@ -2844,15 +2797,15 @@ void testBfpUniformNormModelTrainsAndGridsMove(void) {
     freeTensor(labels[0]);
     freeTensor(inputs[1]);
     freeTensor(inputs[0]);
-    freeOptim(sgd); /* frees conv weight, both norms' gamma/beta, linear w/b */
+    freeOptim(sgd);
     freeSoftmaxLayer(softmax);
-    freeLinearLayerShellOnly(linear);
-    freeLayerNormLayerShellOnly(layerNorm);
+    freeLinearLayer(linear);
+    freeLayerNormLayer(layerNorm);
     freeFlattenLayer(flatten);
     freeAdaptiveAvgPool1dLayer(pool);
     freeReluLayer(relu);
-    freeGroupNormLayerShellOnly(groupNorm);
-    freeConv1dLayerShellOnly(conv);
+    freeGroupNormLayer(groupNorm);
+    freeConv1dLayer(conv);
     freeQuantization(momentumQ);
     freeQuantization(normParamQ);
     freeQuantization(bfpWireQ);
@@ -3023,8 +2976,8 @@ void testBfpNormGradStorageAccumulatesAndSteps(void) {
     /* CAPTURE -> FREE (reverse init order) -> assert. */
     freeTensor(label);
     freeTensor(input);
-    freeOptim(sgd); /* frees gamma/beta + their BFP grads */
-    freeLayerNormLayerShellOnly(layerNorm);
+    freeOptim(sgd);
+    freeLayerNormLayer(layerNorm);
     freeQuantization(momentumQ);
     freeQuantization(normParamQ);
     freeQuantization(bfpWireQ);
@@ -3116,9 +3069,7 @@ void unitTestSoftmaxMseBackwardThroughLoop(void) {
     freeTensor(label);
     freeTensor(input);
     freeSoftmaxLayer(softmax);
-    freeLinearLayerShellOnly(linear0);
-    freeParameter(b0);
-    freeParameter(w0);
+    freeLinearLayer(linear0);
     freeQuantization(q);
 
     /* ASSERT. */
@@ -3173,9 +3124,7 @@ void unitTestSoftmaxCeTwoRowsThroughLoop(void) {
     freeTensor(label);
     freeTensor(input);
     freeSoftmaxLayer(softmax);
-    freeLinearLayerShellOnly(linear0);
-    freeParameter(b0);
-    freeParameter(w0);
+    freeLinearLayer(linear0);
     freeQuantization(q);
 
     /* ASSERT. */
@@ -3233,9 +3182,7 @@ void unitTestSoftmaxMseTwoRowsBackwardThroughLoop(void) {
     freeTensor(label);
     freeTensor(input);
     freeSoftmaxLayer(softmax);
-    freeLinearLayerShellOnly(linear0);
-    freeParameter(b0);
-    freeParameter(w0);
+    freeLinearLayer(linear0);
     freeQuantization(q);
 
     /* ASSERT. */
@@ -3344,7 +3291,7 @@ void unitTestUniformBfpSoftmaxMseTrains(void) {
     freeTensor(input);
     freeOptim(sgd);
     freeSoftmaxLayer(softmax);
-    freeLinearLayerShellOnly(linear);
+    freeLinearLayer(linear);
     freeQuantization(momentumQ);
     freeQuantization(bfpWireQ);
 

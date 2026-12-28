@@ -384,7 +384,7 @@ typedef struct paramChanges {
     size_t frozenChanged; /* frozen tensors whose bytes changed (must stay 0) */
 } paramChanges_t;
 
-/* Compares against the snapshot, then frees it; call before the optimizer frees its params. */
+/* Compares against the snapshot, then frees it; call while the model is alive. */
 static paramChanges_t diffAndFreeSnapshot(paramSnapshot_t *snap) {
     paramChanges_t c = {0};
     for (size_t i = 0; i < snap->count; ++i) {
@@ -485,7 +485,6 @@ static void runSmoke(mbv2Model_t *mm, const evalSplit_t *test, tensorArray_t *tr
 
     rematSchedulerDeinit(&remat);
     freeOptim(sgd);
-    mm->trainableParamsFreed = true;
     freeQuantization(momentumQ);
     freeDataLoader(g_smoke.evalLoader);
     freeDataLoader(monitorLoader);

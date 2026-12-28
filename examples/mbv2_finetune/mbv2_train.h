@@ -19,8 +19,8 @@
  *
  *  cfg must come from a training-mode mbv2ReadConfig; test is the full test split of dataDir and
  *  is cut to the rows the per-epoch monitor scores; testBytes is its heap size, a memProfileMark
- *  right after the load. Ends mm's use: freeOptim releases its trainable parameters, only
- *  mbv2Free may follow. */
+ *  right after the load. Frees its optimizer before it returns; mm keeps the trained
+ *  parameters until mbv2Free. */
 void mbv2Train(mbv2Model_t *mm, const runConfig_t *cfg, evalSplit_t *test, size_t testBytes,
                const char *dataDir);
 

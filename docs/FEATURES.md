@@ -291,6 +291,11 @@ Notes on the qualified cells:
   that case (`optim->states == NULL`) and `sgdStepM` runs a single stateless update
   op per parameter instead of the two-op momentum path (mathematically identical at
   momentum 0).
+- **Ownership**: a layer owns its parameters; the optimizer borrows the trainable ones from
+  creation until `freeOptim` (the trainable set is fixed at creation). `freeOptim` frees only
+  its own state tensors and arrays and never touches a parameter, so the model stays usable
+  after it (a new optimizer can be built over it). Teardown of a trained model is `freeOptim`,
+  then `free<Type>Layer` for every layer, frozen or not.
 - **AdamW** (`adamWCreateOptim(lr, beta1, beta2, eps, weightDecay, model,
   momentQuant, updateMath)`, torch.optim.AdamW-faithful (documented-order replication;
   torch cross-checked to ≤1 ulp)) — weight decay is

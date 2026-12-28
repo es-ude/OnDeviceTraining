@@ -111,9 +111,9 @@ void testScaleOptimizerGradients_DoublesGradients() {
         capturedBGrad[1] = g[1];
     }
 
-    /* FREE. freeOptim cascades to both parameters. */
+    /* FREE. */
     freeOptim(sgd);
-    freeLinearLayerShellOnly(model[0]);
+    freeLinearLayer(model[0]);
 
     /* ASSERT — every grad doubled. */
     for (size_t i = 0; i < 6; i++) {
@@ -144,7 +144,7 @@ void testScaleOptimizerGradients_FactorZero_DoesNotAbort() {
     float capturedFirst = ((float *)w->grad->data)[0];
 
     freeOptim(sgd);
-    freeLinearLayerShellOnly(model[0]);
+    freeLinearLayer(model[0]);
 
     TEST_ASSERT_EQUAL_FLOAT(0.0f, capturedFirst);
 }
@@ -165,10 +165,18 @@ void testScaleOptimizerGradients_FactorNaN_DoesNotAbort() {
     float captured = ((float *)w->grad->data)[0];
 
     freeOptim(sgd);
-    freeLinearLayerShellOnly(model[0]);
+    freeLinearLayer(model[0]);
 
     /* NaN != NaN by IEEE 754. */
     TEST_ASSERT_TRUE(captured != captured);
+}
+
+/* The build*OneLayerOptim builders below wire a layer quantization of their own into the
+ * layer (borrowed, ownsQuantizations == false); this frees the layer, then that quantization. */
+static void freeOneLayerModel(layer_t *layer) {
+    quantization_t *layerQ = layer->config->linear->outputQ;
+    freeLinearLayer(layer);
+    freeQuantization(layerQ);
 }
 
 /* SYM_INT32 builder mirrors buildOneLayerOptimWithGrads but pins both param and
@@ -266,7 +274,7 @@ void testScaleOptimizerGradients_SymInt32_ScalesScaleOnly(void) {
         odtScaleToFloat(((symInt32QConfig_t *)b->grad->quantization->qConfig)->scale);
 
     freeOptim(sgd);
-    freeLinearLayerShellOnly(model[0]);
+    freeOneLayerModel(model[0]);
 
     /* int32 storage is byte-for-byte unchanged. */
     for (size_t i = 0; i < 6; i++) {
@@ -338,7 +346,7 @@ void testScaleOptimizerGradients_SymInt32_MomentumSgdAppliesScaledGradient() {
     }
 
     freeOptim(sgd);
-    freeLinearLayerShellOnly(model[0]);
+    freeOneLayerModel(model[0]);
 
     /* Tolerance accounts for the int32 round-trip in the executeOp funnel — the
      * intermediate float value gets requantized through wScale0 (post-step
@@ -469,7 +477,7 @@ void testScaleOptimizerGradients_Sym_ScalesScaleOnly(void) {
     dequantGradToFloat(b->grad, bDequantAfter, 2);
 
     freeOptim(sgd);
-    freeLinearLayerShellOnly(model[0]);
+    freeOneLayerModel(model[0]);
 
     /* packed codes byte-for-byte unchanged. */
     TEST_ASSERT_EQUAL_UINT8_ARRAY(wBytesBefore, wBytesAfter, wBytes);
@@ -586,7 +594,7 @@ void testScaleOptimizerGradients_Asym_ScalesScaleOnly(void) {
     dequantGradToFloat(b->grad, bDequantAfter, 2);
 
     freeOptim(sgd);
-    freeLinearLayerShellOnly(model[0]);
+    freeOneLayerModel(model[0]);
 
     /* packed codes byte-for-byte unchanged. */
     TEST_ASSERT_EQUAL_UINT8_ARRAY(wBytesBefore, wBytesAfter, wBytes);
@@ -697,7 +705,7 @@ void testScaleOptimizerGradients_Bfp_DequantEquivalence(void) {
     size_t wGradNumGroupsAfter = ((bfpQConfig_t *)w->grad->quantization->qConfig)->numGroups;
 
     freeOptim(sgd);
-    freeLinearLayerShellOnly(model[0]);
+    freeOneLayerModel(model[0]);
 
     for (size_t i = 0; i < 6; i++) {
         TEST_ASSERT_FLOAT_WITHIN(1e-5f, wDequantBefore[i] * factor, wDequantAfter[i]);
@@ -731,7 +739,7 @@ void testScaleOptimizerGradients_Bfp_NonFiniteFactorAborts(void) {
     ASSERT_EXITS_WITH_FAILURE(scaleOptimizerGradients(sgd, nanFactor, NULL));
 
     freeOptim(sgd);
-    freeLinearLayerShellOnly(model[0]);
+    freeOneLayerModel(model[0]);
 }
 
 static void scaleAnSrBfpGradWithoutAKey(void) {
@@ -896,7 +904,7 @@ void testScaleOptimizerGradientsMeanFloatArmIsTheFloatFoldOfOneOverDivisor(void)
     memcpy(got, w->grad->data, 6 * sizeof(float));
     memcpy(got + 6, b->grad->data, 2 * sizeof(float));
     freeOptim(sgd);
-    freeLinearLayerShellOnly(model[0]);
+    freeLinearLayer(model[0]);
     const float factor = 1.0f / (float)3;
     for (size_t i = 0; i < 8; i++) {
         float expected = i < 6 ? wInit[i] : bInit[i - 6];
@@ -1060,17 +1068,17 @@ void testMeanScaleFoldsTheIntegerDivisorIntoSymFamilyScales(void) {
             odtScaleToFloat((odtScale_t){.m = 30001, .e = -16}), bI, 0.01f, 0.f);
         assertMeanFolds(sgd, w, b, divisors[k]);
         freeOptim(sgd);
-        freeLinearLayerShellOnly(model[0]);
+        freeOneLayerModel(model[0]);
 
         sgd = buildSymOneLayerOptim(model, &w, &b, wF, bF, 6, 0.01f, 0.f);
         assertMeanFolds(sgd, w, b, divisors[k]);
         freeOptim(sgd);
-        freeLinearLayerShellOnly(model[0]);
+        freeOneLayerModel(model[0]);
 
         sgd = buildAsymOneLayerOptim(model, &w, &b, wF, bF, 6, 0.01f, 0.f);
         assertMeanFolds(sgd, w, b, divisors[k]);
         freeOptim(sgd);
-        freeLinearLayerShellOnly(model[0]);
+        freeOneLayerModel(model[0]);
     }
 
     layer_t *model[1];
@@ -1084,7 +1092,7 @@ void testMeanScaleFoldsTheIntegerDivisorIntoSymFamilyScales(void) {
         odtScaleMul(s0, odtScaleFromFloat(0.3f, ODT_SCALE_NEAREST), ODT_SCALE_NEAREST));
     float got = gradScaleOf(w);
     freeOptim(sgd);
-    freeLinearLayerShellOnly(model[0]);
+    freeOneLayerModel(model[0]);
     TEST_ASSERT_EQUAL_MEMORY(&want, &got, sizeof(float));
 }
 

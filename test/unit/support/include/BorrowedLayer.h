@@ -13,11 +13,15 @@
  * what no public path should offer: exact hand-seeded parameter values,
  * SYM_INT32-native (or sub-byte SYM grad) storage built by the fixture, and
  * shapes decoupled from any real inFeatures/outFeatures pairing. These
- * builders wire the layer config directly, borrowing fixture-owned
- * parameter_t's — replicating the deleted
- * *LayerInitLegacy(weights, bias, q, q, q, q) uniform-Q shape: the single q
- * (caller-owned, ownsQuantizations=false) covers forward + all backward math
- * and the produced outputQ/propLossQ wires.
+ * builders wire the layer config directly from fixture-built parameter_t's —
+ * replicating the deleted *LayerInitLegacy(weights, bias, q, q, q, q)
+ * uniform-Q shape: the single q (caller-owned, ownsQuantizations=false)
+ * covers forward + all backward math and the produced outputQ/propLossQ wires.
+ *
+ * Ownership is the factories' rule: the built layer owns the parameters it is
+ * given (heap parameter_t's, each wired into one layer only); tear it down with
+ * the public free<Type>Layer, after freeOptim when an optimizer borrows them.
+ * The fixture keeps owning q / lq and frees them itself.
  */
 
 #include "ArithmeticType.h"
@@ -50,20 +54,12 @@ static inline layer_t *buildBorrowedLinearLayer(parameter_t *weights, parameter_
     return layer;
 }
 
-/*! Frees only the layer_t + layerConfig_t + linearConfig_t shells — NOT the
- *  weight/bias parameters (caller-owned, either freed explicitly or via
- *  freeOptim's cascade). Needed after freeOptim, which already frees every
- *  parameter it registered (freeLinearLayer would double-free them). */
-static inline void freeLinearLayerShellOnly(layer_t *layer) {
-    freeReservedMemory(layer->config->linear);
-    freeReservedMemory(layer->config);
-    freeReservedMemory(layer);
-}
-
 /*! Conv1d analogue at an explicit `groups`; goes straight through
- *  initConv1dConfigWithWeightsAndBias. The borrowed kernel_t must outlive the
- *  layer. Weight shape must be [Cout, Cin/groups, K] — the factory's own
- *  channel-consistency guards still apply. */
+ *  initConv1dConfigWithWeightsAndBias. freeConv1dLayer frees the kernel_t too:
+ *  pass a reserveMemory'd one to tear down with it; a fixture that passes a stack
+ *  kernel keeps it alive past the layer and frees the layer by hand. Weight shape
+ *  must be [Cout, Cin/groups, K] — the factory's own channel-consistency guards
+ *  still apply. */
 static inline layer_t *buildBorrowedConv1dLayerGrouped(parameter_t *weights, parameter_t *bias,
                                                        kernel_t *kernel, size_t groups,
                                                        quantization_t *q) {
@@ -84,8 +80,8 @@ static inline layer_t *buildBorrowedConv1dLayer(parameter_t *weights, parameter_
 
 /*! Conv2d at an explicit `groups` and a per-axis kernel (the factory is square only). Every
  *  arithmetic slot, both wire configs and both accumulate modes come from `lq`; its storage
- *  slots are ignored (the parameters are the caller's). The borrowed kernel must outlive the
- *  layer; weights are [Cout, Cin/groups, kH, kW]. */
+ *  slots are ignored (the parameters come built). freeConv2dLayer frees the kernel too, the
+ *  same rule as buildBorrowedConv1dLayerGrouped; weights are [Cout, Cin/groups, kH, kW]. */
 static inline layer_t *buildBorrowedConv2dLayer(parameter_t *weights, parameter_t *bias,
                                                 kernel2d_t *kernel, size_t groups,
                                                 layerQuant_t *lq) {

@@ -26,7 +26,7 @@ The data files fit arm-none-eabi-gcc 10.3.1 (GNU Arm Embedded 10.3-2021.10), the
 Pico SDK builds of the training step use, so the census checks the code that runs on the board.
 Other versions inline differently, so their `--strict` runs report stale entries and hits. With
 devenv's Arm GNU 13.3, `rematBfpWireGrouping` stays out of line (five stale allow-list entries
-and one gated division) and `trainingEpochDefault` makes 6 indirect calls instead of 7. Run the
+and one gated division) and `trainingEpochDefault` makes 5 indirect calls instead of 6. Run the
 census with gcc 10.3.1 first on `PATH`. The census reads every `*.c.obj` under the build
 directory, so build it with `cmake --build --preset arm_cross_m0plus` (the preset's target list),
 not an `all` build: the extra objects add pointer targets and trace functions the files do not
@@ -81,7 +81,7 @@ cover.
   exactly that count. A new layer type, kernel arm, conversion cell, scheduler row or
   callback therefore fails `--strict` until it is rooted or excluded; an entry that
   stops applying is stale. Targets outside the objects (the trainer's `getSample`,
-  `getDatasetSize`, `calculateGradsFn`, a phase hook) show up as `site` lines.
+  `calculateGradsFn`, a phase hook) show up as `site` lines.
   `--self-test` with a built `BUILD_DIR` injects forbidden helpers (float, division,
   int64) into the pointer-only targets (remat HEAP rows, `calcOutputShape`,
   `reluForward`, `getBatch`), drops a root and adds an undeclared pointer call; the

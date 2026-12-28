@@ -18,7 +18,7 @@
 # both heads (-finstrument-functions, the first three batches): none of them ran.
 #
 # ---- Indirect call sites on the step -----------------------------------------
-site TrainingEpochDefault.c     trainingEpochDefault  7 dataLoader->getDatasetSize (trainer) and ->getBatch (getBatch), lossFunctions[CE].computeMeanDivisor (computeMeanDivisorCE), optimizerFunctions[SGD_M].zero (optimizerZeroGrad); the compiler repeats getBatch's call in its loop variants
+site TrainingEpochDefault.c     trainingEpochDefault  6 dataLoader->getBatch (getBatch), lossFunctions[CE].computeMeanDivisor (computeMeanDivisorCE), optimizerFunctions[SGD_M].zero (optimizerZeroGrad); the compiler repeats getBatch's call in its loop variants
 site TrainingBatchDefault.c     trainingBatchDefault  1 calculateGradsFn: the trainer's wrapper over calculateGradsSequential
 site DataLoaderApi.c            getBatch              1 dataLoader->getSample: the trainer's sample source, outside the objects
 site CalculateGradsSequential.c calculateGradsImpl    7 opFunctions[].forward / .backward (opUnaryForward / opUnaryBackward), lossFunctions[CE].forward / .backward (crossEntropyForward, crossEntropySoftmaxBackward), the trace sink (NULL from calculateGradsSequential; the trainer's first-step wire gate passes a host-side sink)

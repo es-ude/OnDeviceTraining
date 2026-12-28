@@ -2,7 +2,7 @@
 # executes (host, -finstrument-functions, both heads, three steps each), as
 # <translation unit> <function>. Do not edit; census.py --strict fails when
 # the sources no longer match the fingerprint.
-# fingerprint bfaa452143674ccb57c7de911776c087845bb7aa08051a753d10a90c191504a5
+# fingerprint bdafd6ea58f0030c6ca02daf214a8a4d14cff180e2bbad2a935e13502bd1d5c0
 Arithmetic.c               calcElementIndexByIndices
 Arithmetic.c               getDimensionsByIndex
 AvgPool1d.c                avgPool1dBackward
@@ -257,6 +257,7 @@ Model.c                    modelIsChain
 Model.c                    modelNodeInputs
 Model.c                    modelRequireValid
 Model.c                    modelShapePass
+NPYLoaderApi.c             npyDatasetSample
 NPYLoaderApi.c             npyGetSample
 OdtHook.c                  odtHookFire
 OpTable.c                  opBackwardScratchBytes
@@ -597,6 +598,4 @@ param_gate.c               paramGateCheck
 param_gate.c               viewQShape
 train_c_bfp.c              checkWire
 train_c_bfp.c              firstStepGatedGrads
-train_c_bfp.c              getTrainSample
-train_c_bfp.c              getTrainSize
 train_c_bfp.c              wireGateSink

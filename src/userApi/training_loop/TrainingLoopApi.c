@@ -736,7 +736,8 @@ trainingRunResult_t trainingRun(const model_t *model, lossConfig_t lossConfig,
             }
         }
     }
-    /* Checked again at every epoch boundary: the dataset may change. */
+    /* Only the starting batch can leave an epoch empty: the batch-size scheduler
+     * clamps every later batch to a maxBatchSize its init bounds by the dataset size. */
     size_t trainDatasetSize = trainDataLoader->datasetSize;
     if (trainDatasetSize / trainDataLoader->batchSize == 0) {
         PRINT_ERROR("trainingRun: the training loader yields no batch (dataset size %zu < "

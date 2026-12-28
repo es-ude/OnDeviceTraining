@@ -82,6 +82,13 @@ static sample_t *fakeGetSample(size_t id, void *ctx) {
     return s;
 }
 
+static void *g_seenCtx;
+
+static sample_t *ctxRecordingSample(size_t id, void *ctx) {
+    g_seenCtx = ctx;
+    return fakeGetSample(id, NULL);
+}
+
 /* Seed both class generators to sampling-ready state (count high, simple
  * identity-ish basis) — mirrors buildKnownGenerator but for d=6, k=2. */
 static void makeSetSampleable(ppcaReplaySet_t *set) {
@@ -863,6 +870,40 @@ void testExemplarBufferRejectsACapacityAboveUint32(void) {
                              exemplarBufferCreate(1, (size_t)UINT32_MAX + 1u));
 }
 
+/* The wrapper is a copy of the base loader: trainingRun reads the dataset size
+ * through it, and fetches still reach the base's sample callback with the
+ * base's ctx. */
+void testWrappedLoaderKeepsTheBaseDatasetCtxAndSize(void) {
+    buildFakeDataset();
+    int datasetMarker = 0;
+    g_seenCtx = NULL;
+    dataLoader_t *base =
+        dataLoaderInit(ctxRecordingSample, &datasetMarker, FAKE_N - 2, 2, NULL, NULL, false, true);
+    ppcaReplayConfig_t cfg = floatConfig(6, 2, 8);
+    ppcaReplaySet_t *set = ppcaReplaySetCreate(2, &cfg);
+    makeSetSampleable(set);
+    replayLoaderConfig_t rcfg = {.set = set, .samplesPerClass = 1, .minCount = 1};
+    dataLoader_t *wrapped = replayDataLoaderWrap(base, &rcfg);
+    const rngKey_t step0 = rngFold(rngKeyFromSeed(99u), RNG_TAG_STEP, 0u);
+
+    batch_t *batch = wrapped->getBatch(wrapped, 0, &step0);
+    void *seenCtx = g_seenCtx;
+    void *wrappedCtx = wrapped->datasetCtx;
+    size_t wrappedSize = wrapped->datasetSize;
+    for (size_t s = 0; s < batch->size; s++) {
+        freeSample(batch->samples[s]);
+    }
+    freeBatch(batch);
+    freeReplayDataLoader(wrapped);
+    freeDataLoader(base);
+    freePpcaReplaySet(set);
+    freeFakeDataset();
+
+    TEST_ASSERT_EQUAL_PTR(&datasetMarker, wrappedCtx);
+    TEST_ASSERT_EQUAL_size_t(FAKE_N - 2, wrappedSize);
+    TEST_ASSERT_EQUAL_PTR(&datasetMarker, seenCtx);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testExemplarBufferRejectsACapacityAboveUint32);
@@ -898,5 +939,6 @@ int main(void) {
     RUN_TEST(testGetBatchRejectsBaseSizeByteOverflow);
     RUN_TEST(testPpcaReplayedSamplesKeepTheRealSamplesNaturalShape);
     RUN_TEST(testExemplarReplayedSamplesKeepTheRealSamplesNaturalShape);
+    RUN_TEST(testWrappedLoaderKeepsTheBaseDatasetCtxAndSize);
     return UNITY_END();
 }

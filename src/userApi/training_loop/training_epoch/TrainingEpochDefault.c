@@ -22,8 +22,8 @@ float trainingEpochDefault(const model_t *model, lossConfig_t lossConfig, dataLo
     size_t datasetSize = dataLoader->datasetSize;
     size_t numberOfBatches = datasetSize / dataLoader->batchSize;
     if (numberOfBatches == 0) {
-        /* trainingRun checks the first epoch; the dataset may change between
-         * epochs. The mean would be 0/0. */
+        /* A public entry: direct callers reach it without trainingRun's check.
+         * The mean would be 0/0. */
         PRINT_ERROR("trainingEpochDefault: batchSize %u exceeds the dataset size %zu (zero "
                     "batches)",
                     (unsigned)dataLoader->batchSize, datasetSize);

@@ -2,7 +2,9 @@
 #define ODT_TEST_BORROWED_LAYER_H
 
 /*
- * Borrowed-parameter layer builders (test-only).
+ * Hand-wired layer builders (test-only): the built layer owns the parameters it
+ * is given; only q / lq (and a stack kernel, see the conv builders) stay with
+ * the fixture.
  *
  * The public factories (linearLayerInit, conv1dLayerInit, ...) always allocate
  * and randomly initialize their own FLOAT32 parameters (requireFloat32 in
@@ -20,7 +22,7 @@
  *
  * Ownership is the factories' rule: the built layer owns the parameters it is
  * given (heap parameter_t's, each wired into one layer only); tear it down with
- * the public free<Type>Layer, after freeOptim when an optimizer borrows them.
+ * the public free<Type>Layer and do not step an optimizer over it afterwards.
  * The fixture keeps owning q / lq and frees them itself.
  */
 

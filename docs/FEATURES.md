@@ -295,8 +295,10 @@ Notes on the qualified cells:
   (no sharing or tying between layers); the optimizer borrows the trainable ones from
   creation until `freeOptim` (the trainable set is fixed at creation). `freeOptim` frees only
   its own state tensors and arrays and never touches a parameter, so the model stays usable
-  after it (a new optimizer can be built over it). Teardown of a trained model is `freeOptim`,
-  then `free<Type>Layer` for every layer, frozen or not.
+  after it (a new optimizer can be built over it) and the two may be freed in either order;
+  the rule is that the optimizer is not stepped or used after any of its layers is freed.
+  Teardown of a trained model is `freeOptim` and `free<Type>Layer` for every layer, frozen or
+  not.
 - **AdamW** (`adamWCreateOptim(lr, beta1, beta2, eps, weightDecay, model,
   momentQuant, updateMath)`, torch.optim.AdamW-faithful (documented-order replication;
   torch cross-checked to ≤1 ulp)) — weight decay is
@@ -480,14 +482,15 @@ Notes on the qualified cells:
   design. Contract: step only at an epoch boundary (`getBatch` addresses
   `index * batchSize`; the `datasetSize % batchSize` tail is dropped every
   epoch, so a growing batch drops a growing tail). Wired through
-  `trainingRunOptions_t` (`lrScheduler`, `bsScheduler`, `callback` — all
-  NULLable — `stopOnNonFiniteLoss`, defaulting to `false`,
+  `trainingRunOptions_t` (`lrScheduler`, `bsScheduler`, `callback`,
+  `callbackCtx` — all NULLable — `stopOnNonFiniteLoss`, defaulting to `false`,
   `microBatchSize`, 0 meaning 1, and `evalMicroBatchSize`, 0 inheriting
   `microBatchSize`, see **Training loop** below;
   `trainingRun(..., options)` with `NULL` = the old defaults): per
   epoch the callback receives `epochInfo_t` (`epoch`, `trainLoss`, `batchSize`,
   `parameterUpdates`, `learningRate` — the values the epoch trained with),
-  the eval stats and the borrowed `callbackCtx` (NULL when unset), then `lrSchedulerStep`, then `bsSchedulerStep` last — unless
+  the eval stats and the borrowed `callbackCtx` (NULL when unset), then
+  `lrSchedulerStep`, then `bsSchedulerStep` last — unless
   `stopOnNonFiniteLoss` fires, which breaks the loop right after the callback, so
   neither scheduler steps for the diverged epoch. Init guards: NULL
   loader, `gamma` non-finite or `<= 0`, `stepSize < 1`, `maxBatchSize` below

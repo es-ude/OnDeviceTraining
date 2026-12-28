@@ -144,10 +144,11 @@ void freeState(states_t *state);
 
 /* A layer owns its parameters, and a parameter_t belongs to exactly one layer (no sharing or
  * tying between layers). The optimizer borrows the trainable ones from creation until
- * freeOptim; free the optimizer before the layers. The trainable set is fixed at creation.
- * Frees the optimizer's own state tensors, arrays and implementation storage and never touches a
- * parameter, so the model stays usable (a new optimizer can be built over it). Teardown of a
- * trained model: freeOptim, then free<Type>Layer for every layer, frozen or not. */
+ * freeOptim; do not step or use it after any of its layers is freed. The trainable set is fixed
+ * at creation. Frees the optimizer's own state tensors, arrays and implementation storage and
+ * never touches a parameter, so the model stays usable (a new optimizer can be built over it)
+ * and the optimizer may be freed before or after the layers. Teardown of a trained model:
+ * freeOptim and free<Type>Layer for every layer, frozen or not. */
 void freeOptim(optimizer_t *optim);
 
 #endif // OPTIMIZER_API_H

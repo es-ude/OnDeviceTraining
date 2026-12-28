@@ -69,7 +69,7 @@ void setUp() {}
 void tearDown() {}
 
 /* An owning FLOAT32 Linear layer with a fixed init key; trainable picks frozen or trainable.
- * Free it with freeLinearLayer (after freeOptim of any optimizer over it). */
+ * Free it with freeLinearLayer; no optimizer over it may step afterwards. */
 static layer_t *buildFloatLinear(size_t inFeatures, size_t outFeatures, trainable_t trainable) {
     quantization_t *q = quantizationInitFloat();
     layerQuant_t lq;
@@ -136,7 +136,7 @@ void testModelStaysUsableAfterFreeOptim(void) {
     TEST_ASSERT_EQUAL_FLOAT(b1Before - 1.0f, b1AfterSecond);
 }
 
-/* #380 PR1 Task 4: frozen layers must contribute zero states and never be
+/* Frozen layers must contribute zero states and never be
  * collected -- a 2-layer model (frozen + trainable) must count/collect as if
  * only the trainable layer existed. The teardown pins that frozen and trainable
  * layers alike free with public calls only (freeOptim, then freeLinearLayer). */

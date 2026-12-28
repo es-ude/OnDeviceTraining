@@ -681,10 +681,9 @@ static void runOdtsRoundtrip(layer_t **model, dataLoader_t *testLoader, epochSta
     fflush(stdout);
 
     /* No optimizer for model2 (eval-only) -- nothing to freeOptim. model2's
-     * layer shells/tensors and sq2's two templates are left unfreed, matching
-     * this file's own discipline for the FIRST model/optimizer (main() never
-     * calls freeOptim(sgd) either): every HAR example binary leaves its model
-     * torn down by process exit, not explicit teardown. */
+     * layers and sq2's two templates are left to process-exit teardown, like
+     * this binary's first model and optimizer (main() never calls
+     * freeOptim(sgd) either). */
 }
 
 int main(void) {

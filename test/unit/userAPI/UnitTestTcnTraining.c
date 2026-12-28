@@ -293,7 +293,7 @@ static void buildTinyTcn(tinyTcn_t *t, tinyNorm_t norm, tinyRecipe_t recipe) {
     }
 }
 
-/* Frees the layers (after freeOptim) and the quantization templates. */
+/* Frees the layers and the quantization templates; no optimizer over them may step after. */
 static void freeTinyTcn(tinyTcn_t *t) {
     for (size_t j = 0; j < t->m.numLayers; j++) {
         layer_t *layer = t->layers[j];

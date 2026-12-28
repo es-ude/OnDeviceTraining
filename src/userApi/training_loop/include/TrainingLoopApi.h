@@ -199,7 +199,8 @@ typedef void (*epochCallbackFn_t)(epochInfo_t info, epochStats_t evalStats, void
 
 /*! Optional inputs of trainingRun(). NULL, or a zero-initialised struct, means
  * "no schedulers, no callback, per-sample training" — exactly the pre-port
- * default behaviour. */
+ * default behaviour. Initialise it with designated initialisers: fields may be
+ * added anywhere in the struct, so a positional initialiser silently shifts. */
 typedef struct trainingRunOptions {
     lrScheduler_t *lrScheduler; /* NULLable; stepped once per epoch after the callback, or per
                                     optimizer step under lrStepPerOptimizerStep */

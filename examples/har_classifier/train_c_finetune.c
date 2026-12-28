@@ -217,7 +217,7 @@ static void buildModel(layer_t **model, layerQuant_t *lq, bool freezeConv,
     model[11] = softmaxLayerInit(lq);
 }
 
-/* Frees what buildModel built; call after freeOptim of any optimizer over the model. */
+/* Frees what buildModel built; no optimizer over the model may step after it. */
 static void freeModel(layer_t **model) {
     for (size_t i = 0; i < 9; i += 3) {
         freeConv1dLayer(model[i]);

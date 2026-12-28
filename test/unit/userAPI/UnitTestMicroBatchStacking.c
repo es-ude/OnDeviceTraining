@@ -954,7 +954,7 @@ static void resetDRecording(void) {
     memset(g_dRecOutput, 0, sizeof g_dRecOutput);
 }
 
-/* The optimizer owns model D's parameters from here on: free it after the last use of the model. */
+/* The optimizer borrows model D's parameters: do not step it after freeModelD. */
 static optimizer_t *buildModelDSgd(layer_t **model, quantization_t *momentumQ) {
     optimizer_t *sgd =
         sgdMCreateOptim(0.5f, 0.0f, 0.0f, &MODEL_CHAIN(model, D_SIZE), momentumQ,

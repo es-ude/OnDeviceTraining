@@ -220,7 +220,7 @@ static void mbv2InitArena(rematScheduler_t *remat, const model_t *m, lossConfig_
 }
 
 /* The recipe's SGD over m's trainable parameters, FLOAT32 state and arithmetic. Release with
- * freeOptim before mbv2Free (the layers own the parameters). */
+ * freeOptim; it borrows the parameters mbv2Free frees, so it must not step after mbv2Free. */
 static optimizer_t *mbv2CreateOptimizer(model_t *m, double lr) {
     quantization_t *momentumQ = quantizationInitFloat();
     optimizer_t *sgd =

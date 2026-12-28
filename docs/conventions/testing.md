@@ -227,9 +227,11 @@ consumed by `initTensor` — that is a double-free. The cascade table:
 
 A layer owns its parameters: its `free<Type>Layer` frees them (and a
 `BorrowedLayer.h` builder hands the fixture's parameters to the layer the
-same way). An optimizer only borrows the trainable ones, so tear down with
-`freeOptim` first, then `free<Type>Layer` for every layer, frozen or not —
-never `freeParameter` on a parameter a layer holds. The exception is a
+same way). An optimizer only borrows the trainable ones and `freeOptim` never
+touches them, so it may be freed before or after the layers (reverse-init
+order puts it first); tear down with `freeOptim` and `free<Type>Layer` for
+every layer, frozen or not — never `freeParameter` on a parameter a layer
+holds. The exception is a
 fixture that hand-wires a layer around a stack kernel or static config (the
 conv free functions free the kernel): it frees the parameters and wrappers
 itself.

@@ -6,6 +6,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "DataLoaderApi.h"
 #include "DeathTest.h"
 #include "NPYLoader.h"
 #include "NPYLoaderApi.h"
@@ -359,8 +360,8 @@ void testNpyDatasetSampleMatchesNpyGetSample(void) {
         sample_t *direct = npyGetSample(&ds, i);
         sameItem[i] = viaCtx->item == direct->item;
         sameLabel[i] = viaCtx->label == direct->label;
-        freeReservedMemory(viaCtx);
-        freeReservedMemory(direct);
+        freeSample(viaCtx);
+        freeSample(direct);
     }
     freeTensorArray(ds.items);
     freeTensorArray(ds.labels);

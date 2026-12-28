@@ -16,7 +16,7 @@
  * call returns. Grad storage must be
  * FLOAT32/SYM_INT32/SYM/ASYM/BFP.
  * The optimizer borrows the trainable parameters; the layers keep owning them. Free it with
- * freeOptim() before the layers (OptimizerApi.h). */
+ * freeOptim() (OptimizerApi.h); do not step it after any of its layers is freed. */
 optimizer_t *adamWCreateOptim(float learningRate, double beta1, double beta2, double eps,
                               double weightDecay, const model_t *m, quantization_t *momentQuant,
                               arithmetic_t updateMath);

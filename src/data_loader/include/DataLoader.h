@@ -24,7 +24,10 @@ typedef batch_t *(*getBatchFn_t)(dataLoader_t *dataLoader, size_t index, const r
 struct dataLoader {
     getSampleFn_t getSample; /*!< Pointer to function to get a sample from the dataset*/
     void *datasetCtx;        /*!< Borrowed; passed to every getSample call */
-    size_t datasetSize;      /*!< Fixed at init */
+    size_t datasetSize;      /*!< Set at init. A by-value copy may lower it to serve a prefix of
+                                the shared order, never raise it. Shuffle the full loader before
+                                copying: shuffling the copy rewrites the shared prefix as an
+                                order over its first datasetSize samples only. */
 
     uint16_t batchSize;
     getBatchFn_t getBatch; /*!< Pointer to function to get a batch with batchSize many samples form
@@ -34,7 +37,7 @@ struct dataLoader {
     transformFn_t targetTransform; /*!< Stored only; the loader never calls it */
 
     bool shuffle;
-    size_t *indices; /*!< Sample order, datasetSize many entries */
+    size_t *indices; /*!< Sample order, at least datasetSize entries */
 
     bool reshufflePerEpoch; /*!< Controls per-epoch keyed reshuffling in trainingRun; default
                                 false. */

@@ -37,6 +37,7 @@ add_elastic_ai_unit_test(
 
         NPYLoader
         DataLoader
+        DataLoaderApi
         TensorApi
         Tensor
         Quantization

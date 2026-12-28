@@ -18,15 +18,15 @@
  * from the key handed to dataLoaderShuffle, so one root seed drives the
  * order, the initial values and every other draw of a run. */
 _Static_assert(_Generic((&initDataLoader),
-                   void (*)(dataLoader_t *, getSampleFn_t, getDatasetSizeFn_t, getBatchFn_t,
-                            uint16_t, transformFn_t, transformFn_t, bool, size_t *, bool): 1,
+                   void (*)(dataLoader_t *, getSampleFn_t, void *, size_t, getBatchFn_t, uint16_t,
+                            transformFn_t, transformFn_t, bool, size_t *, bool): 1,
                    default: 0),
-               "initDataLoader takes no shuffle seed");
+               "initDataLoader takes the dataset ctx and size, no shuffle seed");
 _Static_assert(_Generic((&dataLoaderInit),
-                   dataLoader_t *(*)(getSampleFn_t, getDatasetSizeFn_t, uint16_t, transformFn_t,
+                   dataLoader_t *(*)(getSampleFn_t, void *, size_t, uint16_t, transformFn_t,
                                      transformFn_t, bool, bool): 1,
                    default: 0),
-               "dataLoaderInit takes no shuffle seed");
+               "dataLoaderInit takes the dataset ctx and size, no shuffle seed");
 
 /* Compile-time contract: a batch fetch is handed the key of the update the
  * batch feeds, so a loader that draws (the replay wrapper) draws under it. */
@@ -34,6 +34,11 @@ _Static_assert(_Generic((getBatchFn_t)0,
                    batch_t *(*)(dataLoader_t *, size_t, const rngKey_t *): 1,
                    default: 0),
                "getBatchFn_t takes the step key");
+
+/* Compile-time contract: a sample callback gets the loader's dataset ctx, so
+ * one callback serves any number of datasets without file-scope state. */
+_Static_assert(_Generic((getSampleFn_t)0, sample_t *(*)(size_t, void *): 1, default: 0),
+               "getSampleFn_t takes the dataset ctx");
 
 #define PROXY_DATASET_SIZE 4
 #define PROXY_FEATURES 2
@@ -106,15 +111,12 @@ static void freeProxyDataset(void) {
     }
 }
 
-static sample_t *getProxySample(size_t id) {
+static sample_t *getProxySample(size_t id, void *ctx) {
+    (void)ctx;
     sample_t *s = reserveMemory(sizeof(sample_t));
     s->item = g_proxy.dataset.items->array[id];
     s->label = g_proxy.dataset.labels->array[id];
     return s;
-}
-
-static size_t getProxyDatasetSize(void) {
-    return PROXY_DATASET_SIZE;
 }
 
 /* NPY-backed dataset. Each test that uses it loads at start and frees with
@@ -131,14 +133,6 @@ static void freeNpyDataset(void) {
     freeTensorArray(g_npyDataset.labels);
 }
 
-static sample_t *getNpyProxySample(size_t id) {
-    return npyGetSample(&g_npyDataset, id);
-}
-
-static size_t getNpyProxyDatasetSize(void) {
-    return g_npyDataset.items->size;
-}
-
 void setUp() {}
 
 void tearDown() {}
@@ -148,8 +142,8 @@ void testGetBatch() {
 
     size_t batchSize = 2;
     size_t numBatches = PROXY_DATASET_SIZE / batchSize;
-    dataLoader_t *dl =
-        dataLoaderInit(getProxySample, getProxyDatasetSize, batchSize, NULL, NULL, false, true);
+    dataLoader_t *dl = dataLoaderInit(getProxySample, NULL, PROXY_DATASET_SIZE, batchSize, NULL,
+                                      NULL, false, true);
 
     /* CAPTURE: walk every batch, copy each sample's data side-by-side with
      * the expected dataset values. Frees happen along the way (samples,
@@ -189,12 +183,12 @@ void testGetBatch_NpyBackedDataset() {
     makeProxyDataset();
     makeNpyDataset(PROXY_X_PATH);
 
-    size_t capturedNpySize = getNpyProxyDatasetSize();
+    size_t capturedNpySize = g_npyDataset.items->size;
 
     size_t batchSize = 2;
     size_t numBatches = PROXY_DATASET_SIZE / batchSize;
-    dataLoader_t *dl = dataLoaderInit(getNpyProxySample, getNpyProxyDatasetSize, batchSize, NULL,
-                                      NULL, false, true);
+    dataLoader_t *dl = dataLoaderInit(npyDatasetSample, &g_npyDataset, g_npyDataset.items->size,
+                                      batchSize, NULL, NULL, false, true);
 
     float capturedItems[PROXY_DATASET_SIZE][PROXY_FEATURES];
     float capturedLabels[PROXY_DATASET_SIZE][PROXY_FEATURES];
@@ -245,8 +239,8 @@ void testGetBatch_NpyBackedDataset() {
 #define CHW_VALUES 12
 void testGetBatch_NpyBackedImageDatasetKeepsChw() {
     makeNpyDataset(PROXY_X_CHW_PATH);
-    dataLoader_t *dl =
-        dataLoaderInit(getNpyProxySample, getNpyProxyDatasetSize, 2, NULL, NULL, false, true);
+    dataLoader_t *dl = dataLoaderInit(npyDatasetSample, &g_npyDataset, g_npyDataset.items->size, 2,
+                                      NULL, NULL, false, true);
 
     batch_t *batch = dl->getBatch(dl, 1, NULL);
     size_t rank[2];
@@ -315,13 +309,10 @@ void testNpyLoadFlat_LoadsFullMultiDimTensor() {
  * tensors, no heap) is enough. */
 #define ORDER_DATASET_SIZE 8
 
-static sample_t *orderDummyGetSample(size_t id) {
+static sample_t *orderDummyGetSample(size_t id, void *ctx) {
     (void)id;
+    (void)ctx;
     return NULL; /* never invoked: these tests only exercise indices/RNG */
-}
-
-static size_t orderDummyGetDatasetSize(void) {
-    return ORDER_DATASET_SIZE;
 }
 
 static batch_t *orderDummyGetBatch(dataLoader_t *dataLoader, size_t index,
@@ -336,18 +327,15 @@ void testDataLoaderInitRejectsZeroBatchSize(void) {
     /* Every consumer divides datasetSize / batchSize. */
     ASSERT_EXITS_WITH_OUTPUT(
         1, "dataLoaderInit: batchSize must be >= 1",
-        dataLoaderInit(getProxySample, getProxyDatasetSize, 0, NULL, NULL, false, true));
+        dataLoaderInit(getProxySample, NULL, PROXY_DATASET_SIZE, 0, NULL, NULL, false, true));
 }
 
 /* ---- the keyed shuffle ---- */
 
-static size_t singleSampleDatasetSize(void) {
-    return 1;
-}
-
 /* A shuffle = true loader over the proxy dataset whose order nobody has set yet. */
 static dataLoader_t *unshuffledProxyLoader(size_t batchSize) {
-    return dataLoaderInit(getProxySample, getProxyDatasetSize, batchSize, NULL, NULL, true, true);
+    return dataLoaderInit(getProxySample, NULL, PROXY_DATASET_SIZE, batchSize, NULL, NULL, true,
+                          true);
 }
 
 /* Fisher-Yates from the identity order under the key: the order depends on the
@@ -360,7 +348,7 @@ static dataLoader_t *unshuffledProxyLoader(size_t batchSize) {
 void testDataLoaderShuffleIsFisherYatesFromTheIdentityUnderItsKey(void) {
     size_t indices[ORDER_DATASET_SIZE];
     dataLoader_t dl;
-    initDataLoader(&dl, orderDummyGetSample, orderDummyGetDatasetSize, orderDummyGetBatch, 1, NULL,
+    initDataLoader(&dl, orderDummyGetSample, NULL, ORDER_DATASET_SIZE, orderDummyGetBatch, 1, NULL,
                    NULL, true, indices, true);
     const rngKey_t epoch0 = rngFold(rngKeyFromSeed(42u), RNG_TAG_SHUFFLE, 0u);
     const rngKey_t epoch1 = rngFold(rngKeyFromSeed(42u), RNG_TAG_SHUFFLE, 1u);
@@ -413,14 +401,14 @@ void testGetBatchServesTheOrderOfTheKeyedShuffle(void) {
 void testDataLoaderShuffleWithoutADrawNeedsNoKey(void) {
     size_t indices[ORDER_DATASET_SIZE];
     dataLoader_t plain;
-    initDataLoader(&plain, orderDummyGetSample, orderDummyGetDatasetSize, orderDummyGetBatch, 1,
+    initDataLoader(&plain, orderDummyGetSample, NULL, ORDER_DATASET_SIZE, orderDummyGetBatch, 1,
                    NULL, NULL, false, indices, true);
     dataLoaderShuffle(&plain, NULL);
 
     size_t single[1];
     dataLoader_t one;
-    initDataLoader(&one, orderDummyGetSample, singleSampleDatasetSize, orderDummyGetBatch, 1, NULL,
-                   NULL, true, single, true);
+    initDataLoader(&one, orderDummyGetSample, NULL, 1, orderDummyGetBatch, 1, NULL, NULL, true,
+                   single, true);
     dataLoaderShuffle(&one, NULL);
 
     size_t identity[ORDER_DATASET_SIZE] = {0, 1, 2, 3, 4, 5, 6, 7};
@@ -431,13 +419,139 @@ void testDataLoaderShuffleWithoutADrawNeedsNoKey(void) {
 static void shuffleWithoutAKey(void) {
     size_t indices[ORDER_DATASET_SIZE];
     dataLoader_t dl;
-    initDataLoader(&dl, orderDummyGetSample, orderDummyGetDatasetSize, orderDummyGetBatch, 1, NULL,
+    initDataLoader(&dl, orderDummyGetSample, NULL, ORDER_DATASET_SIZE, orderDummyGetBatch, 1, NULL,
                    NULL, true, indices, true);
     dataLoaderShuffle(&dl, NULL);
 }
 
 void testDataLoaderShuffleWithoutAKeyExits(void) {
     ASSERT_EXITS_WITH_OUTPUT(1, "dataLoaderShuffle: shuffle without a key", shuffleWithoutAKey());
+}
+
+/* ---- the dataset ctx ---- */
+
+#define CTX_DATASET_A 4
+#define CTX_DATASET_B 6
+
+/* A dataset of one-value samples base, base + 1, ...; item and label hold the
+ * same value in separate tensors. */
+typedef struct valueDataset {
+    tensor_t *items[CTX_DATASET_B];
+    tensor_t *labels[CTX_DATASET_B];
+    tensorArray_t itemsArr;
+    tensorArray_t labelsArr;
+    dataset_t dataset;
+} valueDataset_t;
+
+static tensor_t *makeOneValueTensor(float value) {
+    size_t *dims = reserveMemory(sizeof(size_t));
+    dims[0] = 1;
+    size_t *order = reserveMemory(sizeof(size_t));
+    setOrderOfDimsForNewTensor(1, order);
+    shape_t *shape = reserveMemory(sizeof(shape_t));
+    setShape(shape, dims, 1, order);
+
+    tensor_t *t = initTensor(shape, quantizationInitFloat(), NULL);
+    tensorFillFromFloatBuffer(t, &value, 1);
+    return t;
+}
+
+static void makeValueDataset(valueDataset_t *v, size_t n, float base) {
+    for (size_t i = 0; i < n; i++) {
+        v->items[i] = makeOneValueTensor(base + (float)i);
+        v->labels[i] = makeOneValueTensor(base + (float)i);
+    }
+    v->itemsArr = (tensorArray_t){.array = v->items, .size = n};
+    v->labelsArr = (tensorArray_t){.array = v->labels, .size = n};
+    v->dataset = (dataset_t){.items = &v->itemsArr, .labels = &v->labelsArr};
+}
+
+static void freeValueDataset(valueDataset_t *v) {
+    for (size_t i = 0; i < v->itemsArr.size; i++) {
+        freeTensor(v->items[i]);
+        freeTensor(v->labels[i]);
+    }
+}
+
+/* Fetches batch `index` of a batch-2 loader into out[0..3] as item, label,
+ * item, label and frees what the fetch allocated. */
+static void captureBatchOfTwo(dataLoader_t *dl, size_t index, float out[4]) {
+    batch_t *batch = dl->getBatch(dl, index, NULL);
+    for (size_t i = 0; i < 2; i++) {
+        out[2 * i] = ((float *)batch->samples[i]->item->data)[0];
+        out[2 * i + 1] = ((float *)batch->samples[i]->label->data)[0];
+        freeSample(batch->samples[i]);
+    }
+    freeBatch(batch);
+}
+
+/* Two live loaders share one sample callback and differ only in ctx: fetches
+ * interleaved between them each come from the loader's own dataset. */
+void testTwoLoadersSharingOneSampleFnServeTheirOwnDataset(void) {
+    valueDataset_t dsA;
+    valueDataset_t dsB;
+    makeValueDataset(&dsA, CTX_DATASET_A, 10.f);
+    makeValueDataset(&dsB, CTX_DATASET_B, 20.f);
+    dataLoader_t *loaderA =
+        dataLoaderInit(npyDatasetSample, &dsA.dataset, CTX_DATASET_A, 2, NULL, NULL, false, true);
+    dataLoader_t *loaderB =
+        dataLoaderInit(npyDatasetSample, &dsB.dataset, CTX_DATASET_B, 2, NULL, NULL, false, true);
+
+    float a0[4];
+    float b0[4];
+    float a1[4];
+    float b2[4];
+    captureBatchOfTwo(loaderA, 0, a0);
+    captureBatchOfTwo(loaderB, 0, b0);
+    captureBatchOfTwo(loaderA, 1, a1);
+    captureBatchOfTwo(loaderB, 2, b2);
+    size_t sizeA = loaderA->datasetSize;
+    size_t sizeB = loaderB->datasetSize;
+
+    freeDataLoader(loaderA);
+    freeDataLoader(loaderB);
+    freeValueDataset(&dsA);
+    freeValueDataset(&dsB);
+
+    const float expectedA0[4] = {10.f, 10.f, 11.f, 11.f};
+    const float expectedB0[4] = {20.f, 20.f, 21.f, 21.f};
+    const float expectedA1[4] = {12.f, 12.f, 13.f, 13.f};
+    const float expectedB2[4] = {24.f, 24.f, 25.f, 25.f};
+    TEST_ASSERT_EQUAL_FLOAT_ARRAY(expectedA0, a0, 4);
+    TEST_ASSERT_EQUAL_FLOAT_ARRAY(expectedB0, b0, 4);
+    TEST_ASSERT_EQUAL_FLOAT_ARRAY(expectedA1, a1, 4);
+    TEST_ASSERT_EQUAL_FLOAT_ARRAY(expectedB2, b2, 4);
+    TEST_ASSERT_EQUAL_size_t(CTX_DATASET_A, sizeA);
+    TEST_ASSERT_EQUAL_size_t(CTX_DATASET_B, sizeB);
+}
+
+static void *g_seenCtx;
+static size_t g_sampleCalls;
+
+static sample_t *ctxRecordingSample(size_t id, void *ctx) {
+    (void)id;
+    g_seenCtx = ctx;
+    g_sampleCalls++;
+    return reserveMemory(sizeof(sample_t));
+}
+
+/* The ctx a sample callback gets is the pointer handed to dataLoaderInit,
+ * whatever it points to. */
+void testSampleFnReceivesTheLoadersCtx(void) {
+    int datasetMarker = 0;
+    g_seenCtx = NULL;
+    g_sampleCalls = 0;
+    dataLoader_t *dl =
+        dataLoaderInit(ctxRecordingSample, &datasetMarker, 2, 2, NULL, NULL, false, true);
+
+    batch_t *batch = dl->getBatch(dl, 0, NULL);
+    freeSample(batch->samples[0]);
+    freeSample(batch->samples[1]);
+    freeBatch(batch);
+    freeDataLoader(dl);
+
+    TEST_ASSERT_EQUAL_size_t(2, g_sampleCalls);
+    TEST_ASSERT_EQUAL_PTR(&datasetMarker, g_seenCtx);
 }
 
 int main() {
@@ -451,5 +565,7 @@ int main() {
     RUN_TEST(testGetBatchServesTheOrderOfTheKeyedShuffle);
     RUN_TEST(testDataLoaderShuffleWithoutADrawNeedsNoKey);
     RUN_TEST(testDataLoaderShuffleWithoutAKeyExits);
+    RUN_TEST(testTwoLoadersSharingOneSampleFnServeTheirOwnDataset);
+    RUN_TEST(testSampleFnReceivesTheLoadersCtx);
     return UNITY_END();
 }

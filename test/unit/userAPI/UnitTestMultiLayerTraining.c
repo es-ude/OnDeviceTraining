@@ -1766,15 +1766,12 @@ static tensor_t *buildBfpInputTensor1D(size_t n, const float *values) {
     return quantizeInputToBfp8(buildFloatTensor1D(n, values));
 }
 
-static sample_t *getBfpMeanEpochSample(size_t id) {
+static sample_t *getBfpMeanEpochSample(size_t id, void *ctx) {
+    (void)ctx;
     sample_t *s = reserveMemory(sizeof(sample_t));
     s->item = bfpMeanEpochItems[id];
     s->label = bfpMeanEpochLabels[id];
     return s;
-}
-
-static size_t getBfpMeanEpochDatasetSize() {
-    return 2;
 }
 
 /*! Task 8's load-bearing e2e: the Task 6 fixture (native BFP forward + BFP
@@ -1797,8 +1794,7 @@ void testBfpGradStorageTrainsUnderReductionMean(void) {
     bfpMeanEpochLabels[0] = buildFloatTensor1D(2, (float[]){0.2f, -0.3f});
     bfpMeanEpochItems[1] = buildBfpInputTensor1D(3, (float[]){0.5f, -1.0f, 2.0f});
     bfpMeanEpochLabels[1] = buildFloatTensor1D(2, (float[]){-0.1f, 0.4f});
-    dataLoader_t *dl = dataLoaderInit(getBfpMeanEpochSample, getBfpMeanEpochDatasetSize, 1, NULL,
-                                      NULL, false, true);
+    dataLoader_t *dl = dataLoaderInit(getBfpMeanEpochSample, NULL, 2, 1, NULL, NULL, false, true);
 
     tensor_t *w0Grad = getGradFromParameter(f.linear0->config->linear->weights);
     trainingRng_t rng;
@@ -1928,8 +1924,7 @@ void testADirectLoopFromTheHelpersTrainsAsTrainingEpochDefault(void) {
     bfpMeanEpochLabels[0] = buildFloatTensor1D(2, (float[]){0.2f, -0.3f});
     bfpMeanEpochItems[1] = buildBfpInputTensor1D(3, (float[]){0.5f, -1.0f, 2.0f});
     bfpMeanEpochLabels[1] = buildFloatTensor1D(2, (float[]){-0.1f, 0.4f});
-    dataLoader_t *dl = dataLoaderInit(getBfpMeanEpochSample, getBfpMeanEpochDatasetSize, 2, NULL,
-                                      NULL, false, true);
+    dataLoader_t *dl = dataLoaderInit(getBfpMeanEpochSample, NULL, 2, 2, NULL, NULL, false, true);
     uint8_t viaEpoch[LOOP_PARITY_BYTES];
     uint8_t direct[LOOP_PARITY_BYTES];
     uint8_t otherSeed[LOOP_PARITY_BYTES];
@@ -1962,15 +1957,12 @@ void testADirectLoopFromTheHelpersTrainsAsTrainingEpochDefault(void) {
 static tensor_t *bfpScaleItems[SCALE_SAMPLES];
 static tensor_t *bfpScaleLabels[SCALE_SAMPLES];
 
-static sample_t *getBfpScaleSample(size_t id) {
+static sample_t *getBfpScaleSample(size_t id, void *ctx) {
+    (void)ctx;
     sample_t *s = reserveMemory(sizeof(sample_t));
     s->item = bfpScaleItems[id];
     s->label = bfpScaleLabels[id];
     return s;
-}
-
-static size_t getBfpScaleDatasetSize(void) {
-    return SCALE_SAMPLES;
 }
 
 static stepFn_t g_savedScaleStep;
@@ -2050,8 +2042,8 @@ void testTrainingEpochMeanScalesUnderTheUpdateKey(void) {
     bfpScaleLabels[1] = buildFloatTensor1D(2, (float[]){-0.1f, 0.4f});
     bfpScaleItems[2] = buildBfpInputTensor1D(3, (float[]){-1.5f, 0.5f, 1.0f});
     bfpScaleLabels[2] = buildFloatTensor1D(2, (float[]){0.3f, 0.1f});
-    dataLoader_t *dl = dataLoaderInit(getBfpScaleSample, getBfpScaleDatasetSize, SCALE_SAMPLES,
-                                      NULL, NULL, false, true);
+    dataLoader_t *dl = dataLoaderInit(getBfpScaleSample, NULL, SCALE_SAMPLES, SCALE_SAMPLES, NULL,
+                                      NULL, false, true);
     uint8_t viaEpoch[LOOP_PARITY_BYTES];
     uint8_t direct[LOOP_PARITY_BYTES];
     uint8_t otherKey[LOOP_PARITY_BYTES];
@@ -2120,15 +2112,12 @@ static tensor_t *buildFloatTensor3D(size_t d0, size_t d1, size_t d2, const float
 static tensor_t *bfpConvEpochItems[2];
 static tensor_t *bfpConvEpochLabels[2];
 
-static sample_t *getBfpConvEpochSample(size_t id) {
+static sample_t *getBfpConvEpochSample(size_t id, void *ctx) {
+    (void)ctx;
     sample_t *s = reserveMemory(sizeof(sample_t));
     s->item = bfpConvEpochItems[id];
     s->label = bfpConvEpochLabels[id];
     return s;
-}
-
-static size_t getBfpConvEpochDatasetSize() {
-    return 2;
 }
 
 /* Conv1d comes from a BORROWING factory but its parameters are registered with
@@ -2184,8 +2173,7 @@ void testBfpConvGradStorageTrainsUnderDefaultEpoch(void) {
     bfpConvEpochItems[1] = buildFloatTensor2D(BFP_CONV_IN_CHANNELS, BFP_CONV_SEQ_LEN,
                                               (float[]){0.5f, -1.0f, 2.0f, -0.25f});
     bfpConvEpochLabels[1] = buildFloatTensor1D(BFP_CONV_NUM_CLASSES, (float[]){-0.1f, 0.4f});
-    dataLoader_t *dl = dataLoaderInit(getBfpConvEpochSample, getBfpConvEpochDatasetSize, 1, NULL,
-                                      NULL, false, true);
+    dataLoader_t *dl = dataLoaderInit(getBfpConvEpochSample, NULL, 2, 1, NULL, NULL, false, true);
 
     quantization_t *momentumQ = quantizationInitFloat();
     optimizer_t *sgd =

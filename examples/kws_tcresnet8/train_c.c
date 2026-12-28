@@ -312,7 +312,8 @@ static bool g_specAugOn;
 static specAugStream_t g_specAug;
 static specAugRing_t g_specAugRing;
 
-static sample_t *getTrainSample(size_t id) {
+static sample_t *getTrainSample(size_t id, void *ctx) {
+    (void)ctx;
     sample_t *s = npyGetSample(&g_train, id);
     if (g_specAugOn) {
         s->item = specAugRingMask(&g_specAugRing, &g_specAug, id, s->item);
@@ -321,9 +322,6 @@ static sample_t *getTrainSample(size_t id) {
 }
 static sample_t *getValSample(size_t id) {
     return npyGetSample(&g_val, id);
-}
-static sample_t *getTestSample(size_t id) {
-    return npyGetSample(&g_test, id);
 }
 static size_t getTrainSize(void) {
     return g_train.items->size;
@@ -781,12 +779,6 @@ static trainingStats_t *tracedStep(const model_t *model, lossConfig_t lossConfig
     return stats;
 }
 
-static size_t g_sameStartSteps;
-
-static size_t sameStartSamples(void) {
-    return g_sameStartSteps * BATCH;
-}
-
 /* <dir>/param<i>.npy and momentum<i>.npy per parameter tensor in the optimizer's order (node
  * order; BN scale, then shift), running_mean<j>.npy and running_var<j>.npy per BN layer: the
  * order train_pytorch.training_state lists them in. */
@@ -849,15 +841,15 @@ static int runSameStart(const tcrModel_t *r, const runConfig_t *cfg, trainingRng
                 getTrainSize() / BATCH, cfg->sameStartSteps);
         exit(1);
     }
-    g_sameStartSteps = cfg->sameStartSteps;
     loadTwinState(&r->model, cfg->sameStartDir);
-    dataLoader_t *trainLoader = dataLoaderInit(getTrainSample, getTrainSize, BATCH, NULL, NULL,
-                                               /*shuffle*/ true, /*dropLast*/ true);
+    dataLoader_t *trainLoader =
+        dataLoaderInit(getTrainSample, NULL, g_train.items->size, BATCH, NULL, NULL,
+                       /*shuffle*/ true, /*dropLast*/ true);
     dataLoaderSetReshufflePerEpoch(trainLoader, true);
     const rngKey_t shuffleKey = trainingRngShuffleKey(rng, trainLoader->reshufflePerEpoch);
     dataLoaderShuffle(trainLoader, &shuffleKey);
     dataLoader_t window = *trainLoader;
-    window.getDatasetSize = sameStartSamples;
+    window.datasetSize = cfg->sameStartSteps * BATCH;
 
     optimizer_t *sgd = createPaperOptimizer(&r->model);
     const trainingCall_t call = {.rng = rng};
@@ -893,11 +885,13 @@ static int runPaperTraining(const tcrModel_t *r, const runConfig_t *cfg, trainin
     const size_t stepSize = paperStepSizeEpochs(getTrainSize());
     const size_t epochs = g_runEpochs;
 
-    dataLoader_t *trainLoader = dataLoaderInit(getTrainSample, getTrainSize, BATCH, NULL, NULL,
-                                               /*shuffle*/ true, /*dropLast*/ true);
+    dataLoader_t *trainLoader =
+        dataLoaderInit(getTrainSample, NULL, g_train.items->size, BATCH, NULL, NULL,
+                       /*shuffle*/ true, /*dropLast*/ true);
     dataLoaderSetReshufflePerEpoch(trainLoader, true);
-    dataLoader_t *valLoader = dataLoaderInit(getValSample, getValSize, 1, NULL, NULL,
-                                             /*shuffle*/ false, /*dropLast*/ true);
+    dataLoader_t *valLoader =
+        dataLoaderInit(npyDatasetSample, &g_val, g_val.items->size, 1, NULL, NULL,
+                       /*shuffle*/ false, /*dropLast*/ true);
     /* One index per sample: dataset-proportional like the splits themselves, so it is reported
      * apart from the training memory. */
     const size_t loaderIndexBytes = (getTrainSize() + getValSize()) * sizeof(size_t);
@@ -947,8 +941,9 @@ static int runPaperTraining(const tcrModel_t *r, const runConfig_t *cfg, trainin
                     inferenceWithLoss, &options);
     const size_t heapPeak = memProfilePeakBytes();
     /* Created after the training peak is read, so its index array stays out of that peak. */
-    dataLoader_t *testLoader = dataLoaderInit(getTestSample, getTestSize, 1, NULL, NULL,
-                                              /*shuffle*/ false, /*dropLast*/ true);
+    dataLoader_t *testLoader =
+        dataLoaderInit(npyDatasetSample, &g_test, g_test.items->size, 1, NULL, NULL,
+                       /*shuffle*/ false, /*dropLast*/ true);
     const epochStats_t test = evaluationEpochWithMetrics(
         &r->model, CROSS_ENTROPY, testLoader, inferenceWithLoss, REDUCTION_MEAN, cfg->microBatch);
     const double wallS = secondsSince(&runT0);

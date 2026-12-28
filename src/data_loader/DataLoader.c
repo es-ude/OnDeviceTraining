@@ -7,12 +7,13 @@
 #include "DataLoader.h"
 #include "RNG.h"
 
-void initDataLoader(dataLoader_t *dataLoader, getSampleFn_t getSample,
-                    getDatasetSizeFn_t getDatasetSize, getBatchFn_t getBatch, uint16_t batchSize,
+void initDataLoader(dataLoader_t *dataLoader, getSampleFn_t getSample, void *datasetCtx,
+                    size_t datasetSize, getBatchFn_t getBatch, uint16_t batchSize,
                     transformFn_t transform, transformFn_t targetTransform, bool shuffle,
                     size_t *indices, bool dropLast) {
     dataLoader->getSample = getSample;
-    dataLoader->getDatasetSize = getDatasetSize;
+    dataLoader->datasetCtx = datasetCtx;
+    dataLoader->datasetSize = datasetSize;
 
     dataLoader->batchSize = batchSize;
     dataLoader->getBatch = getBatch;
@@ -27,9 +28,7 @@ void initDataLoader(dataLoader_t *dataLoader, getSampleFn_t getSample,
 
     dataLoader->dropLast = dropLast;
 
-    size_t sizeDataset = getDatasetSize();
-
-    for (size_t i = 0; i < sizeDataset; ++i) {
+    for (size_t i = 0; i < datasetSize; ++i) {
         indices[i] = i;
     }
 }
@@ -42,7 +41,7 @@ void dataLoaderShuffle(dataLoader_t *dataLoader, const rngKey_t *key) {
     if (!dataLoader->shuffle) {
         return;
     }
-    size_t n = dataLoader->getDatasetSize();
+    size_t n = dataLoader->datasetSize;
     if (n >= 2 && key == NULL) {
         PRINT_ERROR("dataLoaderShuffle: shuffle without a key");
         exit(1);

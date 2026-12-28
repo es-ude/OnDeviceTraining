@@ -303,15 +303,12 @@ static void freeEpochDataset() {
     epochDatasetInit = false;
 }
 
-static sample_t *getEpochSample(size_t id) {
+static sample_t *getEpochSample(size_t id, void *ctx) {
+    (void)ctx;
     sample_t *s = reserveMemory(sizeof(sample_t));
     s->item = epochDataset.items->array[id];
     s->label = epochDataset.labels->array[id];
     return s;
-}
-
-static size_t getEpochDatasetSize() {
-    return epochDataset.items->size;
 }
 
 void testEvaluationEpoch_ReturnsAverageLossAcrossBatches() {
@@ -332,7 +329,7 @@ void testEvaluationEpoch_ReturnsAverageLossAcrossBatches() {
     layer_t *model[] = {linear};
 
     dataLoader_t *dl =
-        dataLoaderInit(getEpochSample, getEpochDatasetSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getEpochSample, NULL, epochDataset.items->size, 1, NULL, NULL, false, true);
 
     float totalAvg =
         evaluationEpoch(&MODEL_CHAIN(model, 1), MSE, dl, inferenceWithLoss, REDUCTION_MEAN, 0);
@@ -377,7 +374,7 @@ void testEvaluationEpoch_MinibatchMatchesMicrobatchAverage() {
      * Per-sample losses: 8.5, 8.5, 2.5, 2.5
      * flat aggregator: totalLoss=22, totalSamples=4, mean=22/4=5.5 */
     dataLoader_t *dl =
-        dataLoaderInit(getEpochSample, getEpochDatasetSize, 2, NULL, NULL, false, true);
+        dataLoaderInit(getEpochSample, NULL, epochDataset.items->size, 2, NULL, NULL, false, true);
 
     float totalAvg =
         evaluationEpoch(&MODEL_CHAIN(model, 1), MSE, dl, inferenceWithLoss, REDUCTION_MEAN, 0);
@@ -572,7 +569,7 @@ void testTrainingEpochDefault_DoesOptimizerStepPerBatch() {
     /* Use epoch dataset (batchSize=1 → 4 batches) */
     initEpochDataset();
     dataLoader_t *dl =
-        dataLoaderInit(getEpochSample, getEpochDatasetSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getEpochSample, NULL, epochDataset.items->size, 1, NULL, NULL, false, true);
 
     float epochLoss =
         trainingEpochDefault(&MODEL_CHAIN(model, sizeModel),
@@ -638,7 +635,7 @@ void testTrainingEpochDefault_MinibatchStepsOncePerMinibatch() {
 
     initEpochDataset();
     dataLoader_t *dl =
-        dataLoaderInit(getEpochSample, getEpochDatasetSize, 2, NULL, NULL, false, true);
+        dataLoaderInit(getEpochSample, NULL, epochDataset.items->size, 2, NULL, NULL, false, true);
 
     float epochLoss =
         trainingEpochDefault(&MODEL_CHAIN(model, sizeModel),
@@ -691,9 +688,9 @@ void testTrainingRun_ReturnsResult() {
 
     initEpochDataset();
     dataLoader_t *trainDl =
-        dataLoaderInit(getEpochSample, getEpochDatasetSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getEpochSample, NULL, epochDataset.items->size, 1, NULL, NULL, false, true);
     dataLoader_t *evalDl =
-        dataLoaderInit(getEpochSample, getEpochDatasetSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getEpochSample, NULL, epochDataset.items->size, 1, NULL, NULL, false, true);
 
     trainingRunResult_t result = trainingRun(
         &MODEL_CHAIN(model, 1), (lossConfig_t){.funcType = MSE, .backwardReduction = REDUCTION_SUM},
@@ -757,9 +754,9 @@ void testTrainingRun_CallsCallbackEachEpochWithStats() {
 
     initEpochDataset();
     dataLoader_t *trainDl =
-        dataLoaderInit(getEpochSample, getEpochDatasetSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getEpochSample, NULL, epochDataset.items->size, 1, NULL, NULL, false, true);
     dataLoader_t *evalDl =
-        dataLoaderInit(getEpochSample, getEpochDatasetSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getEpochSample, NULL, epochDataset.items->size, 1, NULL, NULL, false, true);
 
     size_t numberOfEpochs = 3;
     trainingRunResult_t result = trainingRun(
@@ -838,16 +835,13 @@ static void freeSymMetricsDataset() {
     symMetricsDatasetInit = false;
 }
 
-static sample_t *getSymMetricsSample(size_t id) {
+static sample_t *getSymMetricsSample(size_t id, void *ctx) {
+    (void)ctx;
     (void)id;
     sample_t *s = reserveMemory(sizeof(sample_t));
     s->item = symMetricsItem;
     s->label = symMetricsLabel;
     return s;
-}
-
-static size_t getSymMetricsDatasetSize() {
-    return 1;
 }
 
 /* #206 acceptance prerequisite: with a SYM_INT32 output wire (full-SYM
@@ -870,8 +864,7 @@ void testEvaluationEpochWithMetrics_SymOutputWire() {
     layer_t *linear = buildBorrowedLinearLayer(w, b, symQ);
     layer_t *model[] = {linear};
 
-    dataLoader_t *dl =
-        dataLoaderInit(getSymMetricsSample, getSymMetricsDatasetSize, 1, NULL, NULL, false, true);
+    dataLoader_t *dl = dataLoaderInit(getSymMetricsSample, NULL, 1, 1, NULL, NULL, false, true);
 
     epochStats_t stats = evaluationEpochWithMetrics(&MODEL_CHAIN(model, 1), MSE, dl,
                                                     inferenceWithLoss, REDUCTION_MEAN, 0);
@@ -905,7 +898,7 @@ void testEvaluationEpochWithMetrics_AllCorrect() {
     layer_t *model[] = {linear};
 
     dataLoader_t *dl =
-        dataLoaderInit(getEpochSample, getEpochDatasetSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getEpochSample, NULL, epochDataset.items->size, 1, NULL, NULL, false, true);
 
     /* Identity model: all 4 samples predict correctly (same as testEvaluationEpochAccuracy) */
     epochStats_t stats = evaluationEpochWithMetrics(&MODEL_CHAIN(model, 1), MSE, dl,
@@ -968,15 +961,12 @@ static void freeSingleSampleDataset() {
     singleSampleDatasetInit = false;
 }
 
-static sample_t *getSingleSample(size_t id) {
+static sample_t *getSingleSample(size_t id, void *ctx) {
+    (void)ctx;
     sample_t *s = reserveMemory(sizeof(sample_t));
     s->item = singleSampleDataset.items->array[id];
     s->label = singleSampleDataset.labels->array[id];
     return s;
-}
-
-static size_t getSingleSampleDatasetSize() {
-    return 1;
 }
 
 void testTrainingEpochDefault_MeanScalesGradByOneOverNF() {
@@ -1021,8 +1011,7 @@ void testTrainingEpochDefault_MeanScalesGradByOneOverNF() {
                         (arithmetic_t){.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY});
 
     initSingleSampleDataset();
-    dataLoader_t *dl =
-        dataLoaderInit(getSingleSample, getSingleSampleDatasetSize, 1, NULL, NULL, false, true);
+    dataLoader_t *dl = dataLoaderInit(getSingleSample, NULL, 1, 1, NULL, NULL, false, true);
 
     /* defaultLossConfig: backwardReduction = REDUCTION_MEAN. */
     lossConfig_t cfg = defaultLossConfig(MSE);
@@ -1095,15 +1084,12 @@ static void freePartialDataset() {
     partialDatasetInit = false;
 }
 
-static sample_t *getPartialSample(size_t id) {
+static sample_t *getPartialSample(size_t id, void *ctx) {
+    (void)ctx;
     sample_t *s = reserveMemory(sizeof(sample_t));
     s->item = partialDataset.items->array[id];
     s->label = partialDataset.labels->array[id];
     return s;
-}
-
-static size_t getPartialDatasetSize() {
-    return partialDataset.items->size;
 }
 
 void testEvaluationEpochWithMetrics_PartiallyCorrect() {
@@ -1122,8 +1108,8 @@ void testEvaluationEpochWithMetrics_PartiallyCorrect() {
     layer_t *linear = buildBorrowedLinearLayer(w, b, &testQ);
     layer_t *model[] = {linear};
 
-    dataLoader_t *dl =
-        dataLoaderInit(getPartialSample, getPartialDatasetSize, 1, NULL, NULL, false, true);
+    dataLoader_t *dl = dataLoaderInit(getPartialSample, NULL, partialDataset.items->size, 1, NULL,
+                                      NULL, false, true);
 
     epochStats_t stats = evaluationEpochWithMetrics(&MODEL_CHAIN(model, 1), MSE, dl,
                                                     inferenceWithLoss, REDUCTION_MEAN, 0);
@@ -1203,15 +1189,12 @@ static void freeZeroPredDataset() {
     zeroPredDatasetInit = false;
 }
 
-static sample_t *getZeroPredSample(size_t id) {
+static sample_t *getZeroPredSample(size_t id, void *ctx) {
+    (void)ctx;
     sample_t *s = reserveMemory(sizeof(sample_t));
     s->item = zeroPredDataset.items->array[id];
     s->label = zeroPredDataset.labels->array[id];
     return s;
-}
-
-static size_t getZeroPredDatasetSize() {
-    return zeroPredDataset.items->size;
 }
 
 void testEvaluationEpochWithMetrics_HandlesZeroPredictionClass() {
@@ -1230,8 +1213,8 @@ void testEvaluationEpochWithMetrics_HandlesZeroPredictionClass() {
     layer_t *linear = buildBorrowedLinearLayer(w, b, &testQ);
     layer_t *model[] = {linear};
 
-    dataLoader_t *dl =
-        dataLoaderInit(getZeroPredSample, getZeroPredDatasetSize, 1, NULL, NULL, false, true);
+    dataLoader_t *dl = dataLoaderInit(getZeroPredSample, NULL, zeroPredDataset.items->size, 1, NULL,
+                                      NULL, false, true);
 
     epochStats_t stats = evaluationEpochWithMetrics(&MODEL_CHAIN(model, 1), MSE, dl,
                                                     inferenceWithLoss, REDUCTION_MEAN, 0);
@@ -1285,8 +1268,8 @@ void testEvaluationEpochWithReport_ReturnsConfusionMatrix() {
     layer_t *linear = buildBorrowedLinearLayer(w, b, &testQ);
     layer_t *model[] = {linear};
 
-    dataLoader_t *dl =
-        dataLoaderInit(getPartialSample, getPartialDatasetSize, 1, NULL, NULL, false, true);
+    dataLoader_t *dl = dataLoaderInit(getPartialSample, NULL, partialDataset.items->size, 1, NULL,
+                                      NULL, false, true);
 
     /* Pre-fill with non-zero to verify WithReport zeroes the caller's buffer before accumulating */
     size_t cm[2 * 2] = {99, 99, 99, 99};
@@ -1389,7 +1372,7 @@ void testTrainingEpochDefault_SumBackwardSkipsOptimizerScaling() {
 
     initEpochDataset();
     dataLoader_t *dl =
-        dataLoaderInit(getEpochSample, getEpochDatasetSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getEpochSample, NULL, epochDataset.items->size, 1, NULL, NULL, false, true);
 
     /* SUM backwardReduction skips scaleOptimizerGradients. */
     lossConfig_t cfg = defaultLossConfig(MSE);
@@ -1448,7 +1431,7 @@ void testTrainingEpochDefault_MeanForwardSumBackward_MixedCombination() {
 
     initEpochDataset();
     dataLoader_t *dl =
-        dataLoaderInit(getEpochSample, getEpochDatasetSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getEpochSample, NULL, epochDataset.items->size, 1, NULL, NULL, false, true);
 
     lossConfig_t cfg = defaultLossConfig(MSE);
     cfg.backwardReduction = REDUCTION_SUM; /* SUM gradients, no optimizer scaling */
@@ -1504,7 +1487,7 @@ void testEvaluationEpoch_FlatAggregator_DivisionByTotalSamples() {
      * Flat aggregator: totalLoss = 8.5+8.5+2.5+2.5 = 22; totalSamples = 4;
      * mean = 22/4 = 5.5. */
     dataLoader_t *dl =
-        dataLoaderInit(getEpochSample, getEpochDatasetSize, 2, NULL, NULL, false, true);
+        dataLoaderInit(getEpochSample, NULL, epochDataset.items->size, 2, NULL, NULL, false, true);
 
     /* MEAN: divides by totalSamples. */
     float meanLoss =
@@ -1537,7 +1520,7 @@ void testEvaluationEpoch_SumPath_ReturnsRawTotal() {
     layer_t *model[] = {linear};
 
     dataLoader_t *dl =
-        dataLoaderInit(getEpochSample, getEpochDatasetSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getEpochSample, NULL, epochDataset.items->size, 1, NULL, NULL, false, true);
 
     /* SUM forwardReduction: returns raw totalLoss = sum of per-sample
      * SUM losses. Per-sample SUM: 17, 17, 5, 5 (= per-sample MEAN * F=2). */
@@ -1581,9 +1564,9 @@ void testTrainingRun_HardcodesForwardReductionMean() {
 
     initEpochDataset();
     dataLoader_t *trainDl =
-        dataLoaderInit(getEpochSample, getEpochDatasetSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getEpochSample, NULL, epochDataset.items->size, 1, NULL, NULL, false, true);
     dataLoader_t *evalDl =
-        dataLoaderInit(getEpochSample, getEpochDatasetSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getEpochSample, NULL, epochDataset.items->size, 1, NULL, NULL, false, true);
 
     /* trainingRun hardcodes forwardReduction = MEAN for train/eval comparability.
      * This test uses defaultLossConfig (backwardReduction = MEAN) to act as a
@@ -1645,9 +1628,9 @@ void testTrainingRunStepsSchedulerOncePerEpoch(void) {
 
     initEpochDataset();
     dataLoader_t *trainDl =
-        dataLoaderInit(getEpochSample, getEpochDatasetSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getEpochSample, NULL, epochDataset.items->size, 1, NULL, NULL, false, true);
     dataLoader_t *evalDl =
-        dataLoaderInit(getEpochSample, getEpochDatasetSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getEpochSample, NULL, epochDataset.items->size, 1, NULL, NULL, false, true);
 
     lrScheduler_t sched;
     stepLrInit(&sched, sgd, 1, 0.5f); /* halve every epoch */
@@ -1688,9 +1671,9 @@ void testTrainingRunNullSchedulerKeepsLrConstant(void) {
 
     initEpochDataset();
     dataLoader_t *trainDl =
-        dataLoaderInit(getEpochSample, getEpochDatasetSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getEpochSample, NULL, epochDataset.items->size, 1, NULL, NULL, false, true);
     dataLoader_t *evalDl =
-        dataLoaderInit(getEpochSample, getEpochDatasetSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getEpochSample, NULL, epochDataset.items->size, 1, NULL, NULL, false, true);
 
     float lrBefore = optimizerFunctions[SGD_M].getLr(sgd);
     trainingRunResult_t result = trainingRun(
@@ -1728,9 +1711,9 @@ void testTrainingRunRejectsSchedulerWiredToDifferentOptimizer(void) {
 
     initEpochDataset();
     dataLoader_t *trainDl =
-        dataLoaderInit(getEpochSample, getEpochDatasetSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getEpochSample, NULL, epochDataset.items->size, 1, NULL, NULL, false, true);
     dataLoader_t *evalDl =
-        dataLoaderInit(getEpochSample, getEpochDatasetSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getEpochSample, NULL, epochDataset.items->size, 1, NULL, NULL, false, true);
 
     /* A second, unrelated optimizer the scheduler is (wrongly) wired to. */
     sgd_t otherSgd;
@@ -1780,9 +1763,9 @@ void testTrainingRunCallbackObservesTheEpochsOwnLr(void) {
 
     initEpochDataset();
     dataLoader_t *trainDl =
-        dataLoaderInit(getEpochSample, getEpochDatasetSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getEpochSample, NULL, epochDataset.items->size, 1, NULL, NULL, false, true);
     dataLoader_t *evalDl =
-        dataLoaderInit(getEpochSample, getEpochDatasetSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getEpochSample, NULL, epochDataset.items->size, 1, NULL, NULL, false, true);
 
     g_lrCaptureCount = 0;
     g_capturedOptim = sgd;
@@ -1821,12 +1804,8 @@ static void captureInfoCallback(epochInfo_t info, epochStats_t evalStats) {
 /* 8-sample VIEW over the 4-sample epoch fixture (id % 4): b0=1, gamma=0.5,
  * max=8 walks the batch 1 -> 2 -> 4 -> 8 across 3 epochs with 8, 4, 2
  * optimizer updates. No new tensors; freeSample releases only the wrapper. */
-static sample_t *getEpochSample8(size_t id) {
-    return getEpochSample(id % 4);
-}
-
-static size_t getEpochDatasetSize8(void) {
-    return 8;
+static sample_t *getEpochSample8(size_t id, void *ctx) {
+    return getEpochSample(id % 4, ctx);
 }
 
 void testTrainingRunZeroOptionsBehavesLikeNull(void) {
@@ -1850,9 +1829,9 @@ void testTrainingRunZeroOptionsBehavesLikeNull(void) {
 
     initEpochDataset();
     dataLoader_t *trainDl =
-        dataLoaderInit(getEpochSample, getEpochDatasetSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getEpochSample, NULL, epochDataset.items->size, 1, NULL, NULL, false, true);
     dataLoader_t *evalDl =
-        dataLoaderInit(getEpochSample, getEpochDatasetSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getEpochSample, NULL, epochDataset.items->size, 1, NULL, NULL, false, true);
 
     trainingRunOptions_t zero = {0};
     trainingRunResult_t result = trainingRun(
@@ -1898,10 +1877,9 @@ void testTrainingRunStepsBsSchedulerOncePerEpochAndCallbackSeesTheEpochsBatch(vo
                         (arithmetic_t){.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY});
 
     initEpochDataset();
-    dataLoader_t *trainDl =
-        dataLoaderInit(getEpochSample8, getEpochDatasetSize8, 1, NULL, NULL, false, true);
+    dataLoader_t *trainDl = dataLoaderInit(getEpochSample8, NULL, 8, 1, NULL, NULL, false, true);
     dataLoader_t *evalDl =
-        dataLoaderInit(getEpochSample, getEpochDatasetSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getEpochSample, NULL, epochDataset.items->size, 1, NULL, NULL, false, true);
 
     g_infoCaptureCount = 0;
     bsScheduler_t bsSched;
@@ -1971,9 +1949,9 @@ void testTrainingRunCallbackObservesTheEpochsOwnLrAndBatchWithBothSchedulers(voi
 
     initEpochDataset();
     dataLoader_t *trainDl =
-        dataLoaderInit(getEpochSample, getEpochDatasetSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getEpochSample, NULL, epochDataset.items->size, 1, NULL, NULL, false, true);
     dataLoader_t *evalDl =
-        dataLoaderInit(getEpochSample, getEpochDatasetSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getEpochSample, NULL, epochDataset.items->size, 1, NULL, NULL, false, true);
 
     g_infoCaptureCount = 0;
     lrScheduler_t lrSched;
@@ -2042,10 +2020,9 @@ void testTrainingRunCompensatingBsSchedulerWritesTheLrEachEpoch(void) {
                         (arithmetic_t){.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY});
 
     initEpochDataset();
-    dataLoader_t *trainDl =
-        dataLoaderInit(getEpochSample8, getEpochDatasetSize8, 1, NULL, NULL, false, true);
+    dataLoader_t *trainDl = dataLoaderInit(getEpochSample8, NULL, 8, 1, NULL, NULL, false, true);
     dataLoader_t *evalDl =
-        dataLoaderInit(getEpochSample, getEpochDatasetSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getEpochSample, NULL, epochDataset.items->size, 1, NULL, NULL, false, true);
 
     g_infoCaptureCount = 0;
     bsScheduler_t bsSched;
@@ -2104,7 +2081,7 @@ void testTrainingEpochDefaultRejectsBatchLargerThanDataset(void) {
 
     initEpochDataset();
     dataLoader_t *trainDl =
-        dataLoaderInit(getEpochSample, getEpochDatasetSize, 8, NULL, NULL, false, true);
+        dataLoaderInit(getEpochSample, NULL, epochDataset.items->size, 8, NULL, NULL, false, true);
 
     ASSERT_EXITS_WITH_FAILURE(trainingEpochDefault(
         &MODEL_CHAIN(model, 1), (lossConfig_t){.funcType = MSE, .backwardReduction = REDUCTION_SUM},
@@ -2132,10 +2109,10 @@ static void runIdentityLinear(lossFuncType_t funcType, uint16_t trainBatch) {
         sgdMCreateOptim(0.01f, 0.f, 0.f, &MODEL_CHAIN(model, 1), momentumQ,
                         (arithmetic_t){.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY});
     initEpochDataset();
-    dataLoader_t *trainDl =
-        dataLoaderInit(getEpochSample, getEpochDatasetSize, trainBatch, NULL, NULL, false, true);
+    dataLoader_t *trainDl = dataLoaderInit(getEpochSample, NULL, epochDataset.items->size,
+                                           trainBatch, NULL, NULL, false, true);
     dataLoader_t *evalDl =
-        dataLoaderInit(getEpochSample, getEpochDatasetSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getEpochSample, NULL, epochDataset.items->size, 1, NULL, NULL, false, true);
     (void)trainingRun(&MODEL_CHAIN(model, 1),
                       (lossConfig_t){.funcType = funcType, .backwardReduction = REDUCTION_SUM},
                       trainDl, evalDl, sgd, 1, calculateGradsSequential, inferenceWithLoss, NULL);
@@ -2177,9 +2154,9 @@ void testTrainingRunRejectsBsSchedulerWiredToAnotherLoader(void) {
 
     initEpochDataset();
     dataLoader_t *trainDl =
-        dataLoaderInit(getEpochSample, getEpochDatasetSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getEpochSample, NULL, epochDataset.items->size, 1, NULL, NULL, false, true);
     dataLoader_t *evalDl =
-        dataLoaderInit(getEpochSample, getEpochDatasetSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getEpochSample, NULL, epochDataset.items->size, 1, NULL, NULL, false, true);
 
     /* Wired to the EVAL loader — the eval loader must never be resized. */
     bsScheduler_t bsSched;
@@ -2218,9 +2195,9 @@ void testTrainingRunRejectsBsCompensationWiredToAnotherOptimizer(void) {
 
     initEpochDataset();
     dataLoader_t *trainDl =
-        dataLoaderInit(getEpochSample, getEpochDatasetSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getEpochSample, NULL, epochDataset.items->size, 1, NULL, NULL, false, true);
     dataLoader_t *evalDl =
-        dataLoaderInit(getEpochSample, getEpochDatasetSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getEpochSample, NULL, epochDataset.items->size, 1, NULL, NULL, false, true);
 
     /* A second, unrelated optimizer the compensation is (wrongly) wired to. */
     sgd_t otherSgd;
@@ -2265,9 +2242,9 @@ void testTrainingRunRejectsLrSchedulerNextToCompensatingBsScheduler(void) {
 
     initEpochDataset();
     dataLoader_t *trainDl =
-        dataLoaderInit(getEpochSample, getEpochDatasetSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getEpochSample, NULL, epochDataset.items->size, 1, NULL, NULL, false, true);
     dataLoader_t *evalDl =
-        dataLoaderInit(getEpochSample, getEpochDatasetSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getEpochSample, NULL, epochDataset.items->size, 1, NULL, NULL, false, true);
 
     /* Both correctly wired to `sgd` — and exactly that is the conflict: two
      * writers of the same LR every epoch, last writer wins silently. */
@@ -2311,7 +2288,7 @@ void testTrainingRunRejectsOneLoaderPassedAsTrainAndEvalLoader(void) {
 
     initEpochDataset();
     dataLoader_t *dl =
-        dataLoaderInit(getEpochSample, getEpochDatasetSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getEpochSample, NULL, epochDataset.items->size, 1, NULL, NULL, false, true);
 
     ASSERT_EXITS_WITH_OUTPUT(
         1, "trainingRun: trainDataLoader and evalDataLoader must be distinct loader objects",
@@ -2366,9 +2343,10 @@ static void buildShuffleRunFixtureWithMomentum(shuffleRunFixture_t *f, bool resh
     f->sgd = sgdMCreateOptim(0.01f, momentum, 0.f, &MODEL_CHAIN(f->model, 1), f->momentumQ,
                              (arithmetic_t){.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY});
     initEpochDataset();
-    f->trainDl = dataLoaderInit(getEpochSample, getEpochDatasetSize, 1, NULL, NULL, true, true);
-    f->evalDl =
-        dataLoaderInit(getEpochSample, getEpochDatasetSize, 1, NULL, NULL, shuffleEval, true);
+    f->trainDl =
+        dataLoaderInit(getEpochSample, NULL, epochDataset.items->size, 1, NULL, NULL, true, true);
+    f->evalDl = dataLoaderInit(getEpochSample, NULL, epochDataset.items->size, 1, NULL, NULL,
+                               shuffleEval, true);
     dataLoaderSetReshufflePerEpoch(f->trainDl, reshufflePerEpoch);
 }
 
@@ -2603,7 +2581,7 @@ void testTrainingRunNullEvalLoaderReportsNanEvalStats(void) {
     shuffleRunFixture_t f;
     buildShuffleRunFixture(&f, false, false);
     dataLoader_t *trainDl =
-        dataLoaderInit(getEpochSample, getEpochDatasetSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getEpochSample, NULL, epochDataset.items->size, 1, NULL, NULL, false, true);
     g_nanStatsCalls = 0;
     g_nanStatsAllNan = true;
     trainingRunResult_t r = trainingRun(
@@ -2767,9 +2745,9 @@ void testTrainingRun_DefaultRunsAllEpochsThroughNonFiniteLoss(void) {
                         (arithmetic_t){.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY});
     initEpochDataset();
     dataLoader_t *trainDl =
-        dataLoaderInit(getEpochSample, getEpochDatasetSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getEpochSample, NULL, epochDataset.items->size, 1, NULL, NULL, false, true);
     dataLoader_t *evalDl =
-        dataLoaderInit(getEpochSample, getEpochDatasetSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getEpochSample, NULL, epochDataset.items->size, 1, NULL, NULL, false, true);
 
     trainingRunResult_t result = trainingRun(
         &MODEL_CHAIN(model, 1), (lossConfig_t){.funcType = MSE, .backwardReduction = REDUCTION_SUM},
@@ -2808,9 +2786,9 @@ void testTrainingRun_StopsOnNonFiniteLossWhenRequested(void) {
                         (arithmetic_t){.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY});
     initEpochDataset();
     dataLoader_t *trainDl =
-        dataLoaderInit(getEpochSample, getEpochDatasetSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getEpochSample, NULL, epochDataset.items->size, 1, NULL, NULL, false, true);
     dataLoader_t *evalDl =
-        dataLoaderInit(getEpochSample, getEpochDatasetSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getEpochSample, NULL, epochDataset.items->size, 1, NULL, NULL, false, true);
     cbCallCount = 0;
 
     trainingRunResult_t result = trainingRun(
@@ -2858,9 +2836,9 @@ void testTrainingRun_StopOnNonFiniteLoss_LastEpochStillCountsAsCompleted(void) {
                         (arithmetic_t){.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY});
     initEpochDataset();
     dataLoader_t *trainDl =
-        dataLoaderInit(getEpochSample, getEpochDatasetSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getEpochSample, NULL, epochDataset.items->size, 1, NULL, NULL, false, true);
     dataLoader_t *evalDl =
-        dataLoaderInit(getEpochSample, getEpochDatasetSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getEpochSample, NULL, epochDataset.items->size, 1, NULL, NULL, false, true);
 
     trainingRunResult_t result = trainingRun(
         &MODEL_CHAIN(model, 1), (lossConfig_t){.funcType = MSE, .backwardReduction = REDUCTION_SUM},
@@ -2904,9 +2882,9 @@ void testTrainingRun_StopOnNonFiniteLoss_DoesNotStepSchedulersOnTheStoppingEpoch
                         (arithmetic_t){.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY});
     initEpochDataset();
     dataLoader_t *trainDl =
-        dataLoaderInit(getEpochSample, getEpochDatasetSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getEpochSample, NULL, epochDataset.items->size, 1, NULL, NULL, false, true);
     dataLoader_t *evalDl =
-        dataLoaderInit(getEpochSample, getEpochDatasetSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getEpochSample, NULL, epochDataset.items->size, 1, NULL, NULL, false, true);
 
     lrScheduler_t sched;
     stepLrInit(&sched, sgd, 1, 0.5f); /* halve every epoch */
@@ -2988,16 +2966,13 @@ static inferenceStats_t *bfpOutputWireInference(const model_t *model, tensor_t *
 static tensor_t *bfpMetricsItem;
 static tensor_t *bfpMetricsLabel;
 
-static sample_t *getBfpMetricsSample(size_t id) {
+static sample_t *getBfpMetricsSample(size_t id, void *ctx) {
+    (void)ctx;
     (void)id;
     sample_t *s = reserveMemory(sizeof(sample_t));
     s->item = bfpMetricsItem;
     s->label = bfpMetricsLabel;
     return s;
-}
-
-static size_t getBfpMetricsDatasetSize(void) {
-    return 1;
 }
 
 /* The evaluation entries validate the model; a stub inferenceFn never runs it. */
@@ -3008,8 +2983,7 @@ void testEvaluationEpochWithMetrics_BfpOutputWireDequantCompares() {
     bfpMetricsItem = buildFloatTensor1D(2, (float[]){1.f, 1.f});
     bfpMetricsLabel = buildFloatTensor1D(2, (float[]){0.f, 1.f});
 
-    dataLoader_t *dl =
-        dataLoaderInit(getBfpMetricsSample, getBfpMetricsDatasetSize, 1, NULL, NULL, false, true);
+    dataLoader_t *dl = dataLoaderInit(getBfpMetricsSample, NULL, 1, 1, NULL, NULL, false, true);
 
     epochStats_t stats = evaluationEpochWithMetrics(&MODEL_CHAIN(g_stubEvalModel, 1), MSE, dl,
                                                     bfpOutputWireInference, REDUCTION_MEAN, 0);
@@ -3188,7 +3162,8 @@ void testEvaluationBatchHandsInferenceBatchAxisViews(void) {
 static tensor_t *probeDatasetItem;
 static tensor_t *probeDatasetLabel;
 
-static sample_t *getProbeSample(size_t id) {
+static sample_t *getProbeSample(size_t id, void *ctx) {
+    (void)ctx;
     (void)id;
     sample_t *s = reserveMemory(sizeof(sample_t));
     s->item = probeDatasetItem;
@@ -3196,15 +3171,10 @@ static sample_t *getProbeSample(size_t id) {
     return s;
 }
 
-static size_t getProbeDatasetSize(void) {
-    return 1;
-}
-
 void testEvaluationEpochWithMetricsHandsInferenceBatchAxisViews(void) {
     probeDatasetItem = buildProbeItem();
     probeDatasetLabel = buildProbeLabel();
-    dataLoader_t *dl =
-        dataLoaderInit(getProbeSample, getProbeDatasetSize, 1, NULL, NULL, false, true);
+    dataLoader_t *dl = dataLoaderInit(getProbeSample, NULL, 1, 1, NULL, NULL, false, true);
     g_probe = (shapeProbe_t){0};
 
     epochStats_t stats = evaluationEpochWithMetrics(&MODEL_CHAIN(g_stubEvalModel, 1), MSE, dl,
@@ -3246,8 +3216,7 @@ void testTrainingEpochDefaultMeanScaleSeesLabelBatchAxis(void) {
     optimizer_t *sgd =
         sgdMCreateOptim(1.0f, 0.f, 0.f, &MODEL_CHAIN(model, 1), momentumQ,
                         (arithmetic_t){.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY});
-    dataLoader_t *dl =
-        dataLoaderInit(getProbeSample, getProbeDatasetSize, 1, NULL, NULL, false, true);
+    dataLoader_t *dl = dataLoaderInit(getProbeSample, NULL, 1, 1, NULL, NULL, false, true);
     g_probe = (shapeProbe_t){0};
     g_probeGrad = wGrad;
 
@@ -3302,10 +3271,6 @@ static trainingStats_t *traceWeightUnitGrad(const model_t *model, lossConfig_t l
 
 static size_t g_perStepSamples;
 
-static size_t getPerStepSamplesSize(void) {
-    return g_perStepSamples;
-}
-
 typedef struct {
     size_t epochs;
     size_t samples;
@@ -3334,10 +3299,10 @@ static float runPerStepWarmupCosine(perStepRun_t run, lrScheduler_t *sched) {
         sgdMCreateOptim(0.5f, 0.f, 0.f, &MODEL_CHAIN(model, 1), momentumQ,
                         (arithmetic_t){.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY});
     g_perStepSamples = run.samples;
-    dataLoader_t *trainDl = dataLoaderInit(getProbeSample, getPerStepSamplesSize, run.batchSize,
+    dataLoader_t *trainDl = dataLoaderInit(getProbeSample, NULL, g_perStepSamples, run.batchSize,
                                            NULL, NULL, false, true);
     dataLoader_t *evalDl =
-        dataLoaderInit(getProbeSample, getPerStepSamplesSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getProbeSample, NULL, g_perStepSamples, 1, NULL, NULL, false, true);
     g_weightTraceCount = 0;
     g_traceParam = wParam;
     g_probeGrad = wGrad;
@@ -3434,9 +3399,9 @@ static remRun_t runTwoEpochs(bool withScheduler, bool deinitBeforeTheRun,
                         (arithmetic_t){.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY});
     initEpochDataset();
     dataLoader_t *trainDl =
-        dataLoaderInit(getEpochSample, getEpochDatasetSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getEpochSample, NULL, epochDataset.items->size, 1, NULL, NULL, false, true);
     dataLoader_t *evalDl =
-        dataLoaderInit(getEpochSample, getEpochDatasetSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getEpochSample, NULL, epochDataset.items->size, 1, NULL, NULL, false, true);
     lossConfig_t cfg = defaultLossConfig(MSE);
 
     remRun_t run = {0};
@@ -3513,10 +3478,6 @@ void testTrainingRunExitsAtTheFirstEvalCallOnADeinitialisedSchedulerTheGradsIgno
 /* The eval loader's dataset: the first g_evalCount epoch samples. */
 static size_t g_evalCount = 4;
 
-static size_t getEvalCountDatasetSize() {
-    return g_evalCount;
-}
-
 /* NULL, or the eval loader's getBatch for one run (it may delegate to
  * g_baseGetBatch, the loader's own). */
 static getBatchFn_t g_evalGetBatchOverride;
@@ -3525,8 +3486,7 @@ static getBatchFn_t g_baseGetBatch;
 /* A run's eval loader: batchSize 1 over the first g_evalCount samples, with the
  * pending override (consumed here) as its getBatch. */
 static dataLoader_t *evalCountLoader(getSampleFn_t getSample) {
-    dataLoader_t *evalDl =
-        dataLoaderInit(getSample, getEvalCountDatasetSize, 1, NULL, NULL, false, true);
+    dataLoader_t *evalDl = dataLoaderInit(getSample, NULL, g_evalCount, 1, NULL, NULL, false, true);
     if (g_evalGetBatchOverride != NULL) {
         g_baseGetBatch = evalDl->getBatch;
         evalDl->getBatch = g_evalGetBatchOverride;
@@ -3552,12 +3512,12 @@ static inferenceStats_t *forwardingInference(const model_t *model, tensor_t *inp
 }
 
 /* A model and its datasets for two micro-batched epochs: both loaders read
- * getDatasetSize samples, the eval one through getEvalSample. */
+ * datasetSize samples, the eval one through getEvalSample. */
 typedef struct microBatchedFixture {
     model_t model;
     getSampleFn_t getSample;
     getSampleFn_t getEvalSample;
-    getDatasetSizeFn_t getDatasetSize;
+    size_t datasetSize;
     tensor_t *trainBatchLike; /* the scheduler's key: the [m, ...] training batch */
 } microBatchedFixture_t;
 
@@ -3574,7 +3534,7 @@ static remRun_t runFixtureMicroBatched(microBatchedFixture_t *f, size_t m, size_
                         (arithmetic_t){.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY});
     g_evalCount = evalCount;
     dataLoader_t *trainDl =
-        dataLoaderInit(f->getSample, f->getDatasetSize, (uint16_t)m, NULL, NULL, false, true);
+        dataLoaderInit(f->getSample, NULL, f->datasetSize, (uint16_t)m, NULL, NULL, false, true);
     dataLoader_t *evalDl = evalCountLoader(f->getEvalSample);
     lossConfig_t cfg = defaultLossConfig(MSE);
 
@@ -3628,7 +3588,7 @@ static remRun_t runMicroBatchedEvaluating(getSampleFn_t getEvalSample, size_t m,
     microBatchedFixture_t f = {.model = MODEL_CHAIN(model, 1),
                                .getSample = getEpochSample,
                                .getEvalSample = getEvalSample,
-                               .getDatasetSize = getEpochDatasetSize,
+                               .datasetSize = epochDataset.items->size,
                                .trainBatchLike = buildFloatTensor2D(m, 2, (float[8]){0}, 2 * m)};
     remRun_t run = runFixtureMicroBatched(&f, m, mEval, evalCount, inferenceFn, withScheduler);
     freeTensor(f.trainBatchLike);
@@ -3644,8 +3604,8 @@ static remRun_t runMicroBatched(size_t m, size_t mEval, size_t evalCount,
 }
 
 /* The epoch dataset, repeated: eval sample id is epoch sample id mod 4. */
-static sample_t *getRepeatedEpochSample(size_t id) {
-    return getEpochSample(id % 4u);
+static sample_t *getRepeatedEpochSample(size_t id, void *ctx) {
+    return getEpochSample(id % 4u, ctx);
 }
 
 /* runMicroBatched over an eval set of evalCount repeated epoch samples. */
@@ -3683,16 +3643,14 @@ static sample_t *sampleOf(tensor_t *item, tensor_t *label) {
     return s;
 }
 
-static sample_t *getRank0Sample(size_t id) {
+static sample_t *getRank0Sample(size_t id, void *ctx) {
+    (void)ctx;
     return sampleOf(rank0Items[id], rank0Labels[id]);
 }
 
-static sample_t *getRank0EvalSample(size_t id) {
+static sample_t *getRank0EvalSample(size_t id, void *ctx) {
+    (void)ctx;
     return sampleOf(rank0EvalItems[id], rank0Labels[id]);
-}
-
-static size_t getRank0DatasetSize(void) {
-    return RANK0_SAMPLES;
 }
 
 /* Flatten -> Linear(1 -> 1) trained on the rank-0 samples, micro-batched:
@@ -3714,7 +3672,7 @@ static remRun_t runRank0FlattenEvaluating(bool evalAsRank1, size_t m, size_t mEv
     microBatchedFixture_t f = {.model = MODEL_CHAIN(model, 2),
                                .getSample = getRank0Sample,
                                .getEvalSample = getRank0EvalSample,
-                               .getDatasetSize = getRank0DatasetSize,
+                               .datasetSize = RANK0_SAMPLES,
                                .trainBatchLike = buildFloatTensor1D(m, (float[RANK0_SAMPLES]){0})};
     remRun_t run = runFixtureMicroBatched(&f, m, mEval, evalCount, inferenceFn, withScheduler);
     freeTensor(f.trainBatchLike);
@@ -3753,16 +3711,14 @@ static tensor_t *laEvalItems[LA_SAMPLES];
 static tensor_t *laLabels[LA_SAMPLES];
 static quantization_t g_floatWireQ = {.type = FLOAT32, .qConfig = NULL};
 
-static sample_t *getLaTrainSample(size_t id) {
+static sample_t *getLaTrainSample(size_t id, void *ctx) {
+    (void)ctx;
     return sampleOf(laTrainItems[id], laLabels[id]);
 }
 
-static sample_t *getLaEvalSample(size_t id) {
+static sample_t *getLaEvalSample(size_t id, void *ctx) {
+    (void)ctx;
     return sampleOf(laEvalItems[id], laLabels[id]);
-}
-
-static size_t getLaDatasetSize(void) {
-    return LA_SAMPLES;
 }
 
 static tensor_t *buildZeroFloatTensor3D(size_t d0, size_t d1, size_t d2) {
@@ -3807,7 +3763,7 @@ static remRun_t runLengthAgnosticEvaluating(size_t firstLong, size_t m, size_t m
     microBatchedFixture_t f = {.model = MODEL_CHAIN(model, 4),
                                .getSample = getLaTrainSample,
                                .getEvalSample = getLaEvalSample,
-                               .getDatasetSize = getLaDatasetSize,
+                               .datasetSize = LA_SAMPLES,
                                .trainBatchLike = buildZeroFloatTensor3D(m, 1, LA_TRAIN_LENGTH)};
     remRun_t run = runFixtureMicroBatched(&f, m, mEval, evalCount, inferenceFn, withScheduler);
     freeTensor(f.trainBatchLike);
@@ -3842,8 +3798,8 @@ static remRun_t runLengthAgnosticOnMixedLengths(size_t m, size_t mEval, size_t e
  * another dtype. */
 static tensor_t *symEvalItems[4];
 
-static sample_t *getSymEvalSample(size_t id) {
-    sample_t *s = getEpochSample(id);
+static sample_t *getSymEvalSample(size_t id, void *ctx) {
+    sample_t *s = getEpochSample(id, ctx);
     s->item = symEvalItems[id];
     return s;
 }
@@ -3873,16 +3829,14 @@ static tensor_t *trItems[TR_SAMPLES];
 static tensor_t *trEvalItems[TR_SAMPLES];
 static tensor_t *trLabels[TR_SAMPLES];
 
-static sample_t *getTrSample(size_t id) {
+static sample_t *getTrSample(size_t id, void *ctx) {
+    (void)ctx;
     return sampleOf(trItems[id], trLabels[id]);
 }
 
-static sample_t *getTrEvalSample(size_t id) {
+static sample_t *getTrEvalSample(size_t id, void *ctx) {
+    (void)ctx;
     return sampleOf(trEvalItems[id], trLabels[id]);
-}
-
-static size_t getTrDatasetSize(void) {
-    return TR_SAMPLES;
 }
 
 static remRun_t runTransposedEval(size_t m, size_t mEval, size_t evalCount,
@@ -3903,7 +3857,7 @@ static remRun_t runTransposedEval(size_t m, size_t mEval, size_t evalCount,
     microBatchedFixture_t f = {.model = MODEL_CHAIN(model, 2),
                                .getSample = getTrSample,
                                .getEvalSample = getTrEvalSample,
-                               .getDatasetSize = getTrDatasetSize,
+                               .datasetSize = TR_SAMPLES,
                                .trainBatchLike = buildZeroFloatTensor3D(m, 2, 2)};
     remRun_t run = runFixtureMicroBatched(&f, m, mEval, evalCount, inferenceFn, withScheduler);
     freeTensor(f.trainBatchLike);
@@ -4066,7 +4020,7 @@ void testTrainingRunEvaluatesOnTheSchedulerWhenEveryChunkHasTheTrainingRowCount(
 static batch_t *droppingTheLastSample(dataLoader_t *dataLoader, size_t index,
                                       const rngKey_t *stepKey) {
     batch_t *batch = g_baseGetBatch(dataLoader, index, stepKey);
-    size_t last = dataLoader->getDatasetSize() / dataLoader->batchSize - 1u;
+    size_t last = dataLoader->datasetSize / dataLoader->batchSize - 1u;
     if (index == last && batch->size > 0) {
         batch->size--;
         freeSample(batch->samples[batch->size]);
@@ -4127,9 +4081,9 @@ static remRun_t runArenaMlp(size_t evalCount, inferenceWithLossFn_t inferenceFn,
     initEpochDataset();
     g_evalCount = evalCount;
     dataLoader_t *trainDl =
-        dataLoaderInit(getEpochSample, getEpochDatasetSize, 2, NULL, NULL, false, true);
+        dataLoaderInit(getEpochSample, NULL, epochDataset.items->size, 2, NULL, NULL, false, true);
     dataLoader_t *evalDl =
-        dataLoaderInit(getEpochSample, getEvalCountDatasetSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getEpochSample, NULL, g_evalCount, 1, NULL, NULL, false, true);
     lossConfig_t cfg = defaultLossConfig(MSE);
     tensor_t *trainBatchLike = buildFloatTensor2D(2, 2, (float[4]){0}, 4);
     rematScheduler_t s;
@@ -4676,10 +4630,10 @@ static void buildKeyedFixture(keyedFixture_t *f, uint16_t trainBatch, uint16_t e
                              (arithmetic_t){.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY});
     initEpochDataset();
     g_evalCount = evalCount;
-    f->trainDl =
-        dataLoaderInit(getEpochSample, getEpochDatasetSize, trainBatch, NULL, NULL, false, true);
+    f->trainDl = dataLoaderInit(getEpochSample, NULL, epochDataset.items->size, trainBatch, NULL,
+                                NULL, false, true);
     f->evalDl =
-        dataLoaderInit(getEpochSample, getEvalCountDatasetSize, evalBatch, NULL, NULL, false, true);
+        dataLoaderInit(getEpochSample, NULL, g_evalCount, evalBatch, NULL, NULL, false, true);
     g_gradKeyCount = 0;
     g_evalKeyCount = 0;
 }
@@ -4876,8 +4830,10 @@ static void buildSrEvalFixture(srEvalFixture_t *f) {
     f->sgd = sgdMCreateOptim(0.f, 0.f, 0.f, &MODEL_CHAIN(f->model, 2), f->momentumQ,
                              (arithmetic_t){.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY});
     initEpochDataset();
-    f->trainDl = dataLoaderInit(getEpochSample, getEpochDatasetSize, 1, NULL, NULL, false, true);
-    f->evalDl = dataLoaderInit(getEpochSample, getEpochDatasetSize, 1, NULL, NULL, false, true);
+    f->trainDl =
+        dataLoaderInit(getEpochSample, NULL, epochDataset.items->size, 1, NULL, NULL, false, true);
+    f->evalDl =
+        dataLoaderInit(getEpochSample, NULL, epochDataset.items->size, 1, NULL, NULL, false, true);
 }
 
 static void freeSrEvalFixture(srEvalFixture_t *f) {
@@ -5049,15 +5005,12 @@ static float msStepGrads[2][6];
 static size_t msSteps;
 static optimizerFunctions_t msSavedSgdM;
 
-static sample_t *getMsSample(size_t id) {
+static sample_t *getMsSample(size_t id, void *ctx) {
+    (void)ctx;
     sample_t *s = reserveMemory(sizeof(sample_t));
     s->item = msItems[id];
     s->label = msLabels[id];
     return s;
-}
-
-static size_t getMsDatasetSize(void) {
-    return msCount;
 }
 
 static void spyStepRecordsGrads(optimizer_t *optim, const rngKey_t *updateKey) {
@@ -5102,7 +5055,7 @@ static void runMeanScaleEpoch(size_t batch, bool bfpGrads) {
         msLabels[i] = buildFloatTensor1D(2, (float[]){0.f, 0.f});
     }
     dataLoader_t *dl =
-        dataLoaderInit(getMsSample, getMsDatasetSize, (uint16_t)batch, NULL, NULL, false, true);
+        dataLoaderInit(getMsSample, NULL, msCount, (uint16_t)batch, NULL, NULL, false, true);
     trainingRng_t rng;
     trainingRngInit(&rng, 0x7a5c7u);
 

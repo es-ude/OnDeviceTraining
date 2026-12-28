@@ -91,7 +91,7 @@ static size_t argmaxByTensor(const tensor_t *t, size_t n) {
  * batchSize would otherwise make getBatch overrun the loader's index table,
  * and a MEAN over zero samples is 0/0. */
 static size_t requireEvalBatches(dataLoader_t *dataLoader, const char *caller) {
-    size_t datasetSize = dataLoader->getDatasetSize();
+    size_t datasetSize = dataLoader->datasetSize;
     size_t numberOfBatches = datasetSize / dataLoader->batchSize;
     if (numberOfBatches == 0) {
         PRINT_ERROR("%s: the evaluation loader yields no batch (dataset size %zu < batchSize %u) "
@@ -226,7 +226,7 @@ static void requireNonEmptyFirstBatch(batch_t *firstBatch, const char *caller) {
 
 /* The NOMINAL eval sample count, the samples of the loader's full batches. */
 static size_t evalNominalCount(dataLoader_t *dataLoader) {
-    return (dataLoader->getDatasetSize() / dataLoader->batchSize) * dataLoader->batchSize;
+    return (dataLoader->datasetSize / dataLoader->batchSize) * dataLoader->batchSize;
 }
 
 /* Untracked-BN evaluability over the full chunks AND the ragged tail
@@ -737,7 +737,7 @@ trainingRunResult_t trainingRun(const model_t *model, lossConfig_t lossConfig,
         }
     }
     /* Checked again at every epoch boundary: the dataset may change. */
-    size_t trainDatasetSize = trainDataLoader->getDatasetSize();
+    size_t trainDatasetSize = trainDataLoader->datasetSize;
     if (trainDatasetSize / trainDataLoader->batchSize == 0) {
         PRINT_ERROR("trainingRun: the training loader yields no batch (dataset size %zu < "
                     "batchSize %u)",
@@ -812,7 +812,7 @@ trainingRunResult_t trainingRun(const model_t *model, lossConfig_t lossConfig,
         epochInfo_t info = {0};
         info.epoch = epoch;
         info.batchSize = trainDataLoader->batchSize;
-        info.parameterUpdates = trainDataLoader->getDatasetSize() / info.batchSize;
+        info.parameterUpdates = trainDataLoader->datasetSize / info.batchSize;
         info.learningRate = optimizerFunctions[optimizer->type].getLr(optimizer);
 
         float trainLoss =

@@ -463,14 +463,12 @@ static batch_t *trainGetBatchMustNotRun(dataLoader_t *dl, size_t index, const rn
     (void)stepKey;
     _exit(2);
 }
-static size_t twoSamples(void) {
-    return 2;
-}
 
 /* Eval dataset: one sample, item shape settable per test, label [L]. */
 static tensor_t *pfItem;
 static tensor_t *pfLabel;
-static sample_t *pfGetSample(size_t id) {
+static sample_t *pfGetSample(size_t id, void *ctx) {
+    (void)ctx;
     (void)id;
     sample_t *s = reserveMemory(sizeof(sample_t));
     s->item = pfItem;
@@ -478,16 +476,12 @@ static sample_t *pfGetSample(size_t id) {
     return s;
 }
 static size_t g_pfDatasetSize = 2;
-static size_t pfDatasetSize(void) {
-    return g_pfDatasetSize;
-}
-
 /* exit 1: rejected before epoch 0; exit 2: every pre-flight passed and epoch
  * 0 read the (tripwire) train loader. */
 static void runPreflightOnly(layer_t **model, size_t n, size_t evalMicroBatchSize) {
-    dataLoader_t trainDl = {
-        .getDatasetSize = twoSamples, .batchSize = 2, .getBatch = trainGetBatchMustNotRun};
-    dataLoader_t *evalDl = dataLoaderInit(pfGetSample, pfDatasetSize, 1, NULL, NULL, false, true);
+    dataLoader_t trainDl = {.datasetSize = 2, .batchSize = 2, .getBatch = trainGetBatchMustNotRun};
+    dataLoader_t *evalDl =
+        dataLoaderInit(pfGetSample, NULL, g_pfDatasetSize, 1, NULL, NULL, false, true);
     quantization_t *momentumQ = quantizationInitFloat();
     optimizer_t *sgd =
         sgdMCreateOptim(0.01f, 0.f, 0.f, &MODEL_CHAIN(model, n), momentumQ,
@@ -594,8 +588,10 @@ void testTrainingRunAcceptsTrackedRank2BatchNorm(void) {
             &(linearInit_t){.inFeatures = 2, .outFeatures = 2, .weightInit.key = &initKey1},
             &g_lq)};
 
-    dataLoader_t *trainDl = dataLoaderInit(pfGetSample, pfDatasetSize, 2, NULL, NULL, false, true);
-    dataLoader_t *evalDl = dataLoaderInit(pfGetSample, pfDatasetSize, 1, NULL, NULL, false, true);
+    dataLoader_t *trainDl =
+        dataLoaderInit(pfGetSample, NULL, g_pfDatasetSize, 2, NULL, NULL, false, true);
+    dataLoader_t *evalDl =
+        dataLoaderInit(pfGetSample, NULL, g_pfDatasetSize, 1, NULL, NULL, false, true);
     quantization_t *momentumQ = quantizationInitFloat();
     optimizer_t *sgd =
         sgdMCreateOptim(0.01f, 0.f, 0.f, &MODEL_CHAIN(model, 2), momentumQ,
@@ -634,8 +630,10 @@ static size_t acceptUntrackedRank3(size_t evalMicroBatchSize) {
             &(linearInit_t){.inFeatures = 6, .outFeatures = 2, .weightInit.key = &initKey2},
             &g_lq)};
 
-    dataLoader_t *trainDl = dataLoaderInit(pfGetSample, pfDatasetSize, 2, NULL, NULL, false, true);
-    dataLoader_t *evalDl = dataLoaderInit(pfGetSample, pfDatasetSize, 1, NULL, NULL, false, true);
+    dataLoader_t *trainDl =
+        dataLoaderInit(pfGetSample, NULL, g_pfDatasetSize, 2, NULL, NULL, false, true);
+    dataLoader_t *evalDl =
+        dataLoaderInit(pfGetSample, NULL, g_pfDatasetSize, 1, NULL, NULL, false, true);
     quantization_t *momentumQ = quantizationInitFloat();
     optimizer_t *sgd =
         sgdMCreateOptim(0.01f, 0.f, 0.f, &MODEL_CHAIN(model, 3), momentumQ,
@@ -741,9 +739,9 @@ static void runSymForwardPreflight(void) {
     layer_t *model[1] = {linearLayerInit(
         &(linearInit_t){.inFeatures = 2, .outFeatures = 2, .weightInit.key = &initKey}, &g_lq)};
     model[0]->config->linear->forwardMath.type = ARITH_SYM_INT32; /* child only */
-    dataLoader_t trainDl = {
-        .getDatasetSize = twoSamples, .batchSize = 2, .getBatch = trainGetBatchMustNotRun};
-    dataLoader_t *evalDl = dataLoaderInit(pfGetSample, pfDatasetSize, 1, NULL, NULL, false, true);
+    dataLoader_t trainDl = {.datasetSize = 2, .batchSize = 2, .getBatch = trainGetBatchMustNotRun};
+    dataLoader_t *evalDl =
+        dataLoaderInit(pfGetSample, NULL, g_pfDatasetSize, 1, NULL, NULL, false, true);
     quantization_t *momentumQ = quantizationInitFloat();
     optimizer_t *sgd =
         sgdMCreateOptim(0.01f, 0.f, 0.f, &MODEL_CHAIN(model, 1), momentumQ,
@@ -802,17 +800,12 @@ static batch_t *evalGetBatchMustNotRun(dataLoader_t *dl, size_t index, const rng
     (void)stepKey;
     _exit(3);
 }
-static size_t oneSample(void) {
-    return 1;
-}
 static void runEmptyEvalLoader(void) {
     const rngKey_t initKey = rngFold(rngKeyFromSeed(1u), RNG_TAG_INIT, 0u);
     layer_t *model[1] = {linearLayerInit(
         &(linearInit_t){.inFeatures = 2, .outFeatures = 2, .weightInit.key = &initKey}, &g_lq)};
-    dataLoader_t trainDl = {
-        .getDatasetSize = twoSamples, .batchSize = 2, .getBatch = trainGetBatchMustNotRun};
-    dataLoader_t evalDl = {
-        .getDatasetSize = oneSample, .batchSize = 2, .getBatch = evalGetBatchMustNotRun};
+    dataLoader_t trainDl = {.datasetSize = 2, .batchSize = 2, .getBatch = trainGetBatchMustNotRun};
+    dataLoader_t evalDl = {.datasetSize = 1, .batchSize = 2, .getBatch = evalGetBatchMustNotRun};
     quantization_t *momentumQ = quantizationInitFloat();
     optimizer_t *sgd =
         sgdMCreateOptim(0.01f, 0.f, 0.f, &MODEL_CHAIN(model, 1), momentumQ,
@@ -838,10 +831,8 @@ static void runEmptyFirstEvalBatch(void) {
     const rngKey_t initKey = rngFold(rngKeyFromSeed(1u), RNG_TAG_INIT, 0u);
     layer_t *model[1] = {linearLayerInit(
         &(linearInit_t){.inFeatures = 2, .outFeatures = 2, .weightInit.key = &initKey}, &g_lq)};
-    dataLoader_t trainDl = {
-        .getDatasetSize = twoSamples, .batchSize = 2, .getBatch = trainGetBatchMustNotRun};
-    dataLoader_t evalDl = {
-        .getDatasetSize = oneSample, .batchSize = 1, .getBatch = emptyEvalGetBatch};
+    dataLoader_t trainDl = {.datasetSize = 2, .batchSize = 2, .getBatch = trainGetBatchMustNotRun};
+    dataLoader_t evalDl = {.datasetSize = 1, .batchSize = 1, .getBatch = emptyEvalGetBatch};
     quantization_t *momentumQ = quantizationInitFloat();
     optimizer_t *sgd =
         sgdMCreateOptim(0.01f, 0.f, 0.f, &MODEL_CHAIN(model, 1), momentumQ,
@@ -858,14 +849,12 @@ void testTrainingRunRejectsEmptyFirstEvalBatch(void) {
 
 static tensor_t *e2eItems[4];
 static tensor_t *e2eLabels[4];
-static sample_t *e2eGetSample(size_t id) {
+static sample_t *e2eGetSample(size_t id, void *ctx) {
+    (void)ctx;
     sample_t *s = reserveMemory(sizeof(sample_t));
     s->item = e2eItems[id];
     s->label = e2eLabels[id];
     return s;
-}
-static size_t fourSamples(void) {
-    return 4;
 }
 
 /* Records every output the evaluation hands out, per call. */
@@ -892,7 +881,7 @@ void testUntrackedRank2BatchNormEvaluatesPerChunk(void) {
             buildFloatTensor((size_t[]){2}, 1, (float[]){(float)(i % 2), (float)((i + 1) % 2)});
     }
     layer_t *model[1] = {bnLayer(2, true /* noAffine */, true, TRAINABLE_DEFAULT)};
-    dataLoader_t *evalDl = dataLoaderInit(e2eGetSample, fourSamples, 1, NULL, NULL, false, true);
+    dataLoader_t *evalDl = dataLoaderInit(e2eGetSample, NULL, 4, 1, NULL, NULL, false, true);
     e2eCalls = 0;
     epochStats_t stats = evaluationEpochWithMetrics(&MODEL_CHAIN(model, 1), MSE, evalDl,
                                                     recordingInference, REDUCTION_MEAN, 2);
@@ -936,8 +925,8 @@ void testTrainingRunTrainsAndEvaluatesUntrackedRank2BatchNorm(void) {
         linearLayerInit(
             &(linearInit_t){.inFeatures = 2, .outFeatures = 2, .weightInit.key = &initKey1},
             &g_lq)};
-    dataLoader_t *trainDl = dataLoaderInit(e2eGetSample, fourSamples, 2, NULL, NULL, false, true);
-    dataLoader_t *evalDl = dataLoaderInit(e2eGetSample, fourSamples, 1, NULL, NULL, false, true);
+    dataLoader_t *trainDl = dataLoaderInit(e2eGetSample, NULL, 4, 2, NULL, NULL, false, true);
+    dataLoader_t *evalDl = dataLoaderInit(e2eGetSample, NULL, 4, 1, NULL, NULL, false, true);
     quantization_t *momentumQ = quantizationInitFloat();
     optimizer_t *sgd =
         sgdMCreateOptim(0.01f, 0.f, 0.f, &MODEL_CHAIN(model, 2), momentumQ,
@@ -985,7 +974,8 @@ static void untrackedMetrics(inferenceWithLossFn_t fn, size_t m) {
     pfLabel = buildFloatTensor((size_t[]){2}, 1, (float[]){0.f, 1.f});
     g_pfDatasetSize = 2;
     layer_t *model[1] = {bnLayer(2, true, true, TRAINABLE_DEFAULT)};
-    dataLoader_t *evalDl = dataLoaderInit(pfGetSample, pfDatasetSize, 1, NULL, NULL, false, true);
+    dataLoader_t *evalDl =
+        dataLoaderInit(pfGetSample, NULL, g_pfDatasetSize, 1, NULL, NULL, false, true);
     (void)evaluationEpochWithMetrics(&MODEL_CHAIN(model, 1), MSE, evalDl, fn, REDUCTION_MEAN, m);
 }
 
@@ -1014,7 +1004,8 @@ static void untrackedAfterEmptyFirstBatch(bool viaReport) {
     pfLabel = buildFloatTensor((size_t[]){2}, 1, (float[]){0.f, 1.f});
     g_pfDatasetSize = 2;
     layer_t *model[1] = {bnLayer(2, true, true, TRAINABLE_DEFAULT)};
-    dataLoader_t *evalDl = dataLoaderInit(pfGetSample, pfDatasetSize, 1, NULL, NULL, false, true);
+    dataLoader_t *evalDl =
+        dataLoaderInit(pfGetSample, NULL, g_pfDatasetSize, 1, NULL, NULL, false, true);
     g_realGetBatch = evalDl->getBatch;
     evalDl->getBatch = emptyFirstGetBatch;
     if (viaReport) {

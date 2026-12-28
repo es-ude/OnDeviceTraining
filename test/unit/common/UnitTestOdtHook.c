@@ -307,15 +307,12 @@ static tensorArray_t g_epochItemsArr;
 static tensorArray_t g_epochLabelsArr;
 static dataset_t g_epochDataset;
 
-static sample_t *getEpochSample(size_t id) {
+static sample_t *getEpochSample(size_t id, void *ctx) {
+    (void)ctx;
     sample_t *s = reserveMemory(sizeof(sample_t));
     s->item = g_epochDataset.items->array[id];
     s->label = g_epochDataset.labels->array[id];
     return s;
-}
-
-static size_t getEpochDatasetSize(void) {
-    return g_epochDataset.items->size;
 }
 
 void testTrainingEpochDefaultStepsThroughOptimizerStep(void) {
@@ -338,8 +335,9 @@ void testTrainingEpochDefaultStepsThroughOptimizerStep(void) {
     optimizer_t *optim =
         sgdMCreateOptim(0.1f, 0.0f, 0.0f, &MODEL_CHAIN(model, 2), momentumQ,
                         (arithmetic_t){.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY});
-    dataLoader_t *dl = dataLoaderInit(getEpochSample, getEpochDatasetSize, /*batchSize*/ 2, NULL,
-                                      NULL, /*shuffle*/ false, /*dropLast*/ true);
+    dataLoader_t *dl =
+        dataLoaderInit(getEpochSample, NULL, g_epochDataset.items->size, /*batchSize*/ 2, NULL,
+                       NULL, /*shuffle*/ false, /*dropLast*/ true);
 
     odtHookSet(recordingHook, &g_ctxToken);
     float epochLoss = trainingEpochDefault(&MODEL_CHAIN(model, 2), ceMeanLoss(), dl, optim,
@@ -399,8 +397,9 @@ void testTrainingEpochDefaultFiresOneQuadPerMicroBatchChunk(void) {
     optimizer_t *optim =
         sgdMCreateOptim(0.1f, 0.0f, 0.0f, &MODEL_CHAIN(model, 2), momentumQ,
                         (arithmetic_t){.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY});
-    dataLoader_t *dl = dataLoaderInit(getEpochSample, getEpochDatasetSize, /*batchSize*/ 4, NULL,
-                                      NULL, /*shuffle*/ false, /*dropLast*/ true);
+    dataLoader_t *dl =
+        dataLoaderInit(getEpochSample, NULL, g_epochDataset.items->size, /*batchSize*/ 4, NULL,
+                       NULL, /*shuffle*/ false, /*dropLast*/ true);
 
     odtHookSet(recordingHook, &g_ctxToken);
     float epochLoss = trainingEpochDefault(&MODEL_CHAIN(model, 2), ceMeanLoss(), dl, optim,

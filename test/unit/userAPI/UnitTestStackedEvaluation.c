@@ -105,15 +105,12 @@ static void freeFixtureData(void) {
     }
 }
 
-static sample_t *getSample(size_t id) {
+static sample_t *getSample(size_t id, void *ctx) {
+    (void)ctx;
     sample_t *s = reserveMemory(sizeof(sample_t));
     s->item = g_items[id];
     s->label = g_labels[id];
     return s;
-}
-
-static size_t getDatasetSize(void) {
-    return g_datasetSize;
 }
 
 static void fillPattern(tensor_t *t, float phase) {
@@ -154,14 +151,10 @@ static batch_t *getBatchMustNotRun(dataLoader_t *dl, size_t index, const rngKey_
     _exit(2);
 }
 
-static size_t oneSample(void) {
-    return 1;
-}
-
 typedef enum { VIA_EPOCH, VIA_METRICS, VIA_REPORT } entryPoint_t;
 
 static void evaluateEmptyLoader(entryPoint_t via) {
-    dataLoader_t dl = {.getDatasetSize = oneSample, .batchSize = 2, .getBatch = getBatchMustNotRun};
+    dataLoader_t dl = {.datasetSize = 1, .batchSize = 2, .getBatch = getBatchMustNotRun};
     layer_t *model[MODEL_SIZE];
     buildModel(model);
     size_t cm[CLS * CLS];
@@ -196,7 +189,7 @@ static void reportWithNumClasses(size_t numClasses, size_t m) {
     initData();
     layer_t *model[MODEL_SIZE];
     buildModel(model);
-    dataLoader_t *dl = dataLoaderInit(getSample, getDatasetSize, 1, NULL, NULL, false, true);
+    dataLoader_t *dl = dataLoaderInit(getSample, NULL, g_datasetSize, 1, NULL, NULL, false, true);
     size_t cm[(CLS + 1) * (CLS + 1)];
     (void)evaluationEpochWithReport(&MODEL_CHAIN(model, MODEL_SIZE), MSE, dl, inferenceWithLoss, cm,
                                     numClasses, REDUCTION_MEAN, m);
@@ -216,7 +209,7 @@ static classificationReport_t runReport(size_t m, uint16_t batchSize, size_t *cm
     layer_t *model[MODEL_SIZE];
     buildModel(model);
     dataLoader_t *dl =
-        dataLoaderInit(getSample, getDatasetSize, batchSize, NULL, NULL, false, true);
+        dataLoaderInit(getSample, NULL, g_datasetSize, batchSize, NULL, NULL, false, true);
     classificationReport_t r = evaluationEpochWithReport(
         &MODEL_CHAIN(model, MODEL_SIZE), MSE, dl, inferenceWithLoss, cm, CLS, REDUCTION_MEAN, m);
     freeDataLoader(dl);
@@ -227,7 +220,7 @@ static classificationReport_t runReport(size_t m, uint16_t batchSize, size_t *cm
 static float runPlainLoss(size_t m, reduction_t reduction) {
     layer_t *model[MODEL_SIZE];
     buildModel(model);
-    dataLoader_t *dl = dataLoaderInit(getSample, getDatasetSize, 1, NULL, NULL, false, true);
+    dataLoader_t *dl = dataLoaderInit(getSample, NULL, g_datasetSize, 1, NULL, NULL, false, true);
     float loss =
         evaluationEpoch(&MODEL_CHAIN(model, MODEL_SIZE), MSE, dl, inferenceWithLoss, reduction, m);
     freeDataLoader(dl);
@@ -311,7 +304,7 @@ static batch_t *countingGetBatch(dataLoader_t *dl, size_t index, const rngKey_t 
 static size_t countGetBatch(entryPoint_t via, size_t m) {
     layer_t *model[MODEL_SIZE];
     buildModel(model);
-    dataLoader_t *dl = dataLoaderInit(getSample, getDatasetSize, 1, NULL, NULL, false, true);
+    dataLoader_t *dl = dataLoaderInit(getSample, NULL, g_datasetSize, 1, NULL, NULL, false, true);
     g_realGetBatch = dl->getBatch;
     dl->getBatch = countingGetBatch;
     g_getBatchCalls = 0;
@@ -360,7 +353,7 @@ static batch_t *oneExtraSampleGetBatch(dataLoader_t *dl, size_t index, const rng
     if (index == 0) {
         sample_t **grown = reserveMemory((b->size + 1) * sizeof(sample_t *));
         memcpy(grown, b->samples, b->size * sizeof(sample_t *));
-        grown[b->size] = getSample(N_EVAL - 1);
+        grown[b->size] = getSample(N_EVAL - 1, dl->datasetCtx);
         freeReservedMemory(b->samples);
         b->samples = grown;
         b->size += 1;
@@ -371,7 +364,7 @@ static batch_t *oneExtraSampleGetBatch(dataLoader_t *dl, size_t index, const rng
 static float runGrownLoss(size_t m, reduction_t reduction) {
     layer_t *model[MODEL_SIZE];
     buildModel(model);
-    dataLoader_t *dl = dataLoaderInit(getSample, getDatasetSize, 1, NULL, NULL, false, true);
+    dataLoader_t *dl = dataLoaderInit(getSample, NULL, g_datasetSize, 1, NULL, NULL, false, true);
     g_realGetBatch = dl->getBatch;
     dl->getBatch = oneExtraSampleGetBatch;
     float loss =
@@ -398,7 +391,7 @@ void testStackedMeanDividesByStreamedCount(void) {
 static void metricsWith(inferenceWithLossFn_t fn, size_t m) {
     layer_t *model[MODEL_SIZE];
     buildModel(model);
-    dataLoader_t *dl = dataLoaderInit(getSample, getDatasetSize, 1, NULL, NULL, false, true);
+    dataLoader_t *dl = dataLoaderInit(getSample, NULL, g_datasetSize, 1, NULL, NULL, false, true);
     (void)evaluationEpochWithMetrics(&MODEL_CHAIN(model, MODEL_SIZE), MSE, dl, fn, REDUCTION_MEAN,
                                      m);
 }
@@ -459,7 +452,7 @@ static batch_t *emptyGetBatch(dataLoader_t *dl, size_t index, const rngKey_t *st
 static void evaluateEmptyStream(entryPoint_t via, size_t m) {
     layer_t *model[MODEL_SIZE];
     buildModel(model);
-    dataLoader_t *dl = dataLoaderInit(getSample, getDatasetSize, 1, NULL, NULL, false, true);
+    dataLoader_t *dl = dataLoaderInit(getSample, NULL, g_datasetSize, 1, NULL, NULL, false, true);
     dl->getBatch = emptyGetBatch;
     if (via == VIA_EPOCH) {
         (void)evaluationEpoch(&MODEL_CHAIN(model, MODEL_SIZE), MSE, dl, inferenceWithLoss,
@@ -533,7 +526,7 @@ static void evaluateSymForward(entryPoint_t via, size_t m) {
     layer_t *model[MODEL_SIZE];
     buildModel(model);
     model[1]->config->relu->forwardMath.type = ARITH_SYM_INT32; /* child only */
-    dataLoader_t *dl = dataLoaderInit(getSample, getDatasetSize, 1, NULL, NULL, false, true);
+    dataLoader_t *dl = dataLoaderInit(getSample, NULL, g_datasetSize, 1, NULL, NULL, false, true);
     dl->getBatch = getBatchMustNotRun;
     size_t cm[CLS * CLS];
     switch (via) {
@@ -568,7 +561,7 @@ static void reportWithSymPropLoss(size_t m, size_t *cm, epochStats_t *out) {
     buildModel(model);
     quantization_t *saved = model[0]->config->linear->propLossQ;
     model[0]->config->linear->propLossQ = symQ;
-    dataLoader_t *dl = dataLoaderInit(getSample, getDatasetSize, 1, NULL, NULL, false, true);
+    dataLoader_t *dl = dataLoaderInit(getSample, NULL, g_datasetSize, 1, NULL, NULL, false, true);
     *out = evaluationEpochWithReport(&MODEL_CHAIN(model, MODEL_SIZE), MSE, dl, inferenceWithLoss,
                                      cm, CLS, REDUCTION_MEAN, m)
                .stats;
@@ -592,7 +585,8 @@ void testStackedAcceptsBackwardOnlyNonFloat32Fields(void) {
 }
 
 static tensor_t *g_convItems[N_EVAL];
-static sample_t *getConvSample(size_t id) {
+static sample_t *getConvSample(size_t id, void *ctx) {
+    (void)ctx;
     sample_t *s = reserveMemory(sizeof(sample_t));
     s->item = g_convItems[id];
     s->label = g_labels[id];
@@ -615,7 +609,8 @@ static void convReport(size_t m, size_t *cm, epochStats_t *out) {
     fillPattern(model[0]->config->conv1d->bias->param, 0.2f);
     fillPattern(model[3]->config->linear->weights->param, 1.1f);
     fillPattern(model[3]->config->linear->bias->param, 2.3f);
-    dataLoader_t *dl = dataLoaderInit(getConvSample, getDatasetSize, 1, NULL, NULL, false, true);
+    dataLoader_t *dl =
+        dataLoaderInit(getConvSample, NULL, g_datasetSize, 1, NULL, NULL, false, true);
     *out = evaluationEpochWithReport(&MODEL_CHAIN(model, 4), MSE, dl, inferenceWithLoss, cm, CLS,
                                      REDUCTION_MEAN, m)
                .stats;

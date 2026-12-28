@@ -282,15 +282,12 @@ static size_t g_gradCalls;
 static const model_t *g_model;
 static float g_step1Grads[KWT_NUM_SCALARS];
 
-static sample_t *getSample(size_t id) {
+static sample_t *getSample(size_t id, void *ctx) {
+    (void)ctx;
     sample_t *s = reserveMemory(sizeof(sample_t));
     s->item = g_items[id];
     s->label = g_labels[id];
     return s;
-}
-
-static size_t getDatasetSize(void) {
-    return KWT_SAMPLES;
 }
 
 /* One macro batch per epoch: the epoch's train loss and LR are those of its one update. */
@@ -376,8 +373,8 @@ static void runKwt(rematSchedulerType_t type, const rematPlanSpec_t *spec, calcu
     }
 
     dataLoader_t *trainDl =
-        dataLoaderInit(getSample, getDatasetSize, KWT_SAMPLES, NULL, NULL, false, true);
-    dataLoader_t *evalDl = dataLoaderInit(getSample, getDatasetSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getSample, NULL, KWT_SAMPLES, KWT_SAMPLES, NULL, NULL, false, true);
+    dataLoader_t *evalDl = dataLoaderInit(getSample, NULL, KWT_SAMPLES, 1, NULL, NULL, false, true);
     quantization_t *momentQ = quantizationInitFloat();
     optimizer_t *adamW =
         adamWCreateOptim(1e-2f, 0.9, 0.999, 1e-7, 0.5, &f.m, momentQ,

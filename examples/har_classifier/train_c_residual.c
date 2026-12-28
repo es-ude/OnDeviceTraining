@@ -122,17 +122,8 @@ static void initDataSets(void) {
 static sample_t *getTrainSample(size_t id) {
     return npyGetSample(&g_trainDataset, id);
 }
-static sample_t *getValSample(size_t id) {
-    return npyGetSample(&g_valDataset, id);
-}
 static sample_t *getTestSample(size_t id) {
     return npyGetSample(&g_testDataset, id);
-}
-static size_t getTrainSize(void) {
-    return g_trainDataset.items->size;
-}
-static size_t getValSize(void) {
-    return g_valDataset.items->size;
 }
 static size_t getTestSize(void) {
     return g_testDataset.items->size;
@@ -310,9 +301,10 @@ int main(void) {
 
     initDataSets();
 
-    dataLoader_t *testLoader = dataLoaderInit(getTestSample, getTestSize, 1, NULL, NULL,
-                                              /*shuffle*/ false,
-                                              /*dropLast*/ true);
+    dataLoader_t *testLoader =
+        dataLoaderInit(npyDatasetSample, &g_testDataset, g_testDataset.items->size, 1, NULL, NULL,
+                       /*shuffle*/ false,
+                       /*dropLast*/ true);
 
     layerQuant_t lq;
     layerQuantInitUniform(&lq, quantizationInitFloat());
@@ -353,12 +345,14 @@ int main(void) {
             }
         }
         dataLoader_t *trainLoader =
-            dataLoaderInit(getTrainSample, getTrainSize, (uint16_t)g_batchSize, NULL, NULL,
+            dataLoaderInit(npyDatasetSample, &g_trainDataset, g_trainDataset.items->size,
+                           (uint16_t)g_batchSize, NULL, NULL,
                            /*shuffle*/ true, /*dropLast*/ true);
         dataLoaderSetReshufflePerEpoch(trainLoader, true);
-        dataLoader_t *valLoader = dataLoaderInit(getValSample, getValSize, 1, NULL, NULL,
-                                                 /*shuffle*/ false,
-                                                 /*dropLast*/ true);
+        dataLoader_t *valLoader =
+            dataLoaderInit(npyDatasetSample, &g_valDataset, g_valDataset.items->size, 1, NULL, NULL,
+                           /*shuffle*/ false,
+                           /*dropLast*/ true);
 
         quantization_t *momentumQ = quantizationInitFloat();
         optimizer_t *sgd =

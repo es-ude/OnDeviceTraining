@@ -80,15 +80,12 @@ static void freeDataset() {
     }
 }
 
-static sample_t *getSample(size_t id) {
+static sample_t *getSample(size_t id, void *ctx) {
+    (void)ctx;
     sample_t *sample = reserveMemory(sizeof(sample_t));
     sample->item = items[id];
     sample->label = labels[id];
     return sample;
-}
-
-static size_t getDatasetSize() {
-    return DATASET_SIZE;
 }
 
 /* Builds a 4-layer Linear -> ReLU -> Linear -> Softmax model. The shared
@@ -147,8 +144,10 @@ static void captureEpoch(epochInfo_t info, epochStats_t evalStats) {
 void testMnistSmoke_FullTrainingPipelineReducesLoss() {
     initDataset();
 
-    dataLoader_t *trainDl = dataLoaderInit(getSample, getDatasetSize, 2, NULL, NULL, false, true);
-    dataLoader_t *evalDl = dataLoaderInit(getSample, getDatasetSize, 1, NULL, NULL, false, true);
+    dataLoader_t *trainDl =
+        dataLoaderInit(getSample, NULL, DATASET_SIZE, 2, NULL, NULL, false, true);
+    dataLoader_t *evalDl =
+        dataLoaderInit(getSample, NULL, DATASET_SIZE, 1, NULL, NULL, false, true);
 
     layer_t *model[MODEL_SIZE];
     quantization_t *q = NULL;
@@ -208,8 +207,10 @@ void testMnistSmoke_FullTrainingPipelineReducesLoss() {
 void testMnistSmoke_SnprintfGmtimeRBetweenSetupAndTrainingRun_NoSilentExit() {
     initDataset();
 
-    dataLoader_t *trainDl = dataLoaderInit(getSample, getDatasetSize, 2, NULL, NULL, false, true);
-    dataLoader_t *evalDl = dataLoaderInit(getSample, getDatasetSize, 1, NULL, NULL, false, true);
+    dataLoader_t *trainDl =
+        dataLoaderInit(getSample, NULL, DATASET_SIZE, 2, NULL, NULL, false, true);
+    dataLoader_t *evalDl =
+        dataLoaderInit(getSample, NULL, DATASET_SIZE, 1, NULL, NULL, false, true);
 
     layer_t *model[MODEL_SIZE];
     quantization_t *q = NULL;

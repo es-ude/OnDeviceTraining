@@ -142,21 +142,18 @@ static void dataFree(void) {
     }
 }
 
-static sample_t *getSample(size_t id) {
+static sample_t *getSample(size_t id, void *ctx) {
+    (void)ctx;
     sample_t *s = reserveMemory(sizeof(sample_t));
     s->item = g_items[id];
     s->label = g_labels[id];
     return s;
 }
 
-static size_t getSize(void) {
-    return SAMPLES;
-}
-
 /* Runs `epochs` epochs of trainingEpochDefault (MSE, keyed) and copies the final parameters to
  * out[W_N + OUT_F]. */
 static void trainEpochs(foldFix_t *f, size_t epochs, reduction_t reduction, float *out) {
-    dataLoader_t *dl = dataLoaderInit(getSample, getSize, BATCH, NULL, NULL, false, true);
+    dataLoader_t *dl = dataLoaderInit(getSample, NULL, SAMPLES, BATCH, NULL, NULL, false, true);
     trainingRng_t rng;
     trainingRngInit(&rng, 7u);
     const trainingCall_t call = {.rng = &rng};
@@ -540,7 +537,8 @@ static void ceDataFree(void) {
     dataFree();
 }
 
-static sample_t *getCeSample(size_t id) {
+static sample_t *getCeSample(size_t id, void *ctx) {
+    (void)ctx;
     sample_t *s = reserveMemory(sizeof(sample_t));
     s->item = g_items[id];
     s->label = g_ceLabels[id];
@@ -586,7 +584,7 @@ static void ceFixFree(ceFix_t *f) {
 
 /* TRAJ_EPOCHS keyed epochs; the dequantised parameters go to out[W_N + OUT_F]. */
 static void ceTrain(ceFix_t *f, float *out) {
-    dataLoader_t *dl = dataLoaderInit(getCeSample, getSize, BATCH, NULL, NULL, false, true);
+    dataLoader_t *dl = dataLoaderInit(getCeSample, NULL, SAMPLES, BATCH, NULL, NULL, false, true);
     trainingRng_t rng;
     trainingRngInit(&rng, 7u);
     const trainingCall_t call = {.rng = &rng};

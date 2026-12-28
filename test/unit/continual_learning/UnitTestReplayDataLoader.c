@@ -74,15 +74,12 @@ static void freeFakeDataset(void) {
     }
 }
 
-static sample_t *fakeGetSample(size_t id) {
+static sample_t *fakeGetSample(size_t id, void *ctx) {
+    (void)ctx;
     sample_t *s = reserveMemory(sizeof(sample_t));
     s->item = g_items[id];
     s->label = g_labels[id];
     return s;
-}
-
-static size_t fakeGetSize(void) {
-    return FAKE_N;
 }
 
 /* Seed both class generators to sampling-ready state (count high, simple
@@ -103,7 +100,7 @@ static void makeSetSampleable(ppcaReplaySet_t *set) {
 
 void testWrappedBatchAppendsSyntheticSamples(void) {
     buildFakeDataset();
-    dataLoader_t *base = dataLoaderInit(fakeGetSample, fakeGetSize, 2, NULL, NULL, false, true);
+    dataLoader_t *base = dataLoaderInit(fakeGetSample, NULL, FAKE_N, 2, NULL, NULL, false, true);
     ppcaReplayConfig_t cfg = floatConfig(6, 2, 8);
     ppcaReplaySet_t *set = ppcaReplaySetCreate(2, &cfg);
     makeSetSampleable(set);
@@ -146,7 +143,7 @@ void testWrappedBatchAppendsSyntheticSamples(void) {
 
 void testMinCountGatesClasses(void) {
     buildFakeDataset();
-    dataLoader_t *base = dataLoaderInit(fakeGetSample, fakeGetSize, 2, NULL, NULL, false, true);
+    dataLoader_t *base = dataLoaderInit(fakeGetSample, NULL, FAKE_N, 2, NULL, NULL, false, true);
     ppcaReplayConfig_t cfg = floatConfig(6, 2, 8);
     ppcaReplaySet_t *set = ppcaReplaySetCreate(2, &cfg);
     makeSetSampleable(set);
@@ -169,7 +166,7 @@ void testMinCountGatesClasses(void) {
 
 void testNoEligibleClassPassesBaseBatchThrough(void) {
     buildFakeDataset();
-    dataLoader_t *base = dataLoaderInit(fakeGetSample, fakeGetSize, 2, NULL, NULL, false, true);
+    dataLoader_t *base = dataLoaderInit(fakeGetSample, NULL, FAKE_N, 2, NULL, NULL, false, true);
     ppcaReplayConfig_t cfg = floatConfig(6, 2, 8);
     ppcaReplaySet_t *set = ppcaReplaySetCreate(2, &cfg); /* counts all 0 */
     replayLoaderConfig_t rcfg = {.set = set, .samplesPerClass = 1, .minCount = 1};
@@ -192,7 +189,7 @@ void testMeanModeReplaysClassCentroidsWithoutStream(void) {
      * the running class centroids, exactly; mean replay draws nothing, so it
      * needs no step key. */
     buildFakeDataset();
-    dataLoader_t *base = dataLoaderInit(fakeGetSample, fakeGetSize, 2, NULL, NULL, false, true);
+    dataLoader_t *base = dataLoaderInit(fakeGetSample, NULL, FAKE_N, 2, NULL, NULL, false, true);
     ppcaReplayConfig_t cfg = floatConfig(6, 2, 8);
     ppcaReplaySet_t *set = ppcaReplaySetCreate(2, &cfg);
     makeSetSampleable(set);
@@ -227,7 +224,7 @@ void testMeanModeReplaysClassCentroidsWithoutStream(void) {
 
 static void fetchPpcaReplayWithoutAStepKey(void) {
     buildFakeDataset();
-    dataLoader_t *base = dataLoaderInit(fakeGetSample, fakeGetSize, 2, NULL, NULL, false, true);
+    dataLoader_t *base = dataLoaderInit(fakeGetSample, NULL, FAKE_N, 2, NULL, NULL, false, true);
     ppcaReplayConfig_t cfg = floatConfig(6, 2, 8);
     ppcaReplaySet_t *set = ppcaReplaySetCreate(2, &cfg);
     makeSetSampleable(set);
@@ -243,7 +240,7 @@ void testPpcaReplayWithoutAStepKeyExits(void) {
 
 static void fetchExemplarReplayWithoutAStepKey(void) {
     buildFakeDataset();
-    dataLoader_t *base = dataLoaderInit(fakeGetSample, fakeGetSize, 2, NULL, NULL, false, true);
+    dataLoader_t *base = dataLoaderInit(fakeGetSample, NULL, FAKE_N, 2, NULL, NULL, false, true);
     exemplarBuffer_t *buf = exemplarBufferCreate(2, 1);
     exemplarBufferAdd(buf, g_items[0], 0);
     replayLoaderConfig_t rcfg = {
@@ -368,7 +365,7 @@ void testExemplarModeReplaysStoredSamplesZeroCopy(void) {
     /* REPLAY_MODE_EXEMPLAR: slots point INTO the buffer (no copy); classes
      * with an empty buffer are skipped; the PPCA set is not required. */
     buildFakeDataset();
-    dataLoader_t *base = dataLoaderInit(fakeGetSample, fakeGetSize, 2, NULL, NULL, false, true);
+    dataLoader_t *base = dataLoaderInit(fakeGetSample, NULL, FAKE_N, 2, NULL, NULL, false, true);
     exemplarBuffer_t *buf = exemplarBufferCreate(2, 2);
     float e0[6] = {1, 1, 1, 1, 1, 1};
     float e1[6] = {2, 2, 2, 2, 2, 2};
@@ -424,7 +421,7 @@ void testExemplarModeReplaysStoredSamplesZeroCopy(void) {
  */
 void testExemplarPicksFollowTheSlotKeys(void) {
     buildFakeDataset();
-    dataLoader_t *base = dataLoaderInit(fakeGetSample, fakeGetSize, 2, NULL, NULL, false, true);
+    dataLoader_t *base = dataLoaderInit(fakeGetSample, NULL, FAKE_N, 2, NULL, NULL, false, true);
     exemplarBuffer_t *buf = exemplarBufferCreate(2, 3);
     tensor_t *t = buildFloat32TensorND(1, (size_t[]){6}, NULL);
     for (size_t c = 0; c < 2; c++) {
@@ -465,7 +462,7 @@ void testExemplarPicksFollowTheSlotKeys(void) {
 
 void testExemplarModeRequiresABuffer(void) {
     buildFakeDataset();
-    dataLoader_t *base = dataLoaderInit(fakeGetSample, fakeGetSize, 2, NULL, NULL, false, true);
+    dataLoader_t *base = dataLoaderInit(fakeGetSample, NULL, FAKE_N, 2, NULL, NULL, false, true);
     replayLoaderConfig_t noBuf = {
         .samplesPerClass = 1, .minCount = 1, .mode = REPLAY_MODE_EXEMPLAR};
     ASSERT_EXITS_WITH_FAILURE(replayDataLoaderWrap(base, &noBuf));
@@ -478,7 +475,7 @@ void testExemplarModeRequiresABuffer(void) {
  * slots than there are slot keys. */
 static void wrapWithMoreSlotsPerClassThanSlotKeys(void) {
     buildFakeDataset();
-    dataLoader_t *base = dataLoaderInit(fakeGetSample, fakeGetSize, 2, NULL, NULL, false, true);
+    dataLoader_t *base = dataLoaderInit(fakeGetSample, NULL, FAKE_N, 2, NULL, NULL, false, true);
     exemplarBuffer_t *buf = exemplarBufferCreate(2, 1);
     replayLoaderConfig_t rcfg = {.exemplars = buf,
                                  .samplesPerClass = (size_t)UINT32_MAX + 1u,
@@ -519,7 +516,8 @@ void testReplayDrawsDependOnTheStepKeyAlone(void) {
     float afterOthers[4][6];
     float scratch[4][6];
     for (int run = 0; run < 2; run++) {
-        dataLoader_t *base = dataLoaderInit(fakeGetSample, fakeGetSize, 2, NULL, NULL, false, true);
+        dataLoader_t *base =
+            dataLoaderInit(fakeGetSample, NULL, FAKE_N, 2, NULL, NULL, false, true);
         ppcaReplayConfig_t cfg = floatConfig(6, 2, 8);
         ppcaReplaySet_t *set = ppcaReplaySetCreate(2, &cfg);
         makeSetSampleable(set);
@@ -562,7 +560,7 @@ typedef struct {
 
 static void buildShuffleWrapFixture(shuffleWrapFixture_t *f) {
     buildFakeDataset();
-    f->base = dataLoaderInit(fakeGetSample, fakeGetSize, 2, NULL, NULL, true, true);
+    f->base = dataLoaderInit(fakeGetSample, NULL, FAKE_N, 2, NULL, NULL, true, true);
     ppcaReplayConfig_t cfg = floatConfig(6, 2, 8);
     f->set = ppcaReplaySetCreate(2, &cfg);
     replayLoaderConfig_t rcfg = {
@@ -633,7 +631,7 @@ static batch_t *recordBaseFetchKey(dataLoader_t *dl, size_t index, const rngKey_
 
 void testReplayFetchesItsBaseWithTheStepKey(void) {
     buildFakeDataset();
-    dataLoader_t *base = dataLoaderInit(fakeGetSample, fakeGetSize, 2, NULL, NULL, false, true);
+    dataLoader_t *base = dataLoaderInit(fakeGetSample, NULL, FAKE_N, 2, NULL, NULL, false, true);
     ppcaReplayConfig_t cfg = floatConfig(6, 2, 8);
     ppcaReplaySet_t *set = ppcaReplaySetCreate(2, &cfg); /* counts all 0: nothing replays */
     replayLoaderConfig_t rcfg = {
@@ -662,7 +660,7 @@ void testReplayFetchesItsBaseWithTheStepKey(void) {
  * source can claim a class count no real set could hold. */
 static void wrapAndFreeWithClassCount(replayMode_t mode, size_t numClasses,
                                       size_t samplesPerClass) {
-    dataLoader_t *base = dataLoaderInit(fakeGetSample, fakeGetSize, 2, NULL, NULL, false, true);
+    dataLoader_t *base = dataLoaderInit(fakeGetSample, NULL, FAKE_N, 2, NULL, NULL, false, true);
     ppcaReplaySet_t set = {.numClasses = numClasses};
     exemplarBuffer_t buf = {.numClasses = numClasses};
     replayLoaderConfig_t rcfg = {.samplesPerClass = samplesPerClass, .minCount = 1, .mode = mode};
@@ -709,14 +707,14 @@ static batch_t *oneRealSampleClaimingSize(dataLoader_t *dl, size_t index, const 
     (void)stepKey;
     batch_t *batch = reserveMemory(sizeof(batch_t));
     batch->samples = reserveMemory(sizeof(sample_t *));
-    batch->samples[0] = fakeGetSample(0);
+    batch->samples[0] = fakeGetSample(0, NULL);
     batch->size = g_claimedBaseBatchSize;
     return batch;
 }
 
 static void fetchExemplarReplayOverBaseBatchClaiming(size_t claimedSize) {
     buildFakeDataset();
-    dataLoader_t *base = dataLoaderInit(fakeGetSample, fakeGetSize, 2, NULL, NULL, false, true);
+    dataLoader_t *base = dataLoaderInit(fakeGetSample, NULL, FAKE_N, 2, NULL, NULL, false, true);
     exemplarBuffer_t *buf = exemplarBufferCreate(2, 1);
     exemplarBufferAdd(buf, g_items[0], 0);
     exemplarBufferAdd(buf, g_items[1], 1);
@@ -767,15 +765,12 @@ static void freeFake2dDataset(void) {
     }
 }
 
-static sample_t *fake2dGetSample(size_t id) {
+static sample_t *fake2dGetSample(size_t id, void *ctx) {
+    (void)ctx;
     sample_t *s = reserveMemory(sizeof(sample_t));
     s->item = g_items2d[id];
     s->label = g_labels2d[id];
     return s;
-}
-
-static size_t fake2dGetSize(void) {
-    return 2;
 }
 
 /* Captures rank + dims of every synthetic sample of `batch` (samples 2..3)
@@ -806,7 +801,7 @@ static void assertSyntheticShapesAreNatural(size_t itemRank[2], size_t itemDims[
 
 void testPpcaReplayedSamplesKeepTheRealSamplesNaturalShape(void) {
     buildFake2dDataset();
-    dataLoader_t *base = dataLoaderInit(fake2dGetSample, fake2dGetSize, 2, NULL, NULL, false, true);
+    dataLoader_t *base = dataLoaderInit(fake2dGetSample, NULL, 2, 2, NULL, NULL, false, true);
     ppcaReplayConfig_t cfg = floatConfig(6, 2, 8);
     ppcaReplaySet_t *set = ppcaReplaySetCreate(2, &cfg);
     makeSetSampleable(set);
@@ -834,7 +829,7 @@ void testPpcaReplayedSamplesKeepTheRealSamplesNaturalShape(void) {
 
 void testExemplarReplayedSamplesKeepTheRealSamplesNaturalShape(void) {
     buildFake2dDataset();
-    dataLoader_t *base = dataLoaderInit(fake2dGetSample, fake2dGetSize, 2, NULL, NULL, false, true);
+    dataLoader_t *base = dataLoaderInit(fake2dGetSample, NULL, 2, 2, NULL, NULL, false, true);
     exemplarBuffer_t *buf = exemplarBufferCreate(2, 1);
     exemplarBufferAdd(buf, g_items2d[0], 0);
     exemplarBufferAdd(buf, g_items2d[1], 1);

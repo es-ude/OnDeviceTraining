@@ -38,16 +38,12 @@ _Static_assert(_Generic(&bsSchedulerBatchSizeAt,
 void setUp() {}
 void tearDown() {}
 
-/* Loader stub: the scheduler only reads batchSize at init and writes it on
- * every step; nothing else of dataLoader_t is touched. */
-static size_t stubDatasetSize(void) {
-    return 1000;
-}
-
+/* Loader stub: the scheduler reads batchSize and datasetSize at init and
+ * writes batchSize on every step; nothing else of dataLoader_t is touched. */
 static dataLoader_t makeLoader(uint16_t batchSize) {
     dataLoader_t dl = {0};
     dl.batchSize = batchSize;
-    dl.getDatasetSize = stubDatasetSize;
+    dl.datasetSize = 1000;
     return dl;
 }
 
@@ -274,7 +270,7 @@ void testInitRejectsNullDataLoader(void) {
 }
 
 void testInitRejectsMaxAboveDatasetSize(void) {
-    /* stubDatasetSize() == 1000: a cap the loader can never serve would let
+    /* The stub loader holds 1000 samples: a cap the loader can never serve would let
      * the schedule write batchSize > datasetSize (zero batches per epoch). */
     dataLoader_t dl = makeLoader(16);
     bsScheduler_t sched;

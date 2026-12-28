@@ -260,7 +260,8 @@ static bool g_specAugOn;
 static specAugStream_t g_specAug;
 static specAugRing_t g_specAugRing;
 
-static sample_t *getTrainSample(size_t id) {
+static sample_t *getTrainSample(size_t id, void *ctx) {
+    (void)ctx;
     sample_t *s = npyGetSample(&g_train, id);
     if (g_specAugOn) {
         s->item = specAugRingMask(&g_specAugRing, &g_specAug, id, s->item);
@@ -269,9 +270,6 @@ static sample_t *getTrainSample(size_t id) {
 }
 static sample_t *getValSample(size_t id) {
     return npyGetSample(&g_val, id);
-}
-static sample_t *getTestSample(size_t id) {
-    return npyGetSample(&g_test, id);
 }
 static size_t getTrainSize(void) {
     return g_train.items->size;
@@ -587,7 +585,7 @@ static const lossConfig_t g_loss = {
     .funcType = CROSS_ENTROPY, .backwardReduction = REDUCTION_MEAN, .classWeights = NULL};
 
 static dataLoader_t *trainLoaderInit(void) {
-    dataLoader_t *l = dataLoaderInit(getTrainSample, getTrainSize, BATCH, NULL, NULL,
+    dataLoader_t *l = dataLoaderInit(getTrainSample, NULL, g_train.items->size, BATCH, NULL, NULL,
                                      /*shuffle*/ true, /*dropLast*/ true);
     dataLoaderSetReshufflePerEpoch(l, true);
     return l;
@@ -596,18 +594,11 @@ static dataLoader_t *trainLoaderInit(void) {
 /* A copy of the train loader whose dataset ends after `steps` batches, shuffled first under the
  * key the next trainingRun epoch would use, so its batches are that epoch's first `steps`. The
  * copy shares the loader's index array. */
-static size_t g_windowSamples;
-
-static size_t windowSize(void) {
-    return g_windowSamples;
-}
-
 static dataLoader_t epochPrefix(dataLoader_t *trainLoader, const trainingRng_t *rng, size_t steps) {
     const rngKey_t shuffleKey = trainingRngShuffleKey(rng, trainLoader->reshufflePerEpoch);
     dataLoaderShuffle(trainLoader, &shuffleKey);
-    g_windowSamples = steps * BATCH;
     dataLoader_t window = *trainLoader;
-    window.getDatasetSize = windowSize;
+    window.datasetSize = steps * BATCH;
     return window;
 }
 
@@ -869,8 +860,9 @@ static int runTraining(const kwtModel_t *r, const runConfig_t *cfg, trainingRng_
     const size_t tailSteps = steps % iters;
 
     dataLoader_t *trainLoader = trainLoaderInit();
-    dataLoader_t *valLoader = dataLoaderInit(getValSample, getValSize, 1, NULL, NULL,
-                                             /*shuffle*/ false, /*dropLast*/ true);
+    dataLoader_t *valLoader =
+        dataLoaderInit(npyDatasetSample, &g_val, g_val.items->size, 1, NULL, NULL,
+                       /*shuffle*/ false, /*dropLast*/ true);
     /* One index per sample: dataset-proportional like the splits themselves, so it is reported
      * apart from the training memory. */
     const size_t loaderIndexBytes = (getTrainSize() + getValSize()) * sizeof(size_t);
@@ -932,8 +924,9 @@ static int runTraining(const kwtModel_t *r, const runConfig_t *cfg, trainingRng_
     }
     const size_t heapPeak = memProfilePeakBytes();
     /* Created after the training peak is read, so its index array stays out of that peak. */
-    dataLoader_t *testLoader = dataLoaderInit(getTestSample, getTestSize, 1, NULL, NULL,
-                                              /*shuffle*/ false, /*dropLast*/ true);
+    dataLoader_t *testLoader =
+        dataLoaderInit(npyDatasetSample, &g_test, g_test.items->size, 1, NULL, NULL,
+                       /*shuffle*/ false, /*dropLast*/ true);
     const epochStats_t test = evaluationEpochWithMetrics(
         &r->model, CROSS_ENTROPY, testLoader, inferenceWithLoss, REDUCTION_MEAN, cfg->microBatch);
     const double wallS = secondsSince(&runT0);

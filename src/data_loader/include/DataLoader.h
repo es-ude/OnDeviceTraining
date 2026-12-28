@@ -13,8 +13,8 @@ typedef struct dataLoader dataLoader_t;
 typedef struct rngKey rngKey_t;
 
 typedef tensor_t *(*transformFn_t)(tensor_t *tensor);
-typedef sample_t *(*getSampleFn_t)(size_t id);
-typedef size_t (*getDatasetSizeFn_t)();
+/* ctx: the loader's datasetCtx, handed through unchanged. */
+typedef sample_t *(*getSampleFn_t)(size_t id, void *ctx);
 /* stepKey: the key of the update the batch feeds, NULL outside training (an
  * evaluation fetch, a probe). A loader that draws -- the replay wrapper --
  * draws under it and hands it to the loader it wraps; a plain loader ignores
@@ -22,8 +22,9 @@ typedef size_t (*getDatasetSizeFn_t)();
 typedef batch_t *(*getBatchFn_t)(dataLoader_t *dataLoader, size_t index, const rngKey_t *stepKey);
 
 struct dataLoader {
-    getSampleFn_t getSample;           /*!< Pointer to function to get a sample from the dataset*/
-    getDatasetSizeFn_t getDatasetSize; /*!< Pointer to function to get the size of the dataset */
+    getSampleFn_t getSample; /*!< Pointer to function to get a sample from the dataset*/
+    void *datasetCtx;        /*!< Borrowed; passed to every getSample call */
+    size_t datasetSize;      /*!< Fixed at init */
 
     uint16_t batchSize;
     getBatchFn_t getBatch; /*!< Pointer to function to get a batch with batchSize many samples form
@@ -33,7 +34,7 @@ struct dataLoader {
     transformFn_t targetTransform; /*!< Stored only; the loader never calls it */
 
     bool shuffle;
-    size_t *indices; /*!< Sample order, getDatasetSize many entries */
+    size_t *indices; /*!< Sample order, datasetSize many entries */
 
     bool reshufflePerEpoch; /*!< Controls per-epoch keyed reshuffling in trainingRun; default
                                 false. */
@@ -42,11 +43,11 @@ struct dataLoader {
 };
 
 /*! Internal initializer; dataLoaderInit is the public entry. The caller supplies
- * valid callbacks, batchSize >= 1, dropLast = true, and indices storage for the
- * dataset size, which must stay stable while the loader uses it. The order
- * starts as the identity. */
-void initDataLoader(dataLoader_t *dataLoader, getSampleFn_t getSample,
-                    getDatasetSizeFn_t getDatasetSize, getBatchFn_t getBatch, uint16_t batchSize,
+ * valid callbacks, batchSize >= 1, dropLast = true, and indices storage for
+ * datasetSize entries; the dataset behind datasetCtx must keep that size while
+ * the loader uses it. The order starts as the identity. */
+void initDataLoader(dataLoader_t *dataLoader, getSampleFn_t getSample, void *datasetCtx,
+                    size_t datasetSize, getBatchFn_t getBatch, uint16_t batchSize,
                     transformFn_t transform, transformFn_t targetTransform, bool shuffle,
                     size_t *indices, bool dropLast);
 

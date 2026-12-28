@@ -55,13 +55,6 @@
 /* 3 x (Conv1d + ReLU + Pool) + Flatten + Linear + Softmax = 12 layers */
 #define MODEL_SIZE 12
 
-/* The fixed getSample/getSize signatures carry no context, so the active
- * domain's train/eval dataset is selected through these module globals: point
- * them at the desired dataset_t before each dataLoaderInit, keep them valid
- * for that loader's whole lifetime. */
-static dataset_t *g_curTrain = NULL;
-static dataset_t *g_curEval = NULL;
-
 /* Runtime config (env-overridable). */
 static int g_domains = 5;
 static int g_pretrainEpochs = 10;
@@ -134,19 +127,6 @@ static void loadDomainDataset(int t, const char *split, dataset_t *ds) {
     ds->items = items;
     ds->labels = buildOneHotLabels(labelsRaw);
     freeTensorArray(labelsRaw); /* one-hots copied the class; raw ints no longer needed */
-}
-
-static sample_t *getTrainSample(size_t id) {
-    return npyGetSample(g_curTrain, id);
-}
-static size_t getTrainSize(void) {
-    return g_curTrain->items->size;
-}
-static sample_t *getEvalSample(size_t id) {
-    return npyGetSample(g_curEval, id);
-}
-static size_t getEvalSize(void) {
-    return g_curEval->items->size;
 }
 
 static void buildModel(layer_t **model, layerQuant_t *lq, const trainingRng_t *rng) {
@@ -290,9 +270,9 @@ static void trainEpochs(layer_t **model, optimizer_t *sgd, dataLoader_t *loader,
 
 /* Evaluate the model on domain `j`'s eval set; returns top-1 accuracy. */
 static float evalDomain(layer_t **model, dataset_t *evalSet) {
-    g_curEval = evalSet;
-    dataLoader_t *loader = dataLoaderInit(getEvalSample, getEvalSize, 1, NULL, NULL,
-                                          /*shuffle*/ false, /*dropLast*/ true);
+    dataLoader_t *loader =
+        dataLoaderInit(npyDatasetSample, evalSet, evalSet->items->size, 1, NULL, NULL,
+                       /*shuffle*/ false, /*dropLast*/ true);
     epochStats_t stats = evaluationEpochWithMetrics(&MODEL_CHAIN(model, MODEL_SIZE), CROSS_ENTROPY,
                                                     loader, inferenceWithLoss, REDUCTION_MEAN, 0);
     freeDataLoader(loader);
@@ -440,9 +420,9 @@ int main(void) {
     size_t bytesFinal = 0;
 
     /* Protocol (domains 0-indexed). Domain 0: pretrain. */
-    g_curTrain = &trainSets[0];
-    dataLoader_t *loader0 = dataLoaderInit(getTrainSample, getTrainSize, BATCH, NULL, NULL,
-                                           /*shuffle*/ true, /*dropLast*/ true);
+    dataLoader_t *loader0 =
+        dataLoaderInit(npyDatasetSample, &trainSets[0], trainSets[0].items->size, BATCH, NULL, NULL,
+                       /*shuffle*/ true, /*dropLast*/ true);
     /* trainEpochs drives trainingEpochDefault itself, so this example orders
      * each domain's loader: once, under epoch 0's shuffle key, as trainingRun
      * does for a loader that does not reshuffle per epoch. */
@@ -464,8 +444,8 @@ int main(void) {
 
     /* Domains 1..T-1: fine-tune (optionally replay-wrapped), eval, absorb. */
     for (size_t t = 1; t < T; t++) {
-        g_curTrain = &trainSets[t];
-        dataLoader_t *base = dataLoaderInit(getTrainSample, getTrainSize, BATCH, NULL, NULL,
+        dataLoader_t *base = dataLoaderInit(npyDatasetSample, &trainSets[t],
+                                            trainSets[t].items->size, BATCH, NULL, NULL,
                                             /*shuffle*/ true, /*dropLast*/ true);
         dataLoaderShuffle(base, &shuffleKey);
         dataLoader_t *loader = base;

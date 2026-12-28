@@ -33,6 +33,10 @@ void npyNormalizeChannels(tensorArray_t *items, float divisor, const float *mean
  * both the item and the label array. Release with freeSample. */
 sample_t *npyGetSample(dataset_t *dataset, size_t index);
 
+/*! The loader's getSampleFn_t over a dataset_t * ctx: pass npyDatasetSample, &ds,
+ * ds.items->size to dataLoaderInit. Serves what npyGetSample serves. */
+sample_t *npyDatasetSample(size_t id, void *dataset);
+
 /*! Destroys an npyLoad-owned array and every tensor it contains; do not pass stack or
  * static containers. */
 void freeTensorArray(tensorArray_t *tensorArr);

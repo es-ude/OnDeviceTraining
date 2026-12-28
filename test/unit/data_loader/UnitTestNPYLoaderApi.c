@@ -1,5 +1,6 @@
 #define SOURCE_FILE "UNIT_TEST_NPY_LOADER_API"
 
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -8,6 +9,7 @@
 #include "DeathTest.h"
 #include "NPYLoader.h"
 #include "NPYLoaderApi.h"
+#include "StorageApi.h"
 #include "Tensor.h"
 #include "TensorApi.h"
 #include "expected_npy_normalize.h"
@@ -343,6 +345,32 @@ void testNpyLoadsNumpyWrittenHeader(void) {
     TEST_ASSERT_EQUAL_size_t(4, samples);
 }
 
+/* npyDatasetSample is the getSampleFn_t over a dataset_t ctx: a loader built on
+ * it serves exactly what npyGetSample serves. */
+void testNpyDatasetSampleMatchesNpyGetSample(void) {
+    dataset_t ds = {.items = npyLoad(NPY_NUMPY_WRITTEN_PATH),
+                    .labels = npyLoad(NPY_NUMPY_WRITTEN_PATH)};
+    size_t n = ds.items->size;
+    bool sameItem[4];
+    bool sameLabel[4];
+    for (size_t i = 0; i < n; i++) {
+        sample_t *viaCtx = npyDatasetSample(i, &ds);
+        sample_t *direct = npyGetSample(&ds, i);
+        sameItem[i] = viaCtx->item == direct->item;
+        sameLabel[i] = viaCtx->label == direct->label;
+        freeReservedMemory(viaCtx);
+        freeReservedMemory(direct);
+    }
+    freeTensorArray(ds.items);
+    freeTensorArray(ds.labels);
+
+    TEST_ASSERT_EQUAL_size_t(4, n);
+    for (size_t i = 0; i < n; i++) {
+        TEST_ASSERT_TRUE(sameItem[i]);
+        TEST_ASSERT_TRUE(sameLabel[i]);
+    }
+}
+
 void testNpyLoadFlatAcceptsScalar(void) {
     writeDict("{'descr': '<f4', 'fortran_order': False, 'shape': (), }", SIX_FLOATS, sizeof(float));
 
@@ -484,6 +512,7 @@ int main(void) {
     RUN_TEST(testNpyRejectsDuplicateDescrKey);
     RUN_TEST(testNpyRejectsDuplicateShapeKey);
     RUN_TEST(testNpyLoadsNumpyWrittenHeader);
+    RUN_TEST(testNpyDatasetSampleMatchesNpyGetSample);
     RUN_TEST(testNpyReadHeaderAcceptsUint8Descr);
     RUN_TEST(testNpyLoadWidensUint8ToFloat32);
     RUN_TEST(testNpyRejectsUint8PayloadOneByteShort);

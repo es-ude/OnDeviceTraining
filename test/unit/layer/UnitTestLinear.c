@@ -5034,15 +5034,12 @@ enum { TR_SAMPLES = 4, TR_T = 5, TR_IN = 4, TR_HID = 3, TR_CLASSES = 3, TR_MODEL
 static tensor_t *tokItems[TR_SAMPLES];
 static tensor_t *tokLabels[TR_SAMPLES];
 
-static sample_t *getTokenSample(size_t id) {
+static sample_t *getTokenSample(size_t id, void *ctx) {
+    (void)ctx;
     sample_t *s = reserveMemory(sizeof(sample_t));
     s->item = tokItems[id];
     s->label = tokLabels[id];
     return s;
-}
-
-static size_t getTokenDatasetSize(void) {
-    return TR_SAMPLES;
 }
 
 /* [N, 5, 4] -> Linear(4 -> 3) -> LayerNorm([3]) -> Flatten -> Linear(15 -> 3) -> Softmax,
@@ -5086,9 +5083,9 @@ void testLinearRank3AtMicroBatch4ThroughTrainingRun(void) {
         sgdMCreateOptim(0.5f, 0.0f, 0.0f, &MODEL_CHAIN(model, TR_MODEL), momentumQ,
                         (arithmetic_t){.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY});
     dataLoader_t *trainDl =
-        dataLoaderInit(getTokenSample, getTokenDatasetSize, TR_SAMPLES, NULL, NULL, false, true);
+        dataLoaderInit(getTokenSample, NULL, TR_SAMPLES, TR_SAMPLES, NULL, NULL, false, true);
     dataLoader_t *evalDl =
-        dataLoaderInit(getTokenSample, getTokenDatasetSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getTokenSample, NULL, TR_SAMPLES, 1, NULL, NULL, false, true);
 
     trainingRun(&MODEL_CHAIN(model, TR_MODEL), defaultLossConfig(CROSS_ENTROPY), trainDl, evalDl,
                 sgd, 1, calculateGradsSequential, inferenceWithLoss,

@@ -130,9 +130,6 @@ static void initDataSets(void) {
 static sample_t *getTrainSample(size_t id) {
     return npyGetSample(&g_trainDataset, id);
 }
-static size_t getTrainSubsetSize(void) {
-    return TRAIN_SUBSET;
-}
 
 typedef struct mixedWidthQuant {
     quantization_t *floatInitQ; /* FLOAT32 — temporary weight/bias storage, see buildModel() */
@@ -394,8 +391,8 @@ int main(void) {
 
     /* Same 256-sample subset for training and for the before/after loss
      * sanity check (index-based batches, so re-running is safe/repeatable). */
-    dataLoader_t *evalLoader = dataLoaderInit(getTrainSample, getTrainSubsetSize, /*batchSize*/ 32,
-                                              NULL, NULL, /*shuffle*/ false,
+    dataLoader_t *evalLoader = dataLoaderInit(npyDatasetSample, &g_trainDataset, TRAIN_SUBSET,
+                                              /*batchSize*/ 32, NULL, NULL, /*shuffle*/ false,
                                               /*dropLast*/ true);
 
     epochStats_t initialStats =

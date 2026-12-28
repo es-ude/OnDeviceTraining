@@ -901,20 +901,14 @@ static sample_t *dSample(size_t id) {
 }
 
 /* The train set is samples [0, D_TRAIN_N), the eval set the D_EVAL_N after it. */
-static sample_t *getModelDTrainSample(size_t id) {
+static sample_t *getModelDTrainSample(size_t id, void *ctx) {
+    (void)ctx;
     return dSample(id);
 }
 
-static size_t getModelDTrainSize(void) {
-    return D_TRAIN_N;
-}
-
-static sample_t *getModelDEvalSample(size_t id) {
+static sample_t *getModelDEvalSample(size_t id, void *ctx) {
+    (void)ctx;
     return dSample(D_TRAIN_N + id);
-}
-
-static size_t getModelDEvalSize(void) {
-    return D_EVAL_N;
 }
 
 static void buildModelD(layer_t **model, layerQuant_t *lq, quantization_t *q, tensor_t *mask) {
@@ -977,10 +971,10 @@ static optimizer_t *buildModelDSgd(layer_t **model, quantization_t *momentumQ) {
 /* One epoch of model D at batch 4, microBatchSize 2, with the given eval micro-batch size. */
 static trainingRunResult_t runModelD(layer_t **model, optimizer_t *sgd, size_t evalMicroBatchSize,
                                      inferenceWithLossFn_t inferenceFn) {
-    dataLoader_t *trainDl = dataLoaderInit(getModelDTrainSample, getModelDTrainSize, D_TRAIN_N,
-                                           NULL, NULL, false, true);
+    dataLoader_t *trainDl =
+        dataLoaderInit(getModelDTrainSample, NULL, D_TRAIN_N, D_TRAIN_N, NULL, NULL, false, true);
     dataLoader_t *evalDl =
-        dataLoaderInit(getModelDEvalSample, getModelDEvalSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getModelDEvalSample, NULL, D_EVAL_N, 1, NULL, NULL, false, true);
     trainingRng_t rng;
     trainingRngInit(&rng, 7u);
     trainingRunOptions_t options = {
@@ -1048,7 +1042,7 @@ void testStackedDropoutEvalIgnoresMaskWithShortLastChunk(void) {
 
     layer_t *withoutDropout[] = {model[0], model[2], model[3]};
     dataLoader_t *evalDl =
-        dataLoaderInit(getModelDEvalSample, getModelDEvalSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getModelDEvalSample, NULL, D_EVAL_N, 1, NULL, NULL, false, true);
     resetDRecording();
     evaluationEpoch(&MODEL_CHAIN(withoutDropout, 3), CROSS_ENTROPY, evalDl, recordingInference,
                     REDUCTION_MEAN, D_M);
@@ -1253,13 +1247,10 @@ void testStackedRejectsChunkDifferingFromSampleZero(void) {
 /* trainingRun's gate fires before any sample is read: drawing one exits 3,
  * so a missing gate cannot pass as exit 1. Evaluation stays per-sample, so
  * its forward-only gate never fires first. */
-static sample_t *getUnreadGateSample(size_t id) {
+static sample_t *getUnreadGateSample(size_t id, void *ctx) {
+    (void)ctx;
     (void)id;
     _exit(3);
-}
-
-static size_t getGateDatasetSize(void) {
-    return B_N;
 }
 
 static void trainStackedMseOrDie(layer_t **model, size_t modelSize) {
@@ -1268,9 +1259,9 @@ static void trainStackedMseOrDie(layer_t **model, size_t modelSize) {
         sgdMCreateOptim(0.1f, 0.0f, 0.0f, &MODEL_CHAIN(model, modelSize), momentumQ,
                         (arithmetic_t){.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY});
     dataLoader_t *trainDl =
-        dataLoaderInit(getUnreadGateSample, getGateDatasetSize, 4, NULL, NULL, false, true);
+        dataLoaderInit(getUnreadGateSample, NULL, B_N, 4, NULL, NULL, false, true);
     dataLoader_t *evalDl =
-        dataLoaderInit(getUnreadGateSample, getGateDatasetSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getUnreadGateSample, NULL, B_N, 1, NULL, NULL, false, true);
     trainingRunOptions_t options = {.microBatchSize = 2, .evalMicroBatchSize = 1};
     trainingRun(&MODEL_CHAIN(model, modelSize), defaultLossConfig(MSE), trainDl, evalDl, sgd, 1,
                 calculateGradsSequential, inferenceWithLoss, &options);
@@ -1515,22 +1506,20 @@ static void freeClassifierData(void) {
     }
 }
 
-static sample_t *getClassifierSample(size_t id) {
+static sample_t *getClassifierSample(size_t id, void *ctx) {
+    (void)ctx;
     sample_t *s = reserveMemory(sizeof(sample_t));
     s->item = clsItems[id];
     s->label = clsLabels[id];
     return s;
 }
 
-static size_t getClassifierDatasetSize(void) {
-    return CLS_N;
-}
-
 /* A dataset that must never be read: a check that has to fire BEFORE the
  * first batch is drawn exits 1; drawing a sample exits 3 instead, so the
  * death test tells "the early check fired" apart from "a later check caught
  * it after a batch was drawn". */
-static sample_t *getTripwireSample(size_t id) {
+static sample_t *getTripwireSample(size_t id, void *ctx) {
+    (void)ctx;
     (void)id;
     _exit(3);
 }
@@ -1547,7 +1536,8 @@ static batch_t *getBatchWithOneExtraSample(dataLoader_t *dataLoader, size_t inde
     batch->size = n;
     batch->samples = reserveMemory((n + 1) * sizeof(sample_t *));
     for (size_t i = 0; i < n + 1; i++) {
-        batch->samples[i] = getClassifierSample((index * dataLoader->batchSize + i) % CLS_N);
+        batch->samples[i] = getClassifierSample((index * dataLoader->batchSize + i) % CLS_N,
+                                                dataLoader->datasetCtx);
     }
     return batch;
 }
@@ -1611,8 +1601,8 @@ static float runClassifierEpoch(uint16_t batchSize, size_t microBatchSize,
     buildClassifier(model, &lq);
     quantization_t *momentumQ = quantizationInitFloat();
     optimizer_t *sgd = buildSgd(model, momentumQ);
-    dataLoader_t *dl = dataLoaderInit(getClassifierSample, getClassifierDatasetSize, batchSize,
-                                      NULL, NULL, false, true);
+    dataLoader_t *dl =
+        dataLoaderInit(getClassifierSample, NULL, CLS_N, batchSize, NULL, NULL, false, true);
     float loss =
         trainingEpochDefault(&MODEL_CHAIN(model, CLS_SIZE), defaultLossConfig(CROSS_ENTROPY), dl,
                              sgd, calculateGradsFn, REDUCTION_MEAN, microBatchSize, NULL, NULL);
@@ -1644,8 +1634,7 @@ void testTrainingEpochDefaultBackstopsAnIndivisibleReplayBatch(void) {
      * batch's 5 -- a number a nominal-size check, which only sees the
      * loader's 4, can never print. */
     initClassifierData();
-    dataLoader_t *dl =
-        dataLoaderInit(getClassifierSample, getClassifierDatasetSize, 4, NULL, NULL, false, true);
+    dataLoader_t *dl = dataLoaderInit(getClassifierSample, NULL, CLS_N, 4, NULL, NULL, false, true);
     dl->getBatch = getBatchWithOneExtraSample;
     char message[512];
     int code = -2;
@@ -1740,9 +1729,8 @@ static trainingRunResult_t runClassifier(getSampleFn_t getSample, uint16_t batch
     quantization_t *momentumQ = quantizationInitFloat();
     optimizer_t *sgd = buildSgd(model, momentumQ);
     dataLoader_t *trainDl =
-        dataLoaderInit(getSample, getClassifierDatasetSize, batchSize, NULL, NULL, false, true);
-    dataLoader_t *evalDl =
-        dataLoaderInit(getSample, getClassifierDatasetSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getSample, NULL, CLS_N, batchSize, NULL, NULL, false, true);
+    dataLoader_t *evalDl = dataLoaderInit(getSample, NULL, CLS_N, 1, NULL, NULL, false, true);
     bsScheduler_t bs;
     trainingRunOptions_t options = {0};
     if (baseOptions != NULL) {
@@ -2013,8 +2001,7 @@ void testTrainingEpochDefaultHandsTheCallToItsBatches(void) {
     buildClassifier(model, &lq);
     quantization_t *momentumQ = quantizationInitFloat();
     optimizer_t *sgd = buildSgd(model, momentumQ);
-    dataLoader_t *dl =
-        dataLoaderInit(getClassifierSample, getClassifierDatasetSize, 4, NULL, NULL, false, true);
+    dataLoader_t *dl = dataLoaderInit(getClassifierSample, NULL, CLS_N, 4, NULL, NULL, false, true);
     rematScheduler_t s;
     initHeapForRows(&s, model, CLS_SIZE, defaultLossConfig(CROSS_ENTROPY), clsItems[0], 1);
     trainingEpochDefault(&MODEL_CHAIN(model, CLS_SIZE), defaultLossConfig(CROSS_ENTROPY), dl, sgd,

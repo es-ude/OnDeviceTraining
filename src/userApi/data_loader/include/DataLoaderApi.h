@@ -4,9 +4,11 @@
 #include "DataLoader.h"
 
 /*!
- * Creates a loader over caller-owned dataset callbacks. Requires batchSize >= 1
- * and dropLast = true; the dataset size must stay stable while the loader owns its
- * indices. transform and targetTransform are stored but never called.
+ * Creates a loader over a caller-owned dataset of datasetSize samples: every
+ * fetch calls getSample(id, datasetCtx). datasetCtx is borrowed; the dataset
+ * must stay valid and its size fixed while the loader lives. Requires
+ * batchSize >= 1 and dropLast = true. transform and targetTransform are stored
+ * but never called.
  *
  * Call order: a shuffle = true loader starts in the identity order and serves it
  * until dataLoaderShuffle sets its keyed order. trainingRun shuffles its loaders
@@ -16,7 +18,7 @@
  *
  * Release with freeDataLoader.
  */
-dataLoader_t *dataLoaderInit(getSampleFn_t getSample, getDatasetSizeFn_t getDatasetSize,
+dataLoader_t *dataLoaderInit(getSampleFn_t getSample, void *datasetCtx, size_t datasetSize,
                              uint16_t batchSize, transformFn_t transform,
                              transformFn_t targetTransform, bool shuffle, bool dropLast);
 

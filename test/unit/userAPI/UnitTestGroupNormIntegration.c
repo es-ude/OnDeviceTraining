@@ -135,15 +135,12 @@ static void freeDataset(void) {
     }
 }
 
-static sample_t *getSample(size_t id) {
+static sample_t *getSample(size_t id, void *ctx) {
+    (void)ctx;
     sample_t *sample = reserveMemory(sizeof(sample_t));
     sample->item = items[id];
     sample->label = labels[id];
     return sample;
-}
-
-static size_t getDatasetSize(void) {
-    return NUM_SAMPLES;
 }
 
 static size_t cbInvocations;
@@ -247,8 +244,8 @@ void testGroupNormClassifierTrainsAndRoundTrips(void) {
     /* Full-batch (batchSize == dataset size): one deterministic step per epoch,
      * no shuffling. */
     dataLoader_t *trainDl =
-        dataLoaderInit(getSample, getDatasetSize, NUM_SAMPLES, NULL, NULL, false, true);
-    dataLoader_t *evalDl = dataLoaderInit(getSample, getDatasetSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getSample, NULL, NUM_SAMPLES, NUM_SAMPLES, NULL, NULL, false, true);
+    dataLoader_t *evalDl = dataLoaderInit(getSample, NULL, NUM_SAMPLES, 1, NULL, NULL, false, true);
 
     quantization_t *momentumQ = quantizationInitFloat();
     /* lr 0.1 / momentum 0.5: the separable fixture drives the loss ~30x below

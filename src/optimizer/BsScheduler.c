@@ -70,7 +70,7 @@ static void initCommon(bsScheduler_t *sched, dataLoader_t *dataLoader, optimizer
         PRINT_ERROR("%s: maxBatchSize must fit dataLoader_t.batchSize (uint16_t)", fn);
         exit(1);
     }
-    if (maxBatchSize > dataLoader->getDatasetSize()) {
+    if (maxBatchSize > dataLoader->datasetSize) {
         /* A cap the loader can never serve would let the schedule write
          * batchSize > datasetSize: zero batches per epoch, 0/0 loss. */
         PRINT_ERROR("%s: maxBatchSize must be <= the loader's dataset size", fn);

@@ -357,15 +357,12 @@ static tensor_t *g_labels[TINY_SAMPLES];
 static float g_trainLoss[TCN_UPDATES];
 static size_t g_epochs;
 
-static sample_t *getSample(size_t id) {
+static sample_t *getSample(size_t id, void *ctx) {
+    (void)ctx;
     sample_t *s = reserveMemory(sizeof(sample_t));
     s->item = g_items[id];
     s->label = g_labels[id];
     return s;
-}
-
-static size_t getDatasetSize(void) {
-    return TINY_SAMPLES;
 }
 
 /* One macro batch per epoch: the epoch's train loss is that of its one update. */
@@ -440,8 +437,9 @@ static void runOneAdamWStep(tinyNorm_t norm, tinyRecipe_t recipe) {
     paramBytes_t bytes = {0};
     forEachTrainableParameter(&t.m, copyParamBytes, &bytes);
     dataLoader_t *trainDl =
-        dataLoaderInit(getSample, getDatasetSize, TINY_SAMPLES, NULL, NULL, false, true);
-    dataLoader_t *evalDl = dataLoaderInit(getSample, getDatasetSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getSample, NULL, TINY_SAMPLES, TINY_SAMPLES, NULL, NULL, false, true);
+    dataLoader_t *evalDl =
+        dataLoaderInit(getSample, NULL, TINY_SAMPLES, 1, NULL, NULL, false, true);
     quantization_t *momentQ = quantizationInitFloat();
     optimizer_t *adamW = adamWCreateOptim(1e-2f, 0.9, 0.999, 1e-8, 0.0, &t.m, momentQ,
                                           (arithmetic_t){ARITH_FLOAT32, HALF_AWAY});
@@ -706,8 +704,9 @@ static void runTinyTcn(tinyNorm_t norm, size_t microBatch, rematSchedulerType_t 
     countReforwardedWnConvs(&s, &t.m, out);
 
     dataLoader_t *trainDl =
-        dataLoaderInit(getSample, getDatasetSize, TINY_SAMPLES, NULL, NULL, false, true);
-    dataLoader_t *evalDl = dataLoaderInit(getSample, getDatasetSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getSample, NULL, TINY_SAMPLES, TINY_SAMPLES, NULL, NULL, false, true);
+    dataLoader_t *evalDl =
+        dataLoaderInit(getSample, NULL, TINY_SAMPLES, 1, NULL, NULL, false, true);
     quantization_t *momentQ = quantizationInitFloat();
     optimizer_t *adamW = adamWCreateOptim(1e-2f, 0.9, 0.999, 1e-8, 0.0, &t.m, momentQ,
                                           (arithmetic_t){ARITH_FLOAT32, HALF_AWAY});

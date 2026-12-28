@@ -219,15 +219,12 @@ static size_t g_gradCalls;
 static const model_t *g_model;
 static float g_step1Grads[T2D_PARAMS];
 
-static sample_t *getSample(size_t id) {
+static sample_t *getSample(size_t id, void *ctx) {
+    (void)ctx;
     sample_t *s = reserveMemory(sizeof(sample_t));
     s->item = g_items[id];
     s->label = g_labels[id];
     return s;
-}
-
-static size_t getDatasetSize(void) {
-    return T2D_SAMPLES;
 }
 
 static void recordEpoch(epochInfo_t info, epochStats_t evalStats) {
@@ -353,8 +350,8 @@ static void runArm(const arm_t *a, const cell_t *c, size_t epochs, armRun_t *r) 
     }
 
     dataLoader_t *trainDl =
-        dataLoaderInit(getSample, getDatasetSize, T2D_SAMPLES, NULL, NULL, false, true);
-    dataLoader_t *evalDl = dataLoaderInit(getSample, getDatasetSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getSample, NULL, T2D_SAMPLES, T2D_SAMPLES, NULL, NULL, false, true);
+    dataLoader_t *evalDl = dataLoaderInit(getSample, NULL, T2D_SAMPLES, 1, NULL, NULL, false, true);
     quantization_t *momentumQ = quantizationInitFloat();
     optimizer_t *sgd =
         sgdMCreateOptim(0.05f, 0.f, 0.f, &f.m, momentumQ,

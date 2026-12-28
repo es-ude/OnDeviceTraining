@@ -163,6 +163,10 @@ sample_t *npyGetSample(dataset_t *dataset, size_t index) {
     return sample;
 }
 
+sample_t *npyDatasetSample(size_t id, void *dataset) {
+    return npyGetSample((dataset_t *)dataset, id);
+}
+
 void freeTensorArray(tensorArray_t *tensorArr) {
     for (size_t i = 0; i < tensorArr->size; i++) {
         freeTensor(tensorArr->array[i]);

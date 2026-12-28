@@ -9,7 +9,7 @@
 
 static batch_t *getBatch(dataLoader_t *dataLoader, size_t index, const rngKey_t *stepKey);
 
-dataLoader_t *dataLoaderInit(getSampleFn_t getSample, getDatasetSizeFn_t getDatasetSize,
+dataLoader_t *dataLoaderInit(getSampleFn_t getSample, void *datasetCtx, size_t datasetSize,
                              uint16_t batchSize, transformFn_t transform,
                              transformFn_t targetTransform, bool shuffle, bool dropLast) {
 
@@ -25,10 +25,9 @@ dataLoader_t *dataLoaderInit(getSampleFn_t getSample, getDatasetSizeFn_t getData
 
     dataLoader_t *dataLoader = reserveMemory(sizeof(dataLoader_t));
 
-    size_t numberOfIndices = getDatasetSize();
-    size_t *indices = reserveMemory(numberOfIndices * sizeof(size_t));
+    size_t *indices = reserveMemory(datasetSize * sizeof(size_t));
 
-    initDataLoader(dataLoader, getSample, getDatasetSize, getBatch, batchSize, transform,
+    initDataLoader(dataLoader, getSample, datasetCtx, datasetSize, getBatch, batchSize, transform,
                    targetTransform, shuffle, indices, dropLast);
 
     return dataLoader;
@@ -50,7 +49,7 @@ void freeDataLoader(dataLoader_t *dataloader) {
 
 static sample_t *getSampleByIndex(dataLoader_t *dataLoader, size_t index) {
     size_t shuffledIndex = dataLoader->indices[index];
-    return dataLoader->getSample(shuffledIndex);
+    return dataLoader->getSample(shuffledIndex, dataLoader->datasetCtx);
 }
 
 static batch_t *getBatch(dataLoader_t *dataLoader, size_t index, const rngKey_t *stepKey) {

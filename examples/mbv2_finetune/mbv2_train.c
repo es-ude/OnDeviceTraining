@@ -57,23 +57,23 @@ static sample_t *sampleOf(const tensorArray_t *items, const tensorArray_t *label
     return s;
 }
 
-static sample_t *getTrainSample(size_t id) {
+static sample_t *getTrainSample(size_t id, void *ctx) {
+    (void)ctx;
     return sampleOf(g_run.items, g_run.labels, id);
 }
 static size_t getTrainSize(void) {
     return g_run.epochRows;
 }
-static sample_t *getMonitorSample(size_t id) {
+static sample_t *getMonitorSample(size_t id, void *ctx) {
+    (void)ctx;
     return sampleOf(g_run.monitor->items, g_run.monitor->labels, id);
 }
 static size_t getMonitorSize(void) {
     return g_run.monitor->items->size;
 }
-static sample_t *getTestSample(size_t id) {
+static sample_t *getTestSample(size_t id, void *ctx) {
+    (void)ctx;
     return sampleOf(g_run.test.items, g_run.test.labels, id);
-}
-static size_t getTestSize(void) {
-    return g_run.test.items->size;
 }
 
 static void loadEpoch(size_t epoch) {
@@ -123,8 +123,9 @@ static trainingStats_t *tracedLossGrads(const model_t *model, lossConfig_t lossC
 static epochStats_t scoreTestSplit(void) {
     g_run.test = mbv2LoadTestSplit(g_run.dataDir);
     /* Batch 1, so no row is dropped; the micro-batch only groups rows. */
-    dataLoader_t *loader = dataLoaderInit(getTestSample, getTestSize, 1, NULL, NULL,
-                                          /*shuffle*/ false, /*dropLast*/ true);
+    dataLoader_t *loader =
+        dataLoaderInit(getTestSample, NULL, g_run.test.items->size, 1, NULL, NULL,
+                       /*shuffle*/ false, /*dropLast*/ true);
     const epochStats_t stats =
         evaluationEpochWithMetrics(&g_run.mm->m, CROSS_ENTROPY, loader, inferenceWithLoss,
                                    REDUCTION_MEAN, g_run.cfg->microBatch);
@@ -361,10 +362,12 @@ void mbv2Train(mbv2Model_t *mm, const runConfig_t *cfg, evalSplit_t *test, size_
         exit(1);
     }
     /* The files are shuffled already. */
-    dataLoader_t *trainLoader = dataLoaderInit(getTrainSample, getTrainSize, (uint16_t)cfg->batch,
-                                               NULL, NULL, /*shuffle*/ false, /*dropLast*/ true);
-    dataLoader_t *monitorLoader = dataLoaderInit(getMonitorSample, getMonitorSize, 1, NULL, NULL,
-                                                 /*shuffle*/ false, /*dropLast*/ true);
+    dataLoader_t *trainLoader =
+        dataLoaderInit(getTrainSample, NULL, g_run.epochRows, (uint16_t)cfg->batch, NULL, NULL,
+                       /*shuffle*/ false, /*dropLast*/ true);
+    dataLoader_t *monitorLoader =
+        dataLoaderInit(getMonitorSample, NULL, g_run.monitor->items->size, 1, NULL, NULL,
+                       /*shuffle*/ false, /*dropLast*/ true);
 
     mem.loaderIndex = (getTrainSize() + getMonitorSize()) * sizeof(size_t);
 

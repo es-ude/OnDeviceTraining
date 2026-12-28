@@ -891,15 +891,12 @@ void testBatchNormInsideTheBlockMatchesPyTorchPerMicroBatch(void) {
 static tensor_t *runItems[RUN_N];
 static tensor_t *runLabels[RUN_N];
 
-static sample_t *getRunSample(size_t id) {
+static sample_t *getRunSample(size_t id, void *ctx) {
+    (void)ctx;
     sample_t *s = reserveMemory(sizeof(sample_t));
     s->item = runItems[id];
     s->label = runLabels[id];
     return s;
-}
-
-static size_t getRunDatasetSize(void) {
-    return RUN_N;
 }
 
 typedef struct runOut {
@@ -968,9 +965,8 @@ static runOut_t runResidualTraining(rematScheduler_t *s, const dagCell_t *cell,
     }
 
     dataLoader_t *trainDl =
-        dataLoaderInit(getRunSample, getRunDatasetSize, trainBatch, NULL, NULL, false, true);
-    dataLoader_t *evalDl =
-        dataLoaderInit(getRunSample, getRunDatasetSize, 1, NULL, NULL, false, true);
+        dataLoaderInit(getRunSample, NULL, RUN_N, trainBatch, NULL, NULL, false, true);
+    dataLoader_t *evalDl = dataLoaderInit(getRunSample, NULL, RUN_N, 1, NULL, NULL, false, true);
     quantization_t *momentumQ = quantizationInitFloat();
     optimizer_t *sgd =
         sgdMCreateOptim(0.1f, 0.f, 0.f, &f.m, momentumQ,

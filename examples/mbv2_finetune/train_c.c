@@ -292,7 +292,8 @@ static struct {
     trainingRunResult_t result;
 } g_smoke;
 
-static sample_t *getTrainSample(size_t id) {
+static sample_t *getTrainSample(size_t id, void *ctx) {
+    (void)ctx;
     (void)id;
     sample_t *s = reserveMemory(sizeof(sample_t));
     s->item = g_smoke.trainItem;
@@ -300,24 +301,17 @@ static sample_t *getTrainSample(size_t id) {
     return s;
 }
 
-static size_t getTrainSize(void) {
-    return 1;
-}
-
-static sample_t *getTestSample(size_t id) {
+static sample_t *getTestSample(size_t id, void *ctx) {
+    (void)ctx;
     sample_t *s = reserveMemory(sizeof(sample_t));
     s->item = g_smoke.test->items->array[id];
     s->label = g_smoke.test->labels->array[id];
     return s;
 }
 
-static sample_t *getEvalSample(size_t id) {
+static sample_t *getEvalSample(size_t id, void *ctx) {
     g_smoke.evalRowsRead++;
-    return getTestSample(id);
-}
-
-static size_t getTestSize(void) {
-    return g_smoke.evalSamples;
+    return getTestSample(id, ctx);
 }
 
 static trainingStats_t *timedGrads(const model_t *model, lossConfig_t lossConfig,
@@ -448,11 +442,12 @@ static void runSmoke(mbv2Model_t *mm, const evalSplit_t *test, tensorArray_t *tr
     batchView_t xv;
     rematArenaInit(&remat, &mm->m, ce, batchViewOf(&xv, g_smoke.trainItem),
                    &(rematPlanSpec_t){.policy = REMAT_PLAN_LIVENESS});
-    dataLoader_t *trainLoader = dataLoaderInit(getTrainSample, getTrainSize, 1, NULL, NULL,
+    dataLoader_t *trainLoader = dataLoaderInit(getTrainSample, NULL, 1, 1, NULL, NULL,
                                                /*shuffle*/ false, /*dropLast*/ true);
-    dataLoader_t *monitorLoader = dataLoaderInit(getTestSample, getTestSize, 1, NULL, NULL,
-                                                 /*shuffle*/ false, /*dropLast*/ true);
-    g_smoke.evalLoader = dataLoaderInit(getEvalSample, getTestSize, 1, NULL, NULL,
+    dataLoader_t *monitorLoader =
+        dataLoaderInit(getTestSample, NULL, g_smoke.evalSamples, 1, NULL, NULL,
+                       /*shuffle*/ false, /*dropLast*/ true);
+    g_smoke.evalLoader = dataLoaderInit(getEvalSample, NULL, g_smoke.evalSamples, 1, NULL, NULL,
                                         /*shuffle*/ false, /*dropLast*/ true);
     quantization_t *momentumQ = quantizationInitFloat();
     const float lr = cfg->lr > 0.0 ? (float)cfg->lr : PAPER_LR;

@@ -273,15 +273,12 @@ static void freeResumeDataset(void) {
     }
 }
 
-static sample_t *getResumeSample(size_t id) {
+static sample_t *getResumeSample(size_t id, void *ctx) {
+    (void)ctx;
     sample_t *s = reserveMemory(sizeof(sample_t));
     s->item = g_resumeItems[id];
     s->label = g_resumeLabels[id];
     return s;
-}
-
-static size_t resumeDatasetSize(void) {
-    return RESUME_SAMPLES;
 }
 
 /* Linear(4 -> 3) -> Dropout(0.5) -> Linear(3 -> 2) under SGD without momentum,
@@ -316,9 +313,9 @@ static void buildResumeRun(resumeRun_t *r, uint64_t initSeed) {
     r->momentumQ = quantizationInitFloat();
     r->sgd = sgdMCreateOptim(0.05f, 0.f, 0.f, &MODEL_CHAIN(r->model, 3), r->momentumQ,
                              (arithmetic_t){.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY});
-    r->trainDl = dataLoaderInit(getResumeSample, resumeDatasetSize, 1, NULL, NULL, true, true);
+    r->trainDl = dataLoaderInit(getResumeSample, NULL, RESUME_SAMPLES, 1, NULL, NULL, true, true);
     dataLoaderSetReshufflePerEpoch(r->trainDl, true);
-    r->evalDl = dataLoaderInit(getResumeSample, resumeDatasetSize, 1, NULL, NULL, false, true);
+    r->evalDl = dataLoaderInit(getResumeSample, NULL, RESUME_SAMPLES, 1, NULL, NULL, false, true);
 }
 
 static void runResume(resumeRun_t *r, size_t epochs, trainingRng_t *rng) {

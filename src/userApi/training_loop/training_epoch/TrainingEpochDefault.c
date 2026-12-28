@@ -19,7 +19,7 @@ float trainingEpochDefault(const model_t *model, lossConfig_t lossConfig, dataLo
                            reduction_t forwardReduction, size_t microBatchSize,
                            const trainingCall_t *call, lrScheduler_t *perStepLr) {
     size_t m = (microBatchSize == 0) ? 1 : microBatchSize;
-    size_t datasetSize = dataLoader->getDatasetSize();
+    size_t datasetSize = dataLoader->datasetSize;
     size_t numberOfBatches = datasetSize / dataLoader->batchSize;
     if (numberOfBatches == 0) {
         /* trainingRun checks the first epoch; the dataset may change between

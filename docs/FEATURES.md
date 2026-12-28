@@ -745,7 +745,11 @@ checkpointing, limitations, literature).
   `npyNormalizeChannels` applies torchvision `ToTensor` + `Normalize` bit-identically
   (plus a generic CSV row
   reader/writer helper, `src/csv/include/CSVHelper.h`, not wired as a `DataLoader` source);
-  `DataLoader` with batch + keyed shuffle: `dataLoaderShuffle(loader, key)` sets
+  `DataLoader` over a caller-owned dataset: `dataLoaderInit(getSample, datasetCtx,
+  datasetSize, ...)` stores the size (fixed while the loader lives) and hands the
+  borrowed `datasetCtx` to every `getSample(id, ctx)` call, so one callback serves
+  any number of datasets without file-scope state (`npyDatasetSample` is the callback
+  for a `dataset_t *` ctx); batch + keyed shuffle: `dataLoaderShuffle(loader, key)` sets
   a `shuffle = true` loader's order (Fisher-Yates from the identity order, a
   function of the key alone); until then it serves the identity order.
   `trainingRun` shuffles the train loader at the start of

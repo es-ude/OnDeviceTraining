@@ -722,14 +722,8 @@ static void loadDatasets(const char *dir) {
     }
 }
 
-static sample_t *getTrainSample(size_t id) {
-    return npyGetSample(&g_train, id);
-}
 static sample_t *getValSample(size_t id) {
     return npyGetSample(&g_val, id);
-}
-static sample_t *getTestSample(size_t id) {
-    return npyGetSample(&g_test, id);
 }
 static size_t getTrainSize(void) {
     return g_train.items->size;
@@ -862,8 +856,9 @@ static void writeMemory(size_t heapPeak, size_t datasetBytes, size_t loaderIndex
  * so that run uses exactly what training runs: batch 64, last partial batch dropped, a keyed
  * reshuffle per epoch; AdamW at the base LR (the moment template is cloned per buffer). */
 static dataLoader_t *trainLoaderInit(void) {
-    dataLoader_t *loader = dataLoaderInit(getTrainSample, getTrainSize, BATCH, NULL, NULL,
-                                          /*shuffle*/ true, /*dropLast*/ true);
+    dataLoader_t *loader =
+        dataLoaderInit(npyDatasetSample, &g_train, g_train.items->size, BATCH, NULL, NULL,
+                       /*shuffle*/ true, /*dropLast*/ true);
     dataLoaderSetReshufflePerEpoch(loader, true);
     return loader;
 }
@@ -879,8 +874,9 @@ static int runTraining(const model_t *m, size_t numParams, const tcnConfig_t *cf
                        trainingRng_t *rng, size_t datasetBytes, const rematSelection_t *sel,
                        rematScheduler_t *remat) {
     dataLoader_t *trainLoader = trainLoaderInit();
-    dataLoader_t *valLoader = dataLoaderInit(getValSample, getValSize, 1, NULL, NULL,
-                                             /*shuffle*/ false, /*dropLast*/ true);
+    dataLoader_t *valLoader =
+        dataLoaderInit(npyDatasetSample, &g_val, g_val.items->size, 1, NULL, NULL,
+                       /*shuffle*/ false, /*dropLast*/ true);
     /* One index per sample: dataset-proportional like the splits themselves, so it is reported
      * apart from the training memory. */
     const size_t loaderIndexBytes = (getTrainSize() + getValSize()) * sizeof(size_t);
@@ -934,8 +930,9 @@ static int runTraining(const model_t *m, size_t numParams, const tcnConfig_t *cf
     const size_t heapPeak = memProfilePeakBytes();
 #endif
     /* Created after the training peak is read, so its index array stays out of that peak. */
-    dataLoader_t *testLoader = dataLoaderInit(getTestSample, getTestSize, 1, NULL, NULL,
-                                              /*shuffle*/ false, /*dropLast*/ true);
+    dataLoader_t *testLoader =
+        dataLoaderInit(npyDatasetSample, &g_test, g_test.items->size, 1, NULL, NULL,
+                       /*shuffle*/ false, /*dropLast*/ true);
     const epochStats_t test = evaluationEpochWithMetrics(
         m, CROSS_ENTROPY, testLoader, inferenceWithLoss, REDUCTION_MEAN, cfg->microBatch);
     const double wallS = secondsSince(&runT0);
@@ -1108,12 +1105,6 @@ static trainingStats_t *tracedStep(const model_t *model, lossConfig_t lossConfig
     return stats;
 }
 
-static size_t g_sameStartSteps;
-
-static size_t sameStartSamples(void) {
-    return g_sameStartSteps * BATCH;
-}
-
 /* <dir>/param<i>.npy, exp_avg<i>.npy and exp_avg_sq<i>.npy per walk entry in walk order: the
  * parameter and AdamW's first and second moments under torch's names. */
 static void writeTrainingState(const optimizer_t *adamW, const char *dir) {
@@ -1167,9 +1158,8 @@ static int runSameStart(const model_t *m, const tcnConfig_t *cfg, trainingRng_t 
     dataLoader_t *trainLoader = trainLoaderInit();
     const rngKey_t shuffleKey = trainingRngShuffleKey(rng, trainLoader->reshufflePerEpoch);
     dataLoaderShuffle(trainLoader, &shuffleKey);
-    g_sameStartSteps = cfg->sameStartSteps;
     dataLoader_t window = *trainLoader;
-    window.getDatasetSize = sameStartSamples;
+    window.datasetSize = cfg->sameStartSteps * BATCH;
 
     optimizer_t *adamW = createAdamW(m);
     const trainingCall_t call = {.rng = rng};

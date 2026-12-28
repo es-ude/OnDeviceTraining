@@ -7,8 +7,9 @@
  * Creates a loader over a caller-owned dataset of datasetSize samples: every
  * fetch calls getSample(id, datasetCtx). datasetCtx is borrowed; the dataset
  * must stay valid and its size fixed while the loader lives. Requires
- * batchSize >= 1 and dropLast = true. transform and targetTransform are stored
- * but never called.
+ * batchSize >= 1, dropLast = true and a datasetSize whose index array
+ * (datasetSize size_t words) fits size_t; each violation exits. transform and
+ * targetTransform are stored but never called.
  *
  * Call order: a shuffle = true loader starts in the identity order and serves it
  * until dataLoaderShuffle sets its keyed order. trainingRun shuffles its loaders

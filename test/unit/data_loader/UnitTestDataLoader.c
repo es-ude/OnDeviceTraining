@@ -1,4 +1,5 @@
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdlib.h>
 
 #include "DataLoader.h"
@@ -330,6 +331,14 @@ void testDataLoaderInitRejectsZeroBatchSize(void) {
         dataLoaderInit(getProxySample, NULL, PROXY_DATASET_SIZE, 0, NULL, NULL, false, true));
 }
 
+/* The index array is datasetSize words: a size whose byte count wraps must stop at init, not
+ * allocate a wrapped (tiny) array that the identity fill then overruns. */
+void testDataLoaderInitRejectsADatasetSizeWhoseIndexBytesOverflow(void) {
+    ASSERT_EXITS_WITH_OUTPUT(
+        1, "dataLoaderInit: datasetSize",
+        dataLoaderInit(getProxySample, NULL, SIZE_MAX / 2 + 1, 1, NULL, NULL, false, true));
+}
+
 /* ---- the keyed shuffle ---- */
 
 /* A shuffle = true loader over the proxy dataset whose order nobody has set yet. */
@@ -561,6 +570,7 @@ int main() {
     RUN_TEST(testGetBatch_NpyBackedImageDatasetKeepsChw);
     RUN_TEST(testNpyLoadFlat_LoadsFullMultiDimTensor);
     RUN_TEST(testDataLoaderInitRejectsZeroBatchSize);
+    RUN_TEST(testDataLoaderInitRejectsADatasetSizeWhoseIndexBytesOverflow);
     RUN_TEST(testDataLoaderShuffleIsFisherYatesFromTheIdentityUnderItsKey);
     RUN_TEST(testGetBatchServesTheOrderOfTheKeyedShuffle);
     RUN_TEST(testDataLoaderShuffleWithoutADrawNeedsNoKey);

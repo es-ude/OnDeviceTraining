@@ -2,6 +2,7 @@
 
 #include <stdlib.h>
 
+#include "CheckedSize.h"
 #include "Common.h"
 #include "DataLoader.h"
 #include "DataLoaderApi.h"
@@ -22,10 +23,16 @@ dataLoader_t *dataLoaderInit(getSampleFn_t getSample, void *datasetCtx, size_t d
         PRINT_ERROR("dataLoaderInit: batchSize must be >= 1");
         exit(1);
     }
+    size_t indexBytes;
+    if (!checkedMulSize(datasetSize, sizeof(size_t), &indexBytes)) {
+        PRINT_ERROR("dataLoaderInit: datasetSize %zu overflows the index array's byte count",
+                    datasetSize);
+        exit(1);
+    }
 
     dataLoader_t *dataLoader = reserveMemory(sizeof(dataLoader_t));
 
-    size_t *indices = reserveMemory(datasetSize * sizeof(size_t));
+    size_t *indices = reserveMemory(indexBytes);
 
     initDataLoader(dataLoader, getSample, datasetCtx, datasetSize, getBatch, batchSize, transform,
                    targetTransform, shuffle, indices, dropLast);

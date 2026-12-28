@@ -115,7 +115,9 @@ def validate(ir: Ir) -> None:
 
     First the structure of every graph in key order (program names, ownership,
     required attributes, references, model order and modules), then, with every
-    reference known good, the keep params and the cross-entropy head.
+    reference known good, the keep params, the program's one model and the
+    cross-entropy head. A value of the wrong type is an ``IrError`` too: the file
+    is external input.
     """
     programs = _check_programs(ir)
     modules = _module_keys(ir)
@@ -125,6 +127,8 @@ def validate(ir: Ir) -> None:
         attributes = ir[key].attributes
         if key in modules:
             _check_keep(key, attributes)
+        elif attributes["type"] == kinds.PROGRAM:
+            _check_one_model(ir, attributes)
         elif (
             attributes["type"] == kinds.LOSS and attributes["fn"] == kinds.CROSS_ENTROPY
         ):
@@ -135,6 +139,11 @@ def validate(ir: Ir) -> None:
 
 
 def _check_programs(ir: Ir) -> frozenset[str]:
+    for key, g in ir.items():
+        prefix, _, rest = key.partition("/")
+        found = g.attributes.get("type")
+        if rest == kinds.PROGRAM and found != kinds.PROGRAM:
+            raise IrError(key, f"type is {found!r}, expected {kinds.PROGRAM!r}")
     names = ir.programs()
     for name in names:
         problem = kinds.c_name_problem(name)
@@ -222,7 +231,10 @@ def _check_split_reference(
         raise IrError(key, f"{attr} must be a split reference '<p>/data:<split>'")
     data, _, split = value.rpartition(":")
     _check_reference(ir, key, prefix, attr, data, kinds.DATASET)
-    if split not in ir[data].attributes.get("splits", ()):
+    splits = ir[data].attributes.get("splits")
+    if not isinstance(splits, Mapping):
+        raise IrError(data, "splits must be a mapping of split names")
+    if split not in splits:
         raise IrError(key, f"{attr} names split {split!r}, which {data} does not have")
 
 
@@ -247,7 +259,10 @@ def _check_model(ir: Ir, key: str) -> None:
         node = g.nodes[name].attributes
         if node.get("type") in _NO_MODULE:
             continue
-        module = f"{key}/{node.get('implementation')}"
+        impl = node.get("implementation")
+        if not isinstance(impl, str):
+            raise IrError(key, f"node {name!r} has no implementation")
+        module = f"{key}/{impl}"
         if module not in ir:
             raise IrError(
                 key, f"node {name!r} names module {module!r}, which does not exist"
@@ -297,6 +312,13 @@ def _expected_params(
     return {"weight": weight} | ({"bias": (weight[0],)} if has_bias else {})
 
 
+def _all_of(value: object, types: type | tuple[type, ...]) -> bool:
+    """A JSON list (a tuple once loaded) of ``types``; a bool is no number here."""
+    return isinstance(value, tuple) and all(
+        isinstance(v, types) and not isinstance(v, bool) for v in value
+    )
+
+
 def _check_keep(key: str, a: AttributeMapping) -> None:
     init = a.get("init")
     if not isinstance(init, Mapping) or init.get("source") != "keep":
@@ -312,8 +334,13 @@ def _check_keep(key: str, a: AttributeMapping) -> None:
             f"{sorted(expected)}",
         )
     for name, param in params.items():
-        shape = tuple(param.get("shape", ()))
-        values = param.get("values", ())
+        if not isinstance(param, Mapping) or not {"shape", "values"} <= param.keys():
+            raise IrError(key, f"keep param {name!r} needs a shape and values")
+        shape, values = param["shape"], param["values"]
+        if not _all_of(shape, int):
+            raise IrError(key, f"keep param {name!r} shape must be a list of ints")
+        if not _all_of(values, (int, float)):
+            raise IrError(key, f"keep param {name!r} values must be a list of numbers")
         if len(values) != math.prod(shape):
             raise IrError(
                 key,
@@ -326,8 +353,22 @@ def _check_keep(key: str, a: AttributeMapping) -> None:
                 f"keep param {name!r} has shape {shape}, the module's attributes "
                 f"give {expected[name]}",
             )
-        if not all(isinstance(v, (int, float)) and math.isfinite(v) for v in values):
+        if not all(math.isfinite(v) for v in values):
             raise IrError(key, f"keep param {name!r} holds a value that is not finite")
+
+
+# --- program -------------------------------------------------------------------
+
+
+def _check_one_model(ir: Ir, program: AttributeMapping) -> None:
+    """The loss and the optimizer act on the model the program builds."""
+    for part in (program["loss"], program["optimizer"]):
+        named = ir[part].attributes["model"]
+        if named != program["model"]:
+            raise IrError(
+                part,
+                f"model names {named!r}, the program's model is {program['model']!r}",
+            )
 
 
 # --- cross-entropy head --------------------------------------------------------
@@ -355,14 +396,17 @@ def _check_cross_entropy(ir: Ir, key: str) -> None:
         n for n, node in model.nodes.items() if node.attributes.get("type") == "output"
     ]
     edges = [e for out in outputs for e in model.predecessors[out].values()]
-    if len(edges) != 1 or "shape" not in edges[0]:
+    if len(edges) != 1 or not _all_of(edges[0].get("shape"), int):
         raise IrError(
             model_key, "needs one output fed by one edge that carries its shape"
         )
     width = math.prod(edges[0]["shape"][1:])
     program = ir[f"{key.split('/', 1)[0]}/program"]
     data_key = program.attributes["data"]
-    classes = ir[data_key].attributes["labels"].get("classes")
+    labels = ir[data_key].attributes["labels"]
+    if not isinstance(labels, Mapping):
+        raise IrError(data_key, "labels must be a mapping with classes")
+    classes = labels.get("classes")
     if classes != width:
         raise IrError(
             key,

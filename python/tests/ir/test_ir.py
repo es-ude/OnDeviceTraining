@@ -1,6 +1,7 @@
 """The program IR file, its reference checks and merge, on tiny hand-built IRs."""
 
 import json
+import math
 import subprocess
 import sys
 
@@ -128,6 +129,7 @@ def test_save_load_round_trip_is_equal(tmp_path) -> None:
     ir.save(tmp_path / "har.ir.json")
     loaded = load(tmp_path / "har.ir.json")
     assert loaded == ir
+    validate(loaded)
     assert loaded.programs() == ("har",)
     doc = json.loads((tmp_path / "har.ir.json").read_text())
     assert (doc["format"], doc["version"]) == (FORMAT, VERSION) == ("odt-ir", 1)
@@ -141,8 +143,8 @@ def test_load_refuses_other_version(tmp_path) -> None:
 
 
 def test_validate_names_dangling_reference() -> None:
-    # The loop is the only graph that names a split of har/data; the program
-    # names a dataset that exists, so only the loop's reference dangles.
+    # Only the loop's reference dangles: har/data exists, so the program's
+    # data reference stays good and the loop's error is the one validate meets.
     graphs = _with(_graphs(), "har/loop", train="har/dataset:train")
     message = _refused(graphs)
     assert message.startswith("har/loop:")
@@ -161,6 +163,23 @@ def test_validate_names_loop_when_its_dataset_is_missing() -> None:
 def _drop(graphs: dict, key: str, attr: str) -> dict:
     g = graphs[key]
     return graphs | {key: g.with_attributes(g.attributes.drop(attr))}
+
+
+def _fc_node(**attributes) -> dict:
+    graphs = _graphs()
+    model = graphs["har/model"].add_node("fc", cir.attribute(attributes))
+    return graphs | {"har/model": model}
+
+
+def _second_model(part: str) -> dict:
+    """A copy of har/model at har/model2, and ``part`` training that copy."""
+    graphs = _graphs()
+    copies = {
+        key.replace("har/model", "har/model2", 1): g
+        for key, g in graphs.items()
+        if key == "har/model" or key.startswith("har/model/")
+    }
+    return _with(graphs | copies, part, model="har/model2")
 
 
 @pytest.mark.parametrize(
@@ -184,6 +203,14 @@ def _drop(graphs: dict, key: str, attr: str) -> dict:
             "softmax last",
         ),
         (_graphs("1har"), "1har/program", "not a C identifier"),
+        (_fc_node(type="linear"), "har/model", "node 'fc' has no implementation"),
+        (
+            _with(_graphs(), "har/program", type="loss"),
+            "har/program",
+            "type is 'loss', expected 'program'",
+        ),
+        (_second_model("har/loss"), "har/loss", "program's model"),
+        (_second_model("har/optimizer"), "har/optimizer", "program's model"),
     ],
     ids=[
         "wrong-kind",
@@ -192,6 +219,10 @@ def _drop(graphs: dict, key: str, attr: str) -> dict:
         "order-non-node",
         "softmax-not-last",
         "non-identifier",
+        "no-implementation",
+        "program-wrong-type",
+        "loss-other-model",
+        "optimizer-other-model",
     ],
 )
 def test_validate_refuses_broken_rule(graphs, where, fragment) -> None:
@@ -224,19 +255,91 @@ def test_validate_refuses_label_width_other_than_model_output() -> None:
     assert "3" in message
 
 
+def _weight(*shape: int) -> dict:
+    return {"shape": shape, "values": (0.0,) * math.prod(shape)}
+
+
+def _keep(weight: dict) -> dict:
+    return {"weight": weight, "bias": {"shape": (2,), "values": (0.5, -0.25)}}
+
+
+def _linear(weight: dict) -> dict:
+    return _with(_graphs(), "har/model/fc", params=_keep(weight))
+
+
+def _conv1d(weight: dict) -> dict:
+    """har/model's fc as a grouped Conv1d(4, 2, kernel_size=3, groups=2)."""
+    graphs = _fc_node(type="conv1d", implementation="fc")
+    conv = _graph(
+        type="conv1d",
+        in_channels=4,
+        out_channels=2,
+        kernel_size=(3,),
+        stride=(1,),
+        padding=(0,),
+        dilation=(1,),
+        groups=2,
+        bias=True,
+        padding_mode="zeros",
+        init={"source": "keep", "key_index": 0},
+        params=_keep(weight),
+    )
+    return graphs | {"har/model/fc": conv}
+
+
+def test_validate_accepts_conv1d_keep_shape() -> None:
+    validate(Ir(_conv1d(_weight(2, 2, 3))))
+
+
 @pytest.mark.parametrize(
-    "weight",
+    "graphs",
     [
-        {"shape": (2, 4), "values": (0.0,) * 7},  # value count is not prod(shape)
-        {"shape": (4, 2), "values": (0.0,) * 8},  # shape disagrees with in/out_features
+        _linear({"shape": (2, 4), "values": (0.0,) * 7}),  # count is not prod(shape)
+        _linear(_weight(4, 2)),  # disagrees with in/out_features
+        _conv1d(_weight(2, 4, 3)),  # ignores groups
+        _conv1d(_weight(2, 2, 1)),  # wrong kernel length
     ],
-    ids=["count", "attributes"],
+    ids=["linear-count", "linear-attributes", "conv1d-groups", "conv1d-kernel"],
 )
-def test_validate_refuses_keep_shape_mismatch(weight) -> None:
-    params = {"weight": weight, "bias": {"shape": (2,), "values": (0.5, -0.25)}}
-    message = _refused(_with(_graphs(), "har/model/fc", params=params))
+def test_validate_refuses_keep_shape_mismatch(graphs) -> None:
+    message = _refused(graphs)
     assert message.startswith("har/model/fc:")
     assert "weight" in message
+
+
+@pytest.mark.parametrize(
+    ("graphs", "where", "fragment"),
+    [
+        (
+            _linear(1.5),  # bias is good, so the per-param check meets it
+            "har/model/fc",
+            "'weight'",
+        ),
+        (
+            _linear({"shape": (2, 4), "values": ("a",) * 8}),
+            "har/model/fc",
+            "values must be a list of numbers",
+        ),
+        (
+            _linear({"shape": ("2", "4"), "values": (0.0,) * 8}),
+            "har/model/fc",
+            "shape must be a list of ints",
+        ),
+        (_with(_graphs(), "har/data", labels="class_index"), "har/data", "labels"),
+        (_with(_graphs(), "har/data", splits=5), "har/data", "splits"),
+    ],
+    ids=[
+        "param-not-mapping",
+        "values-not-numbers",
+        "shape-not-ints",
+        "labels",
+        "splits",
+    ],
+)
+def test_validate_refuses_value_of_wrong_type(graphs, where, fragment) -> None:
+    message = _refused(graphs)
+    assert message.startswith(f"{where}:")
+    assert fragment in message
 
 
 def test_validate_refuses_nonfinite_keep_value() -> None:

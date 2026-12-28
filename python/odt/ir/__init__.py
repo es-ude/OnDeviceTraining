@@ -1,0 +1,370 @@
+"""The program IR: one JSON file holding a set of creator DataGraphs keyed ``<p>/...``.
+
+Knows nothing about torch, so ir2c can read an IR where PyTorch is absent.
+"""
+
+import json
+import math
+import os
+from collections.abc import Iterator, Mapping
+
+from elasticai.creator.ir import (
+    AttributeMapping,
+    DataGraph,
+    DefaultIrFactory,
+    IrDeserializer,
+    IrSerializer,
+    Registry,
+)
+
+from . import kinds
+from .errors import IrError
+
+__all__ = ["FORMAT", "VERSION", "Ir", "IrError", "load", "merge", "validate"]
+
+FORMAT = "odt-ir"
+VERSION = 1
+
+# node types of a model graph that own no module graph
+_NO_MODULE = frozenset({"input", "output", "function"})
+
+
+class Ir(Mapping[str, DataGraph]):
+    """An immutable set of graphs keyed ``<program>/...``. Construction checks
+    nothing; run ``validate`` before trusting the references."""
+
+    __slots__ = ("_graphs",)
+
+    def __init__(self, graphs: Mapping[str, DataGraph]) -> None:
+        self._graphs: Registry = Registry(dict(graphs))
+
+    def __getitem__(self, key: str) -> DataGraph:
+        return self._graphs[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._graphs)
+
+    def __len__(self) -> int:
+        return len(self._graphs)
+
+    def __repr__(self) -> str:
+        return f"Ir({sorted(self._graphs)})"
+
+    def programs(self) -> tuple[str, ...]:
+        """The program names: ``<p>`` of every ``<p>/program`` graph of type program."""
+        return tuple(
+            sorted(
+                key.removesuffix("/program")
+                for key, g in self._graphs.items()
+                if key.count("/") == 1
+                and key.endswith("/program")
+                and g.attributes.get("type") == kinds.PROGRAM
+            )
+        )
+
+    def save(self, path: str | os.PathLike) -> None:
+        """Write the IR as JSON. Fails on a non-finite float or a None, which no
+        valid IR holds."""
+        serializer = IrSerializer()
+        document = {
+            "format": FORMAT,
+            "version": VERSION,
+            "graphs": {key: serializer.serialize(g) for key, g in self._graphs.items()},
+        }
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(document, f, indent=1, sort_keys=True, allow_nan=False)
+            f.write("\n")
+
+
+def load(path: str | os.PathLike) -> Ir:
+    """Read an IR file this version wrote. Checks only the file envelope; run
+    ``validate`` on the result."""
+    with open(path, encoding="utf-8") as f:
+        document = json.load(f)
+    where = os.fspath(path)
+    if not isinstance(document, dict) or document.get("format") != FORMAT:
+        raise IrError(where, f"not an {FORMAT} file")
+    version = document.get("version")
+    if version != VERSION:
+        raise IrError(
+            where,
+            f"version {version} is not readable; this reader reads version {VERSION}",
+        )
+    graphs = document.get("graphs")
+    if not isinstance(graphs, dict):
+        raise IrError(where, "the file has no graphs mapping")
+    reader = IrDeserializer(DefaultIrFactory())
+    return Ir({key: reader.deserialize_graph(g) for key, g in graphs.items()})
+
+
+def merge(*irs: Ir) -> Ir:
+    """Join several IRs (typically one program each) into one file's worth."""
+    graphs: dict[str, DataGraph] = {}
+    for one in irs:
+        for key, g in one.items():
+            if key in graphs:
+                raise IrError(key, "is in two of the IRs being merged")
+            graphs[key] = g
+    merged = Ir(graphs)
+    _check_case_collisions(merged.programs())
+    return merged
+
+
+def validate(ir: Ir) -> None:
+    """Check the reference rules (spec 4.3); raise ``IrError`` naming the key.
+
+    First the structure of every graph in key order (program names, ownership,
+    required attributes, references, model order and modules), then, with every
+    reference known good, the keep params and the cross-entropy head.
+    """
+    programs = _check_programs(ir)
+    modules = _module_keys(ir)
+    for key in sorted(ir):
+        _check_structure(ir, key, programs, modules)
+    for key in sorted(ir):
+        attributes = ir[key].attributes
+        if key in modules:
+            _check_keep(key, attributes)
+        elif (
+            attributes["type"] == kinds.LOSS and attributes["fn"] == kinds.CROSS_ENTROPY
+        ):
+            _check_cross_entropy(ir, key)
+
+
+# --- structure ---------------------------------------------------------------
+
+
+def _check_programs(ir: Ir) -> frozenset[str]:
+    names = ir.programs()
+    for name in names:
+        problem = kinds.c_name_problem(name)
+        if problem is not None:
+            raise IrError(f"{name}/program", f"program name {problem}")
+    _check_case_collisions(names)
+    return frozenset(names)
+
+
+def _check_case_collisions(names: tuple[str, ...]) -> None:
+    seen: dict[str, str] = {}
+    for name in sorted(names):
+        first = seen.setdefault(name.lower(), name)
+        if first != name:
+            raise IrError(
+                f"{name}/program",
+                f"program {name!r} differs from {first!r} only in case; their C files "
+                "would collide on a case-insensitive file system",
+            )
+
+
+def _module_keys(ir: Ir) -> frozenset[str]:
+    """The module graph keys the model graphs name (``<model>/<implementation>``)."""
+    keys = set()
+    for key, g in ir.items():
+        if g.attributes.get("type") != kinds.MODULE:
+            continue
+        for node in g.nodes.values():
+            impl = node.attributes.get("implementation")
+            if node.attributes.get("type") not in _NO_MODULE and isinstance(impl, str):
+                keys.add(f"{key}/{impl}")
+    return frozenset(keys)
+
+
+def _check_structure(
+    ir: Ir, key: str, programs: frozenset[str], modules: frozenset[str]
+) -> None:
+    prefix, slash, _ = key.partition("/")
+    if not slash or prefix not in programs:
+        raise IrError(key, f"belongs to no program (there is no {prefix}/program)")
+    attributes = ir[key].attributes
+    kind = attributes.get("type")
+    if kind not in kinds.REQUIRED:
+        if key not in modules:
+            raise IrError(
+                key, f"type {kind!r} is no part kind and no module of a model"
+            )
+        return
+    missing = kinds.REQUIRED[kind] - attributes.keys()
+    if missing:
+        raise IrError(key, f"a {kind} graph needs {', '.join(sorted(missing))}")
+    for attr, expected in kinds.REFERENCES.get(kind, {}).items():
+        _check_reference(ir, key, prefix, attr, attributes[attr], expected)
+    for attr in kinds.SPLIT_REFERENCES.get(kind, ()):
+        if attr in attributes:
+            _check_split_reference(ir, key, prefix, attr, attributes[attr])
+    if kind == kinds.PROGRAM and key != f"{prefix}/program":
+        raise IrError(key, f"a program graph must sit at {prefix}/program")
+    if kind == kinds.PROGRAM and attributes["name"] != prefix:
+        raise IrError(key, f"name {attributes['name']!r} differs from the key prefix")
+    if kind == kinds.MODULE:
+        _check_model(ir, key)
+
+
+def _check_reference(
+    ir: Ir, key: str, prefix: str, attr: str, value: object, expected: str
+) -> None:
+    if not isinstance(value, str):
+        raise IrError(key, f"{attr} must be a key string, not {value!r}")
+    if not value.startswith(f"{prefix}/"):
+        raise IrError(key, f"{attr} names {value!r}, outside program {prefix!r}")
+    if value not in ir:
+        raise IrError(key, f"{attr} names {value!r}, which does not exist")
+    found = ir[value].attributes.get("type")
+    if found != expected:
+        raise IrError(
+            key, f"{attr} names {value!r} of type {found!r}, not {expected!r}"
+        )
+
+
+def _check_split_reference(
+    ir: Ir, key: str, prefix: str, attr: str, value: object
+) -> None:
+    if not isinstance(value, str) or ":" not in value:
+        raise IrError(key, f"{attr} must be a split reference '<p>/data:<split>'")
+    data, _, split = value.rpartition(":")
+    _check_reference(ir, key, prefix, attr, data, kinds.DATASET)
+    if split not in ir[data].attributes.get("splits", ()):
+        raise IrError(key, f"{attr} names split {split!r}, which {data} does not have")
+
+
+def _check_model(ir: Ir, key: str) -> None:
+    """``order`` lists every layer node once; each layer's module graph exists."""
+    g = ir[key]
+    order = g.attributes["order"]
+    layers = {
+        name
+        for name, node in g.nodes.items()
+        if node.attributes.get("type") not in ("input", "output")
+    }
+    if not isinstance(order, tuple) or not all(isinstance(n, str) for n in order):
+        raise IrError(key, "order must be a list of node names")
+    if len(set(order)) != len(order):
+        raise IrError(key, "order lists a node twice")
+    if missing := sorted(layers - set(order)):
+        raise IrError(key, f"order misses the layer nodes {missing}")
+    if extra := sorted(set(order) - layers):
+        raise IrError(key, f"order lists {extra}, which are no layer nodes")
+    for name in order:
+        node = g.nodes[name].attributes
+        if node.get("type") in _NO_MODULE:
+            continue
+        module = f"{key}/{node.get('implementation')}"
+        if module not in ir:
+            raise IrError(
+                key, f"node {name!r} names module {module!r}, which does not exist"
+            )
+        found = ir[module].attributes.get("type")
+        if found != node.get("type"):
+            raise IrError(
+                key,
+                f"node {name!r} has type {node.get('type')!r}, its module {found!r}",
+            )
+
+
+# --- keep params -------------------------------------------------------------
+
+
+def _unwrap1(value: int | tuple[int]) -> int:
+    """torch2ir stores some 1d sizes as 1-tuples and others as plain ints."""
+    if isinstance(value, tuple):
+        (value,) = value
+    return int(value)
+
+
+# module type -> weight shape from the module's attributes; bias = (weight[0],)
+_WEIGHT_SHAPES = {
+    "conv1d": lambda a: (
+        a["out_channels"],
+        a["in_channels"] // a["groups"],
+        _unwrap1(a["kernel_size"]),
+    ),
+    "linear": lambda a: (a["out_features"], a["in_features"]),
+}
+
+
+def _expected_params(
+    key: str, a: AttributeMapping
+) -> dict[str, tuple[int, ...]] | None:
+    """The param shapes a module's attributes imply, or None for a type without a
+    rule (its params are then checked against their own shape only)."""
+    rule = _WEIGHT_SHAPES.get(a["type"])
+    if rule is None:
+        return None
+    try:
+        weight = tuple(rule(a))
+        has_bias = a["bias"]
+    except KeyError as err:
+        raise IrError(key, f"a {a['type']} module needs the attribute {err}") from None
+    return {"weight": weight} | ({"bias": (weight[0],)} if has_bias else {})
+
+
+def _check_keep(key: str, a: AttributeMapping) -> None:
+    init = a.get("init")
+    if not isinstance(init, Mapping) or init.get("source") != "keep":
+        return
+    params = a.get("params")
+    if not isinstance(params, Mapping):
+        raise IrError(key, "init source 'keep' needs params")
+    expected = _expected_params(key, a)
+    if expected is not None and set(params) != set(expected):
+        raise IrError(
+            key,
+            f"keep params {sorted(params)}, the module's attributes give "
+            f"{sorted(expected)}",
+        )
+    for name, param in params.items():
+        shape = tuple(param.get("shape", ()))
+        values = param.get("values", ())
+        if len(values) != math.prod(shape):
+            raise IrError(
+                key,
+                f"keep param {name!r} has {len(values)} values, its shape {shape} "
+                f"needs {math.prod(shape)}",
+            )
+        if expected is not None and shape != expected[name]:
+            raise IrError(
+                key,
+                f"keep param {name!r} has shape {shape}, the module's attributes "
+                f"give {expected[name]}",
+            )
+        if not all(isinstance(v, (int, float)) and math.isfinite(v) for v in values):
+            raise IrError(key, f"keep param {name!r} holds a value that is not finite")
+
+
+# --- cross-entropy head --------------------------------------------------------
+
+
+def _check_cross_entropy(ir: Ir, key: str) -> None:
+    """CROSS_ENTROPY backward skips the Softmax, so the model must end in the
+    Softmax the loss builder appended, and the labels must match its width."""
+    model_key = ir[key].attributes["model"]
+    model = ir[model_key]
+    order = model.attributes["order"]
+    last = model.nodes[order[-1]].attributes if order else None
+    if (
+        last is None
+        or last.get("type") != "softmax"
+        or ir[f"{model_key}/{last.get('implementation')}"].attributes.get("origin")
+        != kinds.LOSS_ORIGIN
+    ):
+        raise IrError(
+            key,
+            f"{kinds.CROSS_ENTROPY} needs the loss-added softmax last in "
+            f"{model_key}'s order",
+        )
+    outputs = [
+        n for n, node in model.nodes.items() if node.attributes.get("type") == "output"
+    ]
+    edges = [e for out in outputs for e in model.predecessors[out].values()]
+    if len(edges) != 1 or "shape" not in edges[0]:
+        raise IrError(
+            model_key, "needs one output fed by one edge that carries its shape"
+        )
+    width = math.prod(edges[0]["shape"][1:])
+    program = ir[f"{key.split('/', 1)[0]}/program"]
+    data_key = program.attributes["data"]
+    classes = ir[data_key].attributes["labels"].get("classes")
+    if classes != width:
+        raise IrError(
+            key,
+            f"{data_key} labels have {classes} classes, {model_key} outputs {width}",
+        )

@@ -747,7 +747,8 @@ static double secondsSince(const struct timespec *t0) {
     return (double)(t1.tv_sec - t0->tv_sec) + (double)(t1.tv_nsec - t0->tv_nsec) * 1e-9;
 }
 
-static void epochCallback(epochInfo_t info, epochStats_t evalStats) {
+static void epochCallback(epochInfo_t info, epochStats_t evalStats, void *ctx) {
+    (void)ctx;
     const double wallS = secondsSince(&g_epochT0);
     fprintf(g_log,
             "%s    {\"epoch\": %zu, \"step_losses\": [], \"train_loss\": %.6f, "

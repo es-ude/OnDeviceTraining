@@ -366,7 +366,8 @@ static sample_t *getSample(size_t id, void *ctx) {
 }
 
 /* One macro batch per epoch: the epoch's train loss is that of its one update. */
-static void recordEpoch(epochInfo_t info, epochStats_t evalStats) {
+static void recordEpoch(epochInfo_t info, epochStats_t evalStats, void *ctx) {
+    (void)ctx;
     (void)evalStats;
     TEST_ASSERT_TRUE_MESSAGE(g_epochs < TCN_UPDATES, "more epochs than the loss record holds");
     TEST_ASSERT_EQUAL_size_t(1, info.parameterUpdates);

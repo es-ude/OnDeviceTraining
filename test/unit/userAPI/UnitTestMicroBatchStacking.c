@@ -1703,7 +1703,8 @@ typedef enum {
 static float g_epochLoss[8];
 static size_t g_epochCount;
 
-static void captureEpochLoss(epochInfo_t info, epochStats_t evalStats) {
+static void captureEpochLoss(epochInfo_t info, epochStats_t evalStats, void *ctx) {
+    (void)ctx;
     (void)evalStats;
     if (g_epochCount < 8) {
         g_epochLoss[g_epochCount] = info.trainLoss;

@@ -658,6 +658,7 @@ trainingRunResult_t trainingRun(const model_t *model, lossConfig_t lossConfig,
     lrScheduler_t *lrScheduler = (options != NULL) ? options->lrScheduler : NULL;
     bsScheduler_t *bsScheduler = (options != NULL) ? options->bsScheduler : NULL;
     epochCallbackFn_t callback = (options != NULL) ? options->callback : NULL;
+    void *callbackCtx = (options != NULL) ? options->callbackCtx : NULL;
     /* Handed to the epoch loop, which steps it after every optimizer step. */
     lrScheduler_t *perStepLr =
         (options != NULL && options->lrStepPerOptimizerStep) ? lrScheduler : NULL;
@@ -840,7 +841,7 @@ trainingRunResult_t trainingRun(const model_t *model, lossConfig_t lossConfig,
         info.trainLoss = trainLoss;
 
         if (callback != NULL) {
-            callback(info, evalStats);
+            callback(info, evalStats, callbackCtx);
         }
         result.epochsCompleted = epoch + 1;
         result.finalTrainLoss = trainLoss;

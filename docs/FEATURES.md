@@ -481,7 +481,7 @@ Notes on the qualified cells:
   `trainingRun(..., options)` with `NULL` = the old defaults): per
   epoch the callback receives `epochInfo_t` (`epoch`, `trainLoss`, `batchSize`,
   `parameterUpdates`, `learningRate` — the values the epoch trained with),
-  then `lrSchedulerStep`, then `bsSchedulerStep` last — unless
+  the eval stats and the borrowed `callbackCtx` (NULL when unset), then `lrSchedulerStep`, then `bsSchedulerStep` last — unless
   `stopOnNonFiniteLoss` fires, which breaks the loop right after the callback, so
   neither scheduler steps for the diverged epoch. Init guards: NULL
   loader, `gamma` non-finite or `<= 0`, `stepSize < 1`, `maxBatchSize` below

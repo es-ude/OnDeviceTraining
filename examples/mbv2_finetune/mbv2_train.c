@@ -159,7 +159,8 @@ static void logEpoch(epochInfo_t info, epochStats_t monitor, bool scored) {
 /* trainingRun calls back after the epoch's monitor evaluation and before the next epoch reads its
  * first sample: the one point to score the test split and swap the epoch file. The finished
  * epoch's file is freed first, so the two never share memory with the test split. */
-static void epochCallback(epochInfo_t info, epochStats_t monitor) {
+static void epochCallback(epochInfo_t info, epochStats_t monitor, void *ctx) {
+    (void)ctx;
     const size_t done = info.epoch + 1;
     /* trainingRun's own stop rule (stopOnNonFiniteLoss): a diverged epoch is the last one. */
     const bool last =

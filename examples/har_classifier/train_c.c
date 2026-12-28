@@ -340,7 +340,8 @@ static void paramsCopy(optimizer_t *optim, float *arena, size_t capacity, int to
     }
 }
 
-static void epochCallback(epochInfo_t info, epochStats_t evalStats) {
+static void epochCallback(epochInfo_t info, epochStats_t evalStats, void *ctx) {
+    (void)ctx;
     struct timespec t1;
     clock_gettime(CLOCK_MONOTONIC, &t1);
     double wall_s =

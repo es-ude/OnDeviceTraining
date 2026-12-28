@@ -227,7 +227,8 @@ static sample_t *getSample(size_t id, void *ctx) {
     return s;
 }
 
-static void recordEpoch(epochInfo_t info, epochStats_t evalStats) {
+static void recordEpoch(epochInfo_t info, epochStats_t evalStats, void *ctx) {
+    (void)ctx;
     TEST_ASSERT_TRUE(g_epochs < T2D_MAX_EPOCHS);
     g_trainLoss[g_epochs] = info.trainLoss;
     g_evalLoss[g_epochs] = evalStats.loss;

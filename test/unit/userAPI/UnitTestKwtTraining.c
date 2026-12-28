@@ -291,7 +291,8 @@ static sample_t *getSample(size_t id, void *ctx) {
 }
 
 /* One macro batch per epoch: the epoch's train loss and LR are those of its one update. */
-static void recordEpoch(epochInfo_t info, epochStats_t evalStats) {
+static void recordEpoch(epochInfo_t info, epochStats_t evalStats, void *ctx) {
+    (void)ctx;
     (void)evalStats;
     TEST_ASSERT_TRUE(g_epochs < KWT_STEPS);
     TEST_ASSERT_EQUAL_size_t(1, info.parameterUpdates);

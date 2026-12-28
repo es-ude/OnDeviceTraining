@@ -192,8 +192,10 @@ typedef struct epochInfo {
 /*! Invoked once per training epoch, after evaluation and after options->rng
  * counts the epoch, before the epoch-boundary scheduler steps (under
  * lrStepPerOptimizerStep the LR scheduler has already stepped per update).
- * Without an eval loader every field of evalStats is NAN. */
-typedef void (*epochCallbackFn_t)(epochInfo_t info, epochStats_t evalStats);
+ * Without an eval loader every field of evalStats is NAN. ctx is
+ * options->callbackCtx, so a caller keeps its run state there instead of in
+ * file-scope globals. */
+typedef void (*epochCallbackFn_t)(epochInfo_t info, epochStats_t evalStats, void *ctx);
 
 /*! Optional inputs of trainingRun(). NULL, or a zero-initialised struct, means
  * "no schedulers, no callback, per-sample training" — exactly the pre-port
@@ -203,6 +205,7 @@ typedef struct trainingRunOptions {
                                     optimizer step under lrStepPerOptimizerStep */
     bsScheduler_t *bsScheduler; /* NULLable; stepped once per epoch after lrScheduler */
     epochCallbackFn_t callback; /* NULLable */
+    void *callbackCtx;          /* borrowed; handed to every callback call; NULL when unset */
     bool stopOnNonFiniteLoss;   /* end the run after the first epoch whose train or eval loss is
                                     not finite; without an eval loader the train loss alone */
     size_t microBatchSize;      /* rows per forward/backward call inside each macro batch;

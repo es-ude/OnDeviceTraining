@@ -222,7 +222,8 @@ static int g_first_epoch = 1;
 static int g_currentStage = 1;
 static struct timespec g_epoch_t0;
 
-static void epochCallback(epochInfo_t info, epochStats_t evalStats) {
+static void epochCallback(epochInfo_t info, epochStats_t evalStats, void *ctx) {
+    (void)ctx;
     struct timespec t1;
     clock_gettime(CLOCK_MONOTONIC, &t1);
     double wall_s =

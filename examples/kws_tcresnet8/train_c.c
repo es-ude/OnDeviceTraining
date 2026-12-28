@@ -576,7 +576,8 @@ static double secondsSince(const struct timespec *t0) {
 
 static size_t g_runEpochs;
 
-static void epochCallback(epochInfo_t info, epochStats_t evalStats) {
+static void epochCallback(epochInfo_t info, epochStats_t evalStats, void *ctx) {
+    (void)ctx;
     const double wallS = secondsSince(&g_epochT0);
     /* trainingRun calls back after the epoch's evaluation and before the next epoch's first
      * sample, the one point to switch the masks to the next epoch's rows. */

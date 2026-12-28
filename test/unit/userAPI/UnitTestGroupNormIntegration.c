@@ -147,7 +147,8 @@ static size_t cbInvocations;
 static float firstTrainLoss;
 static float lastTrainLoss;
 
-static void captureEpoch(epochInfo_t info, epochStats_t evalStats) {
+static void captureEpoch(epochInfo_t info, epochStats_t evalStats, void *ctx) {
+    (void)ctx;
     (void)evalStats;
     if (cbInvocations == 0) {
         firstTrainLoss = info.trainLoss;

@@ -51,8 +51,10 @@ _Static_assert(_Generic(&trainingRun,
                    default: 0),
                "trainingRun must be (model, lossConfig, trainDl, evalDl, optimizer, "
                "numberOfEpochs, calculateGradsFn, inferenceFn, options)");
-_Static_assert(_Generic((epochCallbackFn_t)0, void (*)(epochInfo_t, epochStats_t): 1, default: 0),
-               "epochCallbackFn_t must be (epochInfo_t info, epochStats_t evalStats)");
+_Static_assert(_Generic((epochCallbackFn_t)0,
+                   void (*)(epochInfo_t, epochStats_t, void *): 1,
+                   default: 0),
+               "epochCallbackFn_t must be (epochInfo_t info, epochStats_t evalStats, void *ctx)");
 
 /* Build a fresh 2-D float tensor from a literal float buffer. Encapsulates the
  * post-#106 chain so each test stays readable. */
@@ -721,7 +723,8 @@ static size_t cbLastEpoch;
 static float cbLastTrainLoss;
 static epochStats_t cbLastStats;
 
-static void captureCallback(epochInfo_t info, epochStats_t evalStats) {
+static void captureCallback(epochInfo_t info, epochStats_t evalStats, void *ctx) {
+    (void)ctx;
     cbCallCount++;
     cbLastEpoch = info.epoch;
     cbLastTrainLoss = info.trainLoss;
@@ -792,6 +795,79 @@ void testTrainingRun_CallsCallbackEachEpochWithStats() {
     TEST_ASSERT_EQUAL_FLOAT(capturedFinalTrainLoss, capturedCbLastTrainLoss);
     TEST_ASSERT_EQUAL_FLOAT(capturedFinalEvalLoss, capturedCbLastStatsLoss);
     TEST_ASSERT_EQUAL_FLOAT(capturedFinalEvalAccuracy, capturedCbLastStatsAccuracy);
+}
+
+/* The 2x2 identity Linear + MSE fixture above, trained for numberOfEpochs under options. */
+static void runTinyLinearModel(size_t numberOfEpochs, const trainingRunOptions_t *options) {
+    tensor_t *wParam = buildFloatTensor2D(2, 2, (float[]){1.f, 0.f, 0.f, 1.f}, 4);
+    tensor_t *wGrad = gradInitFloat(wParam, NULL);
+    parameter_t *w = parameterInit(wParam, wGrad);
+
+    tensor_t *bParam = buildFloatTensor2D(1, 2, (float[]){0.f, 0.f}, 2);
+    tensor_t *bGrad = gradInitFloat(bParam, NULL);
+    parameter_t *b = parameterInit(bParam, bGrad);
+
+    quantization_t testQ;
+    initFloat32Quantization(&testQ);
+    layer_t *linear = buildBorrowedLinearLayer(w, b, &testQ);
+    layer_t *model[] = {linear};
+
+    quantization_t *momentumQ = quantizationInitFloat();
+    optimizer_t *sgd =
+        sgdMCreateOptim(0.01f, 0.f, 0.f, &MODEL_CHAIN(model, 1), momentumQ,
+                        (arithmetic_t){.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY});
+
+    initEpochDataset();
+    dataLoader_t *trainDl =
+        dataLoaderInit(getEpochSample, NULL, epochDataset.items->size, 1, NULL, NULL, false, true);
+    dataLoader_t *evalDl =
+        dataLoaderInit(getEpochSample, NULL, epochDataset.items->size, 1, NULL, NULL, false, true);
+
+    trainingRun(&MODEL_CHAIN(model, 1),
+                (lossConfig_t){.funcType = MSE, .backwardReduction = REDUCTION_SUM}, trainDl,
+                evalDl, sgd, numberOfEpochs, calculateGradsSequential, inferenceWithLoss, options);
+
+    freeOptim(sgd);
+    freeQuantization(momentumQ);
+    freeDataLoader(evalDl);
+    freeDataLoader(trainDl);
+    freeLinearLayerShellOnly(linear);
+    freeEpochDataset();
+}
+
+static size_t ctxCallCount;
+static void *ctxSeen[2];
+
+static void recordCtx(epochInfo_t info, epochStats_t evalStats, void *ctx) {
+    (void)evalStats;
+    ctxSeen[info.epoch] = ctx;
+    ctxCallCount++;
+}
+
+/* A program keeps its run state behind callbackCtx instead of in file-scope globals: every
+ * epoch's call must hand back exactly the pointer the caller set. */
+void testEpochCallbackReceivesItsCtx() {
+    int marker = 0;
+    ctxCallCount = 0;
+    ctxSeen[0] = ctxSeen[1] = NULL;
+
+    runTinyLinearModel(2, &(trainingRunOptions_t){.callback = recordCtx, .callbackCtx = &marker});
+
+    TEST_ASSERT_EQUAL_size_t(2, ctxCallCount);
+    TEST_ASSERT_EQUAL_PTR(&marker, ctxSeen[0]);
+    TEST_ASSERT_EQUAL_PTR(&marker, ctxSeen[1]);
+}
+
+/* Callers that never set callbackCtx get NULL, never a stale or garbage pointer. */
+void testEpochCallbackCtxDefaultsToNull() {
+    int poison = 0;
+    ctxCallCount = 0;
+    ctxSeen[0] = &poison;
+
+    runTinyLinearModel(1, &(trainingRunOptions_t){.callback = recordCtx});
+
+    TEST_ASSERT_EQUAL_size_t(1, ctxCallCount);
+    TEST_ASSERT_NULL(ctxSeen[0]);
 }
 
 /* Build a fresh 2-D SYM_INT32 (int12, HALF_AWAY) tensor quantized from a
@@ -1598,7 +1674,8 @@ static float g_lrCapture[8];
 static size_t g_lrCaptureCount = 0;
 static optimizer_t *g_capturedOptim = NULL;
 
-static void captureLrCallback(epochInfo_t info, epochStats_t evalStats) {
+static void captureLrCallback(epochInfo_t info, epochStats_t evalStats, void *ctx) {
+    (void)ctx;
     (void)info;
     (void)evalStats;
     if (g_lrCaptureCount < 8) {
@@ -1794,7 +1871,8 @@ void testTrainingRunCallbackObservesTheEpochsOwnLr(void) {
 static epochInfo_t g_infoCapture[8];
 static size_t g_infoCaptureCount = 0;
 
-static void captureInfoCallback(epochInfo_t info, epochStats_t evalStats) {
+static void captureInfoCallback(epochInfo_t info, epochStats_t evalStats, void *ctx) {
+    (void)ctx;
     (void)evalStats;
     if (g_infoCaptureCount < 8) {
         g_infoCapture[g_infoCaptureCount++] = info;
@@ -2372,7 +2450,8 @@ static size_t g_shuffleEpochs;
 
 /* The callback runs after an epoch's training and evaluation: both loaders
  * still hold that epoch's orders. */
-static void recordShuffleOrders(epochInfo_t info, epochStats_t evalStats) {
+static void recordShuffleOrders(epochInfo_t info, epochStats_t evalStats, void *ctx) {
+    (void)ctx;
     (void)info;
     (void)evalStats;
     if (g_shuffleEpochs < 3) {
@@ -2567,7 +2646,8 @@ void testTrainingRunNullEvalLoaderTrainsLikeWithEvalLoader(void) {
 static size_t g_nanStatsCalls;
 static bool g_nanStatsAllNan;
 
-static void recordNanEvalStats(epochInfo_t info, epochStats_t evalStats) {
+static void recordNanEvalStats(epochInfo_t info, epochStats_t evalStats, void *ctx) {
+    (void)ctx;
     (void)info;
     g_nanStatsCalls++;
     g_nanStatsAllNan = g_nanStatsAllNan && isnan(evalStats.loss) && isnan(evalStats.accuracy) &&
@@ -4764,7 +4844,8 @@ static const trainingRng_t *g_callbackRng;
 static uint32_t g_callbackRngEpochs[2];
 static size_t g_callbackCount;
 
-static void recordRngEpochCallback(epochInfo_t info, epochStats_t evalStats) {
+static void recordRngEpochCallback(epochInfo_t info, epochStats_t evalStats, void *ctx) {
+    (void)ctx;
     (void)info;
     (void)evalStats;
     if (g_callbackCount < 2) {
@@ -4849,7 +4930,8 @@ static void freeSrEvalFixture(srEvalFixture_t *f) {
 
 static float g_srEvalLosses[2];
 
-static void recordSrEvalLoss(epochInfo_t info, epochStats_t evalStats) {
+static void recordSrEvalLoss(epochInfo_t info, epochStats_t evalStats, void *ctx) {
+    (void)ctx;
     g_srEvalLosses[info.epoch] = evalStats.loss;
 }
 
@@ -5137,6 +5219,8 @@ int main(void) {
     RUN_TEST(testEvaluationEpochWithMetrics_HandlesZeroPredictionClass);
     RUN_TEST(testEvaluationEpochWithReport_ReturnsConfusionMatrix);
     RUN_TEST(testTrainingRun_CallsCallbackEachEpochWithStats);
+    RUN_TEST(testEpochCallbackReceivesItsCtx);
+    RUN_TEST(testEpochCallbackCtxDefaultsToNull);
     RUN_TEST(testInferenceWithLoss_PropagatesForwardReductionSum);
     RUN_TEST(testEvaluationEpoch_FlatAggregator_DivisionByTotalSamples);
     RUN_TEST(testEvaluationEpoch_SumPath_ReturnsRawTotal);

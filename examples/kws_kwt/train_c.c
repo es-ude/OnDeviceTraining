@@ -526,7 +526,8 @@ static double secondsSince(const struct timespec *t0) {
 /* The one place the epoch counter of the SpecAugment stream advances: trainingRun calls back
  * after the epoch's evaluation and before the next epoch's first sample, and the tail epoch of a
  * KWT_STEPS run calls it at the same point. */
-static void epochCallback(epochInfo_t info, epochStats_t evalStats) {
+static void epochCallback(epochInfo_t info, epochStats_t evalStats, void *ctx) {
+    (void)ctx;
     const double wallS = secondsSince(&g_epochT0);
     if (g_specAugOn && info.epoch + 1 < g_runEpochs) {
         specAugLoadEpoch(&g_specAug, info.epoch + 1);
@@ -843,7 +844,7 @@ static bool runTailEpoch(const model_t *m, dataLoader_t *trainLoader, dataLoader
     const epochStats_t val = evaluationEpochWithMetrics(
         m, CROSS_ENTROPY, valLoader, inferenceWithLoss, REDUCTION_MEAN, microBatch);
     trainingRngAdvanceEpoch(rng);
-    epochCallback(info, val);
+    epochCallback(info, val, NULL);
     return !isfinite(info.trainLoss) || !isfinite(val.loss);
 }
 

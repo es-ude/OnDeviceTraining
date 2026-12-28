@@ -548,7 +548,8 @@ static double codeMovementFraction(void) {
     return firstCall ? -1.0 : (double)changed / (double)total;
 }
 
-static void epochCallback(epochInfo_t info, epochStats_t evalStats) {
+static void epochCallback(epochInfo_t info, epochStats_t evalStats, void *ctx) {
+    (void)ctx;
     struct timespec t1;
     clock_gettime(CLOCK_MONOTONIC, &t1);
     double wall_s =

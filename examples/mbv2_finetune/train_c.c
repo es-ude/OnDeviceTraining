@@ -328,7 +328,8 @@ static trainingStats_t *timedGrads(const model_t *model, lossConfig_t lossConfig
 /* The trainer's test-split path: the public evaluator from inside the epoch callback, while
  * trainingRun's arena is alive. It passes a NULL call, so inference builds its own heap eval
  * scheduler. */
-static void smokeEpochCallback(epochInfo_t info, epochStats_t evalStats) {
+static void smokeEpochCallback(epochInfo_t info, epochStats_t evalStats, void *ctx) {
+    (void)ctx;
     g_smoke.updates = info.parameterUpdates;
     g_smoke.monitor = evalStats;
     g_smoke.eval = evaluationEpochWithMetrics(g_smoke.model, CROSS_ENTROPY, g_smoke.evalLoader,

@@ -142,7 +142,8 @@ void optimizerFoldDecay(optimizer_t *optim, const rngKey_t *updateKey);
 /* Frees one parameter's state tensors, their array and the states_t itself. */
 void freeState(states_t *state);
 
-/* A layer owns its parameters. The optimizer borrows the trainable ones from creation until
+/* A layer owns its parameters, and a parameter_t belongs to exactly one layer (no sharing or
+ * tying between layers). The optimizer borrows the trainable ones from creation until
  * freeOptim; free the optimizer before the layers. The trainable set is fixed at creation.
  * Frees the optimizer's own state tensors, arrays and implementation storage and never touches a
  * parameter, so the model stays usable (a new optimizer can be built over it). Teardown of a

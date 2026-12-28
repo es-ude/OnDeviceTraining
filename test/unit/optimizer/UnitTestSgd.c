@@ -68,9 +68,8 @@ _Static_assert(_Generic(&optimizerClipGradNorm, float (*)(optimizer_t *, float):
 void setUp() {}
 void tearDown() {}
 
-/* Local copy of the Task-1 helper (test/unit/layer/UnitTestLinear.c:355) --
- * tests are independent binaries, so this file builds its own frozen/
- * trainable Linear layer instead of including across test directories. */
+/* An owning FLOAT32 Linear layer with a fixed init key; trainable picks frozen or trainable.
+ * Free it with freeLinearLayer (after freeOptim of any optimizer over it). */
 static layer_t *buildFloatLinear(size_t inFeatures, size_t outFeatures, trainable_t trainable) {
     quantization_t *q = quantizationInitFloat();
     layerQuant_t lq;
@@ -83,10 +82,6 @@ static layer_t *buildFloatLinear(size_t inFeatures, size_t outFeatures, trainabl
                                            &lq);
     freeQuantization(q);
     return layer;
-}
-
-static layer_t *buildFloatLinearWithTrainable(trainable_t trainable) {
-    return buildFloatLinear(3, 2, trainable);
 }
 
 static void fillFloatGrad(parameter_t *p, float value) {
@@ -141,30 +136,13 @@ void testModelStaysUsableAfterFreeOptim(void) {
     TEST_ASSERT_EQUAL_FLOAT(b1Before - 1.0f, b1AfterSecond);
 }
 
-/* A frozen layer's parameters never reach the optimizer, so the same public teardown must free
- * frozen and trainable layers alike (no leak, no double free under ASan), momentum state too. */
-void testFrozenAndTrainableLayersTearDownWithPublicCalls(void) {
-    layer_t *model[] = {buildFloatLinear(3, 2, TRAINABLE_FALSE),
-                        buildFloatLinear(2, 1, TRAINABLE_DEFAULT)};
-    quantization_t *momentumQ = quantizationInitFloat();
-    optimizer_t *optim = sgdMCreateOptim(0.1f, 0.9f, 0.0f, &MODEL_CHAIN(model, 2), momentumQ,
-                                         (arithmetic_t){.type = ARITH_FLOAT32});
-    freeQuantization(momentumQ);
-    const size_t sizeStates = optim->sizeStates;
-
-    freeOptim(optim);
-    freeLinearLayer(model[1]);
-    freeLinearLayer(model[0]);
-
-    TEST_ASSERT_EQUAL_size_t(2, sizeStates);
-}
-
 /* #380 PR1 Task 4: frozen layers must contribute zero states and never be
  * collected -- a 2-layer model (frozen + trainable) must count/collect as if
- * only the trainable layer existed. */
+ * only the trainable layer existed. The teardown pins that frozen and trainable
+ * layers alike free with public calls only (freeOptim, then freeLinearLayer). */
 void testOptimizerSkipsFrozenLayerInCountAndCollection(void) {
-    layer_t *frozenL = buildFloatLinearWithTrainable(TRAINABLE_FALSE);
-    layer_t *trainL = buildFloatLinearWithTrainable(TRAINABLE_DEFAULT);
+    layer_t *frozenL = buildFloatLinear(3, 2, TRAINABLE_FALSE);
+    layer_t *trainL = buildFloatLinear(3, 2, TRAINABLE_DEFAULT);
     layer_t *model[] = {frozenL, trainL};
     size_t count = calcTotalNumberOfStates(&MODEL_CHAIN(model, 2));
 
@@ -193,7 +171,7 @@ void testOptimizerSkipsFrozenLayerInCountAndCollection(void) {
  * (also forecloses the reserveMemory(0)/#160 N=0 edge). */
 void testSgdCreateAllFrozenModelExits(void) {
     ASSERT_EXITS_WITH(1, {
-        layer_t *frozenL = buildFloatLinearWithTrainable(TRAINABLE_FALSE);
+        layer_t *frozenL = buildFloatLinear(3, 2, TRAINABLE_FALSE);
         layer_t *model[] = {frozenL};
         quantization_t *momentumQ = quantizationInitFloat();
         sgdMCreateOptim(0.1f, 0.0f, 0.0f, &MODEL_CHAIN(model, 1), momentumQ,
@@ -4175,7 +4153,6 @@ int main() {
     UNITY_BEGIN();
     RUN_TEST(testOptimizerSkipsFrozenLayerInCountAndCollection);
     RUN_TEST(testModelStaysUsableAfterFreeOptim);
-    RUN_TEST(testFrozenAndTrainableLayersTearDownWithPublicCalls);
     RUN_TEST(testSgdCreateAllFrozenModelExits);
     RUN_TEST(testSgdMCreateOptim);
     RUN_TEST(testSGDStep);

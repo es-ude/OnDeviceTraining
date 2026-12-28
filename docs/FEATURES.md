@@ -291,7 +291,8 @@ Notes on the qualified cells:
   that case (`optim->states == NULL`) and `sgdStepM` runs a single stateless update
   op per parameter instead of the two-op momentum path (mathematically identical at
   momentum 0).
-- **Ownership**: a layer owns its parameters; the optimizer borrows the trainable ones from
+- **Ownership**: a layer owns its parameters, and a `parameter_t` belongs to exactly one layer
+  (no sharing or tying between layers); the optimizer borrows the trainable ones from
   creation until `freeOptim` (the trainable set is fixed at creation). `freeOptim` frees only
   its own state tensors and arrays and never touches a parameter, so the model stays usable
   after it (a new optimizer can be built over it). Teardown of a trained model is `freeOptim`,

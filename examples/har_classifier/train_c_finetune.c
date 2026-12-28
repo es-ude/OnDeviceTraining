@@ -650,5 +650,7 @@ int main(void) {
     fclose(g_log_file);
 
     rematSchedulerDeinit(&remat);
+    freeOptim(sgd2);
+    freeModel(model2);
     return status;
 }

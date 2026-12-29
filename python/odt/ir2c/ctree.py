@@ -356,7 +356,9 @@ def flat(e: Expr | Designated) -> str:
         case Call(func, args):
             return f"{func}({', '.join(flat(a) for a in args)})"
         case Unary(op, operand):
-            return op + _wrap(operand, _PREFIX)
+            text = _wrap(operand, _PREFIX)
+            # '-' before '-1' would read as '--', C's decrement
+            return op + (f"({text})" if text.startswith(op[-1]) else text)
         case Binary(op, left, right):
             p = _BINARY[op]
             return f"{_wrap(left, p)} {op} {_wrap(right, p, tighter=True)}"
@@ -396,6 +398,8 @@ def _expr(e: Expr | Designated, indent: str, column: int, tail: int) -> str:
             lines = [_expr(a, inner, len(inner), 1) for a in args]
             return f"{func}(\n" + ",\n".join(inner + line for line in lines) + ")"
         case Unary(op, operand) if _precedence(operand) >= _PREFIX:
+            if flat(operand).startswith(op[-1]):  # parenthesized as in flat
+                return f"{op}(" + _expr(operand, indent, column + len(op) + 1, tail + 1) + ")"
             return op + _expr(operand, indent, column + len(op), tail)
         case Assign(target, value):
             head = f"{flat(target)} = "

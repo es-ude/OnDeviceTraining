@@ -717,6 +717,7 @@ source = { editable = "." }
 dependencies = [
     { name = "elasticai-creator" },
     { name = "matplotlib" },
+    { name = "numpy" },
     { name = "torch" },
     { name = "torchaudio" },
     { name = "torchvision" },
@@ -732,6 +733,7 @@ dev = [
 requires-dist = [
     { name = "elasticai-creator", git = "https://github.com/es-ude/elastic-ai.creator.git?rev=0e03e163657a6f269418afecad1e1e002d721518" },
     { name = "matplotlib", specifier = ">=3.10.9" },
+    { name = "numpy", specifier = ">=2.4.4" },
     { name = "torch", specifier = ">=2.11.0" },
     { name = "torchaudio", specifier = ">=2.11.0" },
     { name = "torchvision", specifier = ">=0.26.0" },

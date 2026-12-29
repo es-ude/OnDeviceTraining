@@ -6,6 +6,7 @@ requires-python = ">=3.12"
 dependencies = [
     "elasticai-creator @ git+https://github.com/es-ude/elastic-ai.creator.git@0e03e163657a6f269418afecad1e1e002d721518",
     "matplotlib>=3.10.9",
+    "numpy>=2.4.4",
     "torch>=2.11.0",
     "torchaudio>=2.11.0",
     "torchvision>=0.26.0",

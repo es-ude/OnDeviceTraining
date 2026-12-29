@@ -215,3 +215,18 @@ int32_t genPredict(model_t *model, const tensor_t *item) {
     return best;
 }
 """
+
+
+def test_prefix_operator_never_fuses_with_its_operand() -> None:
+    # '--' is C's decrement and '&&' a different operator, so an operand that starts with
+    # the operator's character gets parentheses
+    x = c.Id("x")
+    assert c.flat(c.Unary("-", c.Float(-1.0))) == "-(-1.0f)"
+    assert c.flat(c.Unary("-", c.Unary("-", x))) == "-(-x)"
+    assert c.flat(c.Unary("&", c.Unary("&", x))) == "&(&x)"
+    # the same holds when the operand is too long for one line and wraps
+    call = c.Call("someVeryLongFunctionName", tuple(c.Id(f"argumentNumber{i}") for i in range(8)))
+    text = c.render(c.File((c.Function(c.Type("void"), "f", (), (
+        c.ExprStmt(c.Unary("-", c.Unary("-", call))),
+    )),)))
+    assert "    -(-someVeryLongFunctionName(\n" in text and text.endswith("argumentNumber7));\n}\n")

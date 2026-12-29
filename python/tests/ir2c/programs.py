@@ -74,7 +74,6 @@ def tiny_ir(
     name: str = "tiny",
     item_shape: tuple[int, int] = (2, 4),
     eval_split: bool = True,
-    test_split: bool = True,
     shuffle: bool = True,
     reduction: str = "mean",
     stages: tuple | None = None,
@@ -91,11 +90,7 @@ def tiny_ir(
     )
     p.loss(b.cross_entropy(net, backward_reduction=reduction))
     p.optimizer(b.sgd(net, lr=0.05, momentum=0.5))
-    splits = {
-        "train": data.train,
-        "eval": data.val if eval_split else None,
-        "test": data.test if test_split else None,
-    }
+    splits = {"train": data.train, "test": data.test} | ({"eval": data.val} if eval_split else {})
     if stages is None:
         p.loop(b.epoch_loop(epochs=3, **splits))
     else:

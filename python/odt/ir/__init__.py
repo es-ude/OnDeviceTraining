@@ -120,15 +120,19 @@ def merge(*irs: Ir) -> Ir:
 
 
 def validate(ir: Ir) -> None:
-    """Check the reference rules (spec 4.3); raise ``IrError`` naming the key.
+    """Check every rule an IR must meet, from any writer; raise ``IrError`` naming the key.
 
-    First the structure of every graph in key order (program names, ownership,
-    required attributes, references, model order and modules), then, with every
-    reference known good, the keep params and quant annotations, the program's one
-    model and the cross-entropy head, last the loop's frozen nodes (every stage must
-    train some parameter layer) and its carried weights (a finetune loop has no
-    quantized node). A value of the wrong type is an ``IrError`` too: the file
-    is external input.
+    The contract for every IR, builder-made, hand-edited or from another tool: a reader
+    of a validated IR (ir2c) takes its values without looking, and each value fits the
+    C type it becomes (``kinds.VALUES``, ``kinds.MODULE_ATTRIBUTES``). A value of the
+    wrong type is an ``IrError`` too: the file is external input.
+
+    First the structure of every graph in key order (program names, ownership, required
+    attributes and their values, references, model order, nodes and modules), then, with
+    every reference known good, the keep params and quant annotations, the program's one
+    model and its input shape, and the cross-entropy head, last the loop's frozen nodes
+    (every stage must train some parameter layer) and its carried weights (a finetune
+    loop has no quantized node).
     """
     programs = _check_programs(ir)
     modules = _module_keys(ir)
@@ -142,6 +146,7 @@ def validate(ir: Ir) -> None:
             _check_quant(ir, key, attributes)
         elif attributes["type"] == kinds.PROGRAM:
             _check_one_model(ir, attributes)
+            _check_item_shape(ir, attributes)
         elif (
             attributes["type"] == kinds.LOSS and attributes["fn"] == kinds.CROSS_ENTROPY
         ):
@@ -160,6 +165,8 @@ def _check_programs(ir: Ir) -> frozenset[str]:
     for key, g in ir.items():
         prefix, _, rest = key.partition("/")
         found = g.attributes.get("type")
+        if problem := kinds.name_problem("type", found):
+            raise IrError(key, problem)
         if rest == kinds.PROGRAM and found != kinds.PROGRAM:
             raise IrError(key, f"type is {found!r}, expected {kinds.PROGRAM!r}")
     names = ir.programs()
@@ -190,8 +197,8 @@ def _module_keys(ir: Ir) -> frozenset[str]:
         if g.attributes.get("type") != kinds.MODULE:
             continue
         for node in g.nodes.values():
-            impl = node.attributes.get("implementation")
-            if node.attributes.get("type") not in _NO_MODULE and isinstance(impl, str):
+            impl, kind = node.attributes.get("implementation"), node.attributes.get("type")
+            if isinstance(kind, str) and kind not in _NO_MODULE and isinstance(impl, str):
                 keys.add(f"{key}/{impl}")
     return frozenset(keys)
 
@@ -209,6 +216,7 @@ def _check_structure(
             raise IrError(
                 key, f"type {kind!r} is no part kind and no module of a model"
             )
+        _check_module(key, attributes)
         return
     missing = kinds.REQUIRED[kind] - attributes.keys()
     if missing:
@@ -219,6 +227,16 @@ def _check_structure(
     for attr in kinds.SPLIT_REFERENCES.get(kind, ()):
         if attr in attributes:
             _check_split_reference(ir, key, prefix, attr, attributes[attr])
+    if kind == kinds.LOOP:
+        for role in ("eval", "test"):
+            # trainingRun needs distinct loaders, and a split the loop evaluates is read
+            # one item at a time, in order: it cannot be the train split
+            if attributes.get(role) == attributes["train"]:
+                raise IrError(
+                    key,
+                    f"{role} names the train split {attributes['train']!r}; evaluate on "
+                    "another split",
+                )
     if kind == kinds.PROGRAM and key != f"{prefix}/program":
         raise IrError(key, f"a program graph must sit at {prefix}/program")
     if kind == kinds.PROGRAM and attributes["name"] != prefix:
@@ -234,18 +252,47 @@ def _check_mapping(key: str, what: str, value: object, required: frozenset[str])
         raise IrError(key, f"{what} needs {', '.join(sorted(missing))}")
 
 
+def _check_value(key: str, name: str, value: object, prefix: str = "") -> None:
+    if problem := kinds.value_problem(name, value):
+        raise IrError(key, prefix + problem)
+
+
 def _check_values(key: str, kind: str, attributes: AttributeMapping) -> None:
-    """The nested values and kind options readers take without looking."""
-    if kind == kinds.DATASET:
-        _check_mapping(key, "labels", attributes["labels"], kinds.LABELS_REQUIRED)
-        _check_mapping(key, "splits", attributes["splits"], frozenset())
-        for name, split in attributes["splits"].items():
+    """The values and kind options readers take without looking, each as its C type
+    needs it."""
+    if kind == kinds.PROGRAM:
+        _check_value(key, "seed", attributes["seed"])
+    elif kind == kinds.DATASET:
+        _check_value(key, "item_shape", attributes["item_shape"])
+        labels = attributes["labels"]
+        _check_mapping(key, "labels", labels, kinds.LABELS_REQUIRED)
+        _check_value(key, "classes", labels["classes"], "labels ")
+        splits = attributes["splits"]
+        _check_mapping(key, "splits", splits, frozenset())
+        if not splits:
+            raise IrError(key, "splits must name at least one split")
+        for name, split in splits.items():
+            # a split becomes a field of the generated <p>Data_t
+            if problem := kinds.c_name_problem(name):
+                raise IrError(key, f"split name {problem}")
             _check_mapping(key, f"split {name!r}", split, kinds.SPLIT_REQUIRED)
+            for value in sorted(kinds.SPLIT_REQUIRED):
+                _check_value(key, value, split[value], f"split {name!r}: ")
+    elif kind == kinds.OPTIMIZER:
+        for value in ("lr", "momentum", "weight_decay"):
+            _check_value(key, value, attributes[value])
     elif kind == kinds.LOOP:
         loop_kind = attributes["kind"]
+        if problem := kinds.name_problem("kind", loop_kind):
+            raise IrError(key, problem)
         options = kinds.LOOP_KIND_REQUIRED.get(loop_kind, frozenset())
         _check_mapping(key, f"a {loop_kind!r} loop", attributes, options)
-        if loop_kind == kinds.FINETUNE_LOOP:
+        _check_value(
+            key, "stop_on_non_finite_loss", attributes["stop_on_non_finite_loss"]
+        )
+        if loop_kind == kinds.EPOCH_LOOP:
+            _check_value(key, "epochs", attributes["epochs"])
+        elif loop_kind == kinds.FINETUNE_LOOP:
             _check_stages(key, attributes["stages"])
     elif kind == kinds.QUANT:
         _check_quant_objects(key, attributes["objects"])
@@ -271,15 +318,8 @@ def _check_quant_objects(key: str, objects: object) -> None:
         if obj["kind"] != kinds.SYM:
             continue  # ir2c names the kinds it has no C for
         _check_mapping(key, what, obj, kinds.QUANT_KIND_REQUIRED[kinds.SYM])
-        bits, (low, high) = obj["bits"], kinds.SYM_BITS
-        if not isinstance(bits, int) or isinstance(bits, bool) or not low <= bits <= high:
-            raise IrError(key, f"{what}: bits {bits!r} is not in [{low}, {high}]")
-        if obj["rounding"] not in kinds.SYM_ROUNDINGS:
-            raise IrError(
-                key,
-                f"{what}: rounding {obj['rounding']!r} is not one of "
-                f"{', '.join(kinds.SYM_ROUNDINGS)}",
-            )
+        _check_value(key, "bits", obj["bits"], f"{what}: ")
+        _check_value(key, "rounding", obj["rounding"], f"{what}: ")
 
 
 def _check_stages(key: str, stages: object) -> None:
@@ -287,9 +327,7 @@ def _check_stages(key: str, stages: object) -> None:
         raise IrError(key, "stages must be a non-empty list of stages")
     for i, stage in enumerate(stages, 1):
         _check_mapping(key, f"stage {i}", stage, kinds.STAGE_REQUIRED)
-        epochs = stage["epochs"]
-        if not isinstance(epochs, int) or isinstance(epochs, bool) or epochs < 1:
-            raise IrError(key, f"stage {i}: epochs {epochs!r} is not a positive int")
+        _check_value(key, "epochs", stage["epochs"], f"stage {i}: ")
         if not _all_of(stage["freeze"], str):
             raise IrError(key, f"stage {i}: freeze must be a list of node names")
 
@@ -325,13 +363,21 @@ def _check_split_reference(
 
 
 def _check_model(ir: Ir, key: str) -> None:
-    """``order`` lists every layer node once; each layer's module graph exists."""
+    """One input node; ``order`` lists every layer node once, each named like a C
+    identifier (it prefixes C symbols); every node's training block holds what ir2c
+    reads; each layer's module graph exists."""
     g = ir[key]
     order = g.attributes["order"]
+    for name, node in g.nodes.items():
+        if problem := kinds.name_problem("type", node.attributes.get("type")):
+            raise IrError(key, f"node {name!r} {problem}")
+    inputs = [n for n, node in g.nodes.items() if node.attributes["type"] == "input"]
+    if len(inputs) != 1:
+        raise IrError(key, f"has {len(inputs)} input nodes; a model reads one")
     layers = {
         name
         for name, node in g.nodes.items()
-        if node.attributes.get("type") not in ("input", "output")
+        if node.attributes["type"] not in ("input", "output")
     }
     if not isinstance(order, tuple) or not all(isinstance(n, str) for n in order):
         raise IrError(key, "order must be a list of node names")
@@ -342,12 +388,24 @@ def _check_model(ir: Ir, key: str) -> None:
     if extra := sorted(set(order) - layers):
         raise IrError(key, f"order lists {extra}, which are no layer nodes")
     for name in order:
+        if problem := kinds.c_name_problem(name):
+            raise IrError(f"{key}/{name}", f"node name {problem}")
+    source = inputs[0]
+    _check_training(key, source, g.nodes[source].attributes, kinds.INPUT_TRAINING_REQUIRED)
+    for name in order:
         node = g.nodes[name].attributes
-        if node.get("type") in _NO_MODULE:
-            continue
+        function = node["type"] == "function"
+        _check_training(
+            key,
+            name,
+            node,
+            kinds.FUNCTION_TRAINING_REQUIRED if function else kinds.LAYER_TRAINING_REQUIRED,
+        )
         impl = node.get("implementation")
         if not isinstance(impl, str):
             raise IrError(key, f"node {name!r} has no implementation")
+        if function:
+            continue
         module = f"{key}/{impl}"
         if module not in ir:
             raise IrError(
@@ -359,6 +417,35 @@ def _check_model(ir: Ir, key: str) -> None:
                 key,
                 f"node {name!r} has type {node.get('type')!r}, its module {found!r}",
             )
+
+
+def _check_training(
+    key: str, name: str, node: AttributeMapping, required: frozenset[str]
+) -> None:
+    what = f"node {name!r} training"
+    training = node.get("training")
+    _check_mapping(key, what, training, required)
+    if "inputs" in required and not _all_of(training["inputs"], int):
+        raise IrError(key, f"{what} inputs must be a list of buffer ids")
+    problem = kinds.shape_problem("out_shape", training["out_shape"])
+    if problem is None and "frozen" in required:
+        problem = kinds.bool_problem("frozen", training["frozen"])
+    if problem is None and "odt_type" in required:
+        problem = kinds.name_problem("odt_type", training["odt_type"])
+    if problem is not None:
+        raise IrError(key, f"{what} {problem}")
+
+
+def _check_module(key: str, a: AttributeMapping) -> None:
+    """A module of a type with C has its attributes, each as the C factory takes it."""
+    rules = kinds.MODULE_ATTRIBUTES.get(a["type"])
+    if rules is None:
+        return  # ir2c names a type it has no C for
+    if missing := sorted(rules.keys() - a.keys()):
+        raise IrError(key, f"a {a['type']} module needs {', '.join(missing)}")
+    for attr, rule in rules.items():
+        if problem := rule(attr, a[attr]):
+            raise IrError(key, problem)
 
 
 # --- keep params -------------------------------------------------------------
@@ -414,6 +501,7 @@ def _check_init(key: str, a: AttributeMapping) -> None:
             f"init source {a['init']['source']!r} is not one of "
             f"{', '.join(kinds.INIT_SOURCES)}",
         )
+    _check_value(key, "key_index", a["init"]["key_index"])
 
 
 def _check_keep(key: str, a: AttributeMapping) -> None:
@@ -450,8 +538,10 @@ def _check_keep(key: str, a: AttributeMapping) -> None:
                 f"keep param {name!r} has shape {shape}, the module's attributes "
                 f"give {expected[name]}",
             )
-        if not all(math.isfinite(v) for v in values):
-            raise IrError(key, f"keep param {name!r} holds a value that is not finite")
+        if any(kinds.float32(v) is None for v in values):
+            raise IrError(
+                key, f"keep param {name!r} holds a value that is not a finite float32"
+            )
 
 
 def _check_quant(ir: Ir, key: str, a: AttributeMapping) -> None:
@@ -496,6 +586,23 @@ def _check_one_model(ir: Ir, program: AttributeMapping) -> None:
                 part,
                 f"model names {named!r}, the program's model is {program['model']!r}",
             )
+
+
+def _check_item_shape(ir: Ir, program: AttributeMapping) -> None:
+    """The data's items have the shape the model reads: ``<p>Init`` checks the caller's
+    items against item_shape, the layers were built for the model's input."""
+    model_key, data_key = program["model"], program["data"]
+    model = ir[model_key]
+    (source,) = [
+        n for n, node in model.nodes.items() if node.attributes["type"] == "input"
+    ]
+    expected = model.nodes[source].attributes["training"]["out_shape"][1:]
+    item_shape = ir[data_key].attributes["item_shape"]
+    if item_shape != expected:
+        raise IrError(
+            data_key,
+            f"item_shape {item_shape} differs from {model_key}'s input shape {expected}",
+        )
 
 
 def _parameter_nodes(ir: Ir, model_key: str) -> dict[str, bool]:
@@ -597,7 +704,13 @@ def _check_cross_entropy(ir: Ir, key: str) -> None:
         raise IrError(
             model_key, "needs one output fed by one edge that carries its shape"
         )
-    width = math.prod(edges[0]["shape"][1:])
+    shape = edges[0]["shape"]
+    if len(shape) != 2:
+        # the labels give one class per item; the C cross-entropy reads [N, classes] rows
+        raise IrError(
+            key, f"{kinds.CROSS_ENTROPY} needs {model_key} to output [N, classes], not {shape}"
+        )
+    width = shape[1]
     program = ir[f"{key.split('/', 1)[0]}/program"]
     data_key = program.attributes["data"]
     labels = ir[data_key].attributes["labels"]

@@ -25,13 +25,30 @@ def _graph(nodes=(), edges=(), **attributes) -> cir.DataGraph:
     return g
 
 
+def _training(out_shape: tuple[int, ...], *inputs: int) -> dict:
+    """A node's training block; an input node's has its shape alone."""
+    if not inputs:
+        return {"out_shape": out_shape}
+    return {"out_shape": out_shape, "inputs": inputs, "frozen": False}
+
+
+_FC = {"type": "linear", "implementation": "fc", "training": _training((1, 2), 0)}
+
+
 def _graphs(p: str = "har") -> dict[str, cir.DataGraph]:
     """One complete, valid program: input -> fc -> loss_softmax -> output."""
     model = _graph(
         nodes=(
-            ("x", {"type": "input"}),
-            ("fc", {"type": "linear", "implementation": "fc"}),
-            ("loss_softmax", {"type": "softmax", "implementation": "loss_softmax"}),
+            ("x", {"type": "input", "training": _training((1, 4))}),
+            ("fc", _FC),
+            (
+                "loss_softmax",
+                {
+                    "type": "softmax",
+                    "implementation": "loss_softmax",
+                    "training": _training((1, 2), 1),
+                },
+            ),
             ("output", {"type": "output"}),
         ),
         edges=(
@@ -169,8 +186,11 @@ def _drop(graphs: dict, key: str, attr: str) -> dict:
 
 
 def _fc_node(**attributes) -> dict:
+    """har/model with the node fc's attributes replaced; its training block stays unless
+    ``attributes`` names one."""
     graphs = _graphs()
-    model = graphs["har/model"].add_node("fc", cir.attribute(attributes))
+    node = {"training": _FC["training"]} | attributes
+    model = graphs["har/model"].add_node("fc", cir.attribute(node))
     return graphs | {"har/model": model}
 
 
@@ -290,6 +310,185 @@ def test_validate_refuses_incomplete_part(graphs, where, fragment) -> None:
     message = _refused(graphs)
     assert message.startswith(f"{where}:")
     assert fragment in message
+
+
+def _with_split(**values) -> dict:
+    graphs = _graphs()
+    splits = graphs["har/data"].attributes["splits"]
+    return _with(graphs, "har/data", splits=splits | {"train": splits["train"] | values})
+
+
+def _with_node(name: str, **attributes) -> dict:
+    """har/model with ``attributes`` merged into the node ``name``'s; ``training`` merges
+    into its training block."""
+    graphs = _graphs()
+    node = dict(graphs["har/model"].nodes[name].attributes)
+    if isinstance(attributes.get("training"), dict):
+        attributes["training"] = node["training"] | attributes["training"]
+    model = graphs["har/model"].add_node(name, cir.attribute(node | attributes))
+    return graphs | {"har/model": model}
+
+
+def _renamed_fc(name: str) -> dict:
+    """har/model with the node fc renamed ``name`` (its module keeps the key fc)."""
+    graphs = _graphs()
+    model = _graph(
+        nodes=tuple(
+            (name if n == "fc" else n, dict(node.attributes))
+            for n, node in graphs["har/model"].nodes.items()
+        ),
+        edges=tuple(
+            (name if s == "fc" else s, name if d == "fc" else d, dict(e.attributes))
+            for (s, d), e in graphs["har/model"].edges.items()
+        ),
+        type="module",
+        order=(name, "loss_softmax"),
+    )
+    return graphs | {"har/model": model}
+
+
+def _second_input() -> dict:
+    graphs = _graphs()
+    model = graphs["har/model"].add_node("y", cir.attribute(type="input", training=_training((1, 4))))
+    return graphs | {"har/model": model}
+
+
+def _rank3_head() -> dict:
+    """The model's head writes [N, C, L]: a class index per item cannot label that."""
+    graphs = _with_node("loss_softmax", training={"out_shape": (1, 2, 1)})
+    model = graphs["har/model"]
+    model = model.add_edges(("loss_softmax", "output", cir.attribute(shape=(1, 2, 1))))
+    return graphs | {"har/model": model}
+
+
+_SIZE = f"[1, {2**32 - 1}]"
+
+
+@pytest.mark.parametrize(
+    ("graphs", "where", "reason"),
+    [
+        # program: trainingRngInit takes a uint64_t
+        (_with(_graphs(), "har/program", seed=True), "har/program",
+         f"seed True is not an int in [0, {2**64 - 1}]"),
+        (_with(_graphs(), "har/program", seed=1.5), "har/program",
+         f"seed 1.5 is not an int in [0, {2**64 - 1}]"),
+        (_with(_graphs(), "har/program", seed=-1), "har/program",
+         f"seed -1 is not an int in [0, {2**64 - 1}]"),
+        (_with(_graphs(), "har/program", seed=2**64), "har/program",
+         f"seed {2**64} is not an int in [0, {2**64 - 1}]"),
+        # data: Init checks every item against item_shape, NUM_CLASSES is a size_t
+        (_with(_graphs(), "har/data", item_shape=()), "har/data",
+         f"item_shape () is not a non-empty list of ints in {_SIZE}"),
+        (_with(_graphs(), "har/data", item_shape=(True,)), "har/data",
+         f"item_shape (True,) is not a non-empty list of ints in {_SIZE}"),
+        (_with(_graphs(), "har/data", item_shape=(4.0,)), "har/data",
+         f"item_shape (4.0,) is not a non-empty list of ints in {_SIZE}"),
+        (_with(_graphs(), "har/data", item_shape=(2, 2)), "har/data",
+         "item_shape (2, 2) differs from har/model's input shape (4,)"),
+        (_with(_graphs(), "har/data",
+               labels={"given": "class_index", "as": "one_hot", "classes": True}),
+         "har/data", f"labels classes True is not an int in {_SIZE}"),
+        (_with(_graphs(), "har/data", splits={}), "har/data",
+         "splits must name at least one split"),
+        (_with(_graphs(), "har/data", splits={"tr-ain": _graphs()["har/data"].attributes["splits"]["train"]}),
+         "har/data", "split name 'tr-ain' is not a C identifier"),
+        # dataLoaderInit takes a uint16_t batch
+        (_with_split(batch=True), "har/data", "split 'train': batch True is not an int in [1, 65535]"),
+        (_with_split(batch=0), "har/data", "split 'train': batch 0 is not an int in [1, 65535]"),
+        (_with_split(batch=70000), "har/data",
+         "split 'train': batch 70000 is not an int in [1, 65535]"),
+        (_with_split(batch=1.5), "har/data", "split 'train': batch 1.5 is not an int in [1, 65535]"),
+        (_with_split(shuffle="false"), "har/data", "split 'train': shuffle 'false' is not a bool"),
+        (_with_split(reshuffle_per_epoch=1), "har/data",
+         "split 'train': reshuffle_per_epoch 1 is not a bool"),
+        (_with_split(drop_last=0), "har/data", "split 'train': drop_last 0 is not a bool"),
+        # optimizer: sgdMCreateOptim takes floats
+        (_with(_graphs(), "har/optimizer", lr=-0.05), "har/optimizer",
+         "lr -0.05 is not a finite float32 > 0"),
+        (_with(_graphs(), "har/optimizer", lr="0.05"), "har/optimizer",
+         "lr '0.05' is not a finite float32 > 0"),
+        (_with(_graphs(), "har/optimizer", lr=1e39), "har/optimizer",
+         "lr 1e+39 is not a finite float32 > 0"),
+        (_with(_graphs(), "har/optimizer", lr=1e-50), "har/optimizer",
+         "lr 1e-50 is not a finite float32 > 0"),
+        (_with(_graphs(), "har/optimizer", lr=True), "har/optimizer",
+         "lr True is not a finite float32 > 0"),
+        (_with(_graphs(), "har/optimizer", momentum=-0.5), "har/optimizer",
+         "momentum -0.5 is not a finite float32 >= 0"),
+        (_with(_graphs(), "har/optimizer", weight_decay=float("inf")), "har/optimizer",
+         "weight_decay inf is not a finite float32 >= 0"),
+        # loop: trainingRun takes a size_t epoch count
+        (_with(_graphs(), "har/loop", epochs=0), "har/loop", f"epochs 0 is not an int in {_SIZE}"),
+        (_with(_graphs(), "har/loop", epochs="3"), "har/loop",
+         f"epochs '3' is not an int in {_SIZE}"),
+        (_with(_graphs(), "har/loop", epochs=2**32), "har/loop",
+         f"epochs {2**32} is not an int in {_SIZE}"),
+        (_with(_graphs(), "har/loop", stop_on_non_finite_loss="yes"), "har/loop",
+         "stop_on_non_finite_loss 'yes' is not a bool"),
+        (_with(_graphs(), "har/loop", eval="har/data:train"), "har/loop",
+         "eval names the train split 'har/data:train'; evaluate on another split"),
+        (_with(_graphs(), "har/loop", test="har/data:train"), "har/loop",
+         "test names the train split 'har/data:train'; evaluate on another split"),
+        (_drop(_graphs(), "har/loop", "test"), "har/loop", "a loop graph needs test"),
+        # model
+        (_renamed_fc("fc-1"), "har/model/fc-1", "node name 'fc-1' is not a C identifier"),
+        (_second_input(), "har/model", "has 2 input nodes; a model reads one"),
+        (_with_node("fc", type={"t": "linear"}), "har/model",
+         f"node 'fc' type {cir.attribute(t='linear')!r} is not a name"),
+        (_with(_graphs(), "har/loss", type=("loss",)), "har/loss", "type ('loss',) is not a name"),
+        (_with_node("x", training=5), "har/model", "node 'x' training must be a mapping, not 5"),
+        (_with_node("fc", training={"frozen": "no"}), "har/model",
+         "node 'fc' training frozen 'no' is not a bool"),
+        (_with_node("fc", training={"inputs": (True,)}), "har/model",
+         "node 'fc' training inputs must be a list of buffer ids"),
+        (_with_node("fc", training={"out_shape": (1, 0)}), "har/model",
+         f"node 'fc' training out_shape (1, 0) is not a non-empty list of ints in {_SIZE}"),
+        (_with_node("x", training={"out_shape": "4"}), "har/model",
+         f"node 'x' training out_shape '4' is not a non-empty list of ints in {_SIZE}"),
+        (_fc_node(type="linear", implementation="fc", training={"out_shape": (1, 2)}),
+         "har/model", "node 'fc' training needs frozen, inputs"),
+        # module attributes: the C factories take sizes as size_t
+        (_with(_graphs(), "har/model/fc", in_features="4"), "har/model/fc",
+         f"in_features '4' is not an int in {_SIZE}"),
+        (_with(_graphs(), "har/model/fc", bias=1), "har/model/fc", "bias 1 is not a bool"),
+        (_drop(_graphs(), "har/model/fc", "out_features"), "har/model/fc",
+         "a linear module needs out_features"),
+        (_with(_graphs(), "har/model/loss_softmax", dim=1.0), "har/model/loss_softmax",
+         "dim 1.0 is not an int"),
+        (_with(_graphs(), "har/model/fc", init={"source": "keep", "key_index": True}),
+         "har/model/fc", f"key_index True is not an int in [0, {2**32 - 1}]"),
+        # the C cross-entropy rows are [N, classes]
+        (_rank3_head(), "har/loss",
+         "cross_entropy needs har/model to output [N, classes], not (1, 2, 1)"),
+    ],
+    ids=lambda v: v if isinstance(v, str) and "/" not in v and " " not in v else None,
+)
+def test_validate_refuses_a_value_the_c_cannot_take(graphs, where: str, reason: str) -> None:
+    # the file is external input: every value ir2c writes into C is checked here, so
+    # the generator never meets one the C cannot take
+    assert _refused(graphs) == f"{where}: {reason}"
+
+
+@pytest.mark.parametrize(
+    ("attributes", "reason"),
+    [
+        ({"groups": 0}, f"groups 0 is not an int in {_SIZE}"),
+        ({"kernel_size": (3, 3)},
+         f"kernel_size (3, 3) is not an int, or a list of one int, in {_SIZE}"),
+        ({"padding": (-1,)},
+         f"padding (-1,) is not an int, or a list of one int, in [0, {2**32 - 1}]"),
+        ({"stride": 1.5}, f"stride 1.5 is not an int, or a list of one int, in {_SIZE}"),
+        ({"padding_mode": 0}, "padding_mode 0 is not a name"),
+    ],
+)
+def test_validate_refuses_a_conv1d_attribute_the_c_cannot_take(attributes, reason) -> None:
+    graphs = _conv1d(_weight(2, 2, 3))
+    assert _refused(_with(graphs, "har/model/fc", **attributes)) == f"har/model/fc: {reason}"
+
+
+def test_validate_accepts_a_conv1d_padding_string() -> None:
+    # 'same' is a valid torch2ir value; ir2c names it as having no C emitter
+    validate(Ir(_with(_conv1d(_weight(2, 2, 3)), "har/model/fc", padding="same")))
 
 
 def test_validate_refuses_program_name_of_a_framework_type() -> None:
@@ -446,14 +645,15 @@ def test_validate_refuses_value_of_wrong_type(graphs, where, fragment) -> None:
     assert fragment in message
 
 
-def test_validate_refuses_nonfinite_keep_value() -> None:
+@pytest.mark.parametrize("value", [float("nan"), 1e39, 2**1100])
+def test_validate_refuses_a_keep_value_float32_cannot_hold(value) -> None:
     params = {
-        "weight": {"shape": (2, 4), "values": (0.0,) * 7 + (float("nan"),)},
+        "weight": {"shape": (2, 4), "values": (0.0,) * 7 + (value,)},
         "bias": {"shape": (2,), "values": (0.5, -0.25)},
     }
-    message = _refused(_with(_graphs(), "har/model/fc", params=params))
-    assert message.startswith("har/model/fc:")
-    assert "finite" in message
+    assert _refused(_with(_graphs(), "har/model/fc", params=params)) == (
+        "har/model/fc: keep param 'weight' holds a value that is not a finite float32"
+    )
 
 
 _SYM8 = {"kind": "SYM", "bits": 8, "rounding": "HALF_AWAY"}
@@ -486,7 +686,7 @@ def test_validate_accepts_a_quantized_node() -> None:
          "object 'sym8' needs rounding"),
         (_quantized(objects={"for": _SYM8}), "har/quant", "object name 'for' is a C keyword"),
         (_quantized(objects={"sym8": _SYM8 | {"bits": 16}}), "har/quant",
-         "object 'sym8': bits 16 is not in [2, 12]"),
+         "object 'sym8': bits 16 is not an int in [2, 12]"),
         (_quantized(objects={"sym8": _SYM8 | {"rounding": "SR_HALF_AWAY"}}), "har/quant",
          "object 'sym8': rounding 'SR_HALF_AWAY' is not one of HALF_AWAY, HALF_EVEN"),
         (_with(_quantized(), "har/model/fc", quant={"weight": "sym8"}), "har/model/fc",
@@ -504,7 +704,7 @@ def test_validate_accepts_a_quantized_node() -> None:
         (_quantized(objects={"sym8": _SYM8 | {"kind": {"k": "SYM"}}}), "har/quant",
          f"object 'sym8': kind must be a name, not {cir.attribute(k='SYM')!r}"),
         (_quantized(objects={"sym8": _SYM8 | {"bits": "8"}}), "har/quant",
-         "object 'sym8': bits '8' is not in [2, 12]"),
+         "object 'sym8': bits '8' is not an int in [2, 12]"),
         (_quantized(objects={"sym8": _SYM8 | {"rounding": {"mode": "HALF_AWAY"}}}), "har/quant",
          f"object 'sym8': rounding {cir.attribute(mode='HALF_AWAY')!r} is not one of "
          "HALF_AWAY, HALF_EVEN"),

@@ -1,5 +1,5 @@
 """The builders: describe a whole training program (model, data, loss, optimizer,
-loop) in Python and get its program IR (spec section 5).
+loop) in Python and get its program IR, validated.
 
     p = b.Program("har", seed=42)
     net = p.model("model", HarModel(), input_shape=(9, 128))

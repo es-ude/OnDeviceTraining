@@ -1,7 +1,8 @@
-"""``Program``: turns a PyTorch model and the part specs into one program's graphs
-(spec sections 4.2 and 5). Every refusal names the program key it concerns."""
+"""``Program``: turns a PyTorch model and the part specs into one program's graphs.
+Every refusal names the program key it concerns. A value is refused with the predicates
+``validate`` checks it with (``odt.ir.kinds``), as soon as the part holding it is set;
+what needs the whole program is left to ``finish``, which validates."""
 
-import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Literal
@@ -28,21 +29,13 @@ _F = cir.DefaultIrFactory()
 
 # the program's part keys; a model key must not shadow one
 _PART_KEYS = ("program", "quant", "loss", "optimizer", "data", "loop")
-_BATCH_MAX = 0xFFFF  # dataLoaderInit takes a uint16_t batch size
-_SEED_MAX = 2**64 - 1  # trainingRngInit takes a uint64_t seed
 _KEEP_PARAMS = ("weight", "bias")  # what layerLoadWeights writes
 
 
-def _is_int(value: object) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool)
-
-
-def _is_real(value: object) -> bool:
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-    )
+def _refuse(where: str, name: str, value: object, prefix: str = "") -> None:
+    """Refuse ``value`` as the IR value ``name`` by validate's own rule."""
+    if problem := kinds.value_problem(name, value):
+        raise IrError(where, prefix + problem)
 
 
 @dataclass(frozen=True)
@@ -128,15 +121,8 @@ class ModelHandle:
                 )
             if not isinstance(setting, SymSpec):
                 raise IrError(where, f"quantize takes a b.sym(...) setting, not {setting!r}")
-            low, high = kinds.SYM_BITS
-            if not _is_int(setting.bits) or not low <= setting.bits <= high:
-                raise IrError(where, f"sym bits {setting.bits!r} is not in [{low}, {high}]")
-            if setting.rounding not in kinds.SYM_ROUNDINGS:
-                raise IrError(
-                    where,
-                    f"sym rounding {setting.rounding!r} is not one of "
-                    f"{', '.join(kinds.SYM_ROUNDINGS)}",
-                )
+            _refuse(where, "bits", setting.bits, "sym ")
+            _refuse(where, "rounding", setting.rounding, "sym ")
         for name, setting in spec.items():
             self._quant[self._graph.nodes[name].attributes["implementation"]] = setting
 
@@ -265,8 +251,7 @@ class Program:
     def __init__(self, name: str, seed: int) -> None:
         if problem := kinds.program_name_problem(name):
             raise IrError(f"{name}/program", f"program name {problem}")
-        if not _is_int(seed) or not 0 <= seed <= _SEED_MAX:
-            raise IrError(f"{name}/program", f"seed {seed!r} is not a uint64 value")
+        _refuse(f"{name}/program", "seed", seed)
         self.name = name
         self.seed = seed
         self._model: ModelHandle | None = None
@@ -339,26 +324,17 @@ class Program:
         Every split drops a short last batch (``dropLast``), as train_c.c does."""
         where = self._key("data")
         self._once("data", self._data)
-        shape = spec.item_shape
-        if not shape or not all(_is_int(d) and d > 0 for d in shape):
-            raise IrError(where, f"item_shape {shape} is not a tuple of positive ints")
-        classes = spec.labels.classes
-        if not _is_int(classes) or classes < 1:
-            raise IrError(where, f"labels need a positive class count, not {classes!r}")
+        _refuse(where, "item_shape", spec.item_shape)
+        _refuse(where, "classes", spec.labels.classes, "labels ")
         if not spec.splits or len(set(spec.splits)) != len(spec.splits):
             raise IrError(where, f"splits {spec.splits} must be distinct and non-empty")
         for split in spec.splits:
             # a split becomes a field of the generated <p>Data_t
             if problem := kinds.c_name_problem(split):
                 raise IrError(where, f"split name {problem}")
-        if not _is_int(batch) or not 1 <= batch <= _BATCH_MAX:
-            raise IrError(where, f"batch {batch!r} is not in [1, {_BATCH_MAX}]")
-        for flag, value in (
-            ("shuffle", shuffle),
-            ("reshuffle_per_epoch", reshuffle_per_epoch),
-        ):
-            if not isinstance(value, bool):
-                raise IrError(where, f"{flag} must be a bool, not {value!r}")
+        _refuse(where, "batch", batch)
+        _refuse(where, "shuffle", shuffle)
+        _refuse(where, "reshuffle_per_epoch", reshuffle_per_epoch)
         # reshuffling an unshuffled loader is meaningless; the default must not
         # turn a plain shuffle=False into a contradiction
         reshuffle = shuffle and reshuffle_per_epoch
@@ -394,12 +370,8 @@ class Program:
         where = self._key("optimizer")
         self._once("optimizer", self._optimizer)
         self._check_model(where, spec.model)
-        if not _is_real(spec.lr) or spec.lr <= 0:
-            raise IrError(where, f"lr {spec.lr!r} is not a finite positive number")
-        for name in ("momentum", "weight_decay"):
-            value = getattr(spec, name)
-            if not _is_real(value) or value < 0:
-                raise IrError(where, f"{name} {value!r} is not a finite number >= 0")
+        for name in ("lr", "momentum", "weight_decay"):
+            _refuse(where, name, getattr(spec, name))
         self._optimizer = spec
 
     def loop(self, spec: EpochLoopSpec | FinetuneLoopSpec) -> None:
@@ -408,16 +380,12 @@ class Program:
         where = self._key("loop")
         self._once("loop", self._loop)
         if isinstance(spec, EpochLoopSpec):
-            if not _is_int(spec.epochs) or spec.epochs < 1:
-                raise IrError(where, f"epochs {spec.epochs!r} is not a positive int")
+            _refuse(where, "epochs", spec.epochs)
         else:
             if not spec.stages:
                 raise IrError(where, "a finetune loop needs at least one stage")
             for i, stage in enumerate(spec.stages, 1):
-                if not _is_int(stage.epochs) or stage.epochs < 1:
-                    raise IrError(
-                        where, f"stage {i}: epochs {stage.epochs!r} is not a positive int"
-                    )
+                _refuse(where, "epochs", stage.epochs, f"stage {i}: ")
                 for name in set(stage.freeze):
                     if stage.freeze.count(name) > 1:
                         raise IrError(where, f"stage {i} freezes {name!r} twice")
@@ -456,21 +424,7 @@ class Program:
             self._optimizer,
             self._loop,
         )
-        if data.spec.item_shape != model.input_shape:
-            raise IrError(
-                self._key("data"),
-                f"item_shape {data.spec.item_shape} differs from {model.key}'s input "
-                f"shape {model.input_shape}",
-            )
         train = self._train_split(data, loop)
-        for role, ref in (("eval", loop.eval), ("test", loop.test)):
-            # trainingRun needs distinct loaders, and an evaluated split read with
-            # the train batch and shuffle would not be read in order
-            if ref == loop.train:
-                raise IrError(
-                    self._key("loop"),
-                    f"{role} names the train split {ref!r}; evaluate on another split",
-                )
         graphs = model._graphs()
 
         def part(key: str, **attributes) -> None:
@@ -525,9 +479,7 @@ class Program:
                 for s in data.spec.splits
             },
         )
-        refs = {
-            k: v for k, v in (("eval", loop.eval), ("test", loop.test)) if v is not None
-        }
+        refs = {"test": loop.test} | ({} if loop.eval is None else {"eval": loop.eval})
         if isinstance(loop, EpochLoopSpec):
             kind = {"kind": kinds.EPOCH_LOOP, "epochs": loop.epochs}
         else:

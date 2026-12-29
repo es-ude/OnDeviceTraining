@@ -238,6 +238,9 @@ def _maxpool1d(n: NodeView) -> LayerC:
     _require(n, "ceil_mode", not a["ceil_mode"])
     _require(n, "return_indices", not a["return_indices"])
     _require(n, "padding", _one(a["padding"]) == 0)
+    if len(n.in_shape) != 3:
+        shape = ", ".join(str(d) for d in n.in_shape)
+        raise Ir2cError(n.where, f"reads [{shape}]; a maxpool1d reads [N, C, L]")
     _, channels, length = n.in_shape  # the factory sizes its argmax buffer from these
     fields: list[tuple[str, int | c.Expr]] = [
         ("kernelSize", _one(a["kernel_size"])),
@@ -277,17 +280,25 @@ def _softmax(n: NodeView) -> LayerC:
 
 
 def _function(n: NodeView) -> LayerC:
-    # the tracer admits one function, the ADD of a residual connection (x + y), and
-    # has checked that its operands share one shape: the C ADD does not broadcast
-    odt_type = n.training["odt_type"]
-    if odt_type != "ADD":
-        raise Ir2cError(n.where, f"function {odt_type!r} has no C emitter (supported: ADD)")
+    # arity has refused every function but the ADD of a residual connection (x + y), whose
+    # operands the tracer has checked share one shape: the C ADD does not broadcast
     return LayerC("AddApi.h", c.Call("addLayerInit", (LQ,)), "freeAddLayer")
 
 
-def arity(type_name: str) -> int:
-    """How many buffers a node of this IR type reads: an ADD two, a layer one."""
-    return 2 if type_name == "function" else 1
+# the functions ir2c emits, with the buffers each reads
+_FUNCTIONS = {"ADD": 2}
+
+
+def arity(where: str, type_name: str, training: Mapping[str, object]) -> int:
+    """How many buffers a node reads: a layer one, a function as many as its name says.
+    Refuses a function ir2c has no C for, before its buffers are counted."""
+    if type_name != "function":
+        return 1
+    odt_type = training["odt_type"]
+    if odt_type not in _FUNCTIONS:
+        raise Ir2cError(where, f"function {odt_type!r} has no C emitter "
+                               f"(supported: {', '.join(_FUNCTIONS)})")
+    return _FUNCTIONS[odt_type]
 
 
 EMITTERS: dict[str, Callable[[NodeView], LayerC]] = {

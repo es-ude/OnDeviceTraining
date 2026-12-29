@@ -1,4 +1,4 @@
-"""IR program -> C syntax tree -> ``<p>.h`` and ``<p>.c`` (spec section 7).
+"""IR program -> C syntax tree -> ``<p>.h`` and ``<p>.c``.
 
 The generated pair is a whole training program on the C framework, FLOAT32 but for the
 nodes the IR quantizes: one caller-owned ``<p>_t`` holds an instance's layers, its wiring
@@ -140,10 +140,13 @@ def _nodes(ir: Ir, model_key: str) -> tuple[NodeView, ...]:
         if (other := stems.setdefault(stem, name)) != name:
             raise Ir2cError(where, f"its C stem {stem!r} is node {other!r}'s too")
         inputs = tuple(node["training"]["inputs"])
-        if len(inputs) != arity(node["type"]):
-            kind = "an ADD" if node["type"] == "function" else f"a {node['type']}"
-            raise Ir2cError(where, f"reads {_plural(len(inputs), 'buffer')}; {kind} node "
-                                   f"reads {arity(node['type'])}")
+        reads = arity(where, node["type"], node["training"])
+        if len(inputs) != reads:
+            # a function by its name (ADD), a layer by its IR type
+            kind = node["training"]["odt_type"] if node["type"] == "function" else node["type"]
+            article = "an" if kind[0].lower() in "aeiou" else "a"
+            raise Ir2cError(where, f"reads {_plural(len(inputs), 'buffer')}; {article} {kind} "
+                                   f"node reads {reads}")
         for buffer in inputs:
             if not 0 <= buffer <= j:
                 raise Ir2cError(where, f"reads buffer {buffer}, which is not produced before "
@@ -230,8 +233,6 @@ def _read(ir: Ir, program: str) -> _Program:
     if loop["kind"] not in LOOPS:
         raise Ir2cError(loop_key, f"kind {loop['kind']!r} has no C emitter yet "
                                   f"(supported: {', '.join(sorted(LOOPS))})")
-    if "test" not in loop:
-        raise Ir2cError(loop_key, f"names no test split; {program}Evaluate reports one")
     roles = {r: loop[r].rpartition(":")[2] for r in _ROLES if r in loop}
     splits = []
     for name in dict.fromkeys(roles.values()):  # distinct, in role order

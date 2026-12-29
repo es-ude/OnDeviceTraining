@@ -2,6 +2,7 @@
 that must match examples/har_classifier/train_c.c and train_c_residual.c, and the IRs the
 generator refuses."""
 
+import json
 import os
 import re
 from collections import OrderedDict
@@ -89,10 +90,26 @@ def test_cli_reads_a_saved_ir_into_the_golden(name: str, tmp_path: Path) -> None
         assert written == (GOLDENS / f"{name}.{suffix}").read_text()
 
 
-def test_cli_reports_a_refusal_without_a_traceback(tmp_path: Path, capsys) -> None:
-    tiny_ir(Tiny(), test_split=False).save(tmp_path / "tiny.ir.json")
-    assert main([str(tmp_path / "tiny.ir.json"), "--out", str(tmp_path)]) == 2
-    assert capsys.readouterr().err.startswith("ir2c: tiny/loop: ")
+@pytest.mark.parametrize(
+    ("graph", "attribute", "value", "message"),
+    [
+        ("tiny/loop", "epochs", "3", f"tiny/loop: epochs '3' is not an int in [1, {2**32 - 1}]"),
+        ("tiny/program", "seed", 1.5, f"tiny/program: seed 1.5 is not an int in [0, {2**64 - 1}]"),
+        ("tiny/optimizer", "lr", 1e39, "tiny/optimizer: lr 1e+39 is not a finite float32 > 0"),
+    ],
+)
+def test_cli_reports_a_hand_edited_value_without_a_traceback(
+    graph: str, attribute: str, value, message: str, tmp_path: Path, capsys
+) -> None:
+    # the file is external input: a value the C cannot take is refused before any C is
+    # written, not met by the generator
+    path = tmp_path / "tiny.ir.json"
+    tiny_ir(Tiny()).save(path)
+    document = json.loads(path.read_text())
+    document["graphs"][graph]["attributes"][attribute] = value
+    path.write_text(json.dumps(document))
+    assert main([str(path), "--out", str(tmp_path)]) == 2
+    assert capsys.readouterr().err == f"ir2c: {message}\n"
     assert not (tmp_path / "tiny").exists()
 
 
@@ -308,9 +325,42 @@ def test_refuses_a_function_other_than_add() -> None:
     assert str(err.value) == "residual/model/add: function 'MUL' has no C emitter (supported: ADD)"
 
 
-def test_refuses_a_loop_without_a_test_split() -> None:
-    with pytest.raises(Ir2cError, match="^tiny/loop: .*test split"):
-        generate(tiny_ir(Tiny(), test_split=False), "tiny")
+def test_refuses_a_function_other_than_add_before_counting_its_buffers() -> None:
+    # the arity of a function is its name's: a MUL reading one buffer is no ADD short of one
+    ir = _with_inputs(tiny_ir(TinyResidual(), name="residual"), "residual", "add", (3,))
+    model = ir["residual/model"]
+    add = model.nodes["add"].attributes
+    training = add["training"] | cir.attribute(odt_type="MUL")
+    graphs = dict(ir)
+    graphs["residual/model"] = model.add_node("add", add | cir.attribute(training=training))
+    with pytest.raises(Ir2cError) as err:
+        generate(Ir(graphs), "residual")
+    assert str(err.value) == "residual/model/add: function 'MUL' has no C emitter (supported: ADD)"
+
+
+class _Pooled(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.conv = nn.Conv1d(2, 3, kernel_size=3, padding=1)
+        self.pool = nn.MaxPool1d(2)
+        self.flatten = nn.Flatten()
+        self.fc = nn.Linear(6, 2)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.fc(self.flatten(self.pool(self.conv(x))))
+
+
+def test_refuses_a_maxpool_over_an_input_of_another_rank() -> None:
+    # the C MaxPool1d sizes its argmax buffer from the [N, C, L] its producer writes
+    ir = tiny_ir(_Pooled())
+    model = ir["tiny/model"]
+    conv = model.nodes["conv"].attributes
+    training = conv["training"] | cir.attribute(out_shape=(1, 12))
+    graphs = dict(ir)
+    graphs["tiny/model"] = model.add_node("conv", conv | cir.attribute(training=training))
+    with pytest.raises(Ir2cError) as err:
+        generate(Ir(graphs), "tiny")
+    assert str(err.value) == "tiny/model/pool: reads [1, 12]; a maxpool1d reads [N, C, L]"
 
 
 def test_loop_without_eval_trains_without_evaluation() -> None:
@@ -551,7 +601,7 @@ def test_har_ft_build_matches_train_c_finetune() -> None:
         ("all", "stages must be a non-empty list of stages"),
         ((), "stages must be a non-empty list of stages"),
         (({"epochs": 1},), "stage 1 needs freeze"),
-        (({"epochs": 0, "freeze": ()},), "stage 1: epochs 0 is not a positive int"),
+        (({"epochs": 0, "freeze": ()},), f"stage 1: epochs 0 is not an int in [1, {2**32 - 1}]"),
         (({"epochs": 1, "freeze": ("conv", 3)},), "stage 1: freeze must be a list of node names"),
     ],
 )

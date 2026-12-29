@@ -44,7 +44,7 @@ class EpochLoopSpec:
     epochs: int
     train: str
     eval: str | None
-    test: str | None
+    test: str
 
 
 @dataclass(frozen=True)
@@ -58,7 +58,7 @@ class FinetuneLoopSpec:
     stages: tuple[StageSpec, ...]
     train: str
     eval: str | None
-    test: str | None
+    test: str
 
 
 @dataclass(frozen=True)
@@ -121,10 +121,10 @@ def sym(bits: int, rounding: str = kinds.SYM_DEFAULT_ROUNDING) -> SymSpec:
 
 
 def epoch_loop(
-    epochs: int, train: str, eval: str | None = None, test: str | None = None
+    epochs: int, train: str, *, test: str, eval: str | None = None
 ) -> EpochLoopSpec:
-    """One ``trainingRun`` over ``epochs``, evaluated on ``eval`` after each epoch;
-    ``test`` is the split ``<p>Evaluate`` reports. Splits are ``DataHandle``
+    """One ``trainingRun`` over ``epochs``, evaluated on ``eval`` (if given) after each
+    epoch; ``test`` is the split ``<p>Evaluate`` reports. Splits are ``DataHandle``
     references such as ``data.train``."""
     return EpochLoopSpec(epochs, train, eval, test)
 
@@ -142,10 +142,11 @@ def stage(epochs: int, freeze: tuple[str, ...] = ()) -> StageSpec:
 def finetune_loop(
     stages: "list[StageSpec] | tuple[StageSpec, ...]",
     train: str,
+    *,
+    test: str,
     eval: str | None = None,
-    test: str | None = None,
 ) -> FinetuneLoopSpec:
-    """One ``trainingRun`` per stage, evaluated on ``eval`` after each epoch. Between
+    """One ``trainingRun`` per stage, evaluated on ``eval`` (if given) after each epoch. Between
     two stages the C program rebuilds the model with the next stage's frozen nodes
     (freezing is a create-time flag) and carries every weight over in memory; each
     stage gets a new optimizer, the rng and the loaders run on. ``test`` is the split

@@ -2,10 +2,14 @@
 
 Builders write these attributes and ``validate`` checks them, so the tables here
 are the one place both sides read. Module graphs (``<p>/<model>/<module>``) carry
-torch2ir's module types and are not listed: they are found through the model.
+torch2ir's module types and are found through the model; ``MODULE_ATTRIBUTES`` lists
+the attributes of the types that have C.
 """
 
+import math
 import re
+import struct
+from collections.abc import Callable
 
 PROGRAM = "program"
 MODULE = "module"
@@ -35,8 +39,8 @@ REQUIRED: dict[str, frozenset[str]] = {
         }
     ),
     DATASET: frozenset({"item_shape", "labels", "splits"}),
-    # eval and test are optional: a builder stores no value instead of None
-    LOOP: frozenset({"kind", "train", "stop_on_non_finite_loss"}),
+    # eval is optional: a builder stores no value instead of None
+    LOOP: frozenset({"kind", "train", "test", "stop_on_non_finite_loss"}),
 }
 
 # what a part's nested values and kind-specific options need; validate checks them
@@ -81,8 +85,8 @@ ONE_HOT = "one_hot"  # dataset labels.as: the C side trains on one-hot rows
 FLOAT32 = "FLOAT32"  # quant default, optimizer state_q and update_math
 SR_HALF_AWAY = "SR_HALF_AWAY"  # the C optimizers' write-back rounding default
 
-# the quant part's objects and a module's quant annotation (spec 4.2): an object is a
-# storage format the annotations name; v1 has packed symmetric (SYM) objects only
+# the quant part's objects and a module's quant annotation: an object is a storage format
+# the annotations name; v1 has packed symmetric (SYM) objects only
 GEMM_TYPES = ("conv1d", "linear")  # the module types a quant annotation may sit on
 SYM = "SYM"  # quant object kind
 QUANT_OBJECT_REQUIRED = frozenset({"kind"})
@@ -100,13 +104,170 @@ NODE_QUANT_REQUIRED = frozenset({"forward_math", "weight", "wires", "grads"})
 SYM_INT32 = "SYM_INT32"  # quant forward_math: the SYM_INT32 arithmetic
 F32 = "f32"  # quant wires and grads: FLOAT32 storage
 
-# a loop kind's options (section 6)
+# a loop kind's options
 LOOP_KIND_REQUIRED: dict[str, frozenset[str]] = {
     EPOCH_LOOP: frozenset({"epochs"}),
     FINETUNE_LOOP: frozenset({"stages"}),
 }
 # one stage of a finetune loop: its epochs and the model nodes it trains frozen
 STAGE_REQUIRED = frozenset({"epochs", "freeze"})
+
+# a model node's training block: the shape it writes (batch dimension first), and for a
+# layer node the buffers it reads (0 the input, j + 1 the output of order[j]) and whether
+# its parameters train; a function node also names its function (odt_type, e.g. ADD)
+INPUT_TRAINING_REQUIRED = frozenset({"out_shape"})
+LAYER_TRAINING_REQUIRED = frozenset({"out_shape", "inputs", "frozen"})
+FUNCTION_TRAINING_REQUIRED = LAYER_TRAINING_REQUIRED | {"odt_type"}
+
+
+# --- values ------------------------------------------------------------------------
+# What a value must be for the C type it becomes. validate checks every value with these,
+# and the builders refuse with the same predicates as early as they can. A bool is no
+# number here: JSON keeps them apart, and C would read True as 1.
+
+UINT16_MAX = 2**16 - 1
+SIZE_MAX = 2**32 - 1  # size_t on a 32-bit MCU, the narrowest target
+UINT64_MAX = 2**64 - 1
+
+
+def is_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def float32(value: object) -> float | None:
+    """``value`` as the C float it becomes, or None for a non-number and for a value
+    float32 cannot hold finitely (1e39 overflows; 1e-50 is a finite 0)."""
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    try:
+        rounded = struct.unpack("f", struct.pack("f", float(value)))[0]
+    except OverflowError:  # an int beyond float64, or a float beyond float32
+        return None
+    return rounded if math.isfinite(rounded) else None
+
+
+def int_problem(what: str, value: object, low: int, high: int) -> str | None:
+    if is_int(value) and low <= value <= high:
+        return None
+    return f"{what} {value!r} is not an int in [{low}, {high}]"
+
+
+def bool_problem(what: str, value: object) -> str | None:
+    return None if isinstance(value, bool) else f"{what} {value!r} is not a bool"
+
+
+def name_problem(what: str, value: object) -> str | None:
+    return None if isinstance(value, str) else f"{what} {value!r} is not a name"
+
+
+def shape_problem(what: str, value: object) -> str | None:
+    """A non-empty list (a tuple once loaded) of extents, each a size_t > 0."""
+    if isinstance(value, tuple) and value and all(
+        is_int(d) and 1 <= d <= SIZE_MAX for d in value
+    ):
+        return None
+    return f"{what} {value!r} is not a non-empty list of ints in [1, {SIZE_MAX}]"
+
+
+def _float32_above(low: float, sign: str) -> Callable[[str, object], str | None]:
+    def problem(what: str, value: object) -> str | None:
+        x = float32(value)
+        if x is not None and (x > low if sign == ">" else x >= low):
+            return None
+        return f"{what} {value!r} is not a finite float32 {sign} {low:g}"
+
+    return problem
+
+
+def _sizes(low: int) -> Callable[[str, object], str | None]:
+    return lambda what, value: int_problem(what, value, low, SIZE_MAX)
+
+
+def _size1(low: int) -> Callable[[str, object], str | None]:
+    """torch2ir stores some 1d sizes as plain ints and others as 1-tuples."""
+
+    def problem(what: str, value: object) -> str | None:
+        inner = value[0] if isinstance(value, tuple) and len(value) == 1 else value
+        if is_int(inner) and low <= inner <= SIZE_MAX:
+            return None
+        return f"{what} {value!r} is not an int, or a list of one int, in [{low}, {SIZE_MAX}]"
+
+    return problem
+
+
+def _any_int(what: str, value: object) -> str | None:
+    return None if is_int(value) else f"{what} {value!r} is not an int"
+
+
+def _one_of(options: tuple[str, ...]) -> Callable[[str, object], str | None]:
+    return lambda what, value: (
+        None if value in options else f"{what} {value!r} is not one of {', '.join(options)}"
+    )
+
+
+def _conv_padding(what: str, value: object) -> str | None:
+    # a padding string ('same', 'valid') is a value ir2c names as having no C
+    return None if isinstance(value, str) else _size1(0)(what, value)
+
+
+# value name -> its rule; the name is the attribute's, and the message's subject
+VALUES: dict[str, Callable[[str, object], str | None]] = {
+    "seed": lambda what, value: int_problem(what, value, 0, UINT64_MAX),  # trainingRngInit
+    "item_shape": shape_problem,
+    "classes": _sizes(1),
+    "batch": lambda what, value: int_problem(what, value, 1, UINT16_MAX),  # dataLoaderInit
+    "shuffle": bool_problem,
+    "reshuffle_per_epoch": bool_problem,
+    "drop_last": bool_problem,
+    "lr": _float32_above(0.0, ">"),
+    "momentum": _float32_above(0.0, ">="),
+    "weight_decay": _float32_above(0.0, ">="),
+    "epochs": _sizes(1),  # trainingRun's numberOfEpochs
+    "stop_on_non_finite_loss": bool_problem,
+    "key_index": _sizes(0),  # trainingRngInitKey's layerIndex
+    "bits": lambda what, value: int_problem(what, value, *SYM_BITS),
+    "rounding": _one_of(SYM_ROUNDINGS),
+}
+
+
+def value_problem(name: str, value: object) -> str | None:
+    """Why ``value`` cannot be the IR value ``name``, or None when it can."""
+    return VALUES[name](name, value)
+
+
+# module type -> its attributes as torch2ir writes them, for the types with C; the C
+# factories take every size as a size_t
+MODULE_ATTRIBUTES: dict[str, dict[str, Callable[[str, object], str | None]]] = {
+    "conv1d": {
+        "in_channels": _sizes(1),
+        "out_channels": _sizes(1),
+        "kernel_size": _size1(1),
+        "stride": _size1(1),
+        "padding": _conv_padding,
+        "dilation": _size1(1),
+        "groups": _sizes(1),
+        "bias": bool_problem,
+        "padding_mode": name_problem,
+    },
+    "linear": {"in_features": _sizes(1), "out_features": _sizes(1), "bias": bool_problem},
+    "maxpool1d": {
+        "kernel_size": _size1(1),
+        "stride": _size1(1),
+        "padding": _size1(0),
+        "dilation": _size1(1),
+        "ceil_mode": bool_problem,
+        "return_indices": bool_problem,
+    },
+    "avgpool1d": {
+        "kernel_size": _size1(1),
+        "stride": _size1(1),
+        "padding": _size1(0),
+        "ceil_mode": bool_problem,
+    },
+    "flatten": {"start_dim": _any_int, "end_dim": _any_int},
+    "softmax": {"dim": _any_int},
+    "relu": {},
+}
 
 # C17 and C23 keywords; no C standard is pinned, and gcc 15 defaults to C23
 C_KEYWORDS = frozenset(

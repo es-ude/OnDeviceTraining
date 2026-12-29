@@ -183,7 +183,7 @@ def test_finish_refuses_nonfinite_keep_weight() -> None:
     with torch.no_grad():
         module.fc.weight[2, 5] = math.nan
     p = _har(module)
-    with pytest.raises(IrError, match="^har/model/fc: .*not finite"):
+    with pytest.raises(IrError, match="^har/model/fc: .*not a finite float32$"):
         p.finish()
 
 
@@ -237,7 +237,7 @@ def _program_with(loop=None, quantize=None, **data) -> b.Program:
     )
     p.loss(b.cross_entropy(net))
     p.optimizer(b.sgd(net, lr=0.01, momentum=0.9))
-    p.loop(loop(split) if loop else b.epoch_loop(epochs=1, train=split.train))
+    p.loop(loop(split) if loop else b.epoch_loop(epochs=1, train=split.train, test=split.test))
     return p
 
 
@@ -246,7 +246,7 @@ def test_finish_refuses_evaluating_on_the_train_split(role: str) -> None:
     # trainingRun needs distinct loaders; the eval split would also inherit the
     # train batch and shuffle
     p = _program_with(
-        lambda d: b.epoch_loop(epochs=1, train=d.train, **{role: d.train})
+        lambda d: b.epoch_loop(epochs=1, train=d.train, **({"test": d.test} | {role: d.train}))
     )
     with pytest.raises(IrError, match=f"^har/loop: {role} names the train split"):
         p.finish()
@@ -298,14 +298,14 @@ def test_finetune_refuses_unknown_freeze_node(freeze: tuple[str, ...], reason: s
     ("stages", "reason"),
     [
         ((), "a finetune loop needs at least one stage"),
-        ((b.stage(epochs=0),), "stage 1: epochs 0 is not a positive int"),
+        ((b.stage(epochs=0),), f"stage 1: epochs 0 is not an int in \\[1, {2**32 - 1}\\]"),
         ((b.stage(epochs=1, freeze=("fc", "fc")),), "stage 1 freezes 'fc' twice"),
     ],
 )
 def test_finetune_refuses_bad_stages(stages, reason: str) -> None:
     p = b.Program("har", seed=42)
     with pytest.raises(IrError, match=f"^har/loop: {reason}$"):
-        p.loop(b.finetune_loop(stages=stages, train="har/data:train"))
+        p.loop(b.finetune_loop(stages=stages, train="har/data:train", test="har/data:test"))
 
 
 def test_finetune_refuses_a_stage_that_freezes_every_parameter_layer() -> None:
@@ -328,6 +328,14 @@ def test_epoch_loop_refuses_a_model_frozen_everywhere() -> None:
         p.finish()
 
 
+def test_loops_take_a_test_split() -> None:
+    # <p>Evaluate reports the test split: ir2c has no C for a loop without one
+    with pytest.raises(TypeError, match="'test'"):
+        b.epoch_loop(epochs=1, train="har/data:train")
+    with pytest.raises(TypeError, match="'test'"):
+        b.finetune_loop([b.stage(epochs=1)], train="har/data:train")
+
+
 def test_stage_refuses_a_string_freeze() -> None:
     with pytest.raises(TypeError, match="not the string 'conv1'"):
         b.stage(epochs=2, freeze="conv1")
@@ -341,7 +349,7 @@ def test_a_model_without_parameter_layers_is_valid() -> None:
     data = p.data(b.dataset(item_shape=(1, 6), labels=b.class_index(6)), batch=2)
     p.loss(b.cross_entropy(net))
     p.optimizer(b.sgd(net, lr=0.01))
-    p.loop(b.epoch_loop(epochs=1, train=data.train))
+    p.loop(b.epoch_loop(epochs=1, train=data.train, test=data.test))
     validate(p.finish())
 
 
@@ -385,8 +393,8 @@ def test_quantize_refuses_an_unknown_node() -> None:
 @pytest.mark.parametrize(
     ("spec", "reason"),
     [
-        (b.sym(1), "bits 1 is not in [2, 12]"),
-        (b.sym(13), "bits 13 is not in [2, 12]"),
+        (b.sym(1), "bits 1 is not an int in [2, 12]"),
+        (b.sym(13), "bits 13 is not an int in [2, 12]"),
         (b.sym(8, "SR_HALF_AWAY"), "rounding 'SR_HALF_AWAY' is not one of HALF_AWAY, HALF_EVEN"),
     ],
 )

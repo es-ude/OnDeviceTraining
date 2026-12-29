@@ -440,7 +440,10 @@ def _check_one_model(ir: Ir, program: AttributeMapping) -> None:
 
 def _parameter_nodes(ir: Ir, model_key: str) -> dict[str, bool]:
     """The model's nodes with parameters (their module draws an init key), each with
-    its frozen flag from the model (no PyTorch parameter requires grad)."""
+    its frozen flag from the model (no PyTorch parameter requires grad). A module whose
+    only state is float buffers (BatchNorm1d without affine) draws an init key too and
+    counts here as a trainable parameter node, so a model frozen everywhere else passes
+    the all-frozen check although the C optimizer would refuse it."""
     model = ir[model_key]
     nodes = {}
     for name in model.attributes["order"]:
@@ -457,17 +460,16 @@ def _parameter_nodes(ir: Ir, model_key: str) -> dict[str, bool]:
 def _check_freeze(ir: Ir, key: str) -> None:
     """Every node a finetune stage freezes is a node of the program's model with
     parameters (freezing is a flag of the parameter layers' factories), and every stage,
-    as an epoch loop, leaves one of them trainable: the C optimizer exits on a model
-    with nothing to train, after the stages before it have run."""
+    as an epoch loop, leaves one of them trainable: the C optimizer exits on a model whose
+    parameter layers are all frozen, after the stages before it have run. A model without
+    parameter layers is valid (the C optimizer accepts it)."""
     model_key = ir[f"{key.split('/', 1)[0]}/program"].attributes["model"]
     order = ir[model_key].attributes["order"]
     params = _parameter_nodes(ir, model_key)
     model_frozen = {name for name, frozen in params.items() if frozen}
     loop = ir[key].attributes
-    if not params:
-        raise IrError(key, f"{model_key} has no parameter layer; nothing would train")
     if loop["kind"] != kinds.FINETUNE_LOOP:
-        if model_frozen == params.keys():
+        if params and model_frozen == params.keys():
             raise IrError(
                 key, f"every parameter layer of {model_key} is frozen; nothing would train"
             )
@@ -484,7 +486,7 @@ def _check_freeze(ir: Ir, key: str) -> None:
                 )
             if name not in params:
                 raise IrError(key, f"stage {i} freezes {name!r}, which has no parameters")
-        if model_frozen | seen == params.keys():
+        if params and model_frozen | seen == params.keys():
             raise IrError(key, f"stage {i} freezes every parameter layer; nothing would train")
 
 

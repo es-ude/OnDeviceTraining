@@ -330,14 +330,13 @@ def test_stage_refuses_a_string_freeze() -> None:
         b.stage(epochs=2, freeze="conv1")
 
 
-def test_refuses_a_model_without_parameter_layers() -> None:
+
+def test_a_model_without_parameter_layers_is_valid() -> None:
+    # the C optimizer accepts a parameter-free model; only an all-frozen one exits
     p = b.Program("har", seed=42)
     net = p.model("model", nn.Sequential(nn.Flatten()), input_shape=(1, 6))
     data = p.data(b.dataset(item_shape=(1, 6), labels=b.class_index(6)), batch=2)
     p.loss(b.cross_entropy(net))
     p.optimizer(b.sgd(net, lr=0.01))
     p.loop(b.epoch_loop(epochs=1, train=data.train))
-    with pytest.raises(
-        IrError, match="^har/loop: har/model has no parameter layer; nothing would train$"
-    ):
-        p.finish()
+    validate(p.finish())

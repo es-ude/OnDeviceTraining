@@ -603,6 +603,11 @@ def test_finetune_carry_lives_in_the_instance() -> None:
     assert "#define TINYFT_CARRY_FLOATS 29u\n" in generated.h
     assert "    float carry[TINYFT_CARRY_FLOATS];\n" in generated.h
     assert "#define TINYFT_STAGE1_EPOCHS 2u\n#define TINYFT_STAGE2_EPOCHS 1u\n" in generated.h
+    # the carry makes the instance as large as the model's parameters: no MCU stack holds it
+    instance = generated.h[generated.h.index("/* One instance"):generated.h.index("typedef struct tinyFt {")]
+    assert "TINYFT_CARRY_FLOATS floats" in instance
+    assert "static storage, not an MCU stack" in instance
+    assert "static storage" not in generate(tiny_ir(Tiny()), "tiny").h
 
 
 def test_har_ft_build_matches_train_c_finetune() -> None:

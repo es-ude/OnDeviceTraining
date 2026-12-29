@@ -44,6 +44,7 @@ class LoopC:
     init: tuple[c.Stmt, ...] = ()  # appended to <p>Init
     functions: tuple[c.Function, ...] = ()  # static, defined before <p>Train
     headers: tuple[str, ...] = ()  # the API headers those need
+    instance_doc: str = ""  # appended to <p>_t's header comment, from a new line
 
 
 _CALLBACK_DOC = "onEpoch(info, evalStats, ctx) runs after every epoch and may be NULL."
@@ -191,6 +192,10 @@ def _finetune(loop: Mapping[str, object], ctx: TrainContext) -> LoopC:
         init=(c.ExprStmt(c.Assign(started, c.Int(0, "u"))),),
         functions=tuple(functions),
         headers=("LayerWeightsApi.h",),
+        instance_doc=(
+            f"It holds the weights carried between stages, {ctx.prefix}_CARRY_FLOATS floats: "
+            "give it\nstatic storage, not an MCU stack."
+        ),
     )
 
 

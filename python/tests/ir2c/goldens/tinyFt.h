@@ -35,7 +35,9 @@ typedef struct tinyFtData {
 } tinyFtData_t;
 
 /* One instance of the program, caller-owned. An initialised tinyFt_t stays at one
- * address until tinyFtFree: its model points into it. */
+ * address until tinyFtFree: its model points into it.
+ * It holds the weights carried between stages, TINYFT_CARRY_FLOATS floats: give it
+ * static storage, not an MCU stack. */
 typedef struct tinyFt {
     trainingRng_t rng;
     quantization_t *float32Q;

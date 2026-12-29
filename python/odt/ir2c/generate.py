@@ -375,6 +375,7 @@ def _header(p: _Program) -> c.File:
         c.Comment(
             f"One instance of the program, caller-owned. An initialised {p.name}_t stays at "
             f"one\naddress until {p.name}Free: its model points into it."
+            + (f"\n{_loop(p).instance_doc}" if _loop(p).instance_doc else "")
         ),
         c.Struct(p.name, tuple(instance_fields)),
     ]

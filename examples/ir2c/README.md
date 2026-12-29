@@ -68,7 +68,10 @@ figures); `PREDICT_OUT` writes the stage-2 predictions.
 
 A program gets the target `ir2c_<p>` only when both `build/ir2c/<p>/<p>.c` and
 `examples/ir2c/<p>_main.c` exist; without generated code the `examples` preset
-configures and builds as before. Two harnesses run more than one instance:
+configures and builds as before. The `ir2c_*` targets are not part of the default
+build: build one by name (`--target ir2c_<p>`), so stale generated C never breaks
+building every example. Two harnesses run more than one instance; a generated
+program named `two` or `alt` gets no target of its own (configure warns):
 
 | Target | Needs | Runs |
 |---|---|---|

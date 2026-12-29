@@ -103,7 +103,8 @@ def carry_args(slot: Carry) -> tuple[c.Expr, c.Expr]:
 
 
 def _stage_text(k: int, freeze: tuple[str, ...]) -> str:
-    return f"stage {k}: " + (f"{', '.join(freeze)} frozen" if freeze else "no node frozen")
+    """What stage k freezes on top of the model's own frozen nodes."""
+    return f"stage {k} freezes " + (", ".join(freeze) if freeze else "no node")
 
 
 def _switch(ctx: TrainContext, k: int) -> c.Function:

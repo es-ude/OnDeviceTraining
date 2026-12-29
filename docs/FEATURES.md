@@ -1156,6 +1156,53 @@ checkpointing, limitations, literature).
   online conversion), behind an init-time FULL gate and the M0+ census
   `tools/bfp-census/har_train_step_roots.txt --strict`.
 
+## Code generation (ir2c)
+
+Host-only Python (`python/odt/`) that writes a whole training program as C on this
+framework: `odt.builder` (model from a PyTorch `nn.Module`, data, loss, optimizer, loop,
+optional per-layer quantization) → program IR JSON (`odt.ir`, on elastic-ai.creator's IR;
+`odt.ir.validate` checks it) → `uv run -m odt.ir2c <ir.json> --out <dir>` →
+`<dir>/<p>/<p>.{h,c}`. How-to: `python/odt/ir2c/README.md`; the HAR harnesses and the CMake
+rule that builds generated programs: `examples/ir2c/README.md`.
+
+- **Supported** — node types `conv1d`, `linear`, `relu`, `maxpool1d`, `avgpool1d`,
+  `flatten`, `softmax` and the `ADD` function node; chain models and DAGs (`ADD` merges,
+  wired through `ModelGraphApi`'s CSR input table); CrossEntropy over the Softmax the loss
+  builder appends; SGD (momentum, weight decay) with FLOAT32 state and update math and
+  `SR_HALF_AWAY` write-back; class-index labels, trained as one-hot rows; train, optional
+  val and test splits with batch size, shuffle and per-epoch reshuffle. Loop kinds `epoch`
+  and `finetune` (stages, each with its epochs and the nodes it freezes on top of the
+  model's frozen ones; between stages the model is rebuilt and the trained weights move
+  over in memory). Weights `init` (the framework's init, one key per node) or `keep` (the
+  module's weights baked in as `static const float` arrays, loaded at Init). Per-layer
+  packed SYM (per tensor, 2-12 bits, `HALF_AWAY` or `HALF_EVEN` initial encode) on the
+  weight and bias of `conv1d`/`linear`, with a SYM_INT32 forward and FLOAT32 wires, grads
+  and backward. Several programs per IR and per binary, several instances of one program.
+- **Refused** — everything else, before any C is written. `odt.ir.validate` raises
+  `IrError` for an IR that breaks its rules (a missing or dangling reference, a wrong
+  type, a program name that would clash with a framework or C library name, a stage that
+  freezes every parameter layer, a quantized node under a `finetune` loop, ...);
+  `odt.ir2c` raises `Ir2cError` for a valid IR it has no C for (another node type or
+  function, an attribute such as `padding_mode` other than zeros, string padding or
+  `ceil_mode`, another loss, optimizer or state format, another quant kind, an init
+  scheme, `drop_last=False`, a loop without a test split). Both messages start with the
+  IR key at fault (`har/model/conv2: ...`); the CLI prints it, exits 2 and writes no file.
+- **Generated C API** — `<p>.h` declares `<p>Data_t` (the caller's train/val/test
+  `dataset_t`s, borrowed until Free), `<p>_t` (one instance: layers, DAG wiring, quant
+  objects, optimizer, rng, loaders; caller-owned and at one address from Init to Free),
+  `<p>Init(h, data)` (exits on an item or label that does not fit), `<p>Train(h, onEpoch,
+  ctx)` → `trainingRunResult_t` (an `epoch` program trains on with a second call; a
+  `finetune` program trains its stages once), `<p>Evaluate(h)` → `epochStats_t` over the
+  test split, `<p>Predict(h, item)` (the first argmax) and `<p>Free(h)`; `<P>_*` macros
+  carry the baked numbers (seed, epochs, batch, lr, ...). The source keeps no mutable
+  file-scope state, so programs and instances share nothing.
+- **Memory** — Init allocates through the framework: layers, parameters, grads,
+  optimizer state, loaders and one FLOAT32 one-hot row per item of every split, all held
+  until Free. `keep` weights sit in `static const` arrays (flash on an MCU) and are copied
+  into the layers. A `finetune` program holds `float carry[<P>_CARRY_FLOATS]` in `<p>_t`: a
+  FLOAT32 copy of every parameter layer's weight and bias, resident for the whole run
+  (also for a one-stage loop) although only the stage switch uses it.
+
 ## Known gaps / partial features
 
 - In-place backward is not available on DAG models, and a RETAIN_LIST on one keeps
@@ -1224,3 +1271,8 @@ checkpointing, limitations, literature).
   fail fast on BFP wires). What remains gated:
   - **native (integer) BFP losses** — CE/MSE have fake-quant BFP arms only; an
     optional stretch goal, filed as a follow-up issue.
+- Code generation (ir2c) covers the subset under "Code generation (ir2c)" above: no
+  ASYM, BFP or grouped quantization, no quantized wires, grads or backward, no quantized
+  node under a `finetune` loop, micro-batch 1 only, no other layer types, losses or
+  optimizers, no LR/batch-size schedulers, no remat plan (the default training driver),
+  and the `finetune` carry buffer stays resident for the whole run.

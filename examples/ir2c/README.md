@@ -14,7 +14,8 @@ that builds them.
 epoch, test at the end) as the program `har`:
 
 - `--weights init`: the C draws the weights from the keys `train_c.c` uses, so
-  the generated program trains exactly as the hand-written trainer.
+  the generated program starts from the hand-written trainer's weights (the
+  end-to-end check below says what it compares).
 - `--weights keep --weights-dir <dir>`: the weights `train_pytorch.py` saved
   (`<dir>/<layer>.{weight,bias}.npy`, default `examples/har_classifier/weights`)
   are baked into the program.
@@ -78,10 +79,16 @@ configures and builds as before. Two harnesses run more than one instance:
 
 `python/tests/ir2c/test_e2e_har.py` runs the steps above and checks that:
 
-- the `init` programs print the same numbers and predictions as
-  `train_c_har_classifier` and `train_c_har_residual` with `EPOCHS=2`, and
-  `harFt` as `train_c_har_classifier_finetune` with `STAGE1_EPOCHS=2
-  STAGE2_EPOCHS=2`, from the same build;
+- the `init` programs print the same `epoch` and `FINAL` lines (losses and
+  accuracies at `%.4f`) as `train_c_har_classifier` and `train_c_har_residual`
+  with `EPOCHS=2`, and `harFt` the same `stage<k> epoch` and `STAGE<k>` lines as
+  `train_c_har_classifier_finetune` with `STAGE1_EPOCHS=2 STAGE2_EPOCHS=2`, from
+  the same build; their predicted classes of all test items are equal, since
+  4-place numbers can hide a difference;
+- the all-GEMM SYM program (`--quantize conv1 conv2 conv3 fc --no-reshuffle`)
+  prints the same lines as `train_c_har_classifier_sym` with `EPOCHS=2 SEED=42
+  SYM_BITS=8` (that trainer writes no predictions), and `--quantize conv2` alone
+  trains to finite losses;
 - the `keep` programs predict every test item as PyTorch
   (`outputs/pytorch_predictions.npy`, `outputs/pytorch_residual_predictions.npy`
   next to the data directory; `harRes` also as `BIT_PARITY=1
@@ -95,4 +102,5 @@ It trains for minutes, so it runs only on request:
 ODT_IR2C_E2E=1 HAR_DATA_DIR=$PWD/examples/har_classifier/data uv run pytest python/tests/ir2c/test_e2e_har.py
 ```
 
-The numbers depend on the compiler: compare runs from one build.
+The numbers depend on the compiler: compare runs from one build. The tests share
+`build/ir2c/` and the examples build tree, so they must not run in parallel.

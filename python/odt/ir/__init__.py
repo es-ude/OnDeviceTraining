@@ -519,8 +519,9 @@ def _parameter_nodes(ir: Ir, model_key: str) -> dict[str, bool]:
 
 def _check_freeze(ir: Ir, key: str) -> None:
     """Every node a finetune stage freezes is a node of the program's model with
-    parameters (freezing is a flag of the parameter layers' factories), and every stage,
-    as an epoch loop, leaves one of them trainable: the C optimizer exits on a model whose
+    parameters (freezing is a flag of the parameter layers' factories), and the loop leaves
+    one of them trainable: an epoch loop with the model's own frozen flags, every finetune
+    stage with those plus the nodes it freezes. The C optimizer exits on a model whose
     parameter layers are all frozen, after the stages before it have run. A model without
     parameter layers is valid (the C optimizer accepts it)."""
     model_key = ir[f"{key.split('/', 1)[0]}/program"].attributes["model"]

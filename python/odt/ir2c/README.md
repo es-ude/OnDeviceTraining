@@ -1,0 +1,56 @@
+# odt.ir2c — training programs as C
+
+`odt.ir2c` turns a program IR into one C training program on this framework:
+`<p>.h` and `<p>.c`. What it supports, what it refuses and the generated API:
+`docs/FEATURES.md`, section "Code generation (ir2c)".
+
+## 1. Describe the program
+
+`odt.builder` takes a PyTorch module and the rest of the recipe and writes the IR
+(`odt.ir`, validated on `finish()`):
+
+```python
+from odt import builder as b
+
+p = b.Program("har", seed=42)
+net = p.model("model", HarModel(), input_shape=(9, 128))
+net.weights("init")                 # or "keep": bake the module's current weights in
+net.quantize({"conv2": b.sym(8)})   # optional: conv2's weight and bias in packed SYM 8
+data = p.data(b.dataset(item_shape=(9, 128), labels=b.class_index(6)), batch=64)
+p.loss(b.cross_entropy(net))
+p.optimizer(b.sgd(net, lr=0.01, momentum=0.9))
+p.loop(b.epoch_loop(epochs=20, train=data.train, eval=data.val, test=data.test))
+p.finish().save("har.ir.json")
+```
+
+`b.finetune_loop([b.stage(20), b.stage(20, freeze=("conv1", "conv2"))], ...)` trains in
+stages instead. `odt.builder.merge` puts several programs into one IR.
+
+## 2. Generate
+
+```bash
+uv run -m odt.ir2c har.ir.json --out build/ir2c
+```
+
+writes `build/ir2c/<p>/<p>.{h,c}` for each program of the IR (`--program <p>`: that one
+only), creating the directories. An IR it cannot
+turn into C stops it with the IR key at fault, exit code 2 and no file written:
+
+```
+ir2c: residual/model/add: function 'MUL' has no C emitter (supported: ADD)
+```
+
+## 3. Build and run
+
+The generated pair compiles against the framework's headers and links the libraries
+its layers use. Under `build/ir2c/` the `examples` preset picks it up: a harness
+`examples/ir2c/<p>_main.c` that loads the data, calls `<p>Init`, `<p>Train`,
+`<p>Evaluate` and `<p>Free`, gets the target `ir2c_<p>`. The HAR harnesses, their
+knobs and the end-to-end check against the hand-written trainers are in
+[`examples/ir2c/README.md`](../../../examples/ir2c/README.md).
+
+```bash
+cmake --preset examples
+cmake --build --preset examples --target ir2c_har
+HAR_DATA_DIR=examples/har_classifier/data ./build/examples/examples/ir2c/ir2c_har
+```

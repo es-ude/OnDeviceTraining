@@ -209,7 +209,7 @@ trainingRunResult_t tinyFtTrain(tinyFt_t *h, epochCallbackFn_t onEpoch, void *ct
         .stopOnNonFiniteLoss = true,
         .rng = &h->rng,
     };
-    /* stage 1: no node frozen; the model Init built */
+    /* stage 1 freezes no node; the model Init built */
     h->stage = 1u;
     trainingRunResult_t result = trainingRun(
         &h->model, loss, h->trainLoader, h->valLoader, h->optimizer, TINYFT_STAGE1_EPOCHS,
@@ -217,7 +217,7 @@ trainingRunResult_t tinyFtTrain(tinyFt_t *h, epochCallbackFn_t onEpoch, void *ct
     if (result.stoppedOnNonFiniteLoss) {
         return result;
     }
-    /* stage 2: conv frozen */
+    /* stage 2 freezes conv */
     tinyFtStage2(h);
     h->stage = 2u;
     return trainingRun(

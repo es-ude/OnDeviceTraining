@@ -204,7 +204,7 @@ def _lines(out: str, label: str) -> list[str]:
 
 
 def test_two_instances_trained_in_alternation_print_their_solo_runs(tmp_path: Path) -> None:
-    # Decision 3: instances of one program share no state, so interleaving their harTrain
+    # an instance keeps its state in its own har_t, so interleaving two instances' harTrain
     # calls changes nothing; a and b train on different splits and so must differ
     _generate(tmp_path, "har", "--weights", "init", "--epochs", "1")
     _build("ir2c_alt")
@@ -269,7 +269,7 @@ def test_finetune_program_prints_the_numbers_of_train_c_finetune(tmp_path: Path)
 
 
 def test_sym_conv2_program_trains_to_a_finite_loss(tmp_path: Path) -> None:
-    # spec 9, acceptance 5: conv2 alone at SYM 8 (no hand-written trainer quantizes one layer)
+    # conv2 alone at SYM 8 (no hand-written trainer quantizes one layer)
     _generate(tmp_path, "har", "--weights", "init", "--epochs", "2", "--quantize", "conv2")
     _build("ir2c_har")
     out = _finish(_start(BIN_DIR / "ir2c/ir2c_har", tmp_path, DATA_DIR))

@@ -136,7 +136,7 @@ def har_ir() -> Ir:
 
 
 def har_sym_ir() -> Ir:
-    """train_c.c's recipe with conv2 at SYM 8 (spec 9, acceptance 5)."""
+    """train_c.c's recipe with conv2 at SYM 8."""
     sys.path.insert(0, str(REPO_ROOT))
     from examples.har_classifier.train_pytorch import HarModel
 

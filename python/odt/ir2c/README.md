@@ -33,11 +33,13 @@ uv run -m odt.ir2c har.ir.json --out build/ir2c
 ```
 
 writes `build/ir2c/<p>/<p>.{h,c}` for each program of the IR (`--program <p>`: that one
-only), creating the directories. An IR it cannot
-turn into C stops it with the IR key at fault, exit code 2 and no file written:
+only), creating the directories. An IR it cannot turn into C (one `odt.ir.validate`
+refuses, or one with something ir2c has no C for, such as a `MaxPool1d(2,
+ceil_mode=True)` as `pool1`) stops it with the IR key at fault, exit code 2 and no file
+written:
 
 ```
-ir2c: residual/model/add: function 'MUL' has no C emitter (supported: ADD)
+ir2c: har/model/pool1: ceil_mode True has no C equivalent
 ```
 
 ## 3. Build and run
@@ -45,7 +47,8 @@ ir2c: residual/model/add: function 'MUL' has no C emitter (supported: ADD)
 The generated pair compiles against the framework's headers and links the libraries
 its layers use. Under `build/ir2c/` the `examples` preset picks it up: a harness
 `examples/ir2c/<p>_main.c` that loads the data, calls `<p>Init`, `<p>Train`,
-`<p>Evaluate` and `<p>Free`, gets the target `ir2c_<p>`. The HAR harnesses, their
+`<p>Evaluate` and `<p>Free`, gets the target `ir2c_<p>` (not built by default: name
+it). The HAR harnesses, their
 knobs and the end-to-end check against the hand-written trainers are in
 [`examples/ir2c/README.md`](../../../examples/ir2c/README.md).
 

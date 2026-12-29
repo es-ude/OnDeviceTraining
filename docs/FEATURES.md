@@ -1169,24 +1169,29 @@ rule that builds generated programs: `examples/ir2c/README.md`.
   `flatten`, `softmax` and the `ADD` function node; chain models and DAGs (`ADD` merges,
   wired through `ModelGraphApi`'s CSR input table); CrossEntropy over the Softmax the loss
   builder appends; SGD (momentum, weight decay) with FLOAT32 state and update math and
-  `SR_HALF_AWAY` write-back; class-index labels, trained as one-hot rows; train, optional
-  val and test splits with batch size, shuffle and per-epoch reshuffle. Loop kinds `epoch`
-  and `finetune` (stages, each with its epochs and the nodes it freezes on top of the
-  model's frozen ones; between stages the model is rebuilt and the trained weights move
-  over in memory). Weights `init` (the framework's init, one key per node) or `keep` (the
-  module's weights baked in as `static const float` arrays, loaded at Init). Per-layer
-  packed SYM (per tensor, 2-12 bits, `HALF_AWAY` or `HALF_EVEN` initial encode) on the
-  weight and bias of `conv1d`/`linear`, with a SYM_INT32 forward and FLOAT32 wires, grads
-  and backward. Several programs per IR and per binary, several instances of one program.
-- **Refused** — everything else, before any C is written. `odt.ir.validate` raises
-  `IrError` for an IR that breaks its rules (a missing or dangling reference, a wrong
-  type, a program name that would clash with a framework or C library name, a stage that
-  freezes every parameter layer, a quantized node under a `finetune` loop, ...);
-  `odt.ir2c` raises `Ir2cError` for a valid IR it has no C for (another node type or
+  `SR_HALF_AWAY` write-back; class-index labels, trained as one-hot rows; train and test
+  splits and an optional val split, with batch size, shuffle and per-epoch reshuffle.
+  Loop kinds `epoch` and `finetune` (stages, each with its epochs and the nodes it
+  freezes on top of the model's frozen ones; between stages the model is rebuilt and the
+  trained weights move over in memory). Weights `init` (the framework's init, one key per
+  node) or `keep` (the module's weights baked in as `static const float` arrays, loaded at
+  Init). Per-layer packed SYM (per tensor, 2-12 bits, `HALF_AWAY` or `HALF_EVEN` initial
+  encode) on the weight and bias of `conv1d`/`linear`, with a SYM_INT32 forward and
+  FLOAT32 wires, grads and backward. Several programs per IR and per binary, several
+  instances of one program.
+- **Refused** — everything else, before any C is written. `odt.ir.validate` is the
+  contract for any IR, builder-made or hand-edited, and raises `IrError` for one that
+  breaks its rules (a missing or dangling reference, a loop without a test split, a value
+  of the wrong type or outside the C type it becomes — a bool for a number, a batch over
+  65535, an lr that is no finite float32 > 0 —, an item shape other than the model's
+  input, a program name that would clash with a framework or C library name or with
+  another program's C names, a stage that freezes every parameter layer, a quantized node
+  under a `finetune` loop, ...); the builder refuses with the same rules as early as it
+  can. `odt.ir2c` raises `Ir2cError` for a valid IR it has no C for (another node type or
   function, an attribute such as `padding_mode` other than zeros, string padding or
   `ceil_mode`, another loss, optimizer or state format, another quant kind, an init
-  scheme, `drop_last=False`, a loop without a test split). Both messages start with the
-  IR key at fault (`har/model/conv2: ...`); the CLI prints it, exits 2 and writes no file.
+  scheme, `drop_last=False`). Both messages start with the IR key at fault
+  (`har/model/conv2: ...`); the CLI prints it, exits 2 and writes no file.
 - **Generated C API** — `<p>.h` declares `<p>Data_t` (the caller's train/val/test
   `dataset_t`s, borrowed until Free), `<p>_t` (one instance: layers, DAG wiring, quant
   objects, optimizer, rng, loaders; caller-owned and at one address from Init to Free),
@@ -1195,13 +1200,16 @@ rule that builds generated programs: `examples/ir2c/README.md`.
   `finetune` program trains its stages once), `<p>Evaluate(h)` → `epochStats_t` over the
   test split, `<p>Predict(h, item)` (the first argmax) and `<p>Free(h)`; `<P>_*` macros
   carry the baked numbers (seed, epochs, batch, lr, ...). The source keeps no mutable
-  file-scope state, so programs and instances share nothing.
+  file-scope state, so programs and instances keep no state of their own outside their
+  `<p>_t`; the framework's process-wide state (its event hook, Bernoulli fill, memory
+  counters) is shared by all of them.
 - **Memory** — Init allocates through the framework: layers, parameters, grads,
   optimizer state, loaders and one FLOAT32 one-hot row per item of every split, all held
   until Free. `keep` weights sit in `static const` arrays (flash on an MCU) and are copied
   into the layers. A `finetune` program holds `float carry[<P>_CARRY_FLOATS]` in `<p>_t`: a
   FLOAT32 copy of every parameter layer's weight and bias, resident for the whole run
-  (also for a one-stage loop) although only the stage switch uses it.
+  (also for a one-stage loop) although only the stage switch uses it: give such a `<p>_t`
+  static storage, not an MCU stack.
 
 ## Known gaps / partial features
 

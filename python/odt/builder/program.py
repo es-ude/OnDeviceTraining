@@ -53,6 +53,9 @@ class _Module:
     attributes: cir.AttributeMapping
     key_index: int | None  # its node's index in ``order``; None: no parameters
     params: Mapping[str, Mapping[str, tuple]]  # weight/bias -> {shape, values}
+    # parameters besides weight and bias (weight_norm's weight_g, weight_v): neither
+    # source carries them, and a C layer would train a plain weight in their place
+    other_params: tuple[str, ...]
     other_state: tuple[str, ...]  # float state ``keep`` cannot carry
 
 
@@ -66,9 +69,14 @@ def _snapshot(module: nn.Module, attributes, key_index: int) -> _Module:
             params[name] = {"shape": tuple(p.shape), "values": values}
         else:
             other.append(name)
+    other_params = tuple(other)
     other += [n for n, buf in module.named_buffers() if buf.is_floating_point()]
     return _Module(
-        attributes, key_index if params or other else None, params, tuple(other)
+        attributes,
+        key_index if params or other else None,
+        params,
+        other_params,
+        tuple(other),
     )
 
 
@@ -225,6 +233,14 @@ class ModelHandle:
             }
             attributes = attributes | cir.attribute(quant=quant)
         if self._source == "init":
+            # float buffers are allowed: init leaves them to the C layer (BatchNorm1d)
+            if m.other_params:
+                raise IrError(
+                    f"{self.key}/{impl}",
+                    f"weights 'init' draws only {' and '.join(_KEEP_PARAMS)}; this "
+                    f"{m.attributes['type']} also holds {', '.join(m.other_params)}, "
+                    "which the C layer would drop",
+                )
             return attributes | cir.attribute(init=init)
         if m.other_state:
             raise IrError(

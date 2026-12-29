@@ -63,12 +63,22 @@ def _impl_attrs(acc: _Acc, node: ir.Node) -> ir.AttributeMapping:
 
 
 def _frozen(acc: _Acc, node: ir.Node) -> bool:
-    """True iff the module has parameters and none of them requires grad."""
+    """True iff the module has parameters and none of them requires grad. One flag
+    freezes all of a C layer's parameters or none, so a module whose parameters mix
+    requires_grad is refused: the C would train the ones PyTorch froze."""
     if node.type == "function":
         return False  # an ADD has no module and no parameters
     module = acc.model.get_submodule(node.attributes["implementation"])
-    params = list(module.parameters())
-    return bool(params) and not any(p.requires_grad for p in params)
+    params = dict(module.named_parameters())
+    frozen = [name for name, p in params.items() if not p.requires_grad]
+    if frozen and len(frozen) < len(params):
+        raise UnsupportedLayerError(
+            node.type,
+            node.name,
+            f"its parameters are partly frozen ({', '.join(frozen)} frozen, the rest "
+            "trainable); a C layer freezes all of its parameters or none",
+        )
+    return bool(frozen)
 
 
 def _write(acc: _Acc, node: ir.Node, block: dict[str, object]) -> _Acc:

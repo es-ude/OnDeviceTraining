@@ -172,6 +172,36 @@ def test_refuses_weight_norm_without_keyerror() -> None:
     assert err.value.__suppress_context__
 
 
+@pytest.mark.filterwarnings("ignore::FutureWarning")  # the pre-parametrizations weight_norm
+def test_init_refuses_a_weight_normed_conv() -> None:
+    # the C conv draws and trains a plain weight: weight_g and weight_v would be dropped
+    module = HarModel()
+    module.conv2 = nn.utils.weight_norm(nn.Conv1d(16, 32, kernel_size=5, padding=2))
+    p = _har(module, weights="init")
+    with pytest.raises(IrError, match="^har/model/conv2: .*weight_g, weight_v"):
+        p.finish()
+
+
+class _BatchNormHar(HarModel):
+    def __init__(self) -> None:
+        super().__init__()
+        self.bn = nn.BatchNorm1d(16)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.pool1(self.relu1(self.bn(self.conv1(x))))
+        x = self.pool2(self.relu2(self.conv2(x)))
+        x = self.gap(self.relu3(self.conv3(x)))
+        return self.fc(self.flatten(x))
+
+
+def test_init_keeps_accepting_batchnorm_buffers() -> None:
+    # running_mean and running_var are buffers, which init leaves to the C layer
+    ir = _har(_BatchNormHar(), weights="init").finish()
+    attributes = ir["har/model/bn"].attributes
+    assert attributes["init"]["source"] == "init"
+    assert "params" not in attributes
+
+
 @pytest.mark.parametrize("name", ["for", "1har", "model"])
 def test_refuses_bad_program_name(name: str) -> None:
     with pytest.raises(IrError, match=f"^{name}/program: program name '{name}'"):

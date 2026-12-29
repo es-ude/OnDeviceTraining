@@ -1,3 +1,5 @@
+from collections import OrderedDict
+
 import pytest
 import torch
 from torch import nn
@@ -89,17 +91,27 @@ def test_annotate_input_node_carries_input_dtype() -> None:
     assert block["out_shape"] == SHAPE
 
 
-def test_frozen_only_when_all_params_frozen() -> None:
-    partly = _tiny()
-    partly[0].weight.requires_grad_(False)  # bias stays trainable
-    result = _run(partly)
-    conv, relu = result.order[0], result.order[1]
-    assert _block(result, conv)["frozen"] is False
-    assert _block(result, relu)["frozen"] is False
+def _conv_fc() -> nn.Sequential:
+    return nn.Sequential(
+        OrderedDict(
+            conv=nn.Conv1d(2, 4, 3, padding=1), flatten=nn.Flatten(), fc=nn.Linear(64, 3)
+        )
+    )
 
-    fully = _tiny()
-    fully[0].requires_grad_(False)
-    assert _block(_run(fully), conv)["frozen"] is True
+
+def test_annotate_refuses_a_module_with_only_its_weight_frozen() -> None:
+    # the C layer freezes all of its parameters or none: it would train the frozen weight
+    partly = _conv_fc()
+    partly.fc.weight.requires_grad_(False)  # bias stays trainable
+    with pytest.raises(UnsupportedLayerError, match="at 'fc': .*partly frozen"):
+        _run(partly)
+
+    fully = _conv_fc()
+    fully.fc.requires_grad_(False)
+    result = _run(fully)
+    assert _block(result, "fc")["frozen"] is True
+    assert _block(result, "conv")["frozen"] is False
+    assert _block(result, "flatten")["frozen"] is False
 
 
 class _Residual(nn.Module):

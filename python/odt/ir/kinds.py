@@ -127,48 +127,56 @@ _C_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # Stems a program name must not take: ir2c names its C symbols <p>_t, <p>Data_t and
 # <p>Init/Train/Evaluate/Predict/Free/OneHotLabels, so a stem X with a framework typedef
 # X_t (or XData_t) or a framework function XInit, XFree, ... would clash. Taken from
-# src/**/include with:
-#   typedefs: every `typedef ... <X>_t;` (struct, enum and plain typedefs)
+# src/**/include/*.h with:
+#   typedefs: every typedef'd <X>_t (struct, enum, plain and function-pointer typedefs),
+#     and <X> of every <X>Data_t
 #   functions: every `<X>(Init|Train|Evaluate|Predict|Free|OneHotLabels)(`
-# Regenerate when the framework gains a typedef or such a function.
+# python/tests/ir/test_ir.py re-derives the list and fails when it drifts.
 FRAMEWORK_STEMS = frozenset(
     """
     adamW adaptiveAvgPool1dConfig adaptiveAvgPool1dInit adaptiveAvgPool1dLayer
     adaptiveWindow1d addConfig addLayer arithmetic arithmeticType asymQConfig
-    avgPool1dConfig avgPool1dInit avgPool1dLayer batch batchNorm1dConfig
-    batchNorm1dInit batchNorm1dLayer batchView bfpGroupRange bfpQConfig bfpQr
-    bfpRawContract bfpRawQConfig bfpRowCursor bfpScalar bfpShiftRounding bias
-    bnMomentumMode bsScheduler bsSchedulerType classificationReport
-    clsPosEmbedConfig clsPosEmbedInit clsPosEmbedLayer conv1dConfig conv1dInit
-    conv1dLayer conv1dTransposedConfig conv1dTransposedInit conv1dTransposedLayer
-    conv1dWeightNorm conv2dConfig conv2dInit conv2dLayer convTransposeTap
-    cosineAnnealingLr csv csvData dataEntry dataLoader dataStorage dataset
-    distributionType dropoutConfig dropoutLayer dtype epochInfo epochStats
-    exemplarBuffer exponentialBs exponentialLr flattenLayer geluConfig geluLayer
-    gemmOperand globalAvgPool2dConfig globalAvgPool2dLayer grad graphBuilder
-    groupNormConfig groupNormInit groupNormLayer inferenceStats initScheme kernel
-    kernel2d lastStepConfig lastStepLayer layer layerConfig layerExec layerFunctions
-    layerNormConfig layerNormInit layerNormLayer layerQuant layerType linearConfig
-    linearInit linearLayer linearWarmupLr lossConfig lossFuncType lossFunctions
-    lrScheduler lrSchedulerFunctions lrSchedulerType maxPool1dConfig maxPool1dInit
-    maxPool1dLayer mhaConfig mhaInit mhaLayer model momentumFold npyHeader odtEvent
-    odtScale odtScaleRound odtScratch opArm opBind opDesc opFunctions opMode opReads
-    opStageKind optimImpl optimizer optimizerFunctions optimizerType outputMode
-    paddingType pairwiseSumFloat32 paramRef paramRole parameter ppcaReplay
-    ppcaReplayConfig ppcaReplaySet ppcaWorkspace ppcaWorkspaceLayout qtype
-    quantLayer quantization quantizationConfig reduction relu6Layer reluConfig
-    reluLayer rematArena rematBfpGroups rematCheck rematHeap rematMode rematNodeOps
+    avgPool1dConfig avgPool1dInit avgPool1dLayer backwardFn batch batchNorm1dConfig
+    batchNorm1dInit batchNorm1dLayer batchView bernoulliFillMaskFn bfpGroupRange
+    bfpQConfig bfpQr bfpRawContract bfpRawQConfig bfpRowCursor bfpScalar
+    bfpShiftRounding bias bnMomentumMode bsScheduler bsSchedulerType calcOutputShapeFn
+    calculateGradsFn classificationReport clsPosEmbedConfig clsPosEmbedInit
+    clsPosEmbedLayer computeLrFn computeMeanDivisorFn computeMeanScaleFn conv1dConfig
+    conv1dInit conv1dLayer conv1dTransposedConfig conv1dTransposedInit
+    conv1dTransposedLayer conv1dWeightNorm conv2dConfig conv2dInit conv2dLayer
+    convTransposeTap conversionFunction cosineAnnealingLr csv csvData dataEntry
+    dataLoader dataStorage dataset distribution distributionType dropoutConfig
+    dropoutLayer dtype epochCallbackFn epochInfo epochStats exemplarBuffer exponentialBs
+    exponentialLr flattenLayer floatElementArithmeticFunc forwardFn geluConfig geluLayer
+    gemmOperand getBatchFn getLrFn getSampleFn globalAvgPool2dConfig
+    globalAvgPool2dLayer grad graphBuilder groupNormConfig groupNormInit groupNormLayer
+    inferenceStats inferenceWithLossFn initScheme kernel kernel2d lastStepConfig
+    lastStepLayer layer layerConfig layerExec layerFunctions layerNormConfig
+    layerNormInit layerNormLayer layerQuant layerType linearConfig linearInit
+    linearLayer linearWarmupLr lossBwdFn lossBwdScratchFn lossConfig lossFuncType
+    lossFunctions lossFwdFn lossFwdScratchFn lrScheduler lrSchedulerFunctions
+    lrSchedulerType maxPool1dConfig maxPool1dInit maxPool1dLayer mhaConfig mhaInit
+    mhaLayer model momentumFold nonFloat32FieldFn npyHeader odtEvent odtHookFn odtScale
+    odtScaleRound odtScratch opArm opBackwardFn opBackwardScratchFn opBind opDesc
+    opForwardFn opForwardScratchFn opFunctions opKernelFn opMode opReads opShapeFn
+    opSpec opStageKind optimImpl optimizer optimizerFunctions optimizerType outputMode
+    paddingType pairwiseSumFloat32 paramRef paramRole paramSelectFn paramVisitFn
+    parameter ppcaReplay ppcaReplayConfig ppcaReplaySet ppcaWorkspace
+    ppcaWorkspaceLayout qtype quantLayer quantization quantizationConfig reduction
+    relu6Layer reluConfig reluLayer rematArena rematBeginFn rematBfpGroups rematCheck
+    rematDeinitFn rematDoneFn rematEndFn rematHeap rematMode rematNextFn rematNodeOps
     rematOperand rematOperands rematPlan rematPlanPolicy rematPlanSpec rematProgram
     rematRange rematReport rematResolve rematScheduler rematSchedulerFunctions
     rematSchedulerType rematStep rematStepKind rematWalk rematWire rematWireFact
     rematWireKind rematWireTable replayLoaderConfig replayMode rngKey rngStream
-    roundingMode sample selectTokenConfig selectTokenLayer sgd shape softmaxConfig
-    softmaxLayer sparsity sparsityType stateDictBuffers stateDictEntry states stepBs
-    stepLr symAccumSite symCodeDomain symGridBounds symGroupCursor symGroupFold
-    symGroupRowPiece symGroupRowWalk symGroupedWeight symInt32QConfig symQConfig
-    tensor tensorArray trainable trainingCall trainingRng trainingRunOptions
-    trainingRunResult trainingStats validateRandom warmupCosineLr weightInit
-    windowGeometry1d windowGeometry2d windowSlice1d windowSlice2d
+    roundingMode sample selectTokenConfig selectTokenLayer setLrFn sgd shape
+    softmaxConfig softmaxLayer sparsity sparsityType stateDictBuffers stateDictEntry
+    states stepBs stepFn stepLr symAccumSite symCodeDomain symGridBounds symGroupCursor
+    symGroupFold symGroupRowPiece symGroupRowWalk symGroupedWeight symInt32QConfig
+    symQConfig tensor tensorArray tensorRecordHeader traceSink trainable trainingCall
+    trainingRng trainingRunOptions trainingRunResult trainingStats transformFn
+    validateRandom warmupCosineLr weightInit windowGeometry1d windowGeometry2d
+    windowSlice1d windowSlice2d zeroFn
     """.split()
 )
 

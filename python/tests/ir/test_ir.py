@@ -2,14 +2,16 @@
 
 import json
 import math
+import re
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
 from elasticai.creator import ir as cir
 
-from odt.ir import FORMAT, VERSION, Ir, IrError, load, merge, validate
+from odt.ir import FORMAT, VERSION, Ir, IrError, kinds, load, merge, validate
 
 _F = cir.DefaultIrFactory()
 
@@ -295,6 +297,48 @@ def test_validate_refuses_program_name_of_a_framework_type() -> None:
     message = _refused(_graphs("model"))
     assert message.startswith("model/program:")
     assert "clash" in message
+
+
+SRC = Path(__file__).resolve().parents[3] / "src"
+_C_COMMENT = re.compile(r"/\*.*?\*/|//[^\n]*", re.S)
+_FN_POINTER = re.compile(r"\(\s*\*\s*([A-Za-z_]\w*)\s*\)")
+_LAST_NAME = re.compile(r"([A-Za-z_]\w*)\s*(?:\[[^\]]*\]\s*)*$")
+_STEM_FUNCTION = re.compile(
+    r"\b([A-Za-z_]\w*)(?:Init|Train|Evaluate|Predict|Free|OneHotLabels)\s*\("
+)
+
+
+def _typedef_names(header: str):
+    """The name each ``typedef`` declares: after a struct/enum body, a plain type, or a
+    function pointer ``(*name)``."""
+    for match in re.finditer(r"\btypedef\b", header):
+        depth, end = 0, match.end()
+        while header[end] != ";" or depth:
+            depth += {"{": 1, "}": -1}.get(header[end], 0)
+            end += 1
+        declarator = header[match.end() : end]
+        declarator = declarator[declarator.rfind("}") + 1 :]
+        pointer = _FN_POINTER.search(declarator)
+        yield pointer.group(1) if pointer else _LAST_NAME.search(declarator).group(1)
+
+
+@pytest.mark.skipif(not SRC.is_dir(), reason="no framework sources next to the package")
+def test_framework_stems_are_those_of_the_framework_headers() -> None:
+    # the rule in the comment above kinds.FRAMEWORK_STEMS; a stale list lets a program name
+    # through whose <p>_t, <p>Data_t or <p>Init clashes with the framework
+    stems = set()
+    for path in SRC.glob("**/include/*.h"):
+        header = _C_COMMENT.sub(" ", path.read_text())
+        for name in _typedef_names(header):
+            if name.endswith("Data_t"):
+                stems.add(name.removesuffix("Data_t"))
+            if name.endswith("_t"):
+                stems.add(name.removesuffix("_t"))
+        stems.update(_STEM_FUNCTION.findall(header))
+
+    missing, stale = sorted(stems - kinds.FRAMEWORK_STEMS), sorted(kinds.FRAMEWORK_STEMS - stems)
+    assert not missing, f"missing from FRAMEWORK_STEMS: {missing}"
+    assert not stale, f"stale in FRAMEWORK_STEMS: {stale}"
 
 
 def test_validate_refuses_order_that_misses_a_node() -> None:

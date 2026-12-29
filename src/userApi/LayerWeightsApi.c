@@ -17,7 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-layerLoadTargets_t layerLoadTargets(const layer_t *layer) {
+layerLoadTargets_t layerLoadTargets(const layer_t *layer, const char *access) {
     layerLoadTargets_t targets = {.weights = NULL, .bias = NULL};
     switch (layer->type) {
     case LINEAR:
@@ -27,8 +27,9 @@ layerLoadTargets_t layerLoadTargets(const layer_t *layer) {
     case CONV1D:
         /* The pair would fill w, which the next forward overwrites from v and g. */
         if (layer->config->conv1d->weightNorm != NULL) {
-            PRINT_ERROR("layer is a weight-normed Conv1d: load v and g through "
-                        "forEachTrainableParameter");
+            PRINT_ERROR("layer is a weight-normed Conv1d: %s v and g through "
+                        "forEachTrainableParameter",
+                        access);
             exit(1);
         }
         targets.weights = layer->config->conv1d->weights;
@@ -114,7 +115,7 @@ void layerLoadWeights(layer_t *layer, float *weightData, float *biasData) {
         PRINT_ERROR("layerLoadWeights: layer is NULL");
         exit(1);
     }
-    layerLoadTargets_t targets = layerLoadTargets(layer);
+    layerLoadTargets_t targets = layerLoadTargets(layer, "load");
     if (targets.weights == NULL) {
         PRINT_ERROR("layerLoadWeights: layer type %d has no parameters to load", (int)layer->type);
         exit(1);
@@ -146,7 +147,7 @@ void layerReadWeights(const layer_t *layer, float *weightOut, float *biasOut) {
         PRINT_ERROR("layerReadWeights: layer is NULL");
         exit(1);
     }
-    layerLoadTargets_t targets = layerLoadTargets(layer);
+    layerLoadTargets_t targets = layerLoadTargets(layer, "read");
     if (targets.weights == NULL) {
         PRINT_ERROR("layerReadWeights: layer type %d has no parameters to read", (int)layer->type);
         exit(1);

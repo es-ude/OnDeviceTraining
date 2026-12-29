@@ -401,6 +401,28 @@ void testLoadWeightsRefusesAWeightNormConv(void) {
     freeQuantization(q);
 }
 
+/* The read refuses the same layer, naming its own direction: the pair would hand out w, not the
+ * trained v and g. */
+void testReadWeightsRefusesAWeightNormConv(void) {
+    quantization_t *q = quantizationInitFloat();
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, q);
+    const rngKey_t key = rngFold(rngKeyFromSeed(1u), RNG_TAG_INIT, 0u);
+    layer_t *layer = conv1dLayerInit(&(conv1dInit_t){.inChannels = 2,
+                                                     .outChannels = 3,
+                                                     .kernelSize = 3,
+                                                     .weightInit.key = &key,
+                                                     .weightNorm = true},
+                                     &lq);
+
+    ASSERT_EXITS_WITH_OUTPUT(
+        1, "layer is a weight-normed Conv1d: read v and g through forEachTrainableParameter",
+        layerReadWeights(layer, NULL, NULL));
+
+    freeConv1dLayer(layer);
+    freeQuantization(q);
+}
+
 /* The stage switch of a generated finetune program moves trained weights into a rebuilt model
  * through this pair: what layerLoadWeights wrote must come back bit for bit. */
 void testReadWeightsReturnsWhatLoadWeightsWrote(void) {
@@ -525,6 +547,7 @@ int main(void) {
     RUN_TEST(testLayerLoadWeightsLayerNormQuantizesForSymStorage);
     RUN_TEST(testLayerLoadWeightsRejectsBuffersThatDoNotFitTheLayer);
     RUN_TEST(testLoadWeightsRefusesAWeightNormConv);
+    RUN_TEST(testReadWeightsRefusesAWeightNormConv);
     RUN_TEST(testReadWeightsReturnsWhatLoadWeightsWrote);
     RUN_TEST(testReadWeightsOfABiasFreeLayerTakesNoBiasBuffer);
     RUN_TEST(testReadWeightsRefusesParameterFreeLayer);

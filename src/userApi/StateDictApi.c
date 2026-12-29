@@ -10,7 +10,7 @@
 #include <string.h>
 
 static bool layerHasParameters(layer_t *layer) {
-    return layerLoadTargets(layer).weights != NULL;
+    return layerLoadTargets(layer, "load").weights != NULL;
 }
 
 /* An entry is one weight/bias pair. Skipping a layer with more tensors would leave it at its
@@ -46,7 +46,7 @@ void modelLoadStateDict(const model_t *m, stateDictEntry_t *entries, size_t numE
     /* Every entry's buffers are checked before the first write. */
     size_t entryIdx = 0;
     for (size_t i = 0; i < m->numLayers; i++) {
-        layerLoadTargets_t targets = layerLoadTargets(m->layers[i]);
+        layerLoadTargets_t targets = layerLoadTargets(m->layers[i], "load");
         if (targets.weights == NULL) {
             continue;
         }
@@ -66,7 +66,7 @@ void modelLoadStateDict(const model_t *m, stateDictEntry_t *entries, size_t numE
 
     entryIdx = 0;
     for (size_t i = 0; i < m->numLayers; i++) {
-        layerLoadTargets_t targets = layerLoadTargets(m->layers[i]);
+        layerLoadTargets_t targets = layerLoadTargets(m->layers[i], "load");
         if (targets.weights == NULL) {
             continue;
         }

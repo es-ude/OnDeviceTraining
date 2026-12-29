@@ -1,0 +1,226 @@
+"""The HAR training program written through the builders: keys, order, init keys,
+kept weights and the refusals that keep an unusable model out of the IR."""
+
+import math
+import struct
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(REPO_ROOT))
+
+import pytest
+import torch
+from torch import nn
+
+from elasticai.creator import ir as cir
+
+from examples.har_classifier.train_pytorch import HarModel
+from odt import builder as b
+from odt.ir import IrError, load, validate
+from odt.providers.errors import UnsupportedLayerError
+
+TRACED = (
+    "conv1",
+    "relu1",
+    "pool1",
+    "conv2",
+    "relu2",
+    "pool2",
+    "conv3",
+    "relu3",
+    "gap",
+    "flatten",
+    "fc",
+)
+
+
+def _har(
+    module: nn.Module | None = None, weights: str = "keep", name: str = "har"
+) -> b.Program:
+    """The train_c.c recipe: batch 64, SGD lr 0.01 momentum 0.9, seed 42."""
+    p = b.Program(name, seed=42)
+    net = p.model("model", module or HarModel(), input_shape=(9, 128))
+    net.weights(weights)
+    data = p.data(
+        b.dataset(item_shape=(9, 128), labels=b.class_index(6)),
+        batch=64,
+    )
+    p.loss(b.cross_entropy(net))
+    p.optimizer(b.sgd(net, lr=0.01, momentum=0.9))
+    p.loop(b.epoch_loop(epochs=20, train=data.train, eval=data.val, test=data.test))
+    return p
+
+
+def test_har_program_graphs() -> None:
+    ir = _har().finish()
+    modules = {f"har/model/{n}" for n in (*TRACED, "loss_softmax")}
+    parts = {
+        f"har/{k}"
+        for k in ("program", "model", "quant", "loss", "optimizer", "data", "loop")
+    }
+    assert set(ir) == modules | parts
+    data = ir["har/data"].attributes
+    assert data["item_shape"] == (9, 128)
+    labels = {"given": "class_index", "as": "one_hot", "classes": 6}
+    assert data["labels"] == cir.attribute(labels)
+    train = {"batch": 64, "shuffle": True, "reshuffle_per_epoch": True}
+    evaluate = {"batch": 1, "shuffle": False, "reshuffle_per_epoch": False}
+    assert data["splits"] == cir.attribute(
+        train=train | {"drop_last": True},
+        val=evaluate | {"drop_last": True},
+        test=evaluate | {"drop_last": True},
+    )
+    loop = ir["har/loop"].attributes
+    assert (loop["kind"], loop["epochs"]) == ("epoch", 20)
+    assert (loop["train"], loop["eval"], loop["test"]) == (
+        "har/data:train",
+        "har/data:val",
+        "har/data:test",
+    )
+    opt = ir["har/optimizer"].attributes
+    assert (opt["algorithm"], opt["lr"], opt["momentum"], opt["weight_decay"]) == (
+        "sgd",
+        0.01,
+        0.9,
+        0.0,
+    )
+    assert ir["har/program"].attributes["seed"] == 42
+
+
+def test_har_order_and_key_indices() -> None:
+    ir = _har().finish()
+    model = ir["har/model"]
+    assert model.attributes["order"] == (*TRACED, "loss_softmax")
+    key_index = {
+        key.removeprefix("har/model/"): g.attributes["init"]["key_index"]
+        for key, g in ir.items()
+        if key.startswith("har/model/") and "init" in g.attributes
+    }
+    # examples/har_classifier/train_c.c buildModel: initKey0/3/6/10
+    assert key_index == {"conv1": 0, "conv2": 3, "conv3": 6, "fc": 10}
+    # the loss-added Softmax is last and feeds the output with the logits' shape
+    (into_output,) = model.predecessors["output"].values()
+    assert model.predecessors["output"].keys() == {"loss_softmax"}
+    assert into_output["shape"] == (1, 6)
+    assert ir["har/model/loss_softmax"].attributes["origin"] == "loss"
+
+
+def _f32_bits(values) -> list[int]:
+    return [struct.unpack("<I", struct.pack("<f", v))[0] for v in values]
+
+
+def test_keep_params_round_trip_bit_exact(tmp_path) -> None:
+    module = HarModel()
+    ir = _har(module).finish()
+    ir.save(tmp_path / "har.ir.json")
+    loaded = load(tmp_path / "har.ir.json")
+    validate(loaded)
+    assert loaded == ir
+    state = module.state_dict()
+    for name in ("conv1", "conv2", "conv3", "fc"):
+        params = loaded[f"har/model/{name}"].attributes["params"]
+        assert set(params) == {"weight", "bias"}
+        for param in ("weight", "bias"):
+            tensor = state[f"{name}.{param}"]
+            assert params[param]["shape"] == tuple(tensor.shape)
+            assert _f32_bits(params[param]["values"]) == _f32_bits(
+                tensor.flatten().tolist()
+            )
+
+
+def test_init_source_stores_no_params() -> None:
+    ir = _har(weights="init").finish()
+    for name in ("conv1", "conv2", "conv3", "fc"):
+        attributes = ir[f"har/model/{name}"].attributes
+        assert attributes["init"]["source"] == "init"
+        assert "params" not in attributes
+
+
+class _GeluHar(HarModel):
+    def __init__(self) -> None:
+        super().__init__()
+        self.act = nn.GELU()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.pool1(self.act(self.conv1(x)))
+        x = self.pool2(self.relu2(self.conv2(x)))
+        x = self.gap(self.relu3(self.conv3(x)))
+        return self.fc(self.flatten(x))
+
+
+def test_refuses_gelu_naming_module() -> None:
+    with pytest.raises(UnsupportedLayerError) as err:
+        _har(_GeluHar())
+    message = str(err.value)
+    assert message.startswith("har/model/act:")
+    assert "gelu" in message.lower()
+
+
+def test_refuses_weight_norm_without_keyerror() -> None:
+    module = HarModel()
+    module.conv2 = nn.utils.parametrizations.weight_norm(
+        nn.Conv1d(16, 32, kernel_size=5, padding=2)
+    )
+    with pytest.raises(UnsupportedLayerError) as err:
+        _har(module)
+    message = str(err.value)
+    assert message.startswith("har/model/conv2:")
+    assert "no ODT C layer path yet" in message
+    assert not isinstance(err.value.__cause__, KeyError)
+    assert err.value.__suppress_context__
+
+
+@pytest.mark.parametrize("name", ["for", "1har"])
+def test_refuses_bad_program_name(name: str) -> None:
+    with pytest.raises(IrError, match=f"^{name}/program: program name '{name}'"):
+        b.Program(name, seed=42)
+
+
+def test_finish_refuses_nonfinite_keep_weight() -> None:
+    module = HarModel()
+    with torch.no_grad():
+        module.fc.weight[2, 5] = math.nan
+    p = _har(module)
+    with pytest.raises(IrError, match="^har/model/fc: .*not finite"):
+        p.finish()
+
+
+def test_refuses_c_keyword_module_name() -> None:
+    # a node name becomes part of generated C symbols
+    module = nn.Sequential()
+    module.add_module("static", nn.Conv1d(9, 6, kernel_size=128))
+    module.add_module("flatten", nn.Flatten())
+    with pytest.raises(IrError, match="^har/model/static: node name 'static' is a C"):
+        b.Program("har", seed=42).model("model", module, input_shape=(9, 128))
+
+
+class _SharedRelu(nn.Module):
+    """One stateless ReLU module called twice: two nodes, one module graph."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.conv = nn.Conv1d(9, 4, kernel_size=3, padding=1)
+        self.relu = nn.ReLU()
+        self.pool = nn.MaxPool1d(128)
+        self.flatten = nn.Flatten()
+        self.fc = nn.Linear(4, 6)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.pool(self.relu(self.conv(x)))
+        return self.fc(self.relu(self.flatten(x)))
+
+
+def test_key_index_counts_every_node_of_a_shared_module() -> None:
+    ir = _har(_SharedRelu()).finish()
+    assert ir["har/model"].attributes["order"] == (
+        "conv",
+        "relu",
+        "pool",
+        "flatten",
+        "relu_1",
+        "fc",
+        "loss_softmax",
+    )
+    assert "har/model/relu_1" not in ir
+    assert ir["har/model/fc"].attributes["init"]["key_index"] == 5

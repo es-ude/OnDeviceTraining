@@ -129,13 +129,40 @@ def _check_no_inplace_relu(model: nn.Module, graph: fx.Graph) -> None:
             )
 
 
+_NO_CONVERTER = "No function registered for key: "
+
+
+def _no_converter(model: nn.Module, err: KeyError) -> UnsupportedLayerError | None:
+    """torch2ir dispatches on the lowercased class name, so a subclass of a supported
+    module (a weight-normed Conv1d is a ``ParametrizedConv1d``) passes
+    ``_check_supported`` and fails inside the converter with a bare KeyError."""
+    message = err.args[0] if err.args else ""
+    if not isinstance(message, str) or not message.startswith(_NO_CONVERTER):
+        return None
+    key = message.removeprefix(_NO_CONVERTER)
+    for node in fx.symbolic_trace(model).graph.nodes:
+        if node.op == "call_module":
+            module = model.get_submodule(node.target)
+            if type(module).__name__.lower() == key:
+                return UnsupportedLayerError(
+                    type(module).__name__, node.target, "no ODT C layer path yet"
+                )
+    return None
+
+
 def to_shaped_ir(
     model: nn.Module, input_shape: tuple[int, int, int]
 ) -> tuple[ShapedDatagraph, ir.Registry]:
     """Convert ``model`` to creator IR and annotate every edge with its shape."""
     _check_input_shape(input_shape)
     _check_supported(model)
-    root, reg = get_default_converter()(model)
+    try:
+        root, reg = get_default_converter()(model)
+    except KeyError as err:
+        unsupported = _no_converter(model, err)
+        if unsupported is None:
+            raise
+        raise unsupported from None
     (input_node,) = [n.name for n in root.nodes.values() if n.type == "input"]
     infer = get_default_shape_inference()
     return infer(root, reg, {input_node: tuple(input_shape)}), reg

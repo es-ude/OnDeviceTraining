@@ -61,6 +61,16 @@ SPLIT_REFERENCES: dict[str, tuple[str, ...]] = {
 CROSS_ENTROPY = "cross_entropy"
 # the `origin` of the Softmax node the loss builder appends to the model
 LOSS_ORIGIN = "loss"
+# that node's name and its module graph's last key segment
+LOSS_SOFTMAX = "loss_softmax"
+
+# values of the part attributes the builders write and ir2c reads
+EPOCH_LOOP = "epoch"  # loop.kind
+SGD = "sgd"  # optimizer.algorithm
+CLASS_INDEX = "class_index"  # dataset labels.given: one int class per item
+ONE_HOT = "one_hot"  # dataset labels.as: the C side trains on one-hot rows
+FLOAT32 = "FLOAT32"  # quant default, optimizer state_q and update_math
+SR_HALF_AWAY = "SR_HALF_AWAY"  # the C optimizers' write-back rounding default
 
 # C17 and C23 keywords; no C standard is pinned, and gcc 15 defaults to C23
 C_KEYWORDS = frozenset(

@@ -1,7 +1,7 @@
 """The programs the ir2c tests generate: a tiny chain and a tiny residual net with
 fixed weights and a tiny two-stage finetune, whose C are the goldens, and the HAR
 recipes of examples/har_classifier/train_c.c, train_c_residual.c and
-train_c_finetune.c."""
+train_c_finetune.c, and their SYM variations."""
 
 import sys
 from pathlib import Path
@@ -78,11 +78,14 @@ def tiny_ir(
     shuffle: bool = True,
     reduction: str = "mean",
     stages: tuple | None = None,
+    quantize: dict | None = None,
 ) -> Ir:
     """A tiny program with an epoch loop, or a finetune loop over ``stages``."""
     p = b.Program(name, seed=7)
     net = p.model("model", module, input_shape=item_shape)
     net.weights(weights)
+    if quantize is not None:
+        net.quantize(quantize)
     data = p.data(
         b.dataset(item_shape=item_shape, labels=b.class_index(2)), batch=2, shuffle=shuffle
     )
@@ -109,10 +112,18 @@ def tiny_ft_ir(module: nn.Module | None = None, name: str = "tinyFt") -> Ir:
     )
 
 
-def _har_recipe(name: str, module: nn.Module) -> Ir:
+def tiny_sym_ir() -> Ir:
+    """The tiny chain with its conv stored as packed SYM 8 and run SYM_INT32 forward, from
+    kept weights: the C loads them as FLOAT32, then requantizes."""
+    return tiny_ir(Tiny(), name="tinySym", quantize={"conv": b.sym(8)})
+
+
+def _har_recipe(name: str, module: nn.Module, quantize: dict | None = None) -> Ir:
     p = b.Program(name, seed=42)
     net = p.model("model", module, input_shape=(9, 128))
     net.weights("init")
+    if quantize is not None:
+        net.quantize(quantize)
     data = p.data(b.dataset(item_shape=(9, 128), labels=b.class_index(6)), batch=64)
     p.loss(b.cross_entropy(net))
     p.optimizer(b.sgd(net, lr=0.01, momentum=0.9))
@@ -127,6 +138,14 @@ def har_ir() -> Ir:
     from examples.har_classifier.train_pytorch import HarModel
 
     return _har_recipe("har", HarModel())
+
+
+def har_sym_ir() -> Ir:
+    """train_c.c's recipe with conv2 at SYM 8 (spec 9, acceptance 5)."""
+    sys.path.insert(0, str(REPO_ROOT))
+    from examples.har_classifier.train_pytorch import HarModel
+
+    return _har_recipe("harSym", HarModel(), quantize={"conv2": b.sym(8)})
 
 
 def har_ft_ir() -> Ir:

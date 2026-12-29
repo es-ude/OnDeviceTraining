@@ -15,6 +15,7 @@ from torch import nn
 
 from elasticai.creator import ir as cir
 
+from odt import builder as b
 from odt.ir import Ir, IrError
 from odt.ir2c import GeneratedC, Ir2cError, generate
 from odt.ir2c import ctree as c
@@ -27,8 +28,10 @@ from .programs import (
     har_ft_ir,
     har_ir,
     har_res_ir,
+    har_sym_ir,
     tiny_ft_ir,
     tiny_ir,
+    tiny_sym_ir,
 )
 
 GOLDENS = Path(__file__).parent / "goldens"
@@ -59,6 +62,10 @@ def test_finetune_golden() -> None:
     _check_golden(generate(tiny_ft_ir(), "tinyFt"))
 
 
+def test_sym_golden() -> None:
+    _check_golden(generate(tiny_sym_ir(), "tinySym"))
+
+
 def _residual_ir() -> Ir:
     return tiny_ir(TinyResidual(), name="residual")
 
@@ -67,6 +74,7 @@ _GOLDEN_IRS = {
     "tiny": lambda: tiny_ir(Tiny()),
     "residual": _residual_ir,
     "tinyFt": tiny_ft_ir,
+    "tinySym": tiny_sym_ir,
 }
 
 
@@ -552,3 +560,105 @@ def test_validate_refuses_a_hand_edited_stage(stages, reason: str) -> None:
     ir = _with_attribute(tiny_ft_ir(), "tinyFt/loop", stages=stages)
     with pytest.raises(IrError, match=f"^tinyFt/loop: {re.escape(reason)}$"):
         generate(ir, "tinyFt")
+
+
+# examples/har_classifier/train_c_sym.c symLayerQuant (SYM_WIRES=0, SYM_BWD=0): SYM_INT32
+# forward, FLOAT32 backward math, FLOAT32 wires and grads, FLOAT32 parameter storage until
+# the requantize
+_SYM_LAYER_QUANT = (
+    "{.forwardMath = {.type = ARITH_SYM_INT32, .roundingMode = HALF_AWAY}, "
+    ".weightGradMath = {.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY}, "
+    ".biasGradMath = {.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY}, "
+    ".propLossMath = {.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY}, "
+    ".outputQ = h->float32Q, .propLossQ = h->float32Q, .weightStorage = h->float32Q, "
+    ".biasStorage = h->float32Q, .weightGradAccMode = OUT_ACC_DYNAMIC_RESCALE, "
+    ".biasGradAccMode = OUT_ACC_DYNAMIC_RESCALE}"
+)
+
+
+def test_sym_golden_requantizes_after_load() -> None:
+    # the factories build FLOAT32 parameters only: conv is built over FLOAT32 storage with
+    # its own layerQuant_t, takes its kept weights, then both go to packed SYM, all before
+    # the optimizer snapshots the parameter formats
+    text = generate(tiny_sym_ir(), "tinySym").c
+    init = _body(text, "void tinySymInit(tinySym_t *h, const tinySymData_t *data)")
+    calls = _calls(init)
+    names = [f for f, _ in calls]
+    assert names[:4] == ["trainingRngInit", "quantizationInitFloat", "layerQuantInitUniform",
+                         "quantizationInitSym"]
+    assert calls[3][1] == "8u, HALF_AWAY"
+    assert "h->sym8Q = quantizationInitSym(8u, HALF_AWAY);" in init
+    start = names.index("conv1dLayerInit")
+    assert names[start:start + 4] == ["conv1dLayerInit", "layerLoadWeights",
+                                      "requantizeTensorInPlace", "requantizeTensorInPlace"]
+    assert calls[start][1].endswith(", &convLq")
+    assert [a for f, a in calls if f == "requantizeTensorInPlace"] == [
+        "h->layers[0]->config->conv1d->weights->param, h->sym8Q",
+        "h->layers[0]->config->conv1d->bias->param, h->sym8Q",
+    ]
+    assert names.index("requantizeTensorInPlace") < names.index("sgdMCreateOptim")
+    assert f"layerQuant_t convLq = {_SYM_LAYER_QUANT};" in _one_line(init)
+    # the other layers keep the shared FLOAT32 profile
+    assert _layer_call(text, "linearLayerInit").endswith(", &h->lq);")
+    header = generate(tiny_sym_ir(), "tinySym").h
+    assert "    quantization_t *sym8Q;\n" in header
+    free = _calls(_body(text, "void tinySymFree(tinySym_t *h)"))
+    assert free[-2:] == [("freeQuantization", "h->sym8Q"), ("freeQuantization", "h->float32Q")]
+
+
+def test_har_sym_quantizes_conv2_alone() -> None:
+    text = _one_line(generate(har_sym_ir(), "harSym").c)
+    built = re.findall(r"h->layers\[(\d+)\] = \w+\((.*?)\);", text)
+    profiles = [args.rpartition(", ")[2] for _, args in built]
+    # conv2 is node 3; flatten (node 9) takes no profile
+    assert profiles == ["&h->lq"] * 3 + ["&conv2Lq"] + ["&h->lq"] * 5 + [""] + ["&h->lq"] * 2
+    assert re.findall(r"requantizeTensorInPlace\(([^;]*)\);", text) == [
+        "h->layers[3]->config->conv1d->weights->param, h->sym8Q",
+        "h->layers[3]->config->conv1d->bias->param, h->sym8Q",
+    ]
+    # init: built from conv2's key, no load, requantized before the next layer is built
+    assert (text.index("trainingRngInitKey(&h->rng, 3)") < text.index("h->layers[3] =")
+            < text.index("requantizeTensorInPlace(") < text.index("h->layers[4] ="))
+
+
+def test_sym_bias_free_node_requantizes_its_weight_alone() -> None:
+    module = Tiny()
+    module.conv = nn.Conv1d(2, 3, kernel_size=3, padding=1, bias=False)
+    text = generate(tiny_ir(module, quantize={"conv": b.sym(4, "HALF_EVEN")}), "tiny").c
+    assert re.findall(r"requantizeTensorInPlace\(([^;]*)\);", text) == [
+        "h->layers[0]->config->conv1d->weights->param, h->sym4HalfEvenQ",
+    ]
+    assert "h->sym4HalfEvenQ = quantizationInitSym(4u, HALF_EVEN);" in text
+
+
+def _with_quant(ir: Ir, **changes) -> Ir:
+    quant = ir["tinySym/model/conv"].attributes["quant"] | cir.attribute(changes)
+    return _with_attribute(ir, "tinySym/model/conv", quant=quant)
+
+
+@pytest.mark.parametrize(
+    ("ir", "message"),
+    [
+        (lambda: _with_attribute(tiny_sym_ir(), "tinySym/quant", objects={
+            "sym8": {"kind": "SYM", "bits": 8, "rounding": "HALF_AWAY"},
+            "bfp8": {"kind": "BFP"}}),
+         "tinySym/quant: object 'bfp8' of kind 'BFP' has no C emitter yet (ir2c emits SYM)"),
+        (lambda: _with_quant(tiny_sym_ir(), forward_math="FLOAT32"),
+         "tinySym/model/conv: quant forward_math 'FLOAT32' has no C emitter yet "
+         "(ir2c emits 'SYM_INT32')"),
+        (lambda: _with_quant(tiny_sym_ir(), wires="sym8"),
+         "tinySym/model/conv: quant wires 'sym8' has no C emitter yet (ir2c emits 'f32')"),
+        (lambda: _with_quant(tiny_sym_ir(), grads="sym8"),
+         "tinySym/model/conv: quant grads 'sym8' has no C emitter yet (ir2c emits 'f32')"),
+        (lambda: _with_quant(_with_attribute(tiny_sym_ir(), "tinySym/quant", objects={
+            "float32": {"kind": "SYM", "bits": 8, "rounding": "HALF_AWAY"}}),
+            weight="float32", bias="float32"),
+         "tinySym/quant: object 'float32' would take the field float32Q, the FLOAT32 "
+         "profile's"),
+    ],
+    ids=["object-kind", "forward-math", "wires", "grads", "field-clash"],
+)
+def test_refuses_a_quant_it_has_no_c_for(ir, message: str) -> None:
+    with pytest.raises(Ir2cError) as err:
+        generate(ir(), "tinySym")
+    assert str(err.value) == message

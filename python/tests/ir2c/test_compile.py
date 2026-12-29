@@ -18,6 +18,7 @@ from .programs import (
     har_ft_ir,
     har_ir,
     har_res_ir,
+    har_sym_ir,
     tiny_ir,
 )
 
@@ -58,14 +59,15 @@ def _syntax_check(compiler: str, source: Path) -> None:
 
 
 @pytest.mark.parametrize("compiler", COMPILERS)
-@pytest.mark.parametrize("golden", ["tiny", "residual", "tinyFt"])
+@pytest.mark.parametrize("golden", ["tiny", "residual", "tinyFt", "tinySym"])
 def test_goldens_compile(compiler: str, golden: str) -> None:
     _syntax_check(compiler, GOLDENS / f"{golden}.c")
 
 
 @pytest.mark.parametrize("compiler", COMPILERS)
 @pytest.mark.parametrize(
-    ("name", "ir"), [("har", har_ir), ("harRes", har_res_ir), ("harFt", har_ft_ir)]
+    ("name", "ir"),
+    [("har", har_ir), ("harRes", har_res_ir), ("harFt", har_ft_ir), ("harSym", har_sym_ir)],
 )
 def test_har_programs_compile(compiler: str, name: str, ir, tmp_path: Path) -> None:
     generate(ir(), name).write(tmp_path)

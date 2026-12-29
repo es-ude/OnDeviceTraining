@@ -8,11 +8,14 @@ attributes and the shape of its first input.
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
+from odt.ir import kinds
+
 from . import ctree as c
 from .errors import Ir2cError
 
-# Every layer borrows the instance's one FLOAT32 profile.
+# Every layer but a quantized one borrows the instance's one FLOAT32 profile.
 LQ = c.Unary("&", c.Member(c.Id("h"), "lq", arrow=True))
+FLOAT32Q = c.Member(c.Id("h"), "float32Q", arrow=True)
 
 
 @dataclass(frozen=True)
@@ -42,6 +45,17 @@ class Weight:
 
 
 @dataclass(frozen=True)
+class QuantC:
+    """A quantized node's own profile, declared before its build, and the parameters
+    requantized after it."""
+
+    profile: c.Var  # its layerQuant_t
+    header: str  # the header defining the layer's config struct
+    config: str  # the layerConfig_t member holding its parameters
+    requantize: tuple[tuple[str, str], ...]  # (parameter field, quant object) pairs
+
+
+@dataclass(frozen=True)
 class LayerC:
     """The C side of one node."""
 
@@ -51,6 +65,12 @@ class LayerC:
     key: tuple[str, int] | None = None  # (rngKey_t variable, init.key_index)
     weight: Weight | None = None
     bias: Weight | None = None
+    quant: QuantC | None = None
+
+
+def object_field(name: str) -> str:
+    """The ``<p>_t`` field holding the quant object ``name``."""
+    return f"{name}Q"
 
 
 # --- helpers -------------------------------------------------------------------
@@ -107,6 +127,48 @@ def _parameters(n: NodeView) -> tuple[tuple[str, int], Weight | None, Weight | N
     return key, weight("weight"), weight("bias")
 
 
+def _arithmetic(kind: str) -> c.Init:
+    return c.Init((c.Designated("type", c.Id(kind)),
+                   c.Designated("roundingMode", c.Id("HALF_AWAY"))))
+
+
+def _profile(n: NodeView, config: str, header: str) -> tuple[c.Expr, QuantC | None]:
+    """The profile a GEMM-family node builds with: the shared FLOAT32 one, or for a
+    quantized node its own, filled as train_c_sym.c's symLayerQuant (SYM_WIRES=0,
+    SYM_BWD=0): SYM_INT32 forward, FLOAT32 backward math, wires and grads. Its parameter
+    storage is FLOAT32 too, because the factories build FLOAT32 parameters only; they are
+    requantized after the build (and the load)."""
+    quant = n.attrs.get("quant")
+    if quant is None:
+        return LQ, None
+    for field, expected in (("forward_math", kinds.SYM_INT32), ("wires", kinds.F32),
+                            ("grads", kinds.F32)):
+        if quant[field] != expected:
+            raise Ir2cError(n.where, f"quant {field} {quant[field]!r} has no C emitter yet "
+                                     f"(ir2c emits {expected!r})")
+    name = f"{n.stem}Lq"
+    float_math = _arithmetic("ARITH_FLOAT32")
+    fields = (
+        ("forwardMath", _arithmetic("ARITH_SYM_INT32")),
+        ("weightGradMath", float_math),
+        ("biasGradMath", float_math),
+        ("propLossMath", float_math),
+        ("outputQ", FLOAT32Q),
+        ("propLossQ", FLOAT32Q),
+        ("weightStorage", FLOAT32Q),
+        ("biasStorage", FLOAT32Q),
+        # the factory refuses the zero value (OUT_WRITE) for a trainable layer's grads
+        ("weightGradAccMode", c.Id("OUT_ACC_DYNAMIC_RESCALE")),
+        ("biasGradAccMode", c.Id("OUT_ACC_DYNAMIC_RESCALE")),
+    )
+    profile = c.Var(c.Type("layerQuant_t"), name,
+                    c.Init(tuple(c.Designated(f, v) for f, v in fields)))
+    requantize = tuple((field, quant[role]) for field, role in (("weights", "weight"),
+                                                                 ("bias", "bias"))
+                       if role in quant)
+    return c.Unary("&", c.Id(name)), QuantC(profile, header, config, requantize)
+
+
 # --- emitters --------------------------------------------------------------------
 
 
@@ -135,13 +197,15 @@ def _conv1d(n: NodeView) -> LayerC:
     if a["groups"] != 1:
         fields.append(("groups", a["groups"]))
     fields += _init_fields(n, key[0])
+    lq, quant = _profile(n, "conv1d", "Conv1d.h")
     return LayerC(
         header="Conv1dApi.h",
-        build=c.Call("conv1dLayerInit", (_config("conv1dInit_t", fields), LQ)),
+        build=c.Call("conv1dLayerInit", (_config("conv1dInit_t", fields), lq)),
         free="freeConv1dLayer",
         key=key,
         weight=weight,
         bias=bias,
+        quant=quant,
     )
 
 
@@ -153,13 +217,15 @@ def _linear(n: NodeView) -> LayerC:
         ("outFeatures", a["out_features"]),
         *_init_fields(n, key[0]),
     ]
+    lq, quant = _profile(n, "linear", "Linear.h")
     return LayerC(
         header="LinearApi.h",
-        build=c.Call("linearLayerInit", (_config("linearInit_t", fields), LQ)),
+        build=c.Call("linearLayerInit", (_config("linearInit_t", fields), lq)),
         free="freeLinearLayer",
         key=key,
         weight=weight,
         bias=bias,
+        quant=quant,
     )
 
 

@@ -5,10 +5,13 @@ the two-stage train_c_finetune.c (the whole model, then the head with conv1..con
 
     uv run examples/ir2c/har_build.py --weights init --epochs 2 --out build/ir2c/har.ir.json
     uv run examples/ir2c/har_build.py --program harRes --weights keep --out ...
+    uv run examples/ir2c/har_build.py --weights init --quantize conv2 --out ...
 
 ``init`` draws the weights in C from the keys the hand-written trainer uses; ``keep`` bakes
 the weights train_pytorch.py (train_pytorch_residual.py) saved,
-``<dir>/<layer>.{weight,bias}.npy``, into the program.
+``<dir>/<layer>.{weight,bias}.npy``, into the program. ``--quantize`` stores the named
+nodes' weights as packed SYM (``--sym-bits``) with a SYM_INT32 forward; quantizing conv1,
+conv2, conv3 and fc without the per-epoch reshuffle is train_c_sym.c's recipe.
 """
 
 import argparse
@@ -50,18 +53,22 @@ def load_trained(model: type[nn.Module], weights_dir: Path) -> nn.Module:
 
 
 def har_ir(weights: str, epochs: int, weights_dir: Path | None = None,
-           program: str = "har") -> Ir:
+           program: str = "har", quantize: tuple[str, ...] = (), sym_bits: int = 8,
+           reshuffle: bool = True) -> Ir:
     """train_c.c's recipe: batch 64, SGD lr 0.01 momentum 0.9, seed 42, reshuffled
     train split, val evaluated every epoch, test at the end. ``harFt`` trains ``epochs`` in
-    each of its two stages and, as train_c_finetune.c, shuffles the train split once."""
+    each of its two stages and, as train_c_finetune.c, shuffles the train split once.
+    ``quantize`` names the nodes stored at ``sym(sym_bits)``."""
     model, default_dir = PROGRAMS[program]
     module = load_trained(model, weights_dir or default_dir) if weights == "keep" else model()
     p = b.Program(program, seed=42)
     net = p.model("model", module, input_shape=(9, 128))
     net.weights(weights)
+    if quantize:
+        net.quantize({node: b.sym(sym_bits) for node in quantize})
     finetune = program == "harFt"
     data = p.data(b.dataset(item_shape=(9, 128), labels=b.class_index(6)), batch=64,
-                  reshuffle_per_epoch=not finetune)
+                  reshuffle_per_epoch=reshuffle and not finetune)
     p.loss(b.cross_entropy(net))
     p.optimizer(b.sgd(net, lr=0.01, momentum=0.9))
     splits = {"train": data.train, "eval": data.val, "test": data.test}
@@ -83,11 +90,18 @@ def main(argv: list[str] | None = None) -> int:
                         help="the PyTorch script's weights, read for --weights keep "
                              "(default: examples/har_classifier/weights, weights_residual "
                              "for harRes)")
+    parser.add_argument("--quantize", nargs="+", default=(), metavar="NODE",
+                        help="nodes whose weights go to packed SYM (e.g. conv2)")
+    parser.add_argument("--sym-bits", type=int, default=8,
+                        help="the SYM width of --quantize (default 8)")
+    parser.add_argument("--no-reshuffle", action="store_true",
+                        help="shuffle the train split once, as train_c_sym.c does")
     parser.add_argument("--out", type=Path, required=True, help="the IR file to write")
     args = parser.parse_args(argv)
     if args.epochs < 1:
         parser.error("--epochs must be >= 1")
-    ir = har_ir(args.weights, args.epochs, args.weights_dir, args.program)
+    ir = har_ir(args.weights, args.epochs, args.weights_dir, args.program,
+                tuple(args.quantize), args.sym_bits, not args.no_reshuffle)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     ir.save(args.out)
     print(f"wrote {args.out}")

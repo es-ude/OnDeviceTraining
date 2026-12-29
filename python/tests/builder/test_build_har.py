@@ -2,6 +2,7 @@
 kept weights and the refusals that keep an unusable model out of the IR."""
 
 import math
+import re
 import struct
 import sys
 from pathlib import Path
@@ -226,9 +227,11 @@ def test_key_index_counts_every_node_of_a_shared_module() -> None:
     assert ir["har/model/fc"].attributes["init"]["key_index"] == 5
 
 
-def _program_with(loop=None, **data) -> b.Program:
+def _program_with(loop=None, quantize=None, **data) -> b.Program:
     p = b.Program("har", seed=42)
     net = p.model("model", HarModel(), input_shape=(9, 128))
+    if quantize is not None:
+        net.quantize(quantize)
     split = p.data(
         b.dataset(item_shape=(9, 128), labels=b.class_index(6)), batch=64, **data
     )
@@ -340,3 +343,64 @@ def test_a_model_without_parameter_layers_is_valid() -> None:
     p.optimizer(b.sgd(net, lr=0.01))
     p.loop(b.epoch_loop(epochs=1, train=data.train))
     validate(p.finish())
+
+
+def test_quantize_writes_quant_objects() -> None:
+    ir = _program_with(quantize={"conv2": b.sym(8)}).finish()
+    sym8 = {"kind": "SYM", "bits": 8, "rounding": "HALF_AWAY"}
+    assert ir["har/quant"].attributes["objects"] == cir.attribute(sym8=sym8)
+    assert ir["har/quant"].attributes["default"] == "FLOAT32"
+    assert ir["har/model/conv2"].attributes["quant"] == cir.attribute(
+        forward_math="SYM_INT32", weight="sym8", bias="sym8", wires="f32", grads="f32"
+    )
+    # every other node keeps the FLOAT32 default
+    for name in ("conv1", "conv3", "fc", "relu1"):
+        assert "quant" not in ir[f"har/model/{name}"].attributes
+
+
+def test_quantize_names_one_object_per_setting() -> None:
+    spec = {"conv1": b.sym(8), "conv2": b.sym(8, "HALF_EVEN"), "fc": b.sym(4)}
+    ir = _program_with(quantize=spec).finish()
+    objects = ir["har/quant"].attributes["objects"]
+    assert set(objects) == {"sym8", "sym8HalfEven", "sym4"}
+    assert objects["sym8HalfEven"]["rounding"] == "HALF_EVEN"
+    assert ir["har/model/conv2"].attributes["quant"]["weight"] == "sym8HalfEven"
+    assert ir["har/model/fc"].attributes["quant"]["bias"] == "sym4"
+
+
+def test_quantize_refuses_non_gemm_node() -> None:
+    with pytest.raises(
+        IrError,
+        match=r"^har/model/relu1: quantize takes the GEMM-family nodes \(conv1d, linear\), "
+        r"not a relu$",
+    ):
+        _program_with(quantize={"relu1": b.sym(8)})
+
+
+def test_quantize_refuses_an_unknown_node() -> None:
+    with pytest.raises(IrError, match="^har/model/conv9: quantize names no node of har/model$"):
+        _program_with(quantize={"conv9": b.sym(8)})
+
+
+@pytest.mark.parametrize(
+    ("spec", "reason"),
+    [
+        (b.sym(1), "bits 1 is not in [2, 12]"),
+        (b.sym(13), "bits 13 is not in [2, 12]"),
+        (b.sym(8, "SR_HALF_AWAY"), "rounding 'SR_HALF_AWAY' is not one of HALF_AWAY, HALF_EVEN"),
+    ],
+)
+def test_quantize_refuses_a_sym_c_cannot_run(spec, reason: str) -> None:
+    with pytest.raises(IrError, match=f"^har/model/conv2: sym {re.escape(reason)}"):
+        _program_with(quantize={"conv2": spec})
+
+
+def test_finish_refuses_quantize_with_a_finetune_loop() -> None:
+    # the stage switch carries the weights through layerReadWeights, which reads FLOAT32 only
+    p = _program_with(_finetune(("conv1",)), quantize={"conv2": b.sym(8)})
+    with pytest.raises(
+        IrError,
+        match=r"^har/loop: a finetune loop carries the weights between stages as FLOAT32; "
+        r"har/model/conv2 is quantized$",
+    ):
+        p.finish()

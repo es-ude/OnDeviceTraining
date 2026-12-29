@@ -124,9 +124,10 @@ def validate(ir: Ir) -> None:
 
     First the structure of every graph in key order (program names, ownership,
     required attributes, references, model order and modules), then, with every
-    reference known good, the keep params, the program's one model and the
-    cross-entropy head, last the loop's frozen nodes (every stage must train some
-    parameter layer). A value of the wrong type is an ``IrError`` too: the file
+    reference known good, the keep params and quant annotations, the program's one
+    model and the cross-entropy head, last the loop's frozen nodes (every stage must
+    train some parameter layer) and its carried weights (a finetune loop has no
+    quantized node). A value of the wrong type is an ``IrError`` too: the file
     is external input.
     """
     programs = _check_programs(ir)
@@ -138,6 +139,7 @@ def validate(ir: Ir) -> None:
         if key in modules:
             _check_init(key, attributes)
             _check_keep(key, attributes)
+            _check_quant(ir, key, attributes)
         elif attributes["type"] == kinds.PROGRAM:
             _check_one_model(ir, attributes)
         elif (
@@ -148,6 +150,7 @@ def validate(ir: Ir) -> None:
     for key in sorted(ir):
         if ir[key].attributes.get("type") == kinds.LOOP:
             _check_freeze(ir, key)
+            _check_carry(ir, key)
 
 
 # --- structure ---------------------------------------------------------------
@@ -244,12 +247,37 @@ def _check_values(key: str, kind: str, attributes: AttributeMapping) -> None:
         _check_mapping(key, f"a {loop_kind!r} loop", attributes, options)
         if loop_kind == kinds.FINETUNE_LOOP:
             _check_stages(key, attributes["stages"])
+    elif kind == kinds.QUANT:
+        _check_quant_objects(key, attributes["objects"])
     elif kind == kinds.LOSS and attributes["backward_reduction"] not in kinds.REDUCTIONS:
         raise IrError(
             key,
             f"backward_reduction {attributes['backward_reduction']!r} is not one of "
             f"{', '.join(kinds.REDUCTIONS)}",
         )
+
+
+def _check_quant_objects(key: str, objects: object) -> None:
+    """Every object is named like a C identifier (ir2c keeps one per object in the program's
+    instance) and has its kind's settings; a SYM object's are ones the C can run."""
+    _check_mapping(key, "objects", objects, frozenset())
+    for name, obj in objects.items():
+        if problem := kinds.c_name_problem(name):
+            raise IrError(key, f"object name {problem}")
+        what = f"object {name!r}"
+        _check_mapping(key, what, obj, kinds.QUANT_OBJECT_REQUIRED)
+        if obj["kind"] != kinds.SYM:
+            continue  # ir2c names the kinds it has no C for
+        _check_mapping(key, what, obj, kinds.QUANT_KIND_REQUIRED[kinds.SYM])
+        bits, (low, high) = obj["bits"], kinds.SYM_BITS
+        if not isinstance(bits, int) or isinstance(bits, bool) or not low <= bits <= high:
+            raise IrError(key, f"{what}: bits {bits!r} is not in [{low}, {high}]")
+        if obj["rounding"] not in kinds.SYM_ROUNDINGS:
+            raise IrError(
+                key,
+                f"{what}: rounding {obj['rounding']!r} is not one of "
+                f"{', '.join(kinds.SYM_ROUNDINGS)}",
+            )
 
 
 def _check_stages(key: str, stages: object) -> None:
@@ -424,6 +452,32 @@ def _check_keep(key: str, a: AttributeMapping) -> None:
             raise IrError(key, f"keep param {name!r} holds a value that is not finite")
 
 
+def _check_quant(ir: Ir, key: str, a: AttributeMapping) -> None:
+    """A quantized module is a GEMM-family one, and its quant names objects of the
+    program's quant part for its weight and, exactly when it has one, its bias."""
+    if "quant" not in a:
+        return
+    if a["type"] not in kinds.GEMM_TYPES:
+        raise IrError(
+            key,
+            f"a {a['type']} module takes no quant; only "
+            f"{' and '.join(kinds.GEMM_TYPES)} modules do",
+        )
+    has_bias = "bias" in param_shapes(key, a)
+    quant = a["quant"]
+    required = kinds.NODE_QUANT_REQUIRED | ({"bias"} if has_bias else set())
+    _check_mapping(key, "quant", quant, required)
+    if not has_bias and "bias" in quant:
+        raise IrError(key, "quant names a bias object, the module has no bias")
+    quant_key = ir[f"{key.split('/', 1)[0]}/program"].attributes["quant"]
+    objects = ir[quant_key].attributes["objects"]
+    for role in ("weight", "bias"):
+        if role in quant and quant[role] not in objects:
+            raise IrError(
+                key, f"quant {role} names {quant[role]!r}, which {quant_key} does not hold"
+            )
+
+
 # --- program -------------------------------------------------------------------
 
 
@@ -488,6 +542,23 @@ def _check_freeze(ir: Ir, key: str) -> None:
                 raise IrError(key, f"stage {i} freezes {name!r}, which has no parameters")
         if params and model_frozen | seen == params.keys():
             raise IrError(key, f"stage {i} freezes every parameter layer; nothing would train")
+
+
+def _check_carry(ir: Ir, key: str) -> None:
+    """A finetune loop's model has no quantized node: the stage switch moves the weights
+    through layerReadWeights, which reads FLOAT32 parameters only."""
+    if ir[key].attributes["kind"] != kinds.FINETUNE_LOOP:
+        return
+    model_key = ir[f"{key.split('/', 1)[0]}/program"].attributes["model"]
+    model = ir[model_key]
+    for name in model.attributes["order"]:
+        module = ir.get(f"{model_key}/{model.nodes[name].attributes.get('implementation')}")
+        if module is not None and "quant" in module.attributes:
+            raise IrError(
+                key,
+                "a finetune loop carries the weights between stages as FLOAT32; "
+                f"{model_key}/{name} is quantized",
+            )
 
 
 # --- cross-entropy head --------------------------------------------------------

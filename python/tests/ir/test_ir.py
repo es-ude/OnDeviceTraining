@@ -412,6 +412,59 @@ def test_validate_refuses_nonfinite_keep_value() -> None:
     assert "finite" in message
 
 
+_SYM8 = {"kind": "SYM", "bits": 8, "rounding": "HALF_AWAY"}
+_FC_QUANT = {
+    "forward_math": "SYM_INT32",
+    "weight": "sym8",
+    "bias": "sym8",
+    "wires": "f32",
+    "grads": "f32",
+}
+
+
+def _quantized(objects=None, **quant) -> dict:
+    """har/model/fc quantized to the quant part's sym8 (``quant`` overrides its fields)."""
+    graphs = _with(_graphs(), "har/quant", objects={"sym8": _SYM8} if objects is None else objects)
+    return _with(graphs, "har/model/fc", quant=_FC_QUANT | quant)
+
+
+def test_validate_accepts_a_quantized_node() -> None:
+    validate(Ir(_quantized()))
+
+
+@pytest.mark.parametrize(
+    ("graphs", "where", "reason"),
+    [
+        (_quantized(weight="sym9"), "har/model/fc",
+         "quant weight names 'sym9', which har/quant does not hold"),
+        (_quantized(objects={"sym8": {"bits": 8}}), "har/quant", "object 'sym8' needs kind"),
+        (_quantized(objects={"sym8": {"kind": "SYM", "bits": 8}}), "har/quant",
+         "object 'sym8' needs rounding"),
+        (_quantized(objects={"for": _SYM8}), "har/quant", "object name 'for' is a C keyword"),
+        (_quantized(objects={"sym8": _SYM8 | {"bits": 16}}), "har/quant",
+         "object 'sym8': bits 16 is not in [2, 12]"),
+        (_quantized(objects={"sym8": _SYM8 | {"rounding": "SR_HALF_AWAY"}}), "har/quant",
+         "object 'sym8': rounding 'SR_HALF_AWAY' is not one of HALF_AWAY, HALF_EVEN"),
+        (_with(_quantized(), "har/model/fc", quant={"weight": "sym8"}), "har/model/fc",
+         "quant needs bias, forward_math, grads, wires"),
+        (_with(_quantized(), "har/model/loss_softmax", quant=_FC_QUANT), "har/model/loss_softmax",
+         "a softmax module takes no quant; only conv1d and linear modules do"),
+    ],
+    ids=["dangling-object", "object-kind", "object-rounding", "object-name", "bits", "rounding",
+         "node-fields", "non-gemm"],
+)
+def test_validate_refuses_a_broken_quant(graphs, where: str, reason: str) -> None:
+    assert _refused(graphs) == f"{where}: {reason}"
+
+
+def test_validate_refuses_a_bias_quant_on_a_node_without_bias() -> None:
+    graphs = _with(_quantized(), "har/model/fc", bias=False,
+                   params={"weight": {"shape": (2, 4), "values": (0.0,) * 8}})
+    assert _refused(graphs) == "har/model/fc: quant names a bias object, the module has no bias"
+    quant = {k: v for k, v in _FC_QUANT.items() if k != "bias"}
+    validate(Ir(_with(graphs, "har/model/fc", quant=quant)))
+
+
 def test_merge_refuses_shared_key() -> None:
     with pytest.raises(IrError, match="^har/program:"):
         merge(Ir(_graphs()), Ir({"har/program": _graphs()["har/program"]}))

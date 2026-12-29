@@ -1,11 +1,13 @@
 """IR program -> C syntax tree -> ``<p>.h`` and ``<p>.c`` (spec section 7).
 
-The generated pair is a whole FLOAT32 training program on the C framework: one
-caller-owned ``<p>_t`` holds an instance's layers, its wiring (a DAG's CSR arrays),
-optimizer, rng, one-hot labels and loaders, so the source keeps no mutable
-file-scope state. ``<p>Init`` makes the calls examples/har_classifier/train_c.c and
-train_c_residual.c make, in the order that fixes the numbers: the rng, the layers in
-model order with their init keys, the wiring, then the optimizer.
+The generated pair is a whole training program on the C framework, FLOAT32 but for the
+nodes the IR quantizes: one caller-owned ``<p>_t`` holds an instance's layers, its wiring
+(a DAG's CSR arrays), quant objects, optimizer, rng, one-hot labels and loaders, so the
+source keeps no mutable file-scope state. ``<p>Init`` makes the calls
+examples/har_classifier/train_c.c and train_c_residual.c make, in the order that fixes the
+numbers: the rng, the layers in model order with their init keys (a quantized one
+requantized right after its build, as train_c_sym.c does after its), the wiring, then the
+optimizer, which takes the parameters' formats as it finds them.
 """
 
 import math
@@ -17,7 +19,7 @@ from odt.ir import Ir, kinds, param_shapes, validate
 
 from . import ctree as c
 from .errors import Ir2cError
-from .layers import LayerC, NodeView, Weight, arity, emit
+from .layers import LayerC, NodeView, Weight, arity, emit, object_field
 from .loops import LOOPS, Carry, LoopC, TrainContext, carry_args
 
 _REDUCTIONS = {"mean": "REDUCTION_MEAN", "sum": "REDUCTION_SUM"}
@@ -68,9 +70,19 @@ class _Split:
 
 
 @dataclass(frozen=True)
+class _SymObject:
+    """A SYM quant object: ``quantizationInitSym(bits, rounding)`` in ``h-><name>Q``."""
+
+    name: str
+    bits: int
+    rounding: str
+
+
+@dataclass(frozen=True)
 class _Program:
     name: str
     seed: int
+    objects: tuple[_SymObject, ...]  # the quant part's objects, by name
     nodes: tuple[NodeView, ...]
     layers: tuple[LayerC, ...]  # as Init builds them: stage 1's frozen flags
     freezes: tuple[frozenset[str], ...]  # per stage, the nodes it freezes; one for an epoch loop
@@ -194,8 +206,15 @@ def _read(ir: Ir, program: str) -> _Program:
     opt_key, data_key, loop_key = prog["optimizer"], prog["data"], prog["loop"]
     quant = ir[quant_key].attributes
     _expect(quant_key, quant, "default", kinds.FLOAT32)
-    if quant["objects"]:
-        raise Ir2cError(quant_key, f"objects {sorted(quant['objects'])} have no C emitter yet")
+    objects = []
+    for name, obj in sorted(quant["objects"].items()):
+        if obj["kind"] != kinds.SYM:
+            raise Ir2cError(quant_key, f"object {name!r} of kind {obj['kind']!r} has no C "
+                                       f"emitter yet (ir2c emits {kinds.SYM})")
+        if object_field(name) == "float32Q":
+            raise Ir2cError(quant_key, f"object {name!r} would take the field float32Q, the "
+                                       "FLOAT32 profile's")
+        objects.append(_SymObject(name, obj["bits"], obj["rounding"]))
     loss = ir[loss_key].attributes
     _expect(loss_key, loss, "fn", kinds.CROSS_ENTROPY)
     optimizer = ir[opt_key].attributes
@@ -229,6 +248,7 @@ def _read(ir: Ir, program: str) -> _Program:
     return _Program(
         name=program,
         seed=prog["seed"],
+        objects=tuple(objects),
         nodes=nodes,
         layers=_stage_layers(nodes, freezes[0]),
         freezes=freezes,
@@ -329,6 +349,7 @@ def _header(p: _Program) -> c.File:
     instance_fields = [
         c.Param(c.Type("trainingRng_t"), "rng"),
         c.Param(_ptr("quantization_t"), "float32Q"),
+        *(c.Param(_ptr("quantization_t"), object_field(o.name)) for o in p.objects),
         c.Param(c.Type("layerQuant_t"), "lq"),
         c.Param(_ptr("layer_t"), "layers", dims=(_define(p, "NUM_LAYERS"),)),
         *_wiring_fields(p),
@@ -485,6 +506,10 @@ def _layer_stmts(index: int, node: NodeView, layer: LayerC,
         key, key_index = layer.key
         init_key = c.Call("trainingRngInitKey", (_ref(_h("rng")), c.Int(key_index)))
         stmts.append(c.Var(c.Type("rngKey_t", const=True), key, init_key))
+    if layer.quant is not None:
+        stmts += [c.Comment("its own profile: SYM_INT32 forward over FLOAT32 parameters, "
+                            "requantized below"),
+                  layer.quant.profile]
     stmts.append(c.ExprStmt(c.Assign(slot, layer.build)))
     if load is not None:
         stmts.append(_call("layerLoadWeights", slot, *load))
@@ -493,6 +518,11 @@ def _layer_stmts(index: int, node: NodeView, layer: LayerC,
             # layerLoadWeights only reads, through a non-const pointer
             return NULL if w is None else c.Cast(_ptr("float"), c.Id(w.symbol))
         stmts.append(_call("layerLoadWeights", slot, data(layer.weight), data(layer.bias)))
+    if layer.quant is not None:
+        config = c.Member(c.Member(slot, "config", arrow=True), layer.quant.config, arrow=True)
+        for field, obj in layer.quant.requantize:
+            param = c.Member(c.Member(config, field, arrow=True), "param", arrow=True)
+            stmts.append(_call("requantizeTensorInPlace", param, _h(object_field(obj))))
     return stmts
 
 
@@ -503,6 +533,10 @@ def _init(p: _Program) -> c.Function:
         c.ExprStmt(c.Assign(_h("float32Q"), c.Call("quantizationInitFloat"))),
         _call("layerQuantInitUniform", _ref(_h("lq")), _h("float32Q")),
     ]
+    for o in p.objects:
+        body.append(c.ExprStmt(c.Assign(_h(object_field(o.name)), c.Call(
+            "quantizationInitSym", (c.Int(o.bits, "u"), c.Id(o.rounding))
+        ))))
     for index, (node, layer) in enumerate(zip(p.nodes, p.layers, strict=True)):
         body += _layer_stmts(index, node, layer)
     body += _model(p)
@@ -651,6 +685,8 @@ def _free(p: _Program) -> c.Function:
         body.append(_call("freeDataLoader", _loader(s.name)))
     for s in reversed(p.splits):
         body.append(_call("freeTensorArray", c.Member(_set(s.name), "labels")))
+    for o in reversed(p.objects):
+        body.append(_call("freeQuantization", _h(object_field(o.name))))
     body.append(_call("freeQuantization", _h("float32Q")))
     return _with_body(_api(p)["Free"][1], body)
 
@@ -672,6 +708,7 @@ def _source(p: _Program) -> c.File:
     headers = sorted({
         *_SOURCE_HEADERS,
         *(layer.header for layer in p.layers),
+        *(layer.quant.header for layer in p.layers if layer.quant is not None),
         *(("LayerWeightsApi.h",) if keeps else ()),
         *(() if p.chain else ("ModelGraphApi.h",)),
         *loop.headers,

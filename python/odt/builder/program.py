@@ -21,6 +21,7 @@ from .parts import (
     EpochLoopSpec,
     FinetuneLoopSpec,
     SgdSpec,
+    SymSpec,
 )
 
 _F = cir.DefaultIrFactory()
@@ -98,6 +99,7 @@ class ModelHandle:
         self._order = order
         self._modules = modules
         self._source = "keep"
+        self._quant: dict[str, SymSpec] = {}  # module -> its storage
 
     def weights(self, source: Literal["keep", "init"]) -> None:
         """``keep``: the module's weights go into the IR and the C program starts
@@ -108,6 +110,42 @@ class ModelHandle:
                 self.key, f"weights source {source!r} is not 'keep' or 'init'"
             )
         self._source = source
+
+    def quantize(self, spec: Mapping[str, SymSpec]) -> None:
+        """Store the named nodes' weights (``{"conv2": b.sym(8)}``) in a quantized format;
+        every other node stays FLOAT32. v1 quantizes GEMM-family nodes (Conv1d, Linear)
+        with ``sym``. A later call replaces a node's earlier setting."""
+        for name, setting in spec.items():
+            where = f"{self.key}/{name}"
+            node = self._graph.nodes.get(name)
+            if node is None or name not in self._order:
+                raise IrError(where, f"quantize names no node of {self.key}")
+            if node.type not in kinds.GEMM_TYPES:
+                raise IrError(
+                    where,
+                    f"quantize takes the GEMM-family nodes ({', '.join(kinds.GEMM_TYPES)}), "
+                    f"not a {node.type}",
+                )
+            if not isinstance(setting, SymSpec):
+                raise IrError(where, f"quantize takes a b.sym(...) setting, not {setting!r}")
+            low, high = kinds.SYM_BITS
+            if not _is_int(setting.bits) or not low <= setting.bits <= high:
+                raise IrError(where, f"sym bits {setting.bits!r} is not in [{low}, {high}]")
+            if setting.rounding not in kinds.SYM_ROUNDINGS:
+                raise IrError(
+                    where,
+                    f"sym rounding {setting.rounding!r} is not one of "
+                    f"{', '.join(kinds.SYM_ROUNDINGS)}",
+                )
+        for name, setting in spec.items():
+            self._quant[self._graph.nodes[name].attributes["implementation"]] = setting
+
+    def _quant_objects(self) -> dict[str, dict[str, object]]:
+        """The quant part's objects: one per setting the quantized nodes use."""
+        return {
+            s.name: {"kind": kinds.SYM, "bits": s.bits, "rounding": s.rounding}
+            for s in self._quant.values()
+        }
 
     def _loss_node_taken(self) -> bool:
         return (
@@ -158,15 +196,26 @@ class ModelHandle:
         if m.key_index is None:
             return m.attributes
         init = {"source": self._source, "key_index": m.key_index}
+        attributes = m.attributes
+        if impl in self._quant:
+            name = self._quant[impl].name
+            quant = {
+                "forward_math": kinds.SYM_INT32,
+                "weight": name,
+                **({"bias": name} if "bias" in m.params else {}),
+                "wires": kinds.F32,
+                "grads": kinds.F32,
+            }
+            attributes = attributes | cir.attribute(quant=quant)
         if self._source == "init":
-            return m.attributes | cir.attribute(init=init)
+            return attributes | cir.attribute(init=init)
         if m.other_state:
             raise IrError(
                 f"{self.key}/{impl}",
                 f"weights 'keep' carries only {' and '.join(_KEEP_PARAMS)}; this "
                 f"{m.attributes['type']} also holds {', '.join(m.other_state)}",
             )
-        return m.attributes | cir.attribute(init=init, params=m.params)
+        return attributes | cir.attribute(init=init, params=m.params)
 
 
 @dataclass(frozen=True)
@@ -439,7 +488,7 @@ class Program:
             quant=self._key("quant"),
             seed=self.seed,
         )
-        part("quant", type=kinds.QUANT, objects={}, default=kinds.FLOAT32)
+        part("quant", type=kinds.QUANT, objects=model._quant_objects(), default=kinds.FLOAT32)
         part(
             "loss",
             type=kinds.LOSS,

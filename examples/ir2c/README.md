@@ -29,6 +29,14 @@ epoch, test at the end) as the program `har`:
   stages the generated program rebuilds the model with the frozen layers and
   carries the trained weights over in memory (`layerReadWeights`, then
   `layerLoadWeights`), where `train_c_finetune.c` goes through an ODTS file.
+- `--quantize conv2 [...] --sym-bits 8`: the named nodes keep their weight and
+  bias as packed SYM (`b.sym(bits)`) and run their forward in SYM_INT32; wires,
+  grads and backward stay FLOAT32. The generated `Init` builds such a layer over
+  FLOAT32 parameters, loads them (`keep`), then requantizes them in place, before
+  the optimizer. `--quantize conv1 conv2 conv3 fc --no-reshuffle` is the recipe
+  of `train_c_sym.c` at `SEED=42 SYM_BITS=8` (the e2e test compares the two). A
+  `finetune` loop refuses a quantized node: its stage switch moves FLOAT32
+  weights only.
 
 ```bash
 uv run examples/ir2c/har_build.py --weights init --epochs 2 --out build/ir2c/har.ir.json

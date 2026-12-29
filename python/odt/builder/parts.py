@@ -61,6 +61,20 @@ class FinetuneLoopSpec:
     test: str | None
 
 
+@dataclass(frozen=True)
+class SymSpec:
+    bits: int
+    rounding: str
+
+    @property
+    def name(self) -> str:
+        """The quant object's name: ``sym8``, ``sym8HalfEven`` for another rounding."""
+        if self.rounding == kinds.SYM_ROUNDINGS[0]:
+            return f"sym{self.bits}"
+        words = str(self.rounding).lower().split("_")
+        return f"sym{self.bits}" + "".join(w.capitalize() for w in words)
+
+
 def class_index(classes: int) -> LabelSpec:
     """Labels given as one class index per item; the C trainer builds the one-hot
     rows cross-entropy needs."""
@@ -93,6 +107,15 @@ def sgd(
 ) -> SgdSpec:
     """SGD with momentum (0 = plain SGD) and FLOAT32 state and update math."""
     return SgdSpec(model, lr, momentum, weight_decay)
+
+
+def sym(bits: int, rounding: str = "HALF_AWAY") -> SymSpec:
+    """A layer's weight and bias stored as packed symmetric ``bits``-bit integers (one
+    scale per tensor) and its forward run in SYM_INT32 arithmetic; its wires, its grads
+    and its backward stay FLOAT32. ``rounding`` (HALF_AWAY or HALF_EVEN) encodes the
+    weights once, when the program starts; the optimizer's write-back keeps its own
+    (stochastic) rounding."""
+    return SymSpec(bits, rounding)
 
 
 def epoch_loop(

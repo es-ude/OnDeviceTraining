@@ -81,6 +81,24 @@ ONE_HOT = "one_hot"  # dataset labels.as: the C side trains on one-hot rows
 FLOAT32 = "FLOAT32"  # quant default, optimizer state_q and update_math
 SR_HALF_AWAY = "SR_HALF_AWAY"  # the C optimizers' write-back rounding default
 
+# the quant part's objects and a module's quant annotation (spec 4.2): an object is a
+# storage format the annotations name; v1 has packed symmetric (SYM) objects only
+GEMM_TYPES = ("conv1d", "linear")  # the module types a quant annotation may sit on
+SYM = "SYM"  # quant object kind
+QUANT_OBJECT_REQUIRED = frozenset({"kind"})
+QUANT_KIND_REQUIRED: dict[str, frozenset[str]] = {SYM: frozenset({"bits", "rounding"})}
+# SYM needs 2 bits for a grid (qMax = 2^(bits-1) - 1); its one forward, SYM_INT32, caps the
+# operand at 12 bits (an int32 accumulator)
+SYM_BITS = (2, 12)
+# the object's rounding requantizes the parameters at Init, where no rng stream exists, so a
+# stochastic mode would stop the program; the optimizer's write-back rounding is its own
+SYM_ROUNDINGS = ("HALF_AWAY", "HALF_EVEN")
+# a module's quant: its forward arithmetic, the objects its weight (and bias, when it has
+# one) are stored in, and the storage of its wires and parameter grads
+NODE_QUANT_REQUIRED = frozenset({"forward_math", "weight", "wires", "grads"})
+SYM_INT32 = "SYM_INT32"  # quant forward_math: the SYM_INT32 arithmetic
+F32 = "f32"  # quant wires and grads: FLOAT32 storage
+
 # a loop kind's options (section 6)
 LOOP_KIND_REQUIRED: dict[str, frozenset[str]] = {
     EPOCH_LOOP: frozenset({"epochs"}),

@@ -1,7 +1,7 @@
 """End to end: the HAR programs written with odt.builder (examples/ir2c/har_build.py), generated
 by odt.ir2c and compiled with the harnesses in examples/ir2c/, against the hand-written trainers
-(train_c.c, train_c_residual.c, train_c_finetune.c) and PyTorch; then two programs in one binary
-and two instances of one program trained in alternation.
+(train_c.c, train_c_residual.c, train_c_finetune.c, train_c_sym.c) and PyTorch; then two programs
+in one binary and two instances of one program trained in alternation.
 
 Opt-in, because it configures and builds the ``examples`` preset and trains HAR for minutes:
 set ODT_IR2C_E2E=1 and HAR_DATA_DIR to the directory of the ``{train,val,test}_{x,y}.npy``
@@ -13,6 +13,7 @@ are missing skips. Every test regenerates the programs it builds under build/ir2
 programs left there are the last test's. The tests share build/ir2c/har/ and the examples build
 tree, so they must not run in parallel."""
 
+import math
 import os
 import re
 import shutil
@@ -40,6 +41,7 @@ GENERATED = REPO_ROOT / "build/ir2c"
 TRAIN_C = BIN_DIR / "har_classifier/train_c_har_classifier"
 TRAIN_C_RESIDUAL = BIN_DIR / "har_classifier/train_c_har_residual"
 TRAIN_C_FINETUNE = BIN_DIR / "har_classifier/train_c_har_classifier_finetune"
+TRAIN_C_SYM = BIN_DIR / "har_classifier/train_c_har_classifier_sym"
 EPOCH_LINE = re.compile(r"^epoch (\d+): train_loss=(\S+) val_loss=(\S+) val_acc=(\S+)", re.M)
 FINAL_LINE = re.compile(r"^FINAL test_loss=(\S+) test_acc=(\S+)$", re.M)
 # train_c_finetune.c's lines; the hand-written one ends in " wall_s=..."
@@ -264,3 +266,37 @@ def test_finetune_program_prints_the_numbers_of_train_c_finetune(tmp_path: Path)
         ref_dir / "examples/har_classifier/outputs/c_predictions_finetune.npy"
     )
     np.testing.assert_array_equal(np.load(gen_predictions), ref_predictions)
+
+
+def test_sym_conv2_program_trains_to_a_finite_loss(tmp_path: Path) -> None:
+    # spec 9, acceptance 5: conv2 alone at SYM 8 (no hand-written trainer quantizes one layer)
+    _generate(tmp_path, "har", "--weights", "init", "--epochs", "2", "--quantize", "conv2")
+    _build("ir2c_har")
+    out = _finish(_start(BIN_DIR / "ir2c/ir2c_har", tmp_path, DATA_DIR))
+
+    epochs = EPOCH_LINE.findall(out)
+    assert [e[0] for e in epochs] == ["0", "1"], out
+    for _, *numbers in epochs:
+        assert all(math.isfinite(float(n)) for n in numbers), out
+    (final,) = FINAL_LINE.findall(out)
+    assert all(math.isfinite(float(n)) for n in final), out
+
+
+def test_sym_program_prints_the_numbers_of_train_c_sym(tmp_path: Path) -> None:
+    # train_c_sym.c quantizes every GEMM layer at once (it has no per-layer knob): conv1..conv3
+    # and fc at SYM_BITS, its default packed-SYM weights with FLOAT32 wires and backward, the
+    # train split shuffled once; SEED=42 is the IR program's seed. It writes no predictions,
+    # so the printed lines are what compares
+    _generate(tmp_path, "har", "--weights", "init", "--epochs", "2", "--quantize", "conv1",
+              "conv2", "conv3", "fc", "--sym-bits", "8", "--no-reshuffle")
+    _build("ir2c_har", "train_c_har_classifier_sym")
+    reference = _start(TRAIN_C_SYM, tmp_path / "reference", DATA_DIR, EPOCHS="2", SEED="42",
+                       SYM_BITS="8")
+    generated = _start(BIN_DIR / "ir2c/ir2c_har", tmp_path / "generated", DATA_DIR)
+    ref_out, gen_out = _finish(reference), _finish(generated)
+
+    assert "GATES PASS: weights+bias=sym@8" in ref_out
+    gen_epochs = EPOCH_LINE.findall(gen_out)
+    assert [e[0] for e in gen_epochs] == ["0", "1"]
+    assert gen_epochs == EPOCH_LINE.findall(ref_out)
+    assert FINAL_LINE.findall(gen_out) == FINAL_LINE.findall(ref_out) != []

@@ -1,0 +1,305 @@
+"""The rules for IR names that become C names, and the tables they check against.
+
+A program name prefixes every symbol of ir2c's ``<p>.h`` and ``<p>.c`` and names those
+files; split and quant object names become struct fields, node names the stems of
+file-scope identifiers. Each must mean in C what ir2c means by it in the translation
+unit the generated files share with the C library and the framework headers: no keyword,
+no reserved identifier, no macro or enum constant those headers define, and for a
+program no framework typedef stem and no framework header's file name. validate and the
+builder refuse a name that breaks one of these; the clashes between programs, and
+between a program's macros and these tables, are validate's (``odt.ir.header_names``).
+"""
+
+import re
+
+# C17 and C23 keywords; no C standard is pinned, and gcc 15 defaults to C23
+C_KEYWORDS = frozenset(
+    """
+    auto break case char const continue default do double else enum extern float
+    for goto if inline int long register restrict return short signed sizeof
+    static struct switch typedef union unsigned void volatile while _Alignas
+    _Alignof _Atomic _Bool _Complex _Generic _Imaginary _Noreturn _Static_assert
+    _Thread_local alignas alignof bool constexpr false nullptr static_assert
+    thread_local true typeof typeof_unqual _BitInt _Decimal32 _Decimal64
+    _Decimal128
+    """.split()
+)
+
+_C_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+# Stems a program name must not take against the framework (the clashes between programs
+# are kinds.HEADER_*): a stem X with a framework typedef X_t (or XData_t) or a
+# framework function XInit, XFree, ... (or XOneHotLabels, a static of <p>.c) would clash
+# with ir2c's <p>_t, <p>Data_t and <p>Init/Train/Evaluate/Predict/Free/OneHotLabels. Taken
+# from src/**/include/*.h with:
+#   typedefs: every typedef'd <X>_t (struct, enum, plain and function-pointer typedefs),
+#     and <X> of every <X>Data_t
+#   functions: every `<X>(Init|Train|Evaluate|Predict|Free|OneHotLabels)(`
+# python/tests/ir/test_ir.py re-derives the list and fails when it drifts.
+FRAMEWORK_STEMS = frozenset(
+    """
+    adamW adaptiveAvgPool1dConfig adaptiveAvgPool1dInit adaptiveAvgPool1dLayer
+    adaptiveWindow1d addConfig addLayer arithmetic arithmeticType asymQConfig
+    avgPool1dConfig avgPool1dInit avgPool1dLayer backwardFn batch batchNorm1dConfig
+    batchNorm1dInit batchNorm1dLayer batchView bernoulliFillMaskFn bfpGroupRange
+    bfpQConfig bfpQr bfpRawContract bfpRawQConfig bfpRowCursor bfpScalar
+    bfpShiftRounding bias bnMomentumMode bsScheduler bsSchedulerType calcOutputShapeFn
+    calculateGradsFn classificationReport clsPosEmbedConfig clsPosEmbedInit
+    clsPosEmbedLayer computeLrFn computeMeanDivisorFn computeMeanScaleFn conv1dConfig
+    conv1dInit conv1dLayer conv1dTransposedConfig conv1dTransposedInit
+    conv1dTransposedLayer conv1dWeightNorm conv2dConfig conv2dInit conv2dLayer
+    convTransposeTap conversionFunction cosineAnnealingLr csv csvData dataEntry
+    dataLoader dataStorage dataset distribution distributionType dropoutConfig
+    dropoutLayer dtype epochCallbackFn epochInfo epochStats exemplarBuffer exponentialBs
+    exponentialLr flattenLayer floatElementArithmeticFunc forwardFn geluConfig geluLayer
+    gemmOperand getBatchFn getLrFn getSampleFn globalAvgPool2dConfig
+    globalAvgPool2dLayer grad graphBuilder groupNormConfig groupNormInit groupNormLayer
+    inferenceStats inferenceWithLossFn initScheme kernel kernel2d lastStepConfig
+    lastStepLayer layer layerConfig layerExec layerFunctions layerNormConfig
+    layerNormInit layerNormLayer layerQuant layerType linearConfig linearInit
+    linearLayer linearWarmupLr lossBwdFn lossBwdScratchFn lossConfig lossFuncType
+    lossFunctions lossFwdFn lossFwdScratchFn lrScheduler lrSchedulerFunctions
+    lrSchedulerType maxPool1dConfig maxPool1dInit maxPool1dLayer mhaConfig mhaInit
+    mhaLayer model momentumFold nonFloat32FieldFn npyHeader odtEvent odtHookFn odtScale
+    odtScaleRound odtScratch opArm opBackwardFn opBackwardScratchFn opBind opDesc
+    opForwardFn opForwardScratchFn opFunctions opKernelFn opMode opReads opShapeFn
+    opSpec opStageKind optimImpl optimizer optimizerFunctions optimizerType outputMode
+    paddingType pairwiseSumFloat32 paramRef paramRole paramSelectFn paramVisitFn
+    parameter ppcaReplay ppcaReplayConfig ppcaReplaySet ppcaWorkspace
+    ppcaWorkspaceLayout qtype quantLayer quantization quantizationConfig reduction
+    relu6Layer reluConfig reluLayer rematArena rematBeginFn rematBfpGroups rematCheck
+    rematDeinitFn rematDoneFn rematEndFn rematHeap rematMode rematNextFn rematNodeOps
+    rematOperand rematOperands rematPlan rematPlanPolicy rematPlanSpec rematProgram
+    rematRange rematReport rematResolve rematScheduler rematSchedulerFunctions
+    rematSchedulerType rematStep rematStepKind rematWalk rematWire rematWireFact
+    rematWireKind rematWireTable replayLoaderConfig replayMode rngKey rngStream
+    roundingMode sample selectTokenConfig selectTokenLayer setLrFn sgd shape
+    softmaxConfig softmaxLayer sparsity sparsityType stateDictBuffers stateDictEntry
+    states stepBs stepFn stepLr symAccumSite symCodeDomain symGridBounds symGroupCursor
+    symGroupFold symGroupRowPiece symGroupRowWalk symGroupedWeight symInt32QConfig
+    symQConfig tensor tensorArray tensorRecordHeader traceSink trainable trainingCall
+    trainingRng trainingRunOptions trainingRunResult trainingStats transformFn
+    validateRandom warmupCosineLr weightInit windowGeometry1d windowGeometry2d
+    windowSlice1d windowSlice2d zeroFn
+    """.split()
+)
+
+# the C library's <X>_t typedefs the generated files can see (stddef, stdint, stdlib,
+# stdio, time)
+C_LIBRARY_STEMS = frozenset(
+    """
+    size ssize ptrdiff wchar max_align div ldiv lldiv fpos time clock off mbstate
+    int8 int16 int32 int64 uint8 uint16 uint32 uint64 intptr uintptr intmax uintmax
+    int_least8 int_least16 int_least32 int_least64 uint_least8 uint_least16
+    uint_least32 uint_least64 int_fast8 int_fast16 int_fast32 int_fast64
+    uint_fast8 uint_fast16 uint_fast32 uint_fast64
+    """.split()
+)
+
+# The framework headers' file names without .h, in lower case: ir2c writes <p>.h, and
+# with the framework's include directories on the path an #include of either file can
+# find the other; the file systems of macOS and Windows ignore case. Taken from the
+# file names of src/**/include/*.h; python/tests/ir/test_ir.py re-derives the list.
+FRAMEWORK_HEADERS = frozenset(
+    """
+    adamw adamwapi adaptiveavgpool1d adaptivepool1dapi adaptivewindow1d add addapi
+    addlayer arithmetic arithmetictype attentionkernel avgpool1d axpby batchnorm1d
+    batchnorm1dapi batchview bernoulli bfpkernelsupport bfpsoftmaxexp bsscheduler
+    calculategradssequential checkedsize clsposembed clsposembedapi codewire common
+    comparison conv1d conv1dapi conv1dkernel conv1dtransposed conv1dtransposedapi
+    conv1dweightnorm conv2d conv2dapi conv2dgradkernel conv2dkernel
+    convtranspose1dkernel crossentropy csvhelper dataloader dataloaderapi dataset
+    datastorage deserialize distributions div dropout dropoutapi dtypes dyadicscale
+    executeop exemplarbuffer flatten flattenapi gelu geluapi gemmfloat32 globalavgpool2d
+    globalpool2dapi groupnorm groupnormapi inferenceapi jacobieig kernel laststep
+    laststepapi layer layercommon layerconfigaccess layerexec layernorm layernormapi
+    layerquant layerweightsapi layerwireguards linear linearapi lossfunction losstype
+    lrscheduler matmul matmulreference maxpool1d memprofile minmax model modelgraphapi
+    modelvalidationapi mse mul multiheadattention multiheadattentionapi normconfigguard
+    normparamfactory npyloader npyloaderapi odthook optable optimizer optimizerapi
+    optimizerkeys pairwisesum parameterwalk pointwisefused pool1dapi poolsymguard
+    ppcareplay ppcareplayapi ppcareplayserialize quantization quantizationapi
+    quantizationlayer quantlayerapi reduce relu reluapi rematcheck rematplan
+    rematscheduler rematscratch rng rounding rowbroadcast scalecanon scratch selecttoken
+    selecttokenapi serialize serialwire sgd sgdapi slidingwindow1d slidingwindow2d
+    softmax softmaxapi softmaxrowfloat32 square stackgather statedictapi storageapi sub
+    symaccumguard symgridbounds symgroupcursor symgroupedweight symgroupfold tensor
+    tensorapi tensorconversion tensorrecord tensorrows traceapi trainingbatchdefault
+    trainingcall trainingepochdefault trainingloopapi updateop
+    """.split()
+)
+
+# Every #define (object- or function-like, include guards too) and every enum constant
+# of src/**/include/*.h, the names <p>.h sees through its includes: the preprocessor
+# would rewrite a generated name equal to a macro, and ir2c's macro <P>_<suffix> would
+# rewrite a framework name it equals (STEP_LR, an lrSchedulerType_t constant). An IR
+# name equal to an enum constant is refused as well; none needs to be one.
+# python/tests/ir/test_ir.py re-derives the list and fails when it drifts.
+FRAMEWORK_CONSTANTS = frozenset(
+    """
+    ADAM_W ADAM_W_API_H ADAM_W_H ADAPTIVE_AVGPOOL1D ADAPTIVE_POOL1D_API_H ADD ARITH_BFP
+    ARITH_FLOAT32 ARITH_SYM_INT32 ARITH_TYPE_COUNT ASYM AVGPOOL1D BATCHNORM1D
+    BATCH_VIEW_MAX_RANK BERNOULLI_H BFP BFP_KERNEL_SUPPORT_H BFP_NO_LIVE_EXP BFP_RAW
+    BFP_RAW_BACKWARD_ACC BFP_RAW_BACKWARD_DX BFP_RAW_FORWARD BFP_RAW_NONE
+    BFP_SHIFT_HALF_AWAY BFP_SHIFT_SR BFP_SHIFT_TRUNC BFP_SOFTMAX_A
+    BFP_SOFTMAX_EXP_FRAC_BITS BFP_SOFTMAX_EXP_H BFP_SOFTMAX_QB BFP_SOFTMAX_QC
+    BFP_SOFTMAX_QE_MAX BFP_SOFTMAX_QFLOOR BFP_SOFTMAX_QLN2 BFP_SOFTMAX_RAW_FRAC_BITS
+    BFP_SOFTMAX_ZMAX BFP_WALK_NOINLINE BIAS_DEFAULT BIAS_FALSE BIAS_TRUE
+    BN_MOMENTUM_CUMULATIVE BN_MOMENTUM_DEFAULT BN_MOMENTUM_VALUE BOOL BS_SCHEDULER_H
+    CALCULATE_GRADS_SEQUENTIAL_H CAUSAL CLS_POS_EMBED CONV1D CONV1DAPI_H
+    CONV1D_TRANSPOSED CONV1D_TRANSPOSED_API_H CONV2D CONV2DAPI_H COSINE_ANNEALING_LR
+    CROSSENTROPY_H CROSS_ENTROPY CSVHELPER_H DATALOADERAPI_H DATALOADER_H DATASET_H
+    DESERIALIZE_H DLEVEL DROPOUT ELASTIC_AI_RUNTIME_ENV5_DTYPES_H ENV5_RUNTIME_ADD_H
+    ENV5_RUNTIME_ARITHMETIC_TYPE_H ENV5_RUNTIME_COMPARISONS_H ENV5_RUNTIME_DATASTORAGE_H
+    ENV5_RUNTIME_DIV_H ENV5_RUNTIME_EXECUTE_OP_H ENV5_RUNTIME_LINEAR_H
+    ENV5_RUNTIME_MATMUL_H ENV5_RUNTIME_MUL_H ENV5_RUNTIME_PAIRWISE_SUM_H
+    ENV5_RUNTIME_QUANTIZATION_H ENV5_RUNTIME_REDUCE_H ENV5_RUNTIME_RELU_H
+    ENV5_RUNTIME_SOFTMAX_H ENV5_RUNTIME_SQUARE_H ENV5_RUNTIME_SUB_H
+    ENV5_RUNTIME_TENSOR_MATH_H EXECUTE_OP_MAX_INPUTS EXPLICIT EXPONENTIAL_BS
+    EXPONENTIAL_LR FLATTEN FLOAT32 FLOAT_32 GELU GEMM_FLOAT32_KC GEMM_FLOAT32_MR
+    GEMM_FLOAT32_NC GEMM_FLOAT32_NR GLOBAL_AVGPOOL2D GLOBAL_POOL2D_API_H GRAPH_INPUT
+    GROUPNORM HALF_AWAY HALF_EVEN INFERENCE_H INIT_DEFAULT INIT_KAIMING_UNIFORM
+    INIT_TRUNC_NORMAL INIT_XAVIER_UNIFORM INT32 INT_32 KAIMING_NORMAL KAIMING_UNIFORM
+    LAST_STEP LAYERNORM LAYER_COMMON_H LAYER_QUANT_H LAYER_TYPE_COUNT
+    LAYER_WEIGHTS_API_H LINEAR LINEAR_WARMUP_LR LOSSFUNCTION_H LOSSTYPE_H LR_SCHEDULER_H
+    MAXPOOL1D MAX_ROW_SIZE MEM_PROFILE_H MFOLD_B MFOLD_OFF MINMAX_H MODELSTORAGE_H
+    MODEL_CHAIN MODEL_MAX_ARITY MSE MSE_H MULTI_HEAD_ATTENTION NORMAL NPYLOADERAPI_H
+    NPYLOADER_H NPY_MAX_DIMS NPY_MAX_HEADER_BYTES ODTS_TENSOR_RECORD_MAX_RANK
+    ODTS_TENSOR_RECORD_VERSION ODT_ADAPTIVE_AVG_POOL_1D_H ODT_ADAPTIVE_WINDOW_1D_H
+    ODT_ADD_API_H ODT_ADD_LAYER_H ODT_ATTENTION_KERNEL_H ODT_AVG_POOL_1D_H ODT_AXPBY_H
+    ODT_BATCHNORM1D_API_H ODT_BATCHNORM1D_H ODT_BATCH_VIEW_H ODT_CHECKED_SIZE_H
+    ODT_CLS_POS_EMBED_API_H ODT_CLS_POS_EMBED_H ODT_CODE_WIRE_H ODT_COMMON_H
+    ODT_CONV1D_H ODT_CONV1D_KERNEL_H ODT_CONV1D_TRANSPOSED_H ODT_CONV1D_WEIGHT_NORM_H
+    ODT_CONV2D_GRAD_KERNEL_H ODT_CONV2D_H ODT_CONV2D_KERNEL_H ODT_CONVERSION_CHUNK_ELEMS
+    ODT_CONV_TRANSPOSE_1D_KERNEL_H ODT_DISTRIBUTIONS_H ODT_DROPOUT_API_H ODT_DROPOUT_H
+    ODT_DYADIC_SCALE_H ODT_EVENT_BACKWARD_BEGIN ODT_EVENT_BACKWARD_END
+    ODT_EVENT_FORWARD_BEGIN ODT_EVENT_FORWARD_END ODT_EVENT_OPTIMIZER_BEGIN
+    ODT_EVENT_OPTIMIZER_END ODT_EXEMPLAR_BUFFER_H ODT_FLATTEN_API_H ODT_FLATTEN_H
+    ODT_GELU_API_H ODT_GELU_H ODT_GEMM_FLOAT32_H ODT_GLOBAL_AVG_POOL_2D_H
+    ODT_GROUPNORM_API_H ODT_GROUPNORM_H ODT_GROUP_FOLD_FRAC_BITS_MAX
+    ODT_GROUP_FOLD_FRAC_BITS_MIN ODT_GROUP_FOLD_MAX_X_BITS ODT_GROUP_FOLD_SEED_LIMIT
+    ODT_HAVE_OVERFLOW_BUILTINS ODT_HOOK_H ODT_JACOBI_EIG_H ODT_KERNEL_H
+    ODT_LAST_STEP_API_H ODT_LAST_STEP_H ODT_LAYERNORM_API_H ODT_LAYERNORM_H
+    ODT_LAYER_CONFIG_ACCESS_H ODT_LAYER_EXEC_H ODT_LAYER_H ODT_LAYER_WIRE_GUARDS_H
+    ODT_LINEAR_H ODT_MATMUL_REFERENCE_H ODT_MAX_POOL_1D_H ODT_MODEL_GRAPH_API_H
+    ODT_MODEL_H ODT_MODEL_VALIDATION_API_H ODT_MULTI_HEAD_ATTENTION_API_H
+    ODT_MULTI_HEAD_ATTENTION_H ODT_NORM_CONFIG_GUARD_H ODT_NORM_PARAM_FACTORY_H
+    ODT_OPTIMIZER_KEYS_H ODT_OP_TABLE_H ODT_PARAMETER_WALK_H ODT_POOL_SYM_GUARD_H
+    ODT_PPCA_REPLAY_API_H ODT_PPCA_REPLAY_H ODT_PPCA_REPLAY_SERIALIZE_H
+    ODT_QUANT_LAYER_API_H ODT_RELU_H ODT_REMAT_CHECK_H ODT_REMAT_MAX_RANGES
+    ODT_REMAT_PLAN_H ODT_REMAT_SCHEDULER_H ODT_REMAT_SCRATCH_H ODT_ROW_BROADCAST_H
+    ODT_SCALE_CANON_H ODT_SCALE_CEIL ODT_SCALE_E_MAX ODT_SCALE_E_MIN ODT_SCALE_FLOOR
+    ODT_SCALE_M_MAX ODT_SCALE_M_MIN ODT_SCALE_NEAREST ODT_SCALE_ONE ODT_SCALE_POW2
+    ODT_SCRATCH_ALIGN ODT_SCRATCH_H ODT_SELECT_TOKEN_API_H ODT_SELECT_TOKEN_H
+    ODT_SERIAL_WIRE_H ODT_SLIDING_WINDOW_1D_H ODT_SLIDING_WINDOW_2D_H
+    ODT_SOFTMAX_ROW_FLOAT32_H ODT_SYM_GRAD_QMAXBITS ODT_SYM_GRID_BOUNDS_H
+    ODT_SYM_GROUP_CURSOR_H ODT_SYM_OPERAND_QMAXBITS ODT_TENSOR_H ODT_UPDATE_OP_H ONES
+    OPTIMIZER_API_H OPTIMIZER_H OP_MEASURE_BACKWARD OP_MEASURE_FORWARD OP_MODE_ACC
+    OP_MODE_META OP_MODE_READ OP_MODE_WRITE OP_READS_ALWAYS OP_READS_IF_TRAINABLE
+    OP_READS_NEVER OP_STAGE_AT_ANCHOR OP_STAGE_ON_TARGET_GRID OP_TABLE_ROWS
+    OUT_ACC_DYNAMIC_RESCALE OUT_ACC_FIXED_SCALE OUT_WRITE PAIRWISE_SUM_BLOCK
+    PAIRWISE_SUM_MAX_LEVELS PARAM_ROLE_BIAS PARAM_ROLE_EMBEDDING PARAM_ROLE_NORM_SCALE
+    PARAM_ROLE_NORM_SHIFT PARAM_ROLE_WEIGHT PARAM_ROLE_WEIGHT_NORM_G POINTWISE_FUSED_H
+    POOL1D_API_H POOL_SYM_VALUESUM_QMAXBITS PRINT_DEBUG PRINT_ERROR PRINT_INFO
+    QUANTIZATION QUANTIZATIONAPI_H QUANTIZATIONLAYER_H REDUCTION_MEAN REDUCTION_SUM RELU
+    RELU6 REMAT_ARENA REMAT_HEAP REMAT_MODE_EVAL REMAT_MODE_TRAIN REMAT_NONE
+    REMAT_PLAN_LIVENESS REMAT_PLAN_RETAIN_LIST REMAT_PLAN_SEQUENCE REMAT_PLAN_STORE_ALL
+    REMAT_STEP_BACKWARD REMAT_STEP_FORWARD REMAT_STEP_LOSS_BACKWARD
+    REMAT_STEP_LOSS_FORWARD REMAT_STEP_REFORWARD REMAT_STEP_SUM REMAT_WIRE_ACT
+    REMAT_WIRE_GRAD REMAT_WIRE_PART REPLAY_MODE_CLASS_MEAN REPLAY_MODE_EXEMPLAR
+    REPLAY_MODE_PPCA_SAMPLE RNG_H RNG_TAG_ACC RNG_TAG_BACKWARD RNG_TAG_CALL
+    RNG_TAG_CLASS RNG_TAG_CL_REPLAY RNG_TAG_CONVERT RNG_TAG_DROPOUT_BRIDGE
+    RNG_TAG_DROPOUT_MASK RNG_TAG_EVAL RNG_TAG_FORWARD RNG_TAG_INIT RNG_TAG_KERNEL
+    RNG_TAG_LAYER RNG_TAG_LOSS RNG_TAG_NORM_DX RNG_TAG_OP RNG_TAG_OUT RNG_TAG_PARAM
+    RNG_TAG_SAMPLE RNG_TAG_SCALE RNG_TAG_SHUFFLE RNG_TAG_SHUFFLE_EVAL RNG_TAG_SLOT
+    RNG_TAG_SOFTMAX_SHIFT RNG_TAG_SPEC_AUGMENT RNG_TAG_STAGE RNG_TAG_STEP RNG_TAG_UPDATE
+    ROUNDING_H SAME SELECT_TOKEN SERIALIZE_FORMAT_VERSION SGD_API_H SGD_H SGD_M SOFTMAX
+    SOFTMAXAPI_H SOURCE_FILE SPARSITY_TYPE_1 SPARSITY_TYPE_2 SR_HALF_AWAY STACK_GATHER_H
+    STATE_DICT_API_H STEP_BS STEP_LR STORAGEAPI_H SYM SYM_ACCUM_ALWAYS_INLINE
+    SYM_ACCUM_GUARD_H SYM_ACCUM_NOINLINE SYM_CODES_ASYM_IMAGE SYM_CODES_TWOS_COMPLEMENT
+    SYM_GROUPED_WEIGHT_H SYM_GROUP_FOLD_H SYM_INT32 TENSORRECORD_H TENSOR_CONVERSION_H
+    TENSOR_H TENSOR_ROWS_H TRACE_API_H TRAINABLE_DEFAULT TRAINABLE_FALSE TRAINABLE_TRUE
+    TRAINING_BATCH_DEFAULT_H TRAINING_CALL_H TRAINING_EPOCH_DEFAULT_H
+    TRAINING_LOOP_API_H TRUNC_NORMAL UINT_8 UNIFORM VALID WARMUP_COSINE_LR XAVIER_NORMAL
+    XAVIER_UNIFORM ZEROS
+    """.split()
+)
+
+# The object-like macros C17 defines in the headers the generated files and the framework
+# headers include, by header: NULL (stddef, string, stdlib, stdio), then stdbool, stdint,
+# stdlib, stdio, math, limits; last linux and unix, which gcc predefines in its GNU
+# modes, its default ones.
+# Object-like only: a function-like macro (isnan, offsetof) expands only before a (, and
+# no IR name is followed by one in the generated C.
+C_MACROS = frozenset(
+    """
+    NULL
+    bool true false __bool_true_false_are_defined
+    INT8_MIN INT16_MIN INT32_MIN INT64_MIN INT8_MAX INT16_MAX INT32_MAX INT64_MAX
+    UINT8_MAX UINT16_MAX UINT32_MAX UINT64_MAX
+    INT_LEAST8_MIN INT_LEAST16_MIN INT_LEAST32_MIN INT_LEAST64_MIN
+    INT_LEAST8_MAX INT_LEAST16_MAX INT_LEAST32_MAX INT_LEAST64_MAX
+    UINT_LEAST8_MAX UINT_LEAST16_MAX UINT_LEAST32_MAX UINT_LEAST64_MAX
+    INT_FAST8_MIN INT_FAST16_MIN INT_FAST32_MIN INT_FAST64_MIN
+    INT_FAST8_MAX INT_FAST16_MAX INT_FAST32_MAX INT_FAST64_MAX
+    UINT_FAST8_MAX UINT_FAST16_MAX UINT_FAST32_MAX UINT_FAST64_MAX
+    INTPTR_MIN INTPTR_MAX UINTPTR_MAX INTMAX_MIN INTMAX_MAX UINTMAX_MAX
+    PTRDIFF_MIN PTRDIFF_MAX SIG_ATOMIC_MIN SIG_ATOMIC_MAX SIZE_MAX
+    WCHAR_MIN WCHAR_MAX WINT_MIN WINT_MAX
+    EXIT_FAILURE EXIT_SUCCESS RAND_MAX MB_CUR_MAX
+    _IOFBF _IOLBF _IONBF BUFSIZ EOF FOPEN_MAX FILENAME_MAX L_tmpnam
+    SEEK_CUR SEEK_END SEEK_SET TMP_MAX stderr stdin stdout
+    HUGE_VAL HUGE_VALF HUGE_VALL INFINITY NAN
+    FP_INFINITE FP_NAN FP_NORMAL FP_SUBNORMAL FP_ZERO FP_FAST_FMA FP_FAST_FMAF FP_FAST_FMAL
+    FP_ILOGB0 FP_ILOGBNAN MATH_ERRNO MATH_ERREXCEPT math_errhandling
+    CHAR_BIT SCHAR_MIN SCHAR_MAX UCHAR_MAX CHAR_MIN CHAR_MAX MB_LEN_MAX
+    SHRT_MIN SHRT_MAX USHRT_MAX INT_MIN INT_MAX UINT_MAX LONG_MIN LONG_MAX ULONG_MAX
+    LLONG_MIN LLONG_MAX ULLONG_MAX
+    linux unix
+    """.split()
+)
+
+# C11 7.1.3: a name starting with __ or with _ and a capital letter is reserved for any use
+_RESERVED = re.compile(r"_[A-Z_]")
+
+
+def program_name_problem(name: str) -> str | None:
+    """Why ``name`` cannot name a program (it prefixes every generated C symbol and
+    names the generated files), or None when it can."""
+    if problem := c_name_problem(name):
+        return problem
+    if name.startswith("_"):
+        return (
+            f"{name!r} starts with _, which C reserves for file-scope names such as "
+            f"ir2c's {name}_t"
+        )
+    if name in FRAMEWORK_STEMS or name in C_LIBRARY_STEMS:
+        return (
+            f"{name!r} would make ir2c's {name}_t or {name}Init clash with a C framework "
+            "or library name"
+        )
+    if name.lower() in FRAMEWORK_HEADERS:
+        return (
+            f"{name!r} would make ir2c write {name}.h, the file name of a framework header "
+            "(macOS and Windows file systems ignore case)"
+        )
+    return None
+
+
+def c_name_problem(name: str) -> str | None:
+    """Why ``name`` cannot be or prefix a generated C name, or None when it can."""
+    if not _C_IDENTIFIER.fullmatch(name):
+        return f"{name!r} is not a C identifier"
+    if name in C_KEYWORDS:
+        return f"{name!r} is a C keyword"
+    if _RESERVED.match(name):
+        return (
+            f"{name!r} is a reserved identifier (C reserves names starting with __ or with _ "
+            "and a capital letter)"
+        )
+    if name in C_MACROS:
+        return f"{name!r} is a C library or compiler macro; the generated C would expand it"
+    if name in FRAMEWORK_CONSTANTS:
+        return f"{name!r} is a framework macro or enum constant, which the generated C sees"
+    return None

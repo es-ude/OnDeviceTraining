@@ -17,7 +17,7 @@ from elasticai.creator.ir import (
     Registry,
 )
 
-from . import kinds
+from . import cnames, kinds
 from .errors import IrError
 
 __all__ = [
@@ -214,9 +214,19 @@ def header_names(ir: Ir, p: str) -> tuple[frozenset[str], frozenset[str], frozen
 
 
 def _check_c_names(ir: Ir, programs: frozenset[str]) -> None:
-    """No two programs declare one C name, and no program's macro is a field name of a
-    header (its own or another's): their headers must share a translation unit."""
+    """No program's macro is a name the framework or C library headers use, no two
+    programs declare one C name, and no program's macro is a field name of a header (its
+    own or another's): the headers share a translation unit with each other and with the
+    framework's."""
     names = {p: header_names(ir, p) for p in programs}
+    seen_by_c = cnames.FRAMEWORK_CONSTANTS | cnames.C_MACROS
+    for p in sorted(programs):
+        if used := names[p][1] & seen_by_c:
+            raise IrError(
+                f"{p}/program",
+                f"its C header defines {', '.join(sorted(used))}, which the framework or "
+                "C library headers use already",
+            )
     for b in sorted(programs):
         idents_b, macros_b, fields_b = names[b]
         for a in sorted(programs):

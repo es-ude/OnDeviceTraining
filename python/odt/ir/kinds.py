@@ -7,9 +7,11 @@ the attributes of the types that have C.
 """
 
 import math
-import re
 import struct
 from collections.abc import Callable
+
+# the C-name rules live with their tables in cnames; callers ask here, with the value rules
+from .cnames import c_name_problem, program_name_problem  # noqa: F401
 
 PROGRAM = "program"
 MODULE = "module"
@@ -269,29 +271,15 @@ MODULE_ATTRIBUTES: dict[str, dict[str, Callable[[str, object], str | None]]] = {
     "relu": {},
 }
 
-# C17 and C23 keywords; no C standard is pinned, and gcc 15 defaults to C23
-C_KEYWORDS = frozenset(
-    """
-    auto break case char const continue default do double else enum extern float
-    for goto if inline int long register restrict return short signed sizeof
-    static struct switch typedef union unsigned void volatile while _Alignas
-    _Alignof _Atomic _Bool _Complex _Generic _Imaginary _Noreturn _Static_assert
-    _Thread_local alignas alignof bool constexpr false nullptr static_assert
-    thread_local true typeof typeof_unqual _BitInt _Decimal32 _Decimal64
-    _Decimal128
-    """.split()
-)
-
-_C_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-
 
 # The names ir2c's <p>.h declares besides the framework's, P being the name in upper
 # case: the struct tags <p> and <p>Data with their typedefs <p>_t and <p>Data_t, the
 # functions <p><HEADER_FUNCTIONS>, the macros P_<suffix> and the guard ODT_IR2C_P_H, and
 # struct fields named after the data's splits (<s>, <s>Set, <s>Loader) and the quant
-# objects (<o>Q). Programs share a binary, and their headers a translation unit, so
-# validate refuses two programs that declare one name, and a macro of one program that
-# is a field name in a header. <p>.c's static functions (<p>OneHotLabels,
+# objects (<o>Q). Programs share a binary, and their headers a translation unit with
+# each other and the framework's, so validate refuses two programs that declare one
+# name, a macro of one program that is a field name in a header, and a macro that is a
+# framework or C library name (cnames). <p>.c's static functions (<p>OneHotLabels,
 # <p>Stage<k>) are file-local. python/tests/ir2c checks these against generated headers.
 HEADER_FUNCTIONS = ("Init", "Train", "Evaluate", "Predict", "Free")
 # the macro suffixes of every program (NUM_EDGES: a DAG's), then those of its loop kind;
@@ -304,94 +292,3 @@ LOOP_MACROS: dict[str, tuple[str, ...]] = {
     EPOCH_LOOP: ("EPOCHS",),
     FINETUNE_LOOP: ("NUM_STAGES", "CARRY_FLOATS"),
 }
-
-# Stems a program name must not take against the framework (the clashes between programs
-# are the HEADER_* names above): a stem X with a framework typedef X_t (or XData_t) or a
-# framework function XInit, XFree, ... (or XOneHotLabels, a static of <p>.c) would clash
-# with ir2c's <p>_t, <p>Data_t and <p>Init/Train/Evaluate/Predict/Free/OneHotLabels. Taken
-# from src/**/include/*.h with:
-#   typedefs: every typedef'd <X>_t (struct, enum, plain and function-pointer typedefs),
-#     and <X> of every <X>Data_t
-#   functions: every `<X>(Init|Train|Evaluate|Predict|Free|OneHotLabels)(`
-# python/tests/ir/test_ir.py re-derives the list and fails when it drifts.
-FRAMEWORK_STEMS = frozenset(
-    """
-    adamW adaptiveAvgPool1dConfig adaptiveAvgPool1dInit adaptiveAvgPool1dLayer
-    adaptiveWindow1d addConfig addLayer arithmetic arithmeticType asymQConfig
-    avgPool1dConfig avgPool1dInit avgPool1dLayer backwardFn batch batchNorm1dConfig
-    batchNorm1dInit batchNorm1dLayer batchView bernoulliFillMaskFn bfpGroupRange
-    bfpQConfig bfpQr bfpRawContract bfpRawQConfig bfpRowCursor bfpScalar
-    bfpShiftRounding bias bnMomentumMode bsScheduler bsSchedulerType calcOutputShapeFn
-    calculateGradsFn classificationReport clsPosEmbedConfig clsPosEmbedInit
-    clsPosEmbedLayer computeLrFn computeMeanDivisorFn computeMeanScaleFn conv1dConfig
-    conv1dInit conv1dLayer conv1dTransposedConfig conv1dTransposedInit
-    conv1dTransposedLayer conv1dWeightNorm conv2dConfig conv2dInit conv2dLayer
-    convTransposeTap conversionFunction cosineAnnealingLr csv csvData dataEntry
-    dataLoader dataStorage dataset distribution distributionType dropoutConfig
-    dropoutLayer dtype epochCallbackFn epochInfo epochStats exemplarBuffer exponentialBs
-    exponentialLr flattenLayer floatElementArithmeticFunc forwardFn geluConfig geluLayer
-    gemmOperand getBatchFn getLrFn getSampleFn globalAvgPool2dConfig
-    globalAvgPool2dLayer grad graphBuilder groupNormConfig groupNormInit groupNormLayer
-    inferenceStats inferenceWithLossFn initScheme kernel kernel2d lastStepConfig
-    lastStepLayer layer layerConfig layerExec layerFunctions layerNormConfig
-    layerNormInit layerNormLayer layerQuant layerType linearConfig linearInit
-    linearLayer linearWarmupLr lossBwdFn lossBwdScratchFn lossConfig lossFuncType
-    lossFunctions lossFwdFn lossFwdScratchFn lrScheduler lrSchedulerFunctions
-    lrSchedulerType maxPool1dConfig maxPool1dInit maxPool1dLayer mhaConfig mhaInit
-    mhaLayer model momentumFold nonFloat32FieldFn npyHeader odtEvent odtHookFn odtScale
-    odtScaleRound odtScratch opArm opBackwardFn opBackwardScratchFn opBind opDesc
-    opForwardFn opForwardScratchFn opFunctions opKernelFn opMode opReads opShapeFn
-    opSpec opStageKind optimImpl optimizer optimizerFunctions optimizerType outputMode
-    paddingType pairwiseSumFloat32 paramRef paramRole paramSelectFn paramVisitFn
-    parameter ppcaReplay ppcaReplayConfig ppcaReplaySet ppcaWorkspace
-    ppcaWorkspaceLayout qtype quantLayer quantization quantizationConfig reduction
-    relu6Layer reluConfig reluLayer rematArena rematBeginFn rematBfpGroups rematCheck
-    rematDeinitFn rematDoneFn rematEndFn rematHeap rematMode rematNextFn rematNodeOps
-    rematOperand rematOperands rematPlan rematPlanPolicy rematPlanSpec rematProgram
-    rematRange rematReport rematResolve rematScheduler rematSchedulerFunctions
-    rematSchedulerType rematStep rematStepKind rematWalk rematWire rematWireFact
-    rematWireKind rematWireTable replayLoaderConfig replayMode rngKey rngStream
-    roundingMode sample selectTokenConfig selectTokenLayer setLrFn sgd shape
-    softmaxConfig softmaxLayer sparsity sparsityType stateDictBuffers stateDictEntry
-    states stepBs stepFn stepLr symAccumSite symCodeDomain symGridBounds symGroupCursor
-    symGroupFold symGroupRowPiece symGroupRowWalk symGroupedWeight symInt32QConfig
-    symQConfig tensor tensorArray tensorRecordHeader traceSink trainable trainingCall
-    trainingRng trainingRunOptions trainingRunResult trainingStats transformFn
-    validateRandom warmupCosineLr weightInit windowGeometry1d windowGeometry2d
-    windowSlice1d windowSlice2d zeroFn
-    """.split()
-)
-
-# the C library's <X>_t typedefs the generated files can see (stddef, stdint, stdlib,
-# stdio, time)
-C_LIBRARY_STEMS = frozenset(
-    """
-    size ssize ptrdiff wchar max_align div ldiv lldiv fpos time clock off mbstate
-    int8 int16 int32 int64 uint8 uint16 uint32 uint64 intptr uintptr intmax uintmax
-    int_least8 int_least16 int_least32 int_least64 uint_least8 uint_least16
-    uint_least32 uint_least64 int_fast8 int_fast16 int_fast32 int_fast64
-    uint_fast8 uint_fast16 uint_fast32 uint_fast64
-    """.split()
-)
-
-
-def program_name_problem(name: str) -> str | None:
-    """Why ``name`` cannot name a program (it prefixes every generated C symbol),
-    or None when it can."""
-    if problem := c_name_problem(name):
-        return problem
-    if name in FRAMEWORK_STEMS or name in C_LIBRARY_STEMS:
-        return (
-            f"{name!r} would make ir2c's {name}_t or {name}Init clash with a C framework "
-            "or library name"
-        )
-    return None
-
-
-def c_name_problem(name: str) -> str | None:
-    """Why ``name`` cannot prefix generated C symbols, or None when it can."""
-    if not _C_IDENTIFIER.fullmatch(name):
-        return f"{name!r} is not a C identifier"
-    if name in C_KEYWORDS:
-        return f"{name!r} is a C keyword"
-    return None

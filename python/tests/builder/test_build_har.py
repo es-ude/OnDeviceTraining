@@ -172,12 +172,48 @@ def test_refuses_weight_norm_without_keyerror() -> None:
     assert err.value.__suppress_context__
 
 
-@pytest.mark.filterwarnings("ignore::FutureWarning")  # the pre-parametrizations weight_norm
-def test_init_refuses_a_weight_normed_conv() -> None:
-    # the C conv draws and trains a plain weight: weight_g and weight_v would be dropped
+# The provider refuses the parametrizations weight_norm, so only the deprecated one
+# reaches the builder's own refusals; its deprecation warning is expected.
+_OLD_WEIGHT_NORM = pytest.mark.filterwarnings(
+    r"ignore:`torch\.nn\.utils\.weight_norm` is deprecated:FutureWarning"
+)
+
+
+def _weight_normed_har() -> HarModel:
     module = HarModel()
     module.conv2 = nn.utils.weight_norm(nn.Conv1d(16, 32, kernel_size=5, padding=2))
-    p = _har(module, weights="init")
+    return module
+
+
+def _buffered_relu_har() -> HarModel:
+    module = HarModel()
+    module.relu2.register_buffer("scale", torch.tensor(1.0))
+    return module
+
+
+@_OLD_WEIGHT_NORM
+@pytest.mark.parametrize(
+    "make, node, held",
+    [
+        (_weight_normed_har, "conv2", "conv1d also holds weight_g, weight_v"),
+        (_buffered_relu_har, "relu2", "relu also holds scale"),
+    ],
+    ids=["reparametrized-weight", "float-buffer"],
+)
+def test_keep_refuses_state_other_than_weight_and_bias(make, node: str, held: str) -> None:
+    # keep writes only weight and bias into the IR: the C would lose the rest
+    p = _har(make())
+    with pytest.raises(
+        IrError,
+        match=f"^har/model/{node}: weights 'keep' carries only weight and bias; this {held}$",
+    ):
+        p.finish()
+
+
+@_OLD_WEIGHT_NORM
+def test_init_refuses_a_weight_normed_conv() -> None:
+    # the C conv draws and trains a plain weight: weight_g and weight_v would be dropped
+    p = _har(_weight_normed_har(), weights="init")
     with pytest.raises(IrError, match="^har/model/conv2: .*weight_g, weight_v"):
         p.finish()
 

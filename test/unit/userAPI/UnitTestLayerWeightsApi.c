@@ -18,6 +18,7 @@
 #include "LinearApi.h"
 #include "QuantizationApi.h"
 #include "RNG.h"
+#include "ReluApi.h"
 #include "StorageApi.h"
 #include "Tensor.h"
 #include "TensorApi.h"
@@ -400,6 +401,100 @@ void testLoadWeightsRefusesAWeightNormConv(void) {
     freeQuantization(q);
 }
 
+/* The stage switch of a generated finetune program moves trained weights into a rebuilt model
+ * through this pair: what layerLoadWeights wrote must come back bit for bit. */
+void testReadWeightsReturnsWhatLoadWeightsWrote(void) {
+    quantization_t *q = quantizationInitFloat();
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, q);
+    layer_t *linear = makeLinear3x2(BIAS_TRUE, &lq);
+    const rngKey_t key = rngFold(rngKeyFromSeed(1u), RNG_TAG_INIT, 0u);
+    layer_t *conv = conv1dLayerInit(
+        &(conv1dInit_t){.inChannels = 2, .outChannels = 3, .kernelSize = 4, .weightInit.key = &key},
+        &lq);
+    /* -0.0f and a subnormal: a read through float arithmetic could lose either */
+    float linearWeight[6] = {1.5f, -0.0f, 3.25f, 1e-40f, -5.0f, 6.125f};
+    float linearBias[2] = {-1.0f, 0.1f};
+    float convWeight[24];
+    for (size_t i = 0; i < 24; i++) {
+        convWeight[i] = (float)i / 7.0f - 1.0f;
+    }
+    float convBias[3] = {0.3f, -0.0f, 2.0f};
+    layerLoadWeights(linear, linearWeight, linearBias);
+    layerLoadWeights(conv, convWeight, convBias);
+
+    float linearWeightOut[6], linearBiasOut[2], convWeightOut[24], convBiasOut[3];
+    layerReadWeights(linear, linearWeightOut, linearBiasOut);
+    layerReadWeights(conv, convWeightOut, convBiasOut);
+
+    TEST_ASSERT_EQUAL_MEMORY(linearWeight, linearWeightOut, sizeof(linearWeight));
+    TEST_ASSERT_EQUAL_MEMORY(linearBias, linearBiasOut, sizeof(linearBias));
+    TEST_ASSERT_EQUAL_MEMORY(convWeight, convWeightOut, sizeof(convWeight));
+    TEST_ASSERT_EQUAL_MEMORY(convBias, convBiasOut, sizeof(convBias));
+
+    freeConv1dLayer(conv);
+    freeLinearLayer(linear);
+    freeQuantization(q);
+}
+
+void testReadWeightsRefusesParameterFreeLayer(void) {
+    quantization_t *q = quantizationInitFloat();
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, q);
+    layer_t *relu = reluLayerInit(&lq);
+    float w[1];
+
+    ASSERT_EXITS_WITH_OUTPUT(1, "layerReadWeights: layer type 1 has no parameters to read",
+                             layerReadWeights(relu, w, NULL));
+
+    freeReluLayer(relu);
+    freeQuantization(q);
+}
+
+/* The documented misuse at the public entry: the pair must fit the layer, and only FLOAT32
+ * parameters are read (no conversion). */
+void testReadWeightsRejectsBuffersThatDoNotFitTheLayer(void) {
+    quantization_t *q = quantizationInitFloat();
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, q);
+    layer_t *biased = makeLinear3x2(BIAS_TRUE, &lq);
+    layer_t *biasFree = makeLinear3x2(BIAS_FALSE, &lq);
+    float w[6];
+    float b[2];
+
+    ASSERT_EXITS_WITH_OUTPUT(1, "layerReadWeights: layer is NULL", layerReadWeights(NULL, w, b));
+    ASSERT_EXITS_WITH_OUTPUT(1, "layerReadWeights: layer type 0: weightData is NULL",
+                             layerReadWeights(biased, NULL, b));
+    ASSERT_EXITS_WITH_OUTPUT(1, "layer has a bias/beta but biasData is NULL",
+                             layerReadWeights(biased, w, NULL));
+    ASSERT_EXITS_WITH_OUTPUT(1, "layer has no bias but biasData is non-NULL",
+                             layerReadWeights(biasFree, w, b));
+
+    freeLinearLayer(biasFree);
+    freeLinearLayer(biased);
+    freeQuantization(q);
+}
+
+void testReadWeightsRefusesANonFloat32Parameter(void) {
+    size_t *dims = reserveMemory(2 * sizeof(size_t));
+    dims[0] = 2;
+    dims[1] = 3;
+    size_t *order = reserveMemory(2 * sizeof(size_t));
+    setOrderOfDimsForNewTensor(2, order);
+    shape_t *shape = reserveMemory(sizeof(shape_t));
+    setShape(shape, dims, 2, order);
+    tensor_t *weightParam = initTensor(shape, quantizationInitSymInt32(HALF_AWAY), NULL);
+    layer_t *layer =
+        buildBorrowedLinearLayer(parameterInit(weightParam, NULL), NULL, weightParam->quantization);
+    float w[6];
+
+    ASSERT_EXITS_WITH_OUTPUT(
+        1, "layerReadWeights: layer type 0 parameter is SYMINT32, only FLOAT32 can be read",
+        layerReadWeights(layer, w, NULL));
+
+    freeLinearLayer(layer);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testLayerLoadWeightsLinearOverwritesWeightAndBiasTensors);
@@ -412,5 +507,9 @@ int main(void) {
     RUN_TEST(testLayerLoadWeightsLayerNormQuantizesForSymStorage);
     RUN_TEST(testLayerLoadWeightsRejectsBuffersThatDoNotFitTheLayer);
     RUN_TEST(testLoadWeightsRefusesAWeightNormConv);
+    RUN_TEST(testReadWeightsReturnsWhatLoadWeightsWrote);
+    RUN_TEST(testReadWeightsRefusesParameterFreeLayer);
+    RUN_TEST(testReadWeightsRejectsBuffersThatDoNotFitTheLayer);
+    RUN_TEST(testReadWeightsRefusesANonFloat32Parameter);
     return UNITY_END();
 }

@@ -97,6 +97,7 @@ target_link_libraries(LayerWeightsApi PRIVATE
         Rounding
         Tensor
         TensorApi
+        TensorConversion
 )
 
 add_library(StateDictApi StateDictApi.c)

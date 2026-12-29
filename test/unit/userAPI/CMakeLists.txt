@@ -31,6 +31,8 @@ add_elastic_ai_unit_test(
         RNG
         LinearApi
         Conv1dApi
+        ReluApi
+        Relu
         Conv1dTransposedApi
         LayerNormApi
         QuantizationApi

@@ -21,4 +21,18 @@
  *  tensor allocation the factory performed for this layer. */
 void layerLoadWeights(layer_t *layer, float *weightData, float *biasData);
 
+/*! Copy the weight and bias of `layer` out into caller buffers: the inverse of
+ *  layerLoadWeights, same pair and same dispatch. Use it to move trained parameters into a
+ *  model rebuilt in memory, e.g. between finetune stages, where freezing a layer means
+ *  creating it again with TRAINABLE_FALSE. Reads FLOAT32 parameters only, bit for bit; it
+ *  converts nothing.
+ *
+ *  Errors (PRINT_ERROR + exit), before the first write:
+ *   - layerLoadWeights's, with weightOut/biasOut in place of weightData/biasData
+ *     (a weight-normed Conv1d too: its pair holds only the derived w)
+ *   - a weight or bias not stored as FLOAT32
+ *
+ *  weightOut and biasOut must hold as many floats as the layer's tensors. */
+void layerReadWeights(const layer_t *layer, float *weightOut, float *biasOut);
+
 #endif /* LAYER_WEIGHTS_API_H */

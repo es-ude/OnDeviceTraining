@@ -13,9 +13,11 @@
 #include "Linear.h"
 #include "Tensor.h"
 #include "TensorApi.h"
+#include "TensorConversion.h"
 #include <stdlib.h>
+#include <string.h>
 
-layerLoadTargets_t layerLoadTargets(layer_t *layer) {
+layerLoadTargets_t layerLoadTargets(const layer_t *layer) {
     layerLoadTargets_t targets = {.weights = NULL, .bias = NULL};
     switch (layer->type) {
     case LINEAR:
@@ -123,4 +125,43 @@ void layerLoadWeights(layer_t *layer, float *weightData, float *biasData) {
         exit(1);
     }
     layerLoadTargetsFill(targets, weightData, biasData);
+}
+
+static void requireFloat32(const layer_t *layer, const parameter_t *parameter) {
+    const qtype_t type = parameter->param->quantization->type;
+    if (type != FLOAT32) {
+        PRINT_ERROR("layerReadWeights: layer type %d parameter is %s, only FLOAT32 can be read",
+                    (int)layer->type, quantTypeToString(type));
+        exit(1);
+    }
+}
+
+static void readParameter(const parameter_t *parameter, float *out) {
+    memcpy(out, parameter->param->data,
+           calcNumberOfElementsByTensor(parameter->param) * sizeof(float));
+}
+
+void layerReadWeights(const layer_t *layer, float *weightOut, float *biasOut) {
+    if (layer == NULL) {
+        PRINT_ERROR("layerReadWeights: layer is NULL");
+        exit(1);
+    }
+    layerLoadTargets_t targets = layerLoadTargets(layer);
+    if (targets.weights == NULL) {
+        PRINT_ERROR("layerReadWeights: layer type %d has no parameters to read", (int)layer->type);
+        exit(1);
+    }
+    const char *problem = layerLoadTargetsProblem(targets, weightOut, biasOut);
+    if (problem != NULL) {
+        PRINT_ERROR("layerReadWeights: layer type %d: %s", (int)layer->type, problem);
+        exit(1);
+    }
+    requireFloat32(layer, targets.weights);
+    if (targets.bias != NULL) {
+        requireFloat32(layer, targets.bias);
+    }
+    readParameter(targets.weights, weightOut);
+    if (targets.bias != NULL) {
+        readParameter(targets.bias, biasOut);
+    }
 }

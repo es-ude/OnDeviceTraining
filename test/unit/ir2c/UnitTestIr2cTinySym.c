@@ -7,6 +7,8 @@
 #include "Conv1d.h"
 #include "Ir2cSyntheticSplit.h"
 #include "Linear.h"
+#include "ScaleCanon.h"
+#include "TensorConversion.h"
 #include "tinySym.h"
 #include "unity.h"
 
@@ -50,6 +52,40 @@ static void assertPackedSym8(const tensor_t *t) {
 
 static size_t dataBytes(const tensor_t *t) {
     return calcNumberOfBytesForData(t->quantization, calcNumberOfElementsByTensor((tensor_t *)t));
+}
+
+/* Asserts t, dequantized, is source within half its quantization step: what requantizing the
+ * loaded FLOAT32 source leaves, and nothing a Kaiming draw would. */
+static void assertEncodes(const float *source, tensor_t *t) {
+    const size_t n = calcNumberOfElementsByTensor(t);
+    tensor_t *values =
+        initTensor(buildOwnedShape(t->shape->dimensions, t->shape->numberOfDimensions),
+                   quantizationInitFloat(), NULL);
+    convertTensor(t, values, NULL);
+    const symQConfig_t *qc = t->quantization->qConfig;
+    const float halfStep = loadCanonScale(&qc->scales[0]) / 2.0f;
+    for (size_t i = 0; i < n; i++) {
+        TEST_ASSERT_FLOAT_WITHIN(halfStep * 1.0001f, source[i], ((float *)values->data)[i]);
+    }
+    freeTensor(values);
+}
+
+/* Init loads the golden's kept conv weights (programs.py Tiny: (k - 9) / 8 for k < 18, bias
+ * -0.5, 0, 0.5) before it requantizes them. */
+void testInitRequantizesTheLoadedWeights(void) {
+    static fixture_t f;
+    initFixture(&f);
+    float weight[18];
+    for (size_t k = 0; k < 18; k++) {
+        weight[k] = ((float)k - 9.0f) / 8.0f;
+    }
+    const float bias[3] = {-0.5f, 0.0f, 0.5f};
+    const conv1dConfig_t *conv = f.h.layers[CONV]->config->conv1d;
+
+    assertEncodes(weight, conv->weights->param);
+    assertEncodes(bias, conv->bias->param);
+
+    freeFixture(&f);
 }
 
 /* Init leaves conv's weight and bias packed SYM 8 under a SYM_INT32 forward, and fc FLOAT32:
@@ -96,6 +132,7 @@ void testTrainingMovesTheSymWeightsAndKeepsTheirFormat(void) {
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(testInitStoresOnlyConvAsPackedSym);
+    RUN_TEST(testInitRequantizesTheLoadedWeights);
     RUN_TEST(testTrainingMovesTheSymWeightsAndKeepsTheirFormat);
     return UNITY_END();
 }

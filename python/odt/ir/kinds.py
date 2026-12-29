@@ -93,6 +93,7 @@ SYM_BITS = (2, 12)
 # the object's rounding requantizes the parameters at Init, where no rng stream exists, so a
 # stochastic mode would stop the program; the optimizer's write-back rounding is its own
 SYM_ROUNDINGS = ("HALF_AWAY", "HALF_EVEN")
+SYM_DEFAULT_ROUNDING = "HALF_AWAY"  # b.sym's default; its object name carries no suffix
 # a module's quant: its forward arithmetic, the objects its weight (and bias, when it has
 # one) are stored in, and the storage of its wires and parameter grads
 NODE_QUANT_REQUIRED = frozenset({"forward_math", "weight", "wires", "grads"})

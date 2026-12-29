@@ -266,6 +266,8 @@ def _check_quant_objects(key: str, objects: object) -> None:
             raise IrError(key, f"object name {problem}")
         what = f"object {name!r}"
         _check_mapping(key, what, obj, kinds.QUANT_OBJECT_REQUIRED)
+        if not isinstance(obj["kind"], str):
+            raise IrError(key, f"{what}: kind must be a name, not {obj['kind']!r}")
         if obj["kind"] != kinds.SYM:
             continue  # ir2c names the kinds it has no C for
         _check_mapping(key, what, obj, kinds.QUANT_KIND_REQUIRED[kinds.SYM])
@@ -453,8 +455,9 @@ def _check_keep(key: str, a: AttributeMapping) -> None:
 
 
 def _check_quant(ir: Ir, key: str, a: AttributeMapping) -> None:
-    """A quantized module is a GEMM-family one, and its quant names objects of the
-    program's quant part for its weight and, exactly when it has one, its bias."""
+    """A quantized module is a GEMM-family one, its quant fields are names, and it names
+    objects of the program's quant part for its weight and, exactly when it has one, its
+    bias."""
     if "quant" not in a:
         return
     if a["type"] not in kinds.GEMM_TYPES:
@@ -469,6 +472,9 @@ def _check_quant(ir: Ir, key: str, a: AttributeMapping) -> None:
     _check_mapping(key, "quant", quant, required)
     if not has_bias and "bias" in quant:
         raise IrError(key, "quant names a bias object, the module has no bias")
+    for field in sorted(required):
+        if not isinstance(quant[field], str):
+            raise IrError(key, f"quant {field} must be a name, not {quant[field]!r}")
     quant_key = ir[f"{key.split('/', 1)[0]}/program"].attributes["quant"]
     objects = ir[quant_key].attributes["objects"]
     for role in ("weight", "bias"):

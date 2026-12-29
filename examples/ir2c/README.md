@@ -33,7 +33,10 @@ epoch, test at the end) as the program `har`:
   bias as packed SYM (`b.sym(bits)`) and run their forward in SYM_INT32; wires,
   grads and backward stay FLOAT32. The generated `Init` builds such a layer over
   FLOAT32 parameters, loads them (`keep`), then requantizes them in place, before
-  the optimizer. `--quantize conv1 conv2 conv3 fc --no-reshuffle` is the recipe
+  the optimizer. The object's rounding (`b.sym(bits, rounding)`, default
+  HALF_AWAY) is that initial storage encode, not `train_c_sym.c`'s `SYM_ROUNDING`,
+  which sets the optimizer's write-back rounding (stochastic here, as there).
+  `--quantize conv1 conv2 conv3 fc --no-reshuffle` is the recipe
   of `train_c_sym.c` at `SEED=42 SYM_BITS=8` (the e2e test compares the two). A
   `finetune` loop refuses a quantized node: its stage switch moves FLOAT32
   weights only.

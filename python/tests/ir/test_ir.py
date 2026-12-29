@@ -449,9 +449,25 @@ def test_validate_accepts_a_quantized_node() -> None:
          "quant needs bias, forward_math, grads, wires"),
         (_with(_quantized(), "har/model/loss_softmax", quant=_FC_QUANT), "har/model/loss_softmax",
          "a softmax module takes no quant; only conv1d and linear modules do"),
+        # the file is external input: a value of the wrong type is an IrError, no TypeError
+        (_quantized(weight={"name": "sym8"}), "har/model/fc",
+         f"quant weight must be a name, not {cir.attribute(name='sym8')!r}"),
+        (_quantized(bias=("sym8",)), "har/model/fc", "quant bias must be a name, not ('sym8',)"),
+        (_quantized(forward_math={"type": "SYM_INT32"}), "har/model/fc",
+         f"quant forward_math must be a name, not {cir.attribute(type='SYM_INT32')!r}"),
+        (_quantized(wires=0), "har/model/fc", "quant wires must be a name, not 0"),
+        (_quantized(grads=()), "har/model/fc", "quant grads must be a name, not ()"),
+        (_quantized(objects={"sym8": _SYM8 | {"kind": {"k": "SYM"}}}), "har/quant",
+         f"object 'sym8': kind must be a name, not {cir.attribute(k='SYM')!r}"),
+        (_quantized(objects={"sym8": _SYM8 | {"bits": "8"}}), "har/quant",
+         "object 'sym8': bits '8' is not in [2, 12]"),
+        (_quantized(objects={"sym8": _SYM8 | {"rounding": {"mode": "HALF_AWAY"}}}), "har/quant",
+         f"object 'sym8': rounding {cir.attribute(mode='HALF_AWAY')!r} is not one of "
+         "HALF_AWAY, HALF_EVEN"),
     ],
     ids=["dangling-object", "object-kind", "object-rounding", "object-name", "bits", "rounding",
-         "node-fields", "non-gemm"],
+         "node-fields", "non-gemm", "weight-type", "bias-type", "forward-math-type",
+         "wires-type", "grads-type", "kind-type", "bits-type", "rounding-type"],
 )
 def test_validate_refuses_a_broken_quant(graphs, where: str, reason: str) -> None:
     assert _refused(graphs) == f"{where}: {reason}"

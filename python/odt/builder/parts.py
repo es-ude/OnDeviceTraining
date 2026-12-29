@@ -69,7 +69,7 @@ class SymSpec:
     @property
     def name(self) -> str:
         """The quant object's name: ``sym8``, ``sym8HalfEven`` for another rounding."""
-        if self.rounding == kinds.SYM_ROUNDINGS[0]:
+        if self.rounding == kinds.SYM_DEFAULT_ROUNDING:
             return f"sym{self.bits}"
         words = str(self.rounding).lower().split("_")
         return f"sym{self.bits}" + "".join(w.capitalize() for w in words)
@@ -109,12 +109,14 @@ def sgd(
     return SgdSpec(model, lr, momentum, weight_decay)
 
 
-def sym(bits: int, rounding: str = "HALF_AWAY") -> SymSpec:
+def sym(bits: int, rounding: str = kinds.SYM_DEFAULT_ROUNDING) -> SymSpec:
     """A layer's weight and bias stored as packed symmetric ``bits``-bit integers (one
     scale per tensor) and its forward run in SYM_INT32 arithmetic; its wires, its grads
     and its backward stay FLOAT32. ``rounding`` (HALF_AWAY or HALF_EVEN) encodes the
     weights once, when the program starts; the optimizer's write-back keeps its own
-    (stochastic) rounding."""
+    (stochastic) rounding.
+    That initial storage encode is not train_c_sym.c's SYM_ROUNDING, which sets the
+    optimizer's write-back rounding."""
     return SymSpec(bits, rounding)
 
 

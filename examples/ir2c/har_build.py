@@ -92,7 +92,7 @@ def main(argv: list[str] | None = None) -> int:
                              "for harRes)")
     parser.add_argument("--quantize", nargs="+", default=(), metavar="NODE",
                         help="nodes whose weights go to packed SYM (e.g. conv2)")
-    parser.add_argument("--sym-bits", type=int, default=8,
+    parser.add_argument("--sym-bits", type=int,
                         help="the SYM width of --quantize (default 8)")
     parser.add_argument("--no-reshuffle", action="store_true",
                         help="shuffle the train split once, as train_c_sym.c does")
@@ -100,8 +100,11 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.epochs < 1:
         parser.error("--epochs must be >= 1")
+    if args.sym_bits is not None and not args.quantize:
+        parser.error("--sym-bits sets the width of --quantize; name the nodes to quantize")
     ir = har_ir(args.weights, args.epochs, args.weights_dir, args.program,
-                tuple(args.quantize), args.sym_bits, not args.no_reshuffle)
+                tuple(args.quantize), 8 if args.sym_bits is None else args.sym_bits,
+                not args.no_reshuffle)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     ir.save(args.out)
     print(f"wrote {args.out}")

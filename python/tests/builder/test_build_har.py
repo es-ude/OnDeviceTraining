@@ -224,3 +224,32 @@ def test_key_index_counts_every_node_of_a_shared_module() -> None:
     )
     assert "har/model/relu_1" not in ir
     assert ir["har/model/fc"].attributes["init"]["key_index"] == 5
+
+
+def _program_with(loop=None, **data) -> b.Program:
+    p = b.Program("har", seed=42)
+    net = p.model("model", HarModel(), input_shape=(9, 128))
+    split = p.data(
+        b.dataset(item_shape=(9, 128), labels=b.class_index(6)), batch=64, **data
+    )
+    p.loss(b.cross_entropy(net))
+    p.optimizer(b.sgd(net, lr=0.01, momentum=0.9))
+    p.loop(loop(split) if loop else b.epoch_loop(epochs=1, train=split.train))
+    return p
+
+
+@pytest.mark.parametrize("role", ["eval", "test"])
+def test_finish_refuses_evaluating_on_the_train_split(role: str) -> None:
+    # trainingRun needs distinct loaders; the eval split would also inherit the
+    # train batch and shuffle
+    p = _program_with(
+        lambda d: b.epoch_loop(epochs=1, train=d.train, **{role: d.train})
+    )
+    with pytest.raises(IrError, match=f"^har/loop: {role} names the train split"):
+        p.finish()
+
+
+def test_no_reshuffle_without_shuffle() -> None:
+    ir = _program_with(shuffle=False).finish()
+    train = ir["har/data"].attributes["splits"]["train"]
+    assert (train["shuffle"], train["reshuffle_per_epoch"]) == (False, False)

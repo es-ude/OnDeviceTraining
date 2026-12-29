@@ -305,7 +305,10 @@ class Program:
         ):
             if not isinstance(value, bool):
                 raise IrError(where, f"{flag} must be a bool, not {value!r}")
-        self._data = _Data(spec, batch, shuffle, reshuffle_per_epoch)
+        # reshuffling an unshuffled loader is meaningless; the default must not
+        # turn a plain shuffle=False into a contradiction
+        reshuffle = shuffle and reshuffle_per_epoch
+        self._data = _Data(spec, batch, shuffle, reshuffle)
         return DataHandle(where, spec.splits)
 
     def _check_model(self, where: str, model: "ModelHandle") -> None:
@@ -392,6 +395,14 @@ class Program:
                 f"shape {model.input_shape}",
             )
         train = self._train_split(data, loop)
+        for role, ref in (("eval", loop.eval), ("test", loop.test)):
+            # trainingRun needs distinct loaders, and an evaluated split read with
+            # the train batch and shuffle would not be read in order
+            if ref == loop.train:
+                raise IrError(
+                    self._key("loop"),
+                    f"{role} names the train split {ref!r}; evaluate on another split",
+                )
         graphs = model._graphs()
 
         def part(key: str, **attributes) -> None:

@@ -7,6 +7,8 @@ loop) in Python and get its program IR (spec section 5).
     p.loss(b.cross_entropy(net))
     p.optimizer(b.sgd(net, lr=0.01, momentum=0.9))
     p.loop(b.epoch_loop(epochs=20, train=data.train, eval=data.val, test=data.test))
+    # or two stages, the second with the convolutions frozen:
+    # p.loop(b.finetune_loop([b.stage(20), b.stage(20, freeze=("conv1", "conv2"))], ...))
     p.finish().save("har.ir.json")
 """
 
@@ -16,13 +18,17 @@ from .parts import (
     CrossEntropySpec,
     DatasetSpec,
     EpochLoopSpec,
+    FinetuneLoopSpec,
     LabelSpec,
     SgdSpec,
+    StageSpec,
     class_index,
     cross_entropy,
     dataset,
     epoch_loop,
+    finetune_loop,
     sgd,
+    stage,
 )
 from .program import DataHandle, ModelHandle, Program
 
@@ -31,14 +37,18 @@ __all__ = [
     "DataHandle",
     "DatasetSpec",
     "EpochLoopSpec",
+    "FinetuneLoopSpec",
     "LabelSpec",
     "ModelHandle",
     "Program",
     "SgdSpec",
+    "StageSpec",
     "class_index",
     "cross_entropy",
     "dataset",
     "epoch_loop",
+    "finetune_loop",
     "merge",
     "sgd",
+    "stage",
 ]

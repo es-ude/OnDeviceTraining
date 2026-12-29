@@ -74,6 +74,7 @@ LOSS_SOFTMAX = "loss_softmax"
 
 # values of the part attributes the builders write and ir2c reads
 EPOCH_LOOP = "epoch"  # loop.kind
+FINETUNE_LOOP = "finetune"  # loop.kind
 SGD = "sgd"  # optimizer.algorithm
 CLASS_INDEX = "class_index"  # dataset labels.given: one int class per item
 ONE_HOT = "one_hot"  # dataset labels.as: the C side trains on one-hot rows
@@ -81,7 +82,12 @@ FLOAT32 = "FLOAT32"  # quant default, optimizer state_q and update_math
 SR_HALF_AWAY = "SR_HALF_AWAY"  # the C optimizers' write-back rounding default
 
 # a loop kind's options (section 6)
-LOOP_KIND_REQUIRED: dict[str, frozenset[str]] = {EPOCH_LOOP: frozenset({"epochs"})}
+LOOP_KIND_REQUIRED: dict[str, frozenset[str]] = {
+    EPOCH_LOOP: frozenset({"epochs"}),
+    FINETUNE_LOOP: frozenset({"stages"}),
+}
+# one stage of a finetune loop: its epochs and the model nodes it trains frozen
+STAGE_REQUIRED = frozenset({"epochs", "freeze"})
 
 # C17 and C23 keywords; no C standard is pinned, and gcc 15 defaults to C23
 C_KEYWORDS = frozenset(

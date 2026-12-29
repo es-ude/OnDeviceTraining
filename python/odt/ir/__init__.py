@@ -20,7 +20,16 @@ from elasticai.creator.ir import (
 from . import kinds
 from .errors import IrError
 
-__all__ = ["FORMAT", "VERSION", "Ir", "IrError", "load", "merge", "validate"]
+__all__ = [
+    "FORMAT",
+    "VERSION",
+    "Ir",
+    "IrError",
+    "load",
+    "merge",
+    "param_shapes",
+    "validate",
+]
 
 FORMAT = "odt-ir"
 VERSION = 1
@@ -131,6 +140,11 @@ def validate(ir: Ir) -> None:
         elif attributes["type"] == kinds.PROGRAM:
             _check_one_model(ir, attributes)
         elif (
+            attributes["type"] == kinds.LOOP
+            and attributes["kind"] == kinds.FINETUNE_LOOP
+        ):
+            _check_freeze(ir, key)
+        elif (
             attributes["type"] == kinds.LOSS and attributes["fn"] == kinds.CROSS_ENTROPY
         ):
             _check_cross_entropy(ir, key)
@@ -228,12 +242,26 @@ def _check_values(key: str, kind: str, attributes: AttributeMapping) -> None:
         loop_kind = attributes["kind"]
         options = kinds.LOOP_KIND_REQUIRED.get(loop_kind, frozenset())
         _check_mapping(key, f"a {loop_kind!r} loop", attributes, options)
+        if loop_kind == kinds.FINETUNE_LOOP:
+            _check_stages(key, attributes["stages"])
     elif kind == kinds.LOSS and attributes["backward_reduction"] not in kinds.REDUCTIONS:
         raise IrError(
             key,
             f"backward_reduction {attributes['backward_reduction']!r} is not one of "
             f"{', '.join(kinds.REDUCTIONS)}",
         )
+
+
+def _check_stages(key: str, stages: object) -> None:
+    if not isinstance(stages, tuple) or not stages:
+        raise IrError(key, "stages must be a non-empty list of stages")
+    for i, stage in enumerate(stages, 1):
+        _check_mapping(key, f"stage {i}", stage, kinds.STAGE_REQUIRED)
+        epochs = stage["epochs"]
+        if not isinstance(epochs, int) or isinstance(epochs, bool) or epochs < 1:
+            raise IrError(key, f"stage {i}: epochs {epochs!r} is not a positive int")
+        if not _all_of(stage["freeze"], str):
+            raise IrError(key, f"stage {i}: freeze must be a list of node names")
 
 
 def _check_reference(
@@ -324,11 +352,9 @@ _WEIGHT_SHAPES = {
 }
 
 
-def _expected_params(
-    key: str, a: AttributeMapping
-) -> dict[str, tuple[int, ...]] | None:
-    """The param shapes a module's attributes imply, or None for a type without a
-    rule (its params are then checked against their own shape only)."""
+def param_shapes(key: str, a: AttributeMapping) -> dict[str, tuple[int, ...]] | None:
+    """The weight (and bias) shapes a module's attributes imply, or None for a type
+    without a rule. ``key`` names the module in the error for a missing attribute."""
     rule = _WEIGHT_SHAPES.get(a["type"])
     if rule is None:
         return None
@@ -367,7 +393,7 @@ def _check_keep(key: str, a: AttributeMapping) -> None:
     params = a.get("params")
     if not isinstance(params, Mapping):
         raise IrError(key, "init source 'keep' needs params")
-    expected = _expected_params(key, a)
+    expected = param_shapes(key, a)
     if expected is not None and set(params) != set(expected):
         raise IrError(
             key,
@@ -410,6 +436,30 @@ def _check_one_model(ir: Ir, program: AttributeMapping) -> None:
                 part,
                 f"model names {named!r}, the program's model is {program['model']!r}",
             )
+
+
+def _check_freeze(ir: Ir, key: str) -> None:
+    """Every node a finetune stage freezes is a node of the program's model with
+    parameters: freezing is a flag of the parameter layers' factories."""
+    model_key = ir[f"{key.split('/', 1)[0]}/program"].attributes["model"]
+    model = ir[model_key]
+    order = model.attributes["order"]
+    for i, stage in enumerate(ir[key].attributes["stages"], 1):
+        seen = set()
+        for name in stage["freeze"]:
+            if name in seen:
+                raise IrError(key, f"stage {i} freezes {name!r} twice")
+            seen.add(name)
+            if name not in order:
+                raise IrError(
+                    key, f"stage {i} freezes {name!r}, which is no node of {model_key}"
+                )
+            node = model.nodes[name].attributes
+            module = ir.get(f"{model_key}/{node.get('implementation')}")
+            if node.get("type") in _NO_MODULE or module is None or (
+                "init" not in module.attributes
+            ):
+                raise IrError(key, f"stage {i} freezes {name!r}, which has no parameters")
 
 
 # --- cross-entropy head --------------------------------------------------------

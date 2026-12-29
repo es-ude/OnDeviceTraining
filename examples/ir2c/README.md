@@ -23,6 +23,12 @@ epoch, test at the end) as the program `har`:
   `train_c_residual.c` (one ADD around conv2-conv3), as the program `harRes`;
   `keep` reads `examples/har_classifier/weights_residual`
   (`train_pytorch_residual.py`) by default.
+- `--program harFt`: the two stages of `train_c_finetune.c` as a `finetune`
+  loop, `--epochs` each: the whole model, then the head alone with conv1, conv2
+  and conv3 frozen; the train split is shuffled once, as there. Between the
+  stages the generated program rebuilds the model with the frozen layers and
+  carries the trained weights over in memory (`layerReadWeights`, then
+  `layerLoadWeights`), where `train_c_finetune.c` goes through an ODTS file.
 
 ```bash
 uv run examples/ir2c/har_build.py --weights init --epochs 2 --out build/ir2c/har.ir.json
@@ -43,6 +49,10 @@ wall time). Knobs:
 | `PREDICT_OUT=<file>` | write the predicted class of every test item as an int32 `.npy` |
 
 `ir2c_harRes` (`harRes_main.c`) is its twin for `harRes`, with the same knobs.
+`ir2c_harFt` (`harFt_main.c`) trains both stages of `harFt` and prints
+`train_c_finetune.c`'s `stage<k> epoch ...` and `STAGE<k> test_loss=...
+test_acc=...` lines (without the wall time, without its `FREEZE` memory
+figures); `PREDICT_OUT` writes the stage-2 predictions.
 
 A program gets the target `ir2c_<p>` only when both `build/ir2c/<p>/<p>.c` and
 `examples/ir2c/<p>_main.c` exist; without generated code the `examples` preset
@@ -58,8 +68,9 @@ configures and builds as before. Two harnesses run more than one instance:
 `python/tests/ir2c/test_e2e_har.py` runs the steps above and checks that:
 
 - the `init` programs print the same numbers and predictions as
-  `train_c_har_classifier` and `train_c_har_residual` with `EPOCHS=2` from the
-  same build;
+  `train_c_har_classifier` and `train_c_har_residual` with `EPOCHS=2`, and
+  `harFt` as `train_c_har_classifier_finetune` with `STAGE1_EPOCHS=2
+  STAGE2_EPOCHS=2`, from the same build;
 - the `keep` programs predict every test item as PyTorch
   (`outputs/pytorch_predictions.npy`, `outputs/pytorch_residual_predictions.npy`
   next to the data directory; `harRes` also as `BIT_PARITY=1

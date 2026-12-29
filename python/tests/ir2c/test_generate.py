@@ -15,13 +15,21 @@ from torch import nn
 
 from elasticai.creator import ir as cir
 
-from odt.ir import Ir
+from odt.ir import Ir, IrError
 from odt.ir2c import GeneratedC, Ir2cError, generate
 from odt.ir2c import ctree as c
 from odt.ir2c.__main__ import main
 from odt.ir2c.generate import program_files
 
-from .programs import Tiny, TinyResidual, har_ir, har_res_ir, tiny_ir
+from .programs import (
+    Tiny,
+    TinyResidual,
+    har_ft_ir,
+    har_ir,
+    har_res_ir,
+    tiny_ft_ir,
+    tiny_ir,
+)
 
 GOLDENS = Path(__file__).parent / "goldens"
 REGEN = os.environ.get("ODT_IR2C_REGEN") == "1"
@@ -47,16 +55,26 @@ def test_residual_golden() -> None:
     _check_golden(generated)
 
 
+def test_finetune_golden() -> None:
+    _check_golden(generate(tiny_ft_ir(), "tinyFt"))
+
+
 def _residual_ir() -> Ir:
     return tiny_ir(TinyResidual(), name="residual")
 
 
-@pytest.mark.parametrize("name", ["tiny", "residual"])
+_GOLDEN_IRS = {
+    "tiny": lambda: tiny_ir(Tiny()),
+    "residual": _residual_ir,
+    "tinyFt": tiny_ft_ir,
+}
+
+
+@pytest.mark.parametrize("name", sorted(_GOLDEN_IRS))
 def test_cli_reads_a_saved_ir_into_the_golden(name: str, tmp_path: Path) -> None:
     # a saved IR comes back with its mappings in key order (bias before weight, test
     # before train): the C must not depend on that order
-    module = Tiny() if name == "tiny" else TinyResidual()
-    tiny_ir(module, name=name).save(tmp_path / f"{name}.ir.json")
+    _GOLDEN_IRS[name]().save(tmp_path / f"{name}.ir.json")
     assert main([str(tmp_path / f"{name}.ir.json"), "--out", str(tmp_path / "out")]) == 0
     for suffix in ("h", "c"):
         written = (tmp_path / "out" / name / f"{name}.{suffix}").read_text()
@@ -78,11 +96,11 @@ def _file_scope(items):
             yield item
 
 
-@pytest.mark.parametrize("name", ["tiny", "residual"])
+@pytest.mark.parametrize("name", sorted(_GOLDEN_IRS))
 def test_no_mutable_file_scope_state(name: str) -> None:
-    # every instance's state lives in the caller's <p>_t, so two instances never share any
-    module = Tiny() if name == "tiny" else TinyResidual()
-    header, source = program_files(tiny_ir(module, name=name), name)
+    # every instance's state lives in the caller's <p>_t, so two instances never share any;
+    # a finetune's between-stage weights too
+    header, source = program_files(_GOLDEN_IRS[name](), name)
     items = [*_file_scope(header.items), *_file_scope(source.items)]
     variables = [i for i in items if isinstance(i, c.Var)]
     assert variables, "the keep weights are file-scope arrays"
@@ -424,3 +442,113 @@ def test_ir2c_does_not_import_torch() -> None:
         ],
         check=True,
     )
+
+
+def _body(text: str, signature: str) -> str:
+    """The body of the function defined with ``signature`` in ``text``."""
+    start = text.index(signature + " {\n")
+    return text[start:text.index("\n}\n", start)]
+
+
+def _calls(body: str) -> list[tuple[str, str]]:
+    """The calls of the body's top-level statements in order, as (function, arguments on
+    one line); a layer's build ``h->layers[i] = factory(...)`` as (factory, its arguments).
+    Nested blocks (an ``if``) are skipped."""
+    statements, current = [], None
+    for line in body.split("\n")[1:]:
+        if current is not None:
+            current += " " + line.strip()
+        elif line.startswith("    ") and not line.startswith("     "):
+            current = line.strip()
+        if current is not None and current.endswith(";"):
+            statements.append(current)
+            current = None
+        elif current is not None and current.startswith(("/*", "}", "if (")):
+            current = None
+    calls = []
+    for stmt in statements:
+        stmt = _one_line(stmt.removesuffix(";"))
+        if m := re.match(r"h->layers\[\d+\] = (\w+)\((.*)\)$", stmt):
+            calls.append((m[1], m[2]))
+        elif m := re.match(r"(?:return |[^=(]+ = )?(\w+)\((.*)\)$", stmt):
+            calls.append((m[1], m[2]))
+    return calls
+
+
+def test_finetune_golden_stage_switch() -> None:
+    # train_c_finetune.c's switch, with the weights moved in memory: every parameter layer
+    # is read out before anything is freed, the model is rebuilt with stage 2's frozen
+    # flags, takes back exactly what was read, and only then gets its new optimizer
+    text = generate(tiny_ft_ir(), "tinyFt").c
+    calls = _calls(_body(text, "static void tinyFtStage2(tinyFt_t *h)"))
+    names = [f for f, _ in calls]
+    carried = ["h->layers[0], h->carry, h->carry + 18", "h->layers[4], h->carry + 21, "
+               "h->carry + 27"]
+    assert [a for f, a in calls if f == "layerReadWeights"] == carried
+    assert [a for f, a in calls if f == "layerLoadWeights"] == carried
+    frees = ["freeSoftmaxLayer", "freeLinearLayer", "freeFlattenLayer", "freeAvgPool1dLayer",
+             "freeReluLayer", "freeConv1dLayer"]
+    builds = ["conv1dLayerInit", "reluLayerInit", "avgPool1dLayerInit", "flattenLayerInit",
+              "linearLayerInit", "softmaxLayerInit"]
+    assert names == [
+        "layerReadWeights", "layerReadWeights", "freeOptim", *frees,
+        "trainingRngInitKey", "conv1dLayerInit", "layerLoadWeights", *builds[1:4],
+        "trainingRngInitKey", "linearLayerInit", "layerLoadWeights", "softmaxLayerInit",
+        "MODEL_CHAIN", "quantizationInitFloat", "sgdMCreateOptim", "freeQuantization",
+    ]
+    (conv,) = [a for f, a in calls if f == "conv1dLayerInit"]
+    (linear,) = [a for f, a in calls if f == "linearLayerInit"]
+    assert ".trainable = TRAINABLE_FALSE" in conv
+    assert "trainable" not in linear
+    # Init builds stage 1: nothing frozen
+    assert "TRAINABLE_FALSE" not in _body(text, "void tinyFtInit(tinyFt_t *h, const "
+                                                "tinyFtData_t *data)")
+    # stage 1 runs on Init's model, then the switch, then stage 2, under one rng
+    train = [f if f != "trainingRun" else f"trainingRun {a.split(', ')[5]}"
+             for f, a in _calls(_body(text, "trainingRunResult_t tinyFtTrain(tinyFt_t *h, "
+                                            "epochCallbackFn_t onEpoch, void *ctx)"))]
+    assert train[train.index("trainingRun TINYFT_STAGE1_EPOCHS"):] == [
+        "trainingRun TINYFT_STAGE1_EPOCHS", "tinyFtStage2", "trainingRun TINYFT_STAGE2_EPOCHS",
+    ]
+
+
+def test_finetune_carry_lives_in_the_instance() -> None:
+    generated = generate(tiny_ft_ir(), "tinyFt")
+    # conv [3, 2, 3] + [3], fc [2, 3] + [2]
+    assert "#define TINYFT_CARRY_FLOATS 29u\n" in generated.h
+    assert "    float carry[TINYFT_CARRY_FLOATS];\n" in generated.h
+    assert "#define TINYFT_STAGE1_EPOCHS 2u\n#define TINYFT_STAGE2_EPOCHS 1u\n" in generated.h
+
+
+def test_har_ft_build_matches_train_c_finetune() -> None:
+    # train_c_finetune.c: no per-epoch reshuffle, stage 2 builds conv1..conv3 with
+    # TRAINABLE_FALSE (the head stays trainable) from the same init keys, then loads the
+    # weights stage 1 trained
+    generated = generate(har_ft_ir(), "harFt")
+    h, text = generated.h, generated.c
+    for define in ("HARFT_NUM_STAGES 2u", "HARFT_STAGE1_EPOCHS 20u", "HARFT_STAGE2_EPOCHS 20u",
+                   "HARFT_CARRY_FLOATS 10214u"):
+        assert f"#define {define}\n" in h
+    assert "dataLoaderSetReshufflePerEpoch(h->trainLoader, false);" in text
+    switch = _calls(_body(text, "static void harFtStage2(harFt_t *h)"))
+    assert [("TRAINABLE_FALSE" in a) for f, a in switch if f == "conv1dLayerInit"] == [True] * 3
+    assert [("TRAINABLE_FALSE" in a) for f, a in switch if f == "linearLayerInit"] == [False]
+    keys = [a for f, a in switch if f == "trainingRngInitKey"]
+    assert keys == ["&h->rng, 0", "&h->rng, 3", "&h->rng, 6", "&h->rng, 10"]
+
+
+@pytest.mark.parametrize(
+    ("stages", "reason"),
+    [
+        ("all", "stages must be a non-empty list of stages"),
+        ((), "stages must be a non-empty list of stages"),
+        (({"epochs": 1},), "stage 1 needs freeze"),
+        (({"epochs": 0, "freeze": ()},), "stage 1: epochs 0 is not a positive int"),
+        (({"epochs": 1, "freeze": ("conv", 3)},), "stage 1: freeze must be a list of node names"),
+    ],
+)
+def test_validate_refuses_a_hand_edited_stage(stages, reason: str) -> None:
+    # the IR file is external input: generate validates what the builder would have refused
+    ir = _with_attribute(tiny_ft_ir(), "tinyFt/loop", stages=stages)
+    with pytest.raises(IrError, match=f"^tinyFt/loop: {re.escape(reason)}$"):
+        generate(ir, "tinyFt")

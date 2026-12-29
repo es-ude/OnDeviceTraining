@@ -8,16 +8,17 @@ train_c_residual.c make, in the order that fixes the numbers: the rng, the layer
 model order with their init keys, the wiring, then the optimizer.
 """
 
+import math
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
-from odt.ir import Ir, kinds, validate
+from odt.ir import Ir, kinds, param_shapes, validate
 
 from . import ctree as c
 from .errors import Ir2cError
 from .layers import LayerC, NodeView, Weight, arity, emit
-from .loops import LOOPS, TrainContext
+from .loops import LOOPS, Carry, LoopC, TrainContext, carry_args
 
 _REDUCTIONS = {"mean": "REDUCTION_MEAN", "sum": "REDUCTION_SUM"}
 _ROLES = ("train", "eval", "test")  # the loop's split references
@@ -71,7 +72,10 @@ class _Program:
     name: str
     seed: int
     nodes: tuple[NodeView, ...]
-    layers: tuple[LayerC, ...]
+    layers: tuple[LayerC, ...]  # as Init builds them: stage 1's frozen flags
+    freezes: tuple[frozenset[str], ...]  # per stage, the nodes it freezes; one for an epoch loop
+    carry: tuple[Carry, ...]  # every parameter layer's place between two stages
+    carry_floats: int  # the floats of all those parameters
     chain: bool  # node j reads buffer j alone, for every j: MODEL_CHAIN, no CSR arrays
     classes: int
     item_shape: tuple[int, ...]
@@ -153,6 +157,36 @@ def _nodes(ir: Ir, model_key: str) -> tuple[NodeView, ...]:
     return tuple(views)
 
 
+def _stage_layers(nodes: tuple[NodeView, ...], freeze: frozenset[str]) -> tuple[LayerC, ...]:
+    """The layers with a stage's frozen nodes: those frozen in the model and those the stage
+    freezes."""
+    def view(n: NodeView) -> NodeView:
+        if n.name not in freeze:
+            return n
+        return replace(n, training={**n.training, "frozen": True})
+    return tuple(emit(view(n)) for n in nodes)
+
+
+def _carry(nodes: tuple[NodeView, ...]) -> tuple[tuple[Carry, ...], int]:
+    """Each parameter layer's weight and bias, packed in model order, and the floats they
+    take: the shapes come from the module attributes, which an init node has without params."""
+    slots, offset = [], 0
+    for index, n in enumerate(nodes):
+        if "init" not in n.attrs:
+            continue
+        shapes = param_shapes(n.where, n.attrs)
+        if shapes is None:
+            raise Ir2cError(n.where, f"ir2c knows no parameter shapes of a {n.type}")
+        weight = offset
+        offset += math.prod(shapes["weight"])
+        bias = None
+        if "bias" in shapes:
+            bias = offset
+            offset += math.prod(shapes["bias"])
+        slots.append(Carry(index, weight, bias))
+    return tuple(slots), offset
+
+
 def _read(ir: Ir, program: str) -> _Program:
     """The program's parts, refusing every value v1 has no C for."""
     prog = ir[f"{program}/program"].attributes
@@ -189,11 +223,17 @@ def _read(ir: Ir, program: str) -> _Program:
         splits.append(_Split(name, split["batch"], split["shuffle"],
                              split["reshuffle_per_epoch"]))
     nodes = _nodes(ir, prog["model"])
+    stages = loop.get("stages", ({"freeze": ()},))
+    freezes = tuple(frozenset(stage["freeze"]) for stage in stages)
+    carry, carry_floats = _carry(nodes)
     return _Program(
         name=program,
         seed=prog["seed"],
         nodes=nodes,
-        layers=tuple(emit(n) for n in nodes),
+        layers=_stage_layers(nodes, freezes[0]),
+        freezes=freezes,
+        carry=carry,
+        carry_floats=carry_floats,
         chain=all(n.inputs == (j,) for j, n in enumerate(nodes)),
         classes=data["labels"]["classes"],
         item_shape=tuple(data["item_shape"]),
@@ -246,10 +286,7 @@ def _loader(split: str) -> c.Expr:
 def _api(p: _Program) -> dict[str, tuple[str, c.Function]]:
     """The public functions with their header comments."""
     instance = c.Param(_ptr(f"{p.name}_t"), "h")
-    train_doc = (
-        "Runs the training loop on the instance; a second call trains on from the first.\n"
-        "onEpoch(info, evalStats, ctx) runs after every epoch and may be NULL."
-    )
+    train_doc = _loop(p).doc
     entries = [
         ("Builds the instance over the caller's data. Exits on an item or label that does not fit.",
          c.Function(c.Type("void"), f"{p.name}Init",
@@ -299,6 +336,7 @@ def _header(p: _Program) -> c.File:
         *(c.Param(c.Type("dataset_t"), f"{s.name}Set") for s in p.splits),
         *(c.Param(_ptr("dataLoader_t"), f"{s.name}Loader") for s in p.splits),
         c.Param(_ptr("optimizer_t"), "optimizer"),
+        *_loop(p).fields,
     ]
     items: list[c.Item] = [
         c.Include("stdint.h", system=True),
@@ -437,7 +475,10 @@ def _one_hot(p: _Program) -> c.Function:
                       static=True)
 
 
-def _layer_stmts(index: int, node: NodeView, layer: LayerC) -> list[c.Stmt]:
+def _layer_stmts(index: int, node: NodeView, layer: LayerC,
+                 load: tuple[c.Expr, c.Expr] | None = None) -> list[c.Stmt]:
+    """Build one layer with its init key; ``load`` overrides the keep weights it then
+    takes (a later stage takes the carried ones)."""
     slot = c.Index(_h("layers"), c.Int(index))
     stmts: list[c.Stmt] = [c.Comment(f"{node.name}: {node.type}")]
     if layer.key is not None:
@@ -445,7 +486,9 @@ def _layer_stmts(index: int, node: NodeView, layer: LayerC) -> list[c.Stmt]:
         init_key = c.Call("trainingRngInitKey", (_ref(_h("rng")), c.Int(key_index)))
         stmts.append(c.Var(c.Type("rngKey_t", const=True), key, init_key))
     stmts.append(c.ExprStmt(c.Assign(slot, layer.build)))
-    if layer.weight is not None:
+    if load is not None:
+        stmts.append(_call("layerLoadWeights", slot, *load))
+    elif layer.weight is not None:
         def data(w: Weight | None) -> c.Expr:
             # layerLoadWeights only reads, through a non-const pointer
             return NULL if w is None else c.Cast(_ptr("float"), c.Id(w.symbol))
@@ -479,6 +522,12 @@ def _init(p: _Program) -> c.Function:
             c.Id("npyDatasetSample"), _ref(_set(s.name)), size, batch, NULL, NULL,
             _bool(s.shuffle), _bool(True),
         )))))
+    body += _optimizer(p)
+    body += _loop(p).init
+    return _with_body(_api(p)["Init"][1], body)
+
+
+def _optimizer(p: _Program) -> list[c.Stmt]:
     update = c.CompoundLiteral(c.Type("arithmetic_t"), c.Init((
         c.Designated("type", c.Id("ARITH_FLOAT32")),
         c.Designated("roundingMode", c.Id("HALF_AWAY")),
@@ -487,13 +536,33 @@ def _init(p: _Program) -> c.Function:
         _define(p, "LR"), _define(p, "MOMENTUM"), _define(p, "WEIGHT_DECAY"),
         _ref(_h("model")), c.Id("momentumQ"), update,
     ))
-    body += [
+    return [
         c.Comment("the optimizer clones this config per state and does not keep it"),
         c.Var(_ptr("quantization_t"), "momentumQ", c.Call("quantizationInitFloat")),
         c.ExprStmt(c.Assign(_h("optimizer"), create)),
         _call("freeQuantization", c.Id("momentumQ")),
     ]
-    return _with_body(_api(p)["Init"][1], body)
+
+
+def _build_stage(p: _Program, k: int) -> tuple[c.Stmt, ...]:
+    """Stage k's layers, each parameter layer loading its carried weights, then the wiring."""
+    layers = _stage_layers(p.nodes, p.freezes[k - 1])
+    loads = {slot.index: carry_args(slot) for slot in p.carry}
+    stmts: list[c.Stmt] = []
+    for index, (node, layer) in enumerate(zip(p.nodes, layers, strict=True)):
+        stmts += _layer_stmts(index, node, layer, loads.get(index))
+    return (*stmts, *_model(p))
+
+
+def _teardown(p: _Program) -> list[c.Stmt]:
+    """The optimizer, then the layers last to first: what Init and a stage switch built."""
+    body: list[c.Stmt] = [
+        c.Comment("the layers own their parameters; the optimizer only borrowed them"),
+        _call("freeOptim", _h("optimizer")),
+    ]
+    for index in reversed(range(len(p.layers))):
+        body.append(_call(p.layers[index].free, c.Index(_h("layers"), c.Int(index))))
+    return body
 
 
 def _model(p: _Program) -> list[c.Stmt]:
@@ -522,7 +591,7 @@ def _model(p: _Program) -> list[c.Stmt]:
     return stmts
 
 
-def _loop(p: _Program):
+def _loop(p: _Program) -> LoopC:
     eval_split = p.roles.get("eval")
     loss = c.Init((
         c.Designated("funcType", c.Id("CROSS_ENTROPY")),
@@ -530,11 +599,17 @@ def _loop(p: _Program):
         c.Designated("classWeights", NULL),
     ))
     context = TrainContext(
+        name=p.name,
         prefix=p.prefix,
         loss=loss,
         train_loader=_loader(p.roles["train"]),
         eval_loader=NULL if eval_split is None else _loader(eval_split),
         reshuffle=p.splits[0].reshuffle,
+        carry=p.carry,
+        carry_floats=p.carry_floats,
+        teardown=tuple(_teardown(p)),
+        build=lambda k: _build_stage(p, k),
+        optimizer=tuple(_optimizer(p)),
     )
     return LOOPS[p.loop["kind"]](p.loop, context)
 
@@ -571,12 +646,7 @@ def _predict(p: _Program) -> c.Function:
 
 
 def _free(p: _Program) -> c.Function:
-    body: list[c.Stmt] = [
-        c.Comment("the layers own their parameters; the optimizer only borrowed them"),
-        _call("freeOptim", _h("optimizer")),
-    ]
-    for index in reversed(range(len(p.layers))):
-        body.append(_call(p.layers[index].free, c.Index(_h("layers"), c.Int(index))))
+    body = _teardown(p)
     for s in reversed(p.splits):
         body.append(_call("freeDataLoader", _loader(s.name)))
     for s in reversed(p.splits):
@@ -598,13 +668,15 @@ _SOURCE_HEADERS = (
 
 def _source(p: _Program) -> c.File:
     keeps = any(layer.weight is not None for layer in p.layers)
+    loop = _loop(p)
     headers = sorted({
         *_SOURCE_HEADERS,
         *(layer.header for layer in p.layers),
         *(("LayerWeightsApi.h",) if keeps else ()),
         *(() if p.chain else ("ModelGraphApi.h",)),
+        *loop.headers,
     })
-    train = _with_body(_api(p)["Train"][1], list(_loop(p).body))
+    train = _with_body(_api(p)["Train"][1], list(loop.body))
     return c.File((
         c.Define("SOURCE_FILE", c.Str(p.name)),
         c.Comment(f"Generated by odt.ir2c from the IR program {p.name}. Do not edit."),
@@ -619,6 +691,7 @@ def _source(p: _Program) -> c.File:
         ),
         _one_hot(p),
         _init(p),
+        *loop.functions,
         train,
         _evaluate(p),
         _predict(p),

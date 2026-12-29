@@ -10,7 +10,7 @@ from torch import nn
 
 from odt.ir2c import generate
 
-from .programs import REPO_ROOT, Tiny, har_ir, har_res_ir, tiny_ir
+from .programs import REPO_ROOT, Tiny, har_ft_ir, har_ir, har_res_ir, tiny_ir
 
 GOLDENS = Path(__file__).parent / "goldens"
 INCLUDES = sorted(p for p in (REPO_ROOT / "src").rglob("include") if p.is_dir())
@@ -49,13 +49,15 @@ def _syntax_check(compiler: str, source: Path) -> None:
 
 
 @pytest.mark.parametrize("compiler", COMPILERS)
-@pytest.mark.parametrize("golden", ["tiny", "residual"])
+@pytest.mark.parametrize("golden", ["tiny", "residual", "tinyFt"])
 def test_goldens_compile(compiler: str, golden: str) -> None:
     _syntax_check(compiler, GOLDENS / f"{golden}.c")
 
 
 @pytest.mark.parametrize("compiler", COMPILERS)
-@pytest.mark.parametrize(("name", "ir"), [("har", har_ir), ("harRes", har_res_ir)])
+@pytest.mark.parametrize(
+    ("name", "ir"), [("har", har_ir), ("harRes", har_res_ir), ("harFt", har_ft_ir)]
+)
 def test_har_programs_compile(compiler: str, name: str, ir, tmp_path: Path) -> None:
     generate(ir(), name).write(tmp_path)
     _syntax_check(compiler, tmp_path / f"{name}.c")

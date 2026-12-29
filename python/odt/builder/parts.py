@@ -47,6 +47,20 @@ class EpochLoopSpec:
     test: str | None
 
 
+@dataclass(frozen=True)
+class StageSpec:
+    epochs: int
+    freeze: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class FinetuneLoopSpec:
+    stages: tuple[StageSpec, ...]
+    train: str
+    eval: str | None
+    test: str | None
+
+
 def class_index(classes: int) -> LabelSpec:
     """Labels given as one class index per item; the C trainer builds the one-hot
     rows cross-entropy needs."""
@@ -88,3 +102,24 @@ def epoch_loop(
     ``test`` is the split ``<p>Evaluate`` reports. Splits are ``DataHandle``
     references such as ``data.train``."""
     return EpochLoopSpec(epochs, train, eval, test)
+
+
+def stage(epochs: int, freeze: tuple[str, ...] = ()) -> StageSpec:
+    """One stage of a finetune loop: ``epochs`` over the model with the nodes named in
+    ``freeze`` (node names such as ``"conv1"``) built frozen; a node frozen in the
+    PyTorch model (no parameter requires grad) stays frozen in every stage."""
+    return StageSpec(epochs, tuple(freeze))
+
+
+def finetune_loop(
+    stages: "list[StageSpec] | tuple[StageSpec, ...]",
+    train: str,
+    eval: str | None = None,
+    test: str | None = None,
+) -> FinetuneLoopSpec:
+    """One ``trainingRun`` per stage, evaluated on ``eval`` after each epoch. Between
+    two stages the C program rebuilds the model with the next stage's frozen nodes
+    (freezing is a create-time flag) and carries every weight over in memory; each
+    stage gets a new optimizer, the rng and the loaders run on. ``test`` is the split
+    ``<p>Evaluate`` reports."""
+    return FinetuneLoopSpec(tuple(stages), train, eval, test)

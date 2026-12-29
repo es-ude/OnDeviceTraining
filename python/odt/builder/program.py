@@ -15,7 +15,13 @@ from odt.providers.annotate import annotate
 from odt.providers.errors import UnsupportedGraphError, UnsupportedLayerError
 from odt.providers.trace import to_shaped_ir
 
-from .parts import CrossEntropySpec, DatasetSpec, EpochLoopSpec, SgdSpec
+from .parts import (
+    CrossEntropySpec,
+    DatasetSpec,
+    EpochLoopSpec,
+    FinetuneLoopSpec,
+    SgdSpec,
+)
 
 _F = cir.DefaultIrFactory()
 
@@ -218,7 +224,7 @@ class Program:
         self._data: _Data | None = None
         self._loss: CrossEntropySpec | None = None
         self._optimizer: SgdSpec | None = None
-        self._loop: EpochLoopSpec | None = None
+        self._loop: EpochLoopSpec | FinetuneLoopSpec | None = None
 
     def _key(self, part: str) -> str:
         return f"{self.name}/{part}"
@@ -347,14 +353,28 @@ class Program:
                 raise IrError(where, f"{name} {value!r} is not a finite number >= 0")
         self._optimizer = spec
 
-    def loop(self, spec: EpochLoopSpec) -> None:
+    def loop(self, spec: EpochLoopSpec | FinetuneLoopSpec) -> None:
+        """The training loop. A finetune loop's freeze names are checked against the
+        model at ``finish``."""
         where = self._key("loop")
         self._once("loop", self._loop)
-        if not _is_int(spec.epochs) or spec.epochs < 1:
-            raise IrError(where, f"epochs {spec.epochs!r} is not a positive int")
+        if isinstance(spec, EpochLoopSpec):
+            if not _is_int(spec.epochs) or spec.epochs < 1:
+                raise IrError(where, f"epochs {spec.epochs!r} is not a positive int")
+        else:
+            if not spec.stages:
+                raise IrError(where, "a finetune loop needs at least one stage")
+            for i, stage in enumerate(spec.stages, 1):
+                if not _is_int(stage.epochs) or stage.epochs < 1:
+                    raise IrError(
+                        where, f"stage {i}: epochs {stage.epochs!r} is not a positive int"
+                    )
+                for name in set(stage.freeze):
+                    if stage.freeze.count(name) > 1:
+                        raise IrError(where, f"stage {i} freezes {name!r} twice")
         self._loop = spec
 
-    def _train_split(self, data: _Data, loop: EpochLoopSpec) -> str:
+    def _train_split(self, data: _Data, loop: EpochLoopSpec | FinetuneLoopSpec) -> str:
         """The split the loop trains on; it takes the data call's batch settings."""
         prefix = f"{self._key('data')}:"
         split = loop.train.removeprefix(prefix)
@@ -459,11 +479,17 @@ class Program:
         refs = {
             k: v for k, v in (("eval", loop.eval), ("test", loop.test)) if v is not None
         }
+        if isinstance(loop, EpochLoopSpec):
+            kind = {"kind": kinds.EPOCH_LOOP, "epochs": loop.epochs}
+        else:
+            stages = tuple(
+                {"epochs": s.epochs, "freeze": s.freeze} for s in loop.stages
+            )
+            kind = {"kind": kinds.FINETUNE_LOOP, "stages": stages}
         part(
             "loop",
             type=kinds.LOOP,
-            kind=kinds.EPOCH_LOOP,
-            epochs=loop.epochs,
+            **kind,
             stop_on_non_finite_loss=True,
             train=loop.train,
             **refs,

@@ -1,6 +1,7 @@
 """Writes a HAR training program as an IR file, through the odt.builder API, for
 ``uv run -m odt.ir2c`` to turn into C: ``har`` is examples/har_classifier/train_c.c,
-``harRes`` its residual twin train_c_residual.c (same recipe, HarResidualModel).
+``harRes`` its residual twin train_c_residual.c (same recipe, HarResidualModel), ``harFt``
+the two-stage train_c_finetune.c (the whole model, then the head with conv1..conv3 frozen).
 
     uv run examples/ir2c/har_build.py --weights init --epochs 2 --out build/ir2c/har.ir.json
     uv run examples/ir2c/har_build.py --program harRes --weights keep --out ...
@@ -30,7 +31,10 @@ from odt.ir import Ir  # noqa: E402
 PROGRAMS = {
     "har": (HarModel, REPO_ROOT / "examples/har_classifier/weights"),
     "harRes": (HarResidualModel, REPO_ROOT / "examples/har_classifier/weights_residual"),
+    "harFt": (HarModel, REPO_ROOT / "examples/har_classifier/weights"),
 }
+# the nodes stage 2 of harFt freezes, as train_c_finetune.c's freezeConv
+FT_FROZEN = ("conv1", "conv2", "conv3")
 
 
 def load_trained(model: type[nn.Module], weights_dir: Path) -> nn.Module:
@@ -48,16 +52,24 @@ def load_trained(model: type[nn.Module], weights_dir: Path) -> nn.Module:
 def har_ir(weights: str, epochs: int, weights_dir: Path | None = None,
            program: str = "har") -> Ir:
     """train_c.c's recipe: batch 64, SGD lr 0.01 momentum 0.9, seed 42, reshuffled
-    train split, val evaluated every epoch, test at the end."""
+    train split, val evaluated every epoch, test at the end. ``harFt`` trains ``epochs`` in
+    each of its two stages and, as train_c_finetune.c, shuffles the train split once."""
     model, default_dir = PROGRAMS[program]
     module = load_trained(model, weights_dir or default_dir) if weights == "keep" else model()
     p = b.Program(program, seed=42)
     net = p.model("model", module, input_shape=(9, 128))
     net.weights(weights)
-    data = p.data(b.dataset(item_shape=(9, 128), labels=b.class_index(6)), batch=64)
+    finetune = program == "harFt"
+    data = p.data(b.dataset(item_shape=(9, 128), labels=b.class_index(6)), batch=64,
+                  reshuffle_per_epoch=not finetune)
     p.loss(b.cross_entropy(net))
     p.optimizer(b.sgd(net, lr=0.01, momentum=0.9))
-    p.loop(b.epoch_loop(epochs=epochs, train=data.train, eval=data.val, test=data.test))
+    splits = {"train": data.train, "eval": data.val, "test": data.test}
+    if finetune:
+        stages = (b.stage(epochs=epochs), b.stage(epochs=epochs, freeze=FT_FROZEN))
+        p.loop(b.finetune_loop(stages, **splits))
+    else:
+        p.loop(b.epoch_loop(epochs=epochs, **splits))
     return p.finish()
 
 
@@ -65,7 +77,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--program", choices=tuple(PROGRAMS), default="har")
     parser.add_argument("--weights", choices=("keep", "init"), required=True)
-    parser.add_argument("--epochs", type=int, default=20)
+    parser.add_argument("--epochs", type=int, default=20,
+                        help="the epochs (of each stage for harFt)")
     parser.add_argument("--weights-dir", type=Path,
                         help="the PyTorch script's weights, read for --weights keep "
                              "(default: examples/har_classifier/weights, weights_residual "

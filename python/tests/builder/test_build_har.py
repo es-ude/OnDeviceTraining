@@ -253,3 +253,53 @@ def test_no_reshuffle_without_shuffle() -> None:
     ir = _program_with(shuffle=False).finish()
     train = ir["har/data"].attributes["splits"]["train"]
     assert (train["shuffle"], train["reshuffle_per_epoch"]) == (False, False)
+
+
+def _finetune(freeze: tuple[str, ...] = ("conv1", "conv2", "conv3")):
+    """train_c_finetune.c's two stages: the whole model, then the head with the convs frozen."""
+    return lambda d: b.finetune_loop(
+        stages=[b.stage(epochs=2), b.stage(epochs=2, freeze=freeze)],
+        train=d.train,
+        eval=d.val,
+        test=d.test,
+    )
+
+
+def test_finetune_loop_stores_its_stages(tmp_path) -> None:
+    ir = _program_with(_finetune()).finish()
+    loop = ir["har/loop"].attributes
+    assert loop["kind"] == "finetune"
+    assert "epochs" not in loop
+    assert loop["stages"] == (
+        cir.attribute(epochs=2, freeze=()),
+        cir.attribute(epochs=2, freeze=("conv1", "conv2", "conv3")),
+    )
+    ir.save(tmp_path / "har.ir.json")
+    assert load(tmp_path / "har.ir.json") == ir
+
+
+@pytest.mark.parametrize(
+    ("freeze", "reason"),
+    [
+        (("conv1", "conv9"), "stage 2 freezes 'conv9', which is no node of har/model"),
+        (("relu1",), "stage 2 freezes 'relu1', which has no parameters"),
+    ],
+)
+def test_finetune_refuses_unknown_freeze_node(freeze: tuple[str, ...], reason: str) -> None:
+    p = _program_with(_finetune(freeze))
+    with pytest.raises(IrError, match=f"^har/loop: {reason}$"):
+        p.finish()
+
+
+@pytest.mark.parametrize(
+    ("stages", "reason"),
+    [
+        ((), "a finetune loop needs at least one stage"),
+        ((b.stage(epochs=0),), "stage 1: epochs 0 is not a positive int"),
+        ((b.stage(epochs=1, freeze=("fc", "fc")),), "stage 1 freezes 'fc' twice"),
+    ],
+)
+def test_finetune_refuses_bad_stages(stages, reason: str) -> None:
+    p = b.Program("har", seed=42)
+    with pytest.raises(IrError, match=f"^har/loop: {reason}$"):
+        p.loop(b.finetune_loop(stages=stages, train="har/data:train"))

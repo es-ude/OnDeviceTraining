@@ -4,12 +4,8 @@
 #include <string.h>
 
 #include "DeathTest.h"
+#include "Ir2cSyntheticSplit.h"
 #include "LayerWeightsApi.h"
-#include "NPYLoaderApi.h"
-#include "QuantizationApi.h"
-#include "StorageApi.h"
-#include "Tensor.h"
-#include "TensorApi.h"
 #include "tinyFt.h"
 #include "unity.h"
 
@@ -23,36 +19,6 @@ void tearDown() {}
 #define CONV 0 /* h->layers index of conv: weight [3, 2, 3], bias [3] */
 #define FC 4   /* fc: weight [2, 3], bias [2] */
 
-static tensor_t *floatItem(size_t seed) {
-    const size_t dims[] = {2, 4};
-    tensor_t *item = initTensor(buildOwnedShape(dims, 2), quantizationInitFloat(), NULL);
-    float *data = (float *)item->data;
-    for (size_t i = 0; i < 8; i++) {
-        data[i] = (float)((seed * 5 + i * 3) % 11) / 4.0f - 1.25f;
-    }
-    return item;
-}
-
-static tensor_t *classLabel(int32_t cls) {
-    const size_t one = 1;
-    tensor_t *label = initTensor(buildOwnedShape(&one, 1), quantizationInitInt32(), NULL);
-    ((int32_t *)label->data)[0] = cls;
-    return label;
-}
-
-static dataset_t split(size_t size, size_t seed) {
-    tensorArray_t *items = reserveMemory(sizeof(tensorArray_t));
-    tensorArray_t *labels = reserveMemory(sizeof(tensorArray_t));
-    items->array = reserveMemory(size * sizeof(tensor_t *));
-    labels->array = reserveMemory(size * sizeof(tensor_t *));
-    items->size = labels->size = size;
-    for (size_t i = 0; i < size; i++) {
-        items->array[i] = floatItem(seed + i);
-        labels->array[i] = classLabel((int32_t)((seed + i) % 2));
-    }
-    return (dataset_t){.items = items, .labels = labels};
-}
-
 typedef struct {
     tinyFt_t h;
     dataset_t train, val, test;
@@ -60,9 +26,9 @@ typedef struct {
 } fixture_t;
 
 static void initFixture(fixture_t *f) {
-    f->train = split(8, 0);
-    f->val = split(4, 100);
-    f->test = split(4, 200);
+    f->train = ir2cSplit(8, 0);
+    f->val = ir2cSplit(4, 100);
+    f->test = ir2cSplit(4, 200);
     const tinyFtData_t data = {.train = &f->train, .val = &f->val, .test = &f->test};
     tinyFtInit(&f->h, &data);
 }

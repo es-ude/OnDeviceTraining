@@ -1,76 +1,83 @@
-# The finetune golden of odt.ir2c, compiled as checked in and run on synthetic data, so the
-# sanitizer presets cover a generated program's stage switch. Explicit add_executable (not
-# add_elastic_ai_unit_test): the code under test is a generated source, not a library.
+# The goldens of odt.ir2c, compiled as checked in and run on synthetic data, so the sanitizer
+# presets cover generated programs: tinyFt's stage switch, tinySym's requantized parameters.
+# Explicit add_executable (not add_elastic_ai_unit_test): the code under test is a generated
+# source, not a library.
 set(ODT_IR2C_GOLDENS ${PROJECT_SOURCE_DIR}/python/tests/ir2c/goldens)
 
-add_executable(UnitTestIr2cTinyFt UnitTestIr2cTinyFt.c ${ODT_IR2C_GOLDENS}/tinyFt.c)
-target_include_directories(UnitTestIr2cTinyFt PRIVATE ${ODT_IR2C_GOLDENS})
-target_compile_options(UnitTestIr2cTinyFt PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(UnitTestIr2cTinyFt PRIVATE
-        unity
-        odt_test_death
-        Scratch
-        DataLoaderApi
-        DataLoader
-        NPYLoaderApi
-        NPYLoader
+# <target>.c runs the golden <golden>.c.
+function(odt_ir2c_golden_test target golden)
+    add_executable(${target} ${target}.c ${ODT_IR2C_GOLDENS}/${golden}.c)
+    target_include_directories(${target} PRIVATE ${ODT_IR2C_GOLDENS} ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_options(${target} PRIVATE -Wall -Wextra -Werror)
+    target_link_libraries(${target} PRIVATE
+            unity
+            odt_test_death
+            Scratch
+            DataLoaderApi
+            DataLoader
+            NPYLoaderApi
+            NPYLoader
 
-        Layer
-        Model
-        OpTable
+            Layer
+            Model
+            OpTable
 
-        Conv1dApi
-        Conv1d
+            Conv1dApi
+            Conv1d
 
-        LinearApi
-        Linear
+            LinearApi
+            Linear
 
-        ReluApi
-        Relu
+            ReluApi
+            Relu
 
-        FlattenApi
-        Flatten
+            FlattenApi
+            Flatten
 
-        Pool1dApi
-        AvgPool1d
-        MaxPool1d
+            Pool1dApi
+            AvgPool1d
+            MaxPool1d
 
-        QuantizationApi
-        Quantization
+            QuantizationApi
+            Quantization
 
-        TensorApi
-        Tensor
-        Rounding
+            TensorApi
+            Tensor
+            Rounding
 
-        TrainingLoopApi
-        CalculateGradsSequential
-        TrainingBatchDefault
-        TrainingEpochDefault
-        Optimizer
-        LrScheduler
-        BsScheduler
+            TrainingLoopApi
+            CalculateGradsSequential
+            TrainingBatchDefault
+            TrainingEpochDefault
+            Optimizer
+            LrScheduler
+            BsScheduler
 
-        LossFunction
-        CrossEntropy
+            LossFunction
+            CrossEntropy
 
-        SoftmaxApi
-        Softmax
+            SoftmaxApi
+            Softmax
 
-        Sgd
-        SgdApi
-        OptimizerApi
+            Sgd
+            SgdApi
+            OptimizerApi
 
-        InferenceApi
+            InferenceApi
 
-        LayerWeightsApi
-        LayerQuant
-        LayerCommon
-        Distributions
+            LayerWeightsApi
+            LayerQuant
+            LayerCommon
+            Distributions
 
-        Common
-        StorageApi
-        RNG
+            Common
+            StorageApi
+            RNG
 
-        RematScheduler
-)
-__register_target_as_unit_test(UnitTestIr2cTinyFt)
+            RematScheduler
+    )
+    __register_target_as_unit_test(${target})
+endfunction()
+
+odt_ir2c_golden_test(UnitTestIr2cTinyFt tinyFt)
+odt_ir2c_golden_test(UnitTestIr2cTinySym tinySym)

@@ -36,8 +36,16 @@ REQUIRED: dict[str, frozenset[str]] = {
     ),
     DATASET: frozenset({"item_shape", "labels", "splits"}),
     # eval and test are optional: a builder stores no value instead of None
-    LOOP: frozenset({"kind", "train"}),
+    LOOP: frozenset({"kind", "train", "stop_on_non_finite_loss"}),
 }
+
+# what a part's nested values and kind-specific options need; validate checks them
+# so a reader of a validated IR never meets a missing value
+LABELS_REQUIRED = frozenset({"given", "as", "classes"})
+SPLIT_REQUIRED = frozenset({"batch", "shuffle", "reshuffle_per_epoch", "drop_last"})
+INIT_REQUIRED = frozenset({"source", "key_index"})
+INIT_SOURCES = ("keep", "init")
+REDUCTIONS = ("mean", "sum")  # loss backward_reduction: reduction_t MEAN, SUM
 
 # attribute -> kind of the graph its key string must name
 REFERENCES: dict[str, dict[str, str]] = {
@@ -72,6 +80,9 @@ ONE_HOT = "one_hot"  # dataset labels.as: the C side trains on one-hot rows
 FLOAT32 = "FLOAT32"  # quant default, optimizer state_q and update_math
 SR_HALF_AWAY = "SR_HALF_AWAY"  # the C optimizers' write-back rounding default
 
+# a loop kind's options (section 6)
+LOOP_KIND_REQUIRED: dict[str, frozenset[str]] = {EPOCH_LOOP: frozenset({"epochs"})}
+
 # C17 and C23 keywords; no C standard is pinned, and gcc 15 defaults to C23
 C_KEYWORDS = frozenset(
     """
@@ -86,6 +97,80 @@ C_KEYWORDS = frozenset(
 )
 
 _C_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+# Stems a program name must not take: ir2c names its C symbols <p>_t, <p>Data_t and
+# <p>Init/Train/Evaluate/Predict/Free/OneHotLabels, so a stem X with a framework typedef
+# X_t (or XData_t) or a framework function XInit, XFree, ... would clash. Taken from
+# src/**/include with:
+#   typedefs: every `typedef ... <X>_t;` (struct, enum and plain typedefs)
+#   functions: every `<X>(Init|Train|Evaluate|Predict|Free|OneHotLabels)(`
+# Regenerate when the framework gains a typedef or such a function.
+FRAMEWORK_STEMS = frozenset(
+    """
+    adamW adaptiveAvgPool1dConfig adaptiveAvgPool1dInit adaptiveAvgPool1dLayer
+    adaptiveWindow1d addConfig addLayer arithmetic arithmeticType asymQConfig
+    avgPool1dConfig avgPool1dInit avgPool1dLayer batch batchNorm1dConfig
+    batchNorm1dInit batchNorm1dLayer batchView bfpGroupRange bfpQConfig bfpQr
+    bfpRawContract bfpRawQConfig bfpRowCursor bfpScalar bfpShiftRounding bias
+    bnMomentumMode bsScheduler bsSchedulerType classificationReport
+    clsPosEmbedConfig clsPosEmbedInit clsPosEmbedLayer conv1dConfig conv1dInit
+    conv1dLayer conv1dTransposedConfig conv1dTransposedInit conv1dTransposedLayer
+    conv1dWeightNorm conv2dConfig conv2dInit conv2dLayer convTransposeTap
+    cosineAnnealingLr csv csvData dataEntry dataLoader dataStorage dataset
+    distributionType dropoutConfig dropoutLayer dtype epochInfo epochStats
+    exemplarBuffer exponentialBs exponentialLr flattenLayer geluConfig geluLayer
+    gemmOperand globalAvgPool2dConfig globalAvgPool2dLayer grad graphBuilder
+    groupNormConfig groupNormInit groupNormLayer inferenceStats initScheme kernel
+    kernel2d lastStepConfig lastStepLayer layer layerConfig layerExec layerFunctions
+    layerNormConfig layerNormInit layerNormLayer layerQuant layerType linearConfig
+    linearInit linearLayer linearWarmupLr lossConfig lossFuncType lossFunctions
+    lrScheduler lrSchedulerFunctions lrSchedulerType maxPool1dConfig maxPool1dInit
+    maxPool1dLayer mhaConfig mhaInit mhaLayer model momentumFold npyHeader odtEvent
+    odtScale odtScaleRound odtScratch opArm opBind opDesc opFunctions opMode opReads
+    opStageKind optimImpl optimizer optimizerFunctions optimizerType outputMode
+    paddingType pairwiseSumFloat32 paramRef paramRole parameter ppcaReplay
+    ppcaReplayConfig ppcaReplaySet ppcaWorkspace ppcaWorkspaceLayout qtype
+    quantLayer quantization quantizationConfig reduction relu6Layer reluConfig
+    reluLayer rematArena rematBfpGroups rematCheck rematHeap rematMode rematNodeOps
+    rematOperand rematOperands rematPlan rematPlanPolicy rematPlanSpec rematProgram
+    rematRange rematReport rematResolve rematScheduler rematSchedulerFunctions
+    rematSchedulerType rematStep rematStepKind rematWalk rematWire rematWireFact
+    rematWireKind rematWireTable replayLoaderConfig replayMode rngKey rngStream
+    roundingMode sample selectTokenConfig selectTokenLayer sgd shape softmaxConfig
+    softmaxLayer sparsity sparsityType stateDictBuffers stateDictEntry states stepBs
+    stepLr symAccumSite symCodeDomain symGridBounds symGroupCursor symGroupFold
+    symGroupRowPiece symGroupRowWalk symGroupedWeight symInt32QConfig symQConfig
+    tensor tensorArray trainable trainingCall trainingRng trainingRunOptions
+    trainingRunResult trainingStats validateRandom warmupCosineLr weightInit
+    windowGeometry1d windowGeometry2d windowSlice1d windowSlice2d
+    """.split()
+)
+
+# the C library's <X>_t typedefs the generated files can see (stddef, stdint, stdlib,
+# stdio, time)
+C_LIBRARY_STEMS = frozenset(
+    """
+    size ssize ptrdiff wchar max_align div ldiv lldiv fpos time clock off mbstate
+    int8 int16 int32 int64 uint8 uint16 uint32 uint64 intptr uintptr intmax uintmax
+    int_least8 int_least16 int_least32 int_least64 uint_least8 uint_least16
+    uint_least32 uint_least64 int_fast8 int_fast16 int_fast32 int_fast64
+    uint_fast8 uint_fast16 uint_fast32 uint_fast64
+    """.split()
+)
+
+
+def program_name_problem(name: str) -> str | None:
+    """Why ``name`` cannot name a program (it prefixes every generated C symbol),
+    or None when it can."""
+    if problem := c_name_problem(name):
+        return problem
+    if name in FRAMEWORK_STEMS or name in C_LIBRARY_STEMS:
+        return (
+            f"{name!r} would make ir2c's {name}_t or {name}Init clash with a C framework "
+            "or library name"
+        )
+    return None
 
 
 def c_name_problem(name: str) -> str | None:

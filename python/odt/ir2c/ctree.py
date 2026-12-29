@@ -96,12 +96,12 @@ class Float(Expr):
 
 @dataclass(frozen=True)
 class Str(Expr):
-    """A string literal of printable ASCII."""
+    """A string literal of printable ASCII and newlines (printed as ``\\n``)."""
 
     value: str
 
     def __post_init__(self) -> None:
-        if not all(" " <= ch <= "~" for ch in self.value):
+        if not all(" " <= ch <= "~" or ch == "\n" for ch in self.value):
             raise ValueError(f"string literal must be printable ASCII: {self.value!r}")
 
 
@@ -266,6 +266,8 @@ class Function:
 
     def __post_init__(self) -> None:
         _check_identifier(self.name)
+        if any(p.dims for p in self.params):
+            raise ValueError(f"{self.name}: an array parameter decays; give it a pointer type")
 
 
 @dataclass(frozen=True)
@@ -352,7 +354,8 @@ def _float(value: float) -> str:
 
 
 def _str(value: str) -> str:
-    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+    return '"' + escaped + '"'
 
 
 def _wrap(child: Expr, parent_precedence: int, tighter: bool = False) -> str:
@@ -538,7 +541,7 @@ def _stmt(s: Stmt, indent: str) -> list[str]:
 
 def _signature(f: Function) -> str:
     head = ("static " if f.static else "") + _declarator(f.ret, f.name) + "("
-    params = [_declarator(p.type, p.name) + _dims(p.dims) for p in f.params] or ["void"]
+    params = [_declarator(p.type, p.name) for p in f.params] or ["void"]
     pieces = [p + "," for p in params[:-1]] + [params[-1] + ")"]
     # parameters fill lines aligned after the parenthesis, as clang-format does;
     # 2 columns stay free for the " {" or ";" that follows

@@ -3,6 +3,7 @@ match examples/har_classifier/train_c.c, and the IRs the generator refuses."""
 
 import os
 import re
+from collections import OrderedDict
 import subprocess
 import sys
 from pathlib import Path
@@ -154,6 +155,32 @@ def _with_attribute(ir: Ir, key: str, **changes) -> Ir:
 def test_refuses_what_it_has_no_c_for(key: str, changes: dict, reason: str) -> None:
     ir = _with_attribute(tiny_ir(Tiny()), key, **changes)
     with pytest.raises(Ir2cError, match=f"^{key}: .*{reason}"):
+        generate(ir, "tiny")
+
+
+def _sequential(*names: str) -> nn.Sequential:
+    layers = (nn.Conv1d(2, 3, 3, padding=1), nn.ReLU(), nn.AvgPool1d(4), nn.Flatten(),
+              nn.Linear(3, 2))
+    if not names:
+        return nn.Sequential(*layers)
+    return nn.Sequential(OrderedDict(zip(names, layers, strict=True)))
+
+
+def test_sequential_children_get_c_safe_stems() -> None:
+    # torch2ir names nn.Sequential children _0, _1, ...; _0Weight at file scope is reserved
+    ir = tiny_ir(_sequential())
+    assert ir["tiny/model"].attributes["order"][0] == "_0"
+    header, source = program_files(ir, "tiny")
+    names = [i.name for i in (*_file_scope(header.items), *_file_scope(source.items))
+             if isinstance(i, (c.Var, c.Function))]
+    assert {"n_0Weight", "n_0Bias", "n_4Weight", "n_4Bias"} <= set(names)
+    assert not [n for n in names if n.startswith("_")]
+    assert "const rngKey_t n_0Key = trainingRngInitKey(&h->rng, 0);" in c.render(source)
+
+
+def test_refuses_two_nodes_with_one_c_stem() -> None:
+    ir = tiny_ir(_sequential("_0", "n_0", "pool", "flatten", "fc"))
+    with pytest.raises(Ir2cError, match="^tiny/model/n_0: its C stem 'n_0' is node '_0''s too"):
         generate(ir, "tiny")
 
 

@@ -171,7 +171,7 @@ def test_refuses_weight_norm_without_keyerror() -> None:
     assert err.value.__suppress_context__
 
 
-@pytest.mark.parametrize("name", ["for", "1har"])
+@pytest.mark.parametrize("name", ["for", "1har", "model"])
 def test_refuses_bad_program_name(name: str) -> None:
     with pytest.raises(IrError, match=f"^{name}/program: program name '{name}'"):
         b.Program(name, seed=42)

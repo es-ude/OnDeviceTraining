@@ -64,5 +64,10 @@ def test_variants_compile(compiler: str, tmp_path: Path) -> None:
     # no eval split (a NULL eval loader, one split fewer) and a keep conv without bias
     module = Tiny()
     module.conv = nn.Conv1d(2, 3, kernel_size=3, padding=1, bias=False)
-    generate(tiny_ir(module, eval_split=False), "tiny").write(tmp_path)
-    _syntax_check(compiler, tmp_path / "tiny.c")
+    generate(tiny_ir(module, eval_split=False), "tiny").write(tmp_path / "variant")
+    _syntax_check(compiler, tmp_path / "variant" / "tiny.c")
+    # nn.Sequential children: node names _0, _1, ... become C-safe stems
+    sequential = nn.Sequential(nn.Conv1d(2, 3, 3, padding=1), nn.ReLU(), nn.AvgPool1d(4),
+                               nn.Flatten(), nn.Linear(3, 2))
+    generate(tiny_ir(sequential), "tiny").write(tmp_path / "sequential")
+    _syntax_check(compiler, tmp_path / "sequential" / "tiny.c")

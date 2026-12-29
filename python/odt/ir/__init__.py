@@ -126,6 +126,7 @@ def validate(ir: Ir) -> None:
     for key in sorted(ir):
         attributes = ir[key].attributes
         if key in modules:
+            _check_init(key, attributes)
             _check_keep(key, attributes)
         elif attributes["type"] == kinds.PROGRAM:
             _check_one_model(ir, attributes)
@@ -146,7 +147,7 @@ def _check_programs(ir: Ir) -> frozenset[str]:
             raise IrError(key, f"type is {found!r}, expected {kinds.PROGRAM!r}")
     names = ir.programs()
     for name in names:
-        problem = kinds.c_name_problem(name)
+        problem = kinds.program_name_problem(name)
         if problem is not None:
             raise IrError(f"{name}/program", f"program name {problem}")
     _check_case_collisions(names)
@@ -197,6 +198,7 @@ def _check_structure(
         raise IrError(key, f"a {kind} graph needs {', '.join(sorted(missing))}")
     for attr, expected in kinds.REFERENCES.get(kind, {}).items():
         _check_reference(ir, key, prefix, attr, attributes[attr], expected)
+    _check_values(key, kind, attributes)
     for attr in kinds.SPLIT_REFERENCES.get(kind, ()):
         if attr in attributes:
             _check_split_reference(ir, key, prefix, attr, attributes[attr])
@@ -206,6 +208,32 @@ def _check_structure(
         raise IrError(key, f"name {attributes['name']!r} differs from the key prefix")
     if kind == kinds.MODULE:
         _check_model(ir, key)
+
+
+def _check_mapping(key: str, what: str, value: object, required: frozenset[str]) -> None:
+    if not isinstance(value, Mapping):
+        raise IrError(key, f"{what} must be a mapping, not {value!r}")
+    if missing := required - value.keys():
+        raise IrError(key, f"{what} needs {', '.join(sorted(missing))}")
+
+
+def _check_values(key: str, kind: str, attributes: AttributeMapping) -> None:
+    """The nested values and kind options readers take without looking."""
+    if kind == kinds.DATASET:
+        _check_mapping(key, "labels", attributes["labels"], kinds.LABELS_REQUIRED)
+        _check_mapping(key, "splits", attributes["splits"], frozenset())
+        for name, split in attributes["splits"].items():
+            _check_mapping(key, f"split {name!r}", split, kinds.SPLIT_REQUIRED)
+    elif kind == kinds.LOOP:
+        loop_kind = attributes["kind"]
+        options = kinds.LOOP_KIND_REQUIRED.get(loop_kind, frozenset())
+        _check_mapping(key, f"a {loop_kind!r} loop", attributes, options)
+    elif kind == kinds.LOSS and attributes["backward_reduction"] not in kinds.REDUCTIONS:
+        raise IrError(
+            key,
+            f"backward_reduction {attributes['backward_reduction']!r} is not one of "
+            f"{', '.join(kinds.REDUCTIONS)}",
+        )
 
 
 def _check_reference(
@@ -317,6 +345,19 @@ def _all_of(value: object, types: type | tuple[type, ...]) -> bool:
     return isinstance(value, tuple) and all(
         isinstance(v, types) and not isinstance(v, bool) for v in value
     )
+
+
+def _check_init(key: str, a: AttributeMapping) -> None:
+    """A module with weights says where they come from and which init key it draws."""
+    if a["type"] not in _WEIGHT_SHAPES:
+        return
+    _check_mapping(key, "init", a.get("init"), kinds.INIT_REQUIRED)
+    if a["init"]["source"] not in kinds.INIT_SOURCES:
+        raise IrError(
+            key,
+            f"init source {a['init']['source']!r} is not one of "
+            f"{', '.join(kinds.INIT_SOURCES)}",
+        )
 
 
 def _check_keep(key: str, a: AttributeMapping) -> None:

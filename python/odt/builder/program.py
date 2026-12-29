@@ -21,7 +21,6 @@ _F = cir.DefaultIrFactory()
 
 # the program's part keys; a model key must not shadow one
 _PART_KEYS = ("program", "quant", "loss", "optimizer", "data", "loop")
-_REDUCTIONS = ("mean", "sum")  # reduction_t: REDUCTION_MEAN, REDUCTION_SUM
 _BATCH_MAX = 0xFFFF  # dataLoaderInit takes a uint16_t batch size
 _SEED_MAX = 2**64 - 1  # trainingRngInit takes a uint64_t seed
 _KEEP_PARAMS = ("weight", "bias")  # what layerLoadWeights writes
@@ -209,7 +208,7 @@ class Program:
     """
 
     def __init__(self, name: str, seed: int) -> None:
-        if problem := kinds.c_name_problem(name):
+        if problem := kinds.program_name_problem(name):
             raise IrError(f"{name}/program", f"program name {problem}")
         if not _is_int(seed) or not 0 <= seed <= _SEED_MAX:
             raise IrError(f"{name}/program", f"seed {seed!r} is not a uint64 value")
@@ -322,11 +321,11 @@ class Program:
         where = self._key("loss")
         self._once("loss", self._loss)
         self._check_model(where, spec.model)
-        if spec.backward_reduction not in _REDUCTIONS:
+        if spec.backward_reduction not in kinds.REDUCTIONS:
             raise IrError(
                 where,
                 f"backward_reduction {spec.backward_reduction!r} is not one of "
-                f"{', '.join(_REDUCTIONS)}",
+                f"{', '.join(kinds.REDUCTIONS)}",
             )
         if spec.model._loss_node_taken():
             raise IrError(

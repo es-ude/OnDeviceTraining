@@ -1,5 +1,5 @@
-#ifndef TINY_H
-#define TINY_H
+#ifndef ODT_IR2C_TINY_H
+#define ODT_IR2C_TINY_H
 
 #include <stdint.h>
 
@@ -64,4 +64,4 @@ int32_t tinyPredict(tiny_t *h, const tensor_t *item);
 /* Frees everything Init built; the caller's data stays untouched. */
 void tinyFree(tiny_t *h);
 
-#endif /* TINY_H */
+#endif /* ODT_IR2C_TINY_H */

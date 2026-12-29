@@ -20,7 +20,8 @@ class NodeView:
     """What an emitter reads about one model node."""
 
     where: str  # the node's key, ``<model>/<node>``, for error messages
-    name: str  # the node name, the stem of its C symbols
+    name: str  # the node name
+    stem: str  # the prefix of its C symbols: the name, made safe at file scope
     module: str  # its implementation: the PyTorch module path, the weights' prefix
     type: str  # IR node type
     attrs: Mapping[str, object]  # its module graph's attributes
@@ -87,9 +88,9 @@ def _parameters(n: NodeView) -> tuple[tuple[str, int], Weight | None, Weight | N
     """The init key and, for ``keep``, the weights. ``validate`` has checked the
     params' shapes against the attributes and their values for finiteness."""
     init = n.attrs["init"]
-    if init.get("scheme") is not None:
+    if "scheme" in init:
         raise Ir2cError(n.where, f"init scheme {init['scheme']!r} has no C emitter yet")
-    key = (f"{n.name}Key", init["key_index"])
+    key = (f"{n.stem}Key", init["key_index"])
     if init["source"] != "keep":
         return key, None, None
     params = n.attrs["params"]
@@ -99,7 +100,7 @@ def _parameters(n: NodeView) -> tuple[tuple[str, int], Weight | None, Weight | N
             return None
         param = params[local]
         label = f"{n.module}.{local}"
-        symbol = f"{n.name}{local.capitalize()}"
+        symbol = f"{n.stem}{local.capitalize()}"
         return Weight(label, symbol, tuple(param["shape"]), tuple(param["values"]))
 
     return key, weight("weight"), weight("bias")

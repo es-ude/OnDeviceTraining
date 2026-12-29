@@ -102,6 +102,7 @@ def _graphs(p: str = "har") -> dict[str, cir.DataGraph]:
             type="loop",
             kind="epoch",
             epochs=2,
+            stop_on_non_finite_loss=True,
             train=f"{p}/data:train",
             eval=f"{p}/data:val",
             test=f"{p}/data:test",
@@ -235,6 +236,65 @@ def test_validate_refuses_c_keyword_program_name() -> None:
     message = _refused(_graphs("for"))
     assert message.startswith("for/program:")
     assert "C keyword" in message
+
+
+def _drop_nested(key: str, attr: str, inner: str) -> dict:
+    graphs = _graphs()
+    value = graphs[key].attributes[attr]
+    return _with(graphs, key, **{attr: value.drop(inner)})
+
+
+def _drop_split_value() -> dict:
+    graphs = _graphs()
+    splits = graphs["har/data"].attributes["splits"]
+    return _with(graphs, "har/data", splits=splits | {"val": splits["val"].drop("drop_last")})
+
+
+@pytest.mark.parametrize(
+    ("graphs", "where", "fragment"),
+    [
+        (_drop(_graphs(), "har/loop", "epochs"), "har/loop", "'epoch' loop needs epochs"),
+        (
+            _drop(_graphs(), "har/loop", "stop_on_non_finite_loss"),
+            "har/loop",
+            "needs stop_on_non_finite_loss",
+        ),
+        (_drop_nested("har/data", "labels", "given"), "har/data", "labels needs given"),
+        (_drop_split_value(), "har/data", "split 'val' needs drop_last"),
+        (
+            _with(_graphs(), "har/loss", backward_reduction="max"),
+            "har/loss",
+            "backward_reduction 'max' is not one of mean, sum",
+        ),
+        (_drop(_graphs(), "har/model/fc", "init"), "har/model/fc", "init must be a mapping"),
+        (
+            _drop_nested("har/model/fc", "init", "key_index"),
+            "har/model/fc",
+            "init needs key_index",
+        ),
+    ],
+    ids=[
+        "loop-epochs",
+        "loop-stop",
+        "labels-given",
+        "split-drop-last",
+        "reduction",
+        "module-init",
+        "init-key-index",
+    ],
+)
+def test_validate_refuses_incomplete_part(graphs, where, fragment) -> None:
+    # a reader of a validated IR takes these values without looking
+    message = _refused(graphs)
+    assert message.startswith(f"{where}:")
+    assert fragment in message
+
+
+def test_validate_refuses_program_name_of_a_framework_type() -> None:
+    # ir2c would generate model_t, the framework's model typedef
+    message = _refused(_graphs("model"))
+    assert message.startswith("model/program:")
+    assert "clash" in message
 
 
 def test_validate_refuses_order_that_misses_a_node() -> None:

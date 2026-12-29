@@ -59,7 +59,7 @@ def test_parentheses_appear_only_where_precedence_needs_them() -> None:
         lambda: c.Var(c.Type("float"), "a.b"),
         lambda: c.Designated("a-b", c.Int(1)),
         lambda: c.Comment("a */ b"),
-        lambda: c.Str('a\nb'),
+        lambda: c.Str('a\tb'),
         lambda: c.Float(float("nan")),
         lambda: c.Float(float("inf")),
     ],
@@ -236,6 +236,7 @@ def test_sized_literals_struct_arrays_and_sizeof() -> None:
     # recipe constants are unsigned (no sign-compare against size_t), a seed may need 64 bits
     assert c.flat(c.Int(20, "u")) == "20u"
     assert c.flat(c.Int(2**40, "ull")) == "1099511627776ull"
+    assert c.flat(c.Str('say "hi"\n')) == '"say \\"hi\\"\\n"'
     assert c.flat(c.SizeOf(c.Type("tensor_t", pointers=1))) == "sizeof(tensor_t *)"
     size = c.Binary("*", c.Id("n"), c.SizeOf(c.Type("float")))
     assert c.flat(size) == "n * sizeof(float)"
@@ -246,9 +247,14 @@ def test_sized_literals_struct_arrays_and_sizeof() -> None:
 
 @pytest.mark.parametrize(
     "make",
-    [lambda: c.Int(-1, "u"), lambda: c.Int(1, "U"), lambda: c.Int(1, "f")],
+    [
+        lambda: c.Int(-1, "u"),
+        lambda: c.Int(1, "U"),
+        lambda: c.Int(1, "f"),
+        lambda: c.Function(c.Type("void"), "f", (c.Param(c.Type("int"), "a", (c.Int(2),)),)),
+    ],
 )
-def test_int_refuses_a_suffix_it_cannot_carry(make) -> None:
+def test_nodes_refuse_what_the_generator_must_not_build(make) -> None:
     with pytest.raises(ValueError):
         make()
 

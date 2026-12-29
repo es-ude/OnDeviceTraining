@@ -285,10 +285,31 @@ C_KEYWORDS = frozenset(
 _C_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
-# Stems a program name must not take: ir2c names its C symbols <p>_t, <p>Data_t and
-# <p>Init/Train/Evaluate/Predict/Free/OneHotLabels, so a stem X with a framework typedef
-# X_t (or XData_t) or a framework function XInit, XFree, ... would clash. Taken from
-# src/**/include/*.h with:
+# The names ir2c's <p>.h declares besides the framework's, P being the name in upper
+# case: the struct tags <p> and <p>Data with their typedefs <p>_t and <p>Data_t, the
+# functions <p><HEADER_FUNCTIONS>, the macros P_<suffix> and the guard ODT_IR2C_P_H, and
+# struct fields named after the data's splits (<s>, <s>Set, <s>Loader) and the quant
+# objects (<o>Q). Programs share a binary, and their headers a translation unit, so
+# validate refuses two programs that declare one name, and a macro of one program that
+# is a field name in a header. <p>.c's static functions (<p>OneHotLabels,
+# <p>Stage<k>) are file-local. python/tests/ir2c checks these against generated headers.
+HEADER_FUNCTIONS = ("Init", "Train", "Evaluate", "Predict", "Free")
+# the macro suffixes of every program (NUM_EDGES: a DAG's), then those of its loop kind;
+# a finetune loop adds STAGE<k>_EPOCHS per stage
+HEADER_MACROS = (
+    "NUM_CLASSES", "NUM_LAYERS", "NUM_EDGES", "SEED", "BATCH", "LR", "MOMENTUM",
+    "WEIGHT_DECAY",
+)
+LOOP_MACROS: dict[str, tuple[str, ...]] = {
+    EPOCH_LOOP: ("EPOCHS",),
+    FINETUNE_LOOP: ("NUM_STAGES", "CARRY_FLOATS"),
+}
+
+# Stems a program name must not take against the framework (the clashes between programs
+# are the HEADER_* names above): a stem X with a framework typedef X_t (or XData_t) or a
+# framework function XInit, XFree, ... (or XOneHotLabels, a static of <p>.c) would clash
+# with ir2c's <p>_t, <p>Data_t and <p>Init/Train/Evaluate/Predict/Free/OneHotLabels. Taken
+# from src/**/include/*.h with:
 #   typedefs: every typedef'd <X>_t (struct, enum, plain and function-pointer typedefs),
 #     and <X> of every <X>Data_t
 #   functions: every `<X>(Init|Train|Evaluate|Predict|Free|OneHotLabels)(`

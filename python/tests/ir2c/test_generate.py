@@ -17,7 +17,7 @@ from torch import nn
 from elasticai.creator import ir as cir
 
 from odt import builder as b
-from odt.ir import Ir, IrError
+from odt.ir import Ir, IrError, header_names
 from odt.ir2c import GeneratedC, Ir2cError, generate
 from odt.ir2c import ctree as c
 from odt.ir2c.__main__ import main
@@ -119,6 +119,33 @@ def _file_scope(items):
             yield from _file_scope(item.items)
         else:
             yield item
+
+
+# the struct fields and parameters every generated header has, whatever its IR
+_FIXED_HEADER_NAMES = frozenset(
+    {"rng", "float32Q", "lq", "layers", "inputStart", "inputIds", "model", "optimizer",
+     "stage", "carry", "h", "data", "onEpoch", "ctx", "item"}
+)
+
+
+@pytest.mark.parametrize("name", sorted(_GOLDEN_IRS))
+def test_validate_counts_every_name_the_header_declares(name: str) -> None:
+    # validate refuses programs whose headers would clash by these names: a name the
+    # header declares and validate does not count lets a clash through
+    ir = _GOLDEN_IRS[name]()
+    idents, macros, fields = header_names(ir, name)
+    header, _ = program_files(ir, name)
+    (guard,) = header.items
+    assert guard.name in macros
+    for item in _file_scope(header.items):
+        if isinstance(item, c.Define):
+            assert item.name in macros
+        elif isinstance(item, c.Struct):
+            assert {item.name, f"{item.name}_t"} <= idents
+            assert {f.name for f in item.fields} <= fields | _FIXED_HEADER_NAMES
+        elif isinstance(item, c.Function):
+            assert item.name in idents
+            assert {param.name for param in item.params} <= _FIXED_HEADER_NAMES
 
 
 @pytest.mark.parametrize("name", sorted(_GOLDEN_IRS))

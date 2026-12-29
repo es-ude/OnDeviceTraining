@@ -65,6 +65,17 @@ def test_goldens_compile(compiler: str, golden: str) -> None:
 
 
 @pytest.mark.parametrize("compiler", COMPILERS)
+def test_golden_headers_share_a_translation_unit(compiler: str, tmp_path: Path) -> None:
+    # one binary runs several programs: their headers' names must not clash
+    source = tmp_path / "all.c"
+    source.write_text(
+        "".join(f'#include "{GOLDENS / name}.h"\n' for name in ("tiny", "residual", "tinyFt",
+                                                              "tinySym"))
+    )
+    _syntax_check(compiler, source)
+
+
+@pytest.mark.parametrize("compiler", COMPILERS)
 @pytest.mark.parametrize(
     ("name", "ir"),
     [("har", har_ir), ("harRes", har_res_ir), ("harFt", har_ft_ir), ("harSym", har_sym_ir)],

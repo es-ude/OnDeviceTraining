@@ -25,6 +25,7 @@ __all__ = [
     "VERSION",
     "Ir",
     "IrError",
+    "header_names",
     "load",
     "merge",
     "param_shapes",
@@ -138,6 +139,7 @@ def validate(ir: Ir) -> None:
     modules = _module_keys(ir)
     for key in sorted(ir):
         _check_structure(ir, key, programs, modules)
+    _check_c_names(ir, programs)
     for key in sorted(ir):
         attributes = ir[key].attributes
         if key in modules:
@@ -188,6 +190,50 @@ def _check_case_collisions(names: tuple[str, ...]) -> None:
                 f"program {name!r} differs from {first!r} only in case; their C files "
                 "would collide on a case-insensitive file system",
             )
+
+
+def header_names(ir: Ir, p: str) -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
+    """What ir2c's ``<p>.h`` declares (``kinds.HEADER_FUNCTIONS``): its identifiers and
+    struct tags, its macros, and the struct field names the IR picks. Defined for a
+    program whose graphs passed the structure checks; validate refuses the clashes."""
+    program = ir[f"{p}/program"].attributes
+    loop = ir[program["loop"]].attributes
+    suffixes = [*kinds.HEADER_MACROS, *kinds.LOOP_MACROS.get(loop["kind"], ())]
+    if loop["kind"] == kinds.FINETUNE_LOOP:
+        suffixes += [f"STAGE{k}_EPOCHS" for k in range(1, len(loop["stages"]) + 1)]
+    upper = p.upper()
+    splits = ir[program["data"]].attributes["splits"]
+    objects = ir[program["quant"]].attributes["objects"]
+    return (
+        frozenset({p, f"{p}Data", f"{p}_t", f"{p}Data_t"})
+        | {f"{p}{f}" for f in kinds.HEADER_FUNCTIONS},
+        frozenset({f"{upper}_{s}" for s in suffixes} | {f"ODT_IR2C_{upper}_H"}),
+        frozenset({f"{s}{f}" for s in splits for f in ("", "Set", "Loader")})
+        | {f"{o}Q" for o in objects},
+    )
+
+
+def _check_c_names(ir: Ir, programs: frozenset[str]) -> None:
+    """No two programs declare one C name, and no program's macro is a field name of a
+    header (its own or another's): their headers must share a translation unit."""
+    names = {p: header_names(ir, p) for p in programs}
+    for b in sorted(programs):
+        idents_b, macros_b, fields_b = names[b]
+        for a in sorted(programs):
+            idents_a, macros_a, _ = names[a]
+            if a < b and (shared := (idents_a | macros_a) & (idents_b | macros_b)):
+                raise IrError(
+                    f"{b}/program",
+                    f"program {b!r} and program {a!r} both declare "
+                    f"{', '.join(sorted(shared))} in their C headers",
+                )
+            if used := macros_a & fields_b:
+                what = "a macro" if len(used) == 1 else "macros"
+                raise IrError(
+                    f"{b}/program",
+                    f"its C header uses {', '.join(sorted(used))}, which program {a!r} "
+                    f"defines as {what}",
+                )
 
 
 def _module_keys(ir: Ir) -> frozenset[str]:

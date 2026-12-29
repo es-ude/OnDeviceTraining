@@ -741,6 +741,51 @@ def test_merge_keeps_every_program() -> None:
     validate(merged)
 
 
+def _finetune(p: str) -> dict:
+    """Program ``p`` with a two-stage finetune loop: its header defines <P>_STAGE<k>_EPOCHS."""
+    stages = ({"epochs": 1, "freeze": ()}, {"epochs": 1, "freeze": ()})
+    return _with(_graphs(p), f"{p}/loop", kind="finetune", stages=stages)
+
+
+def _split_named(p: str, split: str) -> dict:
+    graphs = _graphs(p)
+    splits = graphs[f"{p}/data"].attributes["splits"]
+    return _with(graphs, f"{p}/data", splits=splits | {split: splits["val"]})
+
+
+@pytest.mark.parametrize(
+    ("graphs", "reason"),
+    [
+        # har.h's typedef struct harData {...} harData_t is harData.h's instance type
+        (_graphs("har") | _graphs("harData"),
+         "harData/program: program 'harData' and program 'har' both declare harData, "
+         "harData_t in their C headers"),
+        # ft's stage-1 epochs macro is ft_stage1's epochs macro
+        (_finetune("ft") | _graphs("ft_stage1"),
+         "ft_stage1/program: program 'ft_stage1' and program 'ft' both declare "
+         "FT_STAGE1_EPOCHS in their C headers"),
+        # har.h's macro HAR_LR would rewrite the struct tag of HAR_LR.h
+        (_graphs("har") | _graphs("HAR_LR"),
+         "har/program: program 'har' and program 'HAR_LR' both declare HAR_LR in their "
+         "C headers"),
+        # a split is a field of <p>Data_t: the macro HAR_LR would rewrite it
+        (_split_named("har", "HAR_LR"),
+         "har/program: its C header uses HAR_LR, which program 'har' defines as a macro"),
+        (_graphs("har") | _split_named("tiny", "HAR_SEED"),
+         "tiny/program: its C header uses HAR_SEED, which program 'har' defines as a macro"),
+    ],
+    ids=["typedef", "stage-macro", "macro-tag", "own-split", "other-split"],
+)
+def test_validate_refuses_programs_whose_c_names_clash(graphs, reason: str) -> None:
+    # a binary may link several programs, and one file include their headers
+    assert _refused(graphs) == reason
+
+
+def test_validate_accepts_programs_whose_names_only_share_a_prefix() -> None:
+    # HAR_X_* macros and har_x* names are other tokens than har's
+    validate(Ir(_graphs("har") | _graphs("har_x") | _finetune("ft") | _graphs("ft_stage")))
+
+
 def test_odt_ir_does_not_import_torch() -> None:
     subprocess.run(
         [

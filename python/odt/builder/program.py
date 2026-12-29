@@ -113,6 +113,8 @@ class ModelHandle:
             node = self._graph.nodes.get(name)
             if node is None or name not in self._order:
                 raise IrError(where, f"quantize names no node of {self.key}")
+            if problem := self._path_clash(name):
+                raise IrError(where, f"quantize names {problem}")
             if node.type not in kinds.GEMM_TYPES:
                 raise IrError(
                     where,
@@ -125,6 +127,28 @@ class ModelHandle:
             _refuse(where, "rounding", setting.rounding, "sym ")
         for name, setting in spec.items():
             self._quant[self._graph.nodes[name].attributes["implementation"]] = setting
+
+    def _path_clash(self, name: str) -> str | None:
+        """Why the node ``name`` may not be the module the caller means, or None. fx names a
+        node after its module's path (dots to underscores) and numbers a repeat: with
+        self.block.conv next to self.block_conv, the node block_conv is whichever of the two
+        was traced first. So a node name that is another module's path is refused."""
+        modules = {
+            n: self._graph.nodes[n].attributes["implementation"]
+            for n in self._order
+            if self._graph.nodes[n].type != "function"
+        }
+        mine = modules.get(name)
+        others = sorted(
+            {m for m in modules.values() if m != mine and m.replace(".", "_") == name}
+        )
+        if mine is None or not others:
+            return None
+        nodes = ", ".join(n for n, m in modules.items() if m == others[0])
+        return (
+            f"{name!r}, the node of module {mine}, which is also the path of module "
+            f"{others[0]} (node {nodes}); rename one of the two modules"
+        )
 
     def _quant_objects(self) -> dict[str, dict[str, object]]:
         """The quant part's objects: one per setting the quantized nodes use."""
@@ -425,6 +449,10 @@ class Program:
             self._loop,
         )
         train = self._train_split(data, loop)
+        for i, stage in enumerate(getattr(loop, "stages", ()), 1):
+            for name in stage.freeze:
+                if problem := model._path_clash(name):
+                    raise IrError(self._key("loop"), f"stage {i} freezes {problem}")
         graphs = model._graphs()
 
         def part(key: str, **attributes) -> None:

@@ -1,5 +1,5 @@
 """The generated C compiles against the framework's headers with the repository's
-warnings as errors: the tiny golden, and the HAR program generated into a tmp dir."""
+warnings as errors: the goldens, and the HAR programs generated into a tmp dir."""
 
 import shutil
 import subprocess
@@ -10,7 +10,7 @@ from torch import nn
 
 from odt.ir2c import generate
 
-from .programs import REPO_ROOT, Tiny, har_ir, tiny_ir
+from .programs import REPO_ROOT, Tiny, har_ir, har_res_ir, tiny_ir
 
 GOLDENS = Path(__file__).parent / "goldens"
 INCLUDES = sorted(p for p in (REPO_ROOT / "src").rglob("include") if p.is_dir())
@@ -49,14 +49,16 @@ def _syntax_check(compiler: str, source: Path) -> None:
 
 
 @pytest.mark.parametrize("compiler", COMPILERS)
-def test_goldens_compile(compiler: str) -> None:
-    _syntax_check(compiler, GOLDENS / "tiny.c")
+@pytest.mark.parametrize("golden", ["tiny", "residual"])
+def test_goldens_compile(compiler: str, golden: str) -> None:
+    _syntax_check(compiler, GOLDENS / f"{golden}.c")
 
 
 @pytest.mark.parametrize("compiler", COMPILERS)
-def test_har_program_compiles(compiler: str, tmp_path: Path) -> None:
-    generate(har_ir(), "har").write(tmp_path)
-    _syntax_check(compiler, tmp_path / "har.c")
+@pytest.mark.parametrize(("name", "ir"), [("har", har_ir), ("harRes", har_res_ir)])
+def test_har_programs_compile(compiler: str, name: str, ir, tmp_path: Path) -> None:
+    generate(ir(), name).write(tmp_path)
+    _syntax_check(compiler, tmp_path / f"{name}.c")
 
 
 @pytest.mark.parametrize("compiler", COMPILERS)

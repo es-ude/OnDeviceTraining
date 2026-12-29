@@ -1,10 +1,11 @@
 """IR program -> C syntax tree -> ``<p>.h`` and ``<p>.c`` (spec section 7).
 
 The generated pair is a whole FLOAT32 training program on the C framework: one
-caller-owned ``<p>_t`` holds an instance's layers, optimizer, rng, one-hot labels
-and loaders, so the source keeps no mutable file-scope state. ``<p>Init`` makes the
-calls examples/har_classifier/train_c.c makes, in the order that fixes the numbers:
-the rng, the layers in model order with their init keys, then the optimizer.
+caller-owned ``<p>_t`` holds an instance's layers, its wiring (a DAG's CSR arrays),
+optimizer, rng, one-hot labels and loaders, so the source keeps no mutable
+file-scope state. ``<p>Init`` makes the calls examples/har_classifier/train_c.c and
+train_c_residual.c make, in the order that fixes the numbers: the rng, the layers in
+model order with their init keys, the wiring, then the optimizer.
 """
 
 from collections.abc import Mapping
@@ -15,7 +16,7 @@ from odt.ir import Ir, kinds, validate
 
 from . import ctree as c
 from .errors import Ir2cError
-from .layers import LayerC, NodeView, Weight, emit
+from .layers import LayerC, NodeView, Weight, arity, emit
 from .loops import LOOPS, TrainContext
 
 _REDUCTIONS = {"mean": "REDUCTION_MEAN", "sum": "REDUCTION_SUM"}
@@ -71,6 +72,7 @@ class _Program:
     seed: int
     nodes: tuple[NodeView, ...]
     layers: tuple[LayerC, ...]
+    chain: bool  # node j reads buffer j alone, for every j: MODEL_CHAIN, no CSR arrays
     classes: int
     item_shape: tuple[int, ...]
     splits: tuple[_Split, ...]  # the splits the loop reads, train first, each once
@@ -82,6 +84,10 @@ class _Program:
     @property
     def prefix(self) -> str:
         return self.name.upper()
+
+    @property
+    def edges(self) -> int:
+        return sum(len(n.inputs) for n in self.nodes)
 
 
 def _expect(key: str, attributes: Mapping[str, object], name: str, expected: object) -> None:
@@ -97,8 +103,14 @@ def _stem(name: str) -> str:
     return f"n{name}" if name.startswith("_") else name
 
 
+def _plural(count: int, noun: str) -> str:
+    return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
+
+
 def _nodes(ir: Ir, model_key: str) -> tuple[NodeView, ...]:
-    """The model's nodes in C order; each must read the node before it (a chain)."""
+    """The model's nodes in C order, refusing every wiring graphFinish would exit on:
+    node j reads buffers 0 to j (0 the input, i + 1 node i's output), as many as its
+    type takes, and every buffer but the model output is read."""
     model = ir[model_key]
     (source,) = [n for n, node in model.nodes.items() if node.attributes["type"] == "input"]
     order = model.attributes["order"]
@@ -112,12 +124,14 @@ def _nodes(ir: Ir, model_key: str) -> tuple[NodeView, ...]:
         if (other := stems.setdefault(stem, name)) != name:
             raise Ir2cError(where, f"its C stem {stem!r} is node {other!r}'s too")
         inputs = tuple(node["training"]["inputs"])
-        if inputs != (j,):
-            raise Ir2cError(
-                where,
-                f"reads buffers {list(inputs)}; ir2c emits chains only (node j reads "
-                f"buffer j, the output of the node before it)",
-            )
+        if len(inputs) != arity(node["type"]):
+            kind = "an ADD" if node["type"] == "function" else f"a {node['type']}"
+            raise Ir2cError(where, f"reads {_plural(len(inputs), 'buffer')}; {kind} node "
+                                   f"reads {arity(node['type'])}")
+        for buffer in inputs:
+            if not 0 <= buffer <= j:
+                raise Ir2cError(where, f"reads buffer {buffer}, which is not produced before "
+                                       f"it (node j reads buffers 0 to j)")
         module = node["implementation"]
         views.append(NodeView(
             where=where,
@@ -125,10 +139,17 @@ def _nodes(ir: Ir, model_key: str) -> tuple[NodeView, ...]:
             stem=stem,
             module=module,
             type=node["type"],
-            attrs=ir[f"{model_key}/{module}"].attributes,
+            # a function (the ADD) has no module graph
+            attrs={} if node["type"] == "function" else ir[f"{model_key}/{module}"].attributes,
             training=node["training"],
-            in_shape=tuple(model.predecessors[name][producers[j]]["shape"]),
+            inputs=inputs,
+            in_shape=tuple(model.nodes[producers[inputs[0]]].attributes["training"]["out_shape"]),
         ))
+    read = {buffer for view in views for buffer in view.inputs}
+    for buffer, producer in enumerate(producers[:-1]):  # the last one is the model output
+        if buffer not in read:
+            raise Ir2cError(f"{model_key}/{producer}",
+                            f"its output (buffer {buffer}) is read by no node")
     return tuple(views)
 
 
@@ -173,6 +194,7 @@ def _read(ir: Ir, program: str) -> _Program:
         seed=prog["seed"],
         nodes=nodes,
         layers=tuple(emit(n) for n in nodes),
+        chain=all(n.inputs == (j,) for j, n in enumerate(nodes)),
         classes=data["labels"]["classes"],
         item_shape=tuple(data["item_shape"]),
         splits=tuple(splits),
@@ -256,6 +278,7 @@ def _header(p: _Program) -> c.File:
     defines = [
         ("NUM_CLASSES", c.Int(p.classes, "u")),
         ("NUM_LAYERS", c.Int(len(p.layers), "u")),
+        *(() if p.chain else (("NUM_EDGES", c.Int(p.edges, "u")),)),
         ("SEED", c.Int(p.seed, "u" if p.seed < 2**32 else "ull")),
         *_loop(p).defines,
         ("BATCH", c.Int(p.splits[0].batch, "u")),
@@ -271,6 +294,7 @@ def _header(p: _Program) -> c.File:
         c.Param(_ptr("quantization_t"), "float32Q"),
         c.Param(c.Type("layerQuant_t"), "lq"),
         c.Param(_ptr("layer_t"), "layers", dims=(_define(p, "NUM_LAYERS"),)),
+        *_wiring_fields(p),
         c.Param(c.Type("model_t"), "model"),
         *(c.Param(c.Type("dataset_t"), f"{s.name}Set") for s in p.splits),
         *(c.Param(_ptr("dataLoader_t"), f"{s.name}Loader") for s in p.splits),
@@ -298,6 +322,17 @@ def _header(p: _Program) -> c.File:
         items += [c.Comment(doc), function]
     # a guard of its own namespace: <P>_H could be a framework header's (TENSOR_H)
     return c.File((c.Guard(f"ODT_IR2C_{p.prefix}_H", tuple(items)),))
+
+
+def _wiring_fields(p: _Program) -> tuple[c.Param, ...]:
+    """A DAG's CSR input table: graphBegin's caller storage, which the model points into."""
+    if p.chain:
+        return ()
+    starts = c.Binary("+", _define(p, "NUM_LAYERS"), c.Int(1))
+    return (
+        c.Param(c.Type("uint16_t"), "inputStart", dims=(starts,)),
+        c.Param(c.Type("uint16_t"), "inputIds", dims=(_define(p, "NUM_EDGES"),)),
+    )
 
 
 def _weights(p: _Program) -> list[c.Item]:
@@ -427,9 +462,7 @@ def _init(p: _Program) -> c.Function:
     ]
     for index, (node, layer) in enumerate(zip(p.nodes, p.layers, strict=True)):
         body += _layer_stmts(index, node, layer)
-    body.append(c.ExprStmt(c.Assign(
-        _h("model"), c.Call("MODEL_CHAIN", (_h("layers"), _define(p, "NUM_LAYERS")))
-    )))
+    body += _model(p)
     for s in p.splits:
         given = c.Member(data, s.name, arrow=True)
         one_hot = c.Init((
@@ -461,6 +494,32 @@ def _init(p: _Program) -> c.Function:
         _call("freeQuantization", c.Id("momentumQ")),
     ]
     return _with_body(_api(p)["Init"][1], body)
+
+
+def _model(p: _Program) -> list[c.Stmt]:
+    """``h->model`` over the built layers: MODEL_CHAIN for a chain, else the wiring,
+    one graphNode or graphMerge line per node by index."""
+    if p.chain:
+        return [c.ExprStmt(c.Assign(
+            _h("model"), c.Call("MODEL_CHAIN", (_h("layers"), _define(p, "NUM_LAYERS")))
+        ))]
+    graph = _ref(c.Id("graph"))
+
+    def buffer(index: int) -> c.Expr:
+        return c.Id("GRAPH_INPUT") if index == 0 else c.Int(index)
+
+    stmts: list[c.Stmt] = [
+        c.Comment("the wiring: buffer 0 is the input, buffer j + 1 the output of node j"),
+        c.Var(c.Type("graphBuilder_t"), "graph"),
+        _call("graphBegin", graph, _h("layers"), _h("inputStart"), _h("inputIds"),
+              _define(p, "NUM_LAYERS"), _define(p, "NUM_EDGES")),
+    ]
+    for index, node in enumerate(p.nodes):
+        add = "graphMerge" if len(node.inputs) == 2 else "graphNode"
+        stmts.append(_call(add, graph, c.Index(_h("layers"), c.Int(index)),
+                           *(buffer(i) for i in node.inputs)))
+    stmts.append(c.ExprStmt(c.Assign(_h("model"), c.Call("graphFinish", (graph,)))))
+    return stmts
 
 
 def _loop(p: _Program):
@@ -543,6 +602,7 @@ def _source(p: _Program) -> c.File:
         *_SOURCE_HEADERS,
         *(layer.header for layer in p.layers),
         *(("LayerWeightsApi.h",) if keeps else ()),
+        *(() if p.chain else ("ModelGraphApi.h",)),
     })
     train = _with_body(_api(p)["Train"][1], list(_loop(p).body))
     return c.File((

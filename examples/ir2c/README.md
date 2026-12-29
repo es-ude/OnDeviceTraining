@@ -2,9 +2,10 @@
 
 `odt.ir2c` turns an IR file written with the `odt.builder` API into one C program:
 `<p>.h` and `<p>.c` under `build/ir2c/<p>/` (generated, untracked, outside the
-format gate). This directory holds what a generated program needs to run: a
-hand-written harness `<p>_main.c` per program, the script that writes the
-program's IR, and the CMake rule that builds them.
+format gate). This directory holds what a generated program needs to run: the
+hand-written harnesses `<name>_main.c` (with the helpers they share in
+`harness.{h,c}`), the script that writes the programs' IR, and the CMake rule
+that builds them.
 
 ## HAR
 
@@ -18,6 +19,10 @@ epoch, test at the end) as the program `har`:
   (`<dir>/<layer>.{weight,bias}.npy`, default `examples/har_classifier/weights`)
   are baked into the program.
 - `--epochs N` (default 20) is baked in as `HAR_EPOCHS`.
+- `--program harRes`: the same recipe over `HarResidualModel`, the DAG of
+  `train_c_residual.c` (one ADD around conv2-conv3), as the program `harRes`;
+  `keep` reads `examples/har_classifier/weights_residual`
+  (`train_pytorch_residual.py`) by default.
 
 ```bash
 uv run examples/ir2c/har_build.py --weights init --epochs 2 --out build/ir2c/har.ir.json
@@ -37,16 +42,31 @@ wall time). Knobs:
 | `HAR_TRAIN=0` | skip training and evaluation (a `keep` program predicts with its baked weights) |
 | `PREDICT_OUT=<file>` | write the predicted class of every test item as an int32 `.npy` |
 
+`ir2c_harRes` (`harRes_main.c`) is its twin for `harRes`, with the same knobs.
+
 A program gets the target `ir2c_<p>` only when both `build/ir2c/<p>/<p>.c` and
 `examples/ir2c/<p>_main.c` exist; without generated code the `examples` preset
-configures and builds as before.
+configures and builds as before. Two harnesses run more than one instance:
+
+| Target | Needs | Runs |
+|---|---|---|
+| `ir2c_two` (`two_main.c`) | `har`, `harRes` | both programs in one binary, one after the other; lines start with the program name |
+| `ir2c_alt` (`alt_main.c`) | `har` | two `har_t` instances, `a` on the train split, `b` on the val split; `ALT_RUN=a` or `b` trains that one alone with two `harTrain` calls, `ALT_RUN=ab` alternates `a, b, a, b`; `PREDICT_OUT_A` / `PREDICT_OUT_B` write their test predictions |
 
 ## End-to-end check
 
-`python/tests/ir2c/test_e2e_har.py` runs the steps above and checks that the
-`init` program prints the same numbers as `train_c_har_classifier` with
-`EPOCHS=2` from the same build, and that the `keep` program predicts every test
-item as PyTorch (`outputs/pytorch_predictions.npy` next to the data directory).
+`python/tests/ir2c/test_e2e_har.py` runs the steps above and checks that:
+
+- the `init` programs print the same numbers and predictions as
+  `train_c_har_classifier` and `train_c_har_residual` with `EPOCHS=2` from the
+  same build;
+- the `keep` programs predict every test item as PyTorch
+  (`outputs/pytorch_predictions.npy`, `outputs/pytorch_residual_predictions.npy`
+  next to the data directory; `harRes` also as `BIT_PARITY=1
+  train_c_har_residual`);
+- each instance of the alternating `ir2c_alt` run prints and predicts as its
+  solo run, and `ir2c_two` trains both programs to the end.
+
 It trains for minutes, so it runs only on request:
 
 ```bash

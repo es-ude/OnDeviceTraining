@@ -1,5 +1,6 @@
-"""ir2c's generated training program: the tiny golden, the HAR build lines that must
-match examples/har_classifier/train_c.c, and the IRs the generator refuses."""
+"""ir2c's generated training program: the tiny and residual goldens, the HAR build lines
+that must match examples/har_classifier/train_c.c and train_c_residual.c, and the IRs the
+generator refuses."""
 
 import os
 import re
@@ -20,7 +21,7 @@ from odt.ir2c import ctree as c
 from odt.ir2c.__main__ import main
 from odt.ir2c.generate import program_files
 
-from .programs import Tiny, har_ir, tiny_ir
+from .programs import Tiny, TinyResidual, har_ir, har_res_ir, tiny_ir
 
 GOLDENS = Path(__file__).parent / "goldens"
 REGEN = os.environ.get("ODT_IR2C_REGEN") == "1"
@@ -41,14 +42,25 @@ def test_tiny_golden() -> None:
     _check_golden(generated)
 
 
-def test_cli_reads_a_saved_ir_into_the_golden(tmp_path: Path) -> None:
+def test_residual_golden() -> None:
+    generated = generate(_residual_ir(), "residual")
+    _check_golden(generated)
+
+
+def _residual_ir() -> Ir:
+    return tiny_ir(TinyResidual(), name="residual")
+
+
+@pytest.mark.parametrize("name", ["tiny", "residual"])
+def test_cli_reads_a_saved_ir_into_the_golden(name: str, tmp_path: Path) -> None:
     # a saved IR comes back with its mappings in key order (bias before weight, test
     # before train): the C must not depend on that order
-    tiny_ir(Tiny()).save(tmp_path / "tiny.ir.json")
-    assert main([str(tmp_path / "tiny.ir.json"), "--out", str(tmp_path / "out")]) == 0
+    module = Tiny() if name == "tiny" else TinyResidual()
+    tiny_ir(module, name=name).save(tmp_path / f"{name}.ir.json")
+    assert main([str(tmp_path / f"{name}.ir.json"), "--out", str(tmp_path / "out")]) == 0
     for suffix in ("h", "c"):
-        written = (tmp_path / "out" / "tiny" / f"tiny.{suffix}").read_text()
-        assert written == (GOLDENS / f"tiny.{suffix}").read_text()
+        written = (tmp_path / "out" / name / f"{name}.{suffix}").read_text()
+        assert written == (GOLDENS / f"{name}.{suffix}").read_text()
 
 
 def test_cli_reports_a_refusal_without_a_traceback(tmp_path: Path, capsys) -> None:
@@ -66,17 +78,42 @@ def _file_scope(items):
             yield item
 
 
-def test_no_mutable_file_scope_state() -> None:
+@pytest.mark.parametrize("name", ["tiny", "residual"])
+def test_no_mutable_file_scope_state(name: str) -> None:
     # every instance's state lives in the caller's <p>_t, so two instances never share any
-    header, source = program_files(tiny_ir(Tiny()), "tiny")
+    module = Tiny() if name == "tiny" else TinyResidual()
+    header, source = program_files(tiny_ir(module, name=name), name)
     items = [*_file_scope(header.items), *_file_scope(source.items)]
     variables = [i for i in items if isinstance(i, c.Var)]
     assert variables, "the keep weights are file-scope arrays"
     for v in variables:
         assert v.static and v.type.const and v.type.pointers == 0, v.name
-    public = {f"tiny{f}" for f in ("Init", "Train", "Evaluate", "Predict", "Free")}
+    public = {f"{name}{f}" for f in ("Init", "Train", "Evaluate", "Predict", "Free")}
     for f in (i for i in items if isinstance(i, c.Function) and i.body is not None):
         assert f.name in public or f.static, f.name
+
+
+def test_graph_storage_lives_in_instance() -> None:
+    # the model of a DAG points into its CSR arrays: one pair per instance, in residual_t
+    header, source = program_files(_residual_ir(), "residual")
+    (instance,) = [i for i in _file_scope(header.items)
+                   if isinstance(i, c.Struct) and i.name == "residual"]
+    fields = {f.name: f for f in instance.fields}
+    assert fields["inputStart"].type == c.Type("uint16_t")
+    assert fields["inputIds"].type == c.Type("uint16_t")
+    file_scope = {i.name for i in _file_scope(source.items) if isinstance(i, c.Var)}
+    assert not file_scope & {"layers", "inputStart", "inputIds"}
+    text = _one_line(c.render(source))
+    assert ("graphBegin(&graph, h->layers, h->inputStart, h->inputIds, RESIDUAL_NUM_LAYERS, "
+            "RESIDUAL_NUM_EDGES);") in text
+
+
+def test_chain_keeps_model_chain() -> None:
+    # a chain needs no CSR arrays: MODEL_CHAIN's model is train_c.c's
+    generated = generate(tiny_ir(Tiny()), "tiny")
+    assert "inputStart" not in generated.h
+    assert "graphBegin" not in generated.c
+    assert "h->model = MODEL_CHAIN(h->layers, TINY_NUM_LAYERS);" in generated.c
 
 
 def _one_line(text: str) -> str:
@@ -128,7 +165,7 @@ def test_unknown_node_type_error_lists_supported() -> None:
         generate(ir, "tiny")
     assert str(err.value) == (
         "tiny/model/relu: IR type 'x' has no C emitter (supported: avgpool1d, conv1d, "
-        "flatten, linear, maxpool1d, relu, softmax)"
+        "flatten, function, linear, maxpool1d, relu, softmax)"
     )
 
 
@@ -184,17 +221,46 @@ def test_refuses_two_nodes_with_one_c_stem() -> None:
         generate(ir, "tiny")
 
 
-def test_refuses_a_node_off_the_chain() -> None:
-    # MODEL_CHAIN wires node j to node j - 1's output; a node reading an older buffer
-    # (a dead branch, a skip without an ADD) would be wired wrongly
-    ir = tiny_ir(Tiny())
-    model = ir["tiny/model"]
-    fc = model.nodes["fc"].attributes
-    training = fc["training"] | cir.attribute(inputs=(3,))
+def _with_inputs(ir: Ir, program: str, node: str, inputs: tuple[int, ...]) -> Ir:
+    model = ir[f"{program}/model"]
+    attributes = model.nodes[node].attributes
+    training = attributes["training"] | cir.attribute(inputs=inputs)
     graphs = dict(ir)
-    graphs["tiny/model"] = model.add_node("fc", fc | cir.attribute(training=training))
-    with pytest.raises(Ir2cError, match=r"^tiny/model/fc: reads buffers \[3\]; .*chains only"):
-        generate(Ir(graphs), "tiny")
+    graphs[f"{program}/model"] = model.add_node(
+        node, attributes | cir.attribute(training=training)
+    )
+    return Ir(graphs)
+
+
+@pytest.mark.parametrize(
+    ("program", "node", "inputs", "message"),
+    [
+        # graphFinish exits on each of these at run time; ir2c names the node instead
+        ("tiny", "fc", (3,), r"tiny/model/flatten: its output \(buffer 4\) is read by no node"),
+        ("tiny", "relu", (2,), r"tiny/model/relu: reads buffer 2, which is not produced "
+                               r"before it \(node j reads buffers 0 to j\)"),
+        ("tiny", "relu", (0, 1), r"tiny/model/relu: reads 2 buffers; a relu node reads 1"),
+        ("residual", "add", (2,), r"residual/model/add: reads 1 buffer; an ADD node reads 2"),
+    ],
+)
+def test_refuses_a_wiring_graph_finish_refuses(
+    program: str, node: str, inputs: tuple[int, ...], message: str
+) -> None:
+    module = Tiny() if program == "tiny" else TinyResidual()
+    ir = _with_inputs(tiny_ir(module, name=program), program, node, inputs)
+    with pytest.raises(Ir2cError, match=f"^{message}$"):
+        generate(ir, program)
+
+
+def test_refuses_a_function_other_than_add() -> None:
+    model = _residual_ir()["residual/model"]
+    add = model.nodes["add"].attributes
+    training = add["training"] | cir.attribute(odt_type="MUL")
+    graphs = dict(_residual_ir())
+    graphs["residual/model"] = model.add_node("add", add | cir.attribute(training=training))
+    with pytest.raises(Ir2cError) as err:
+        generate(Ir(graphs), "residual")
+    assert str(err.value) == "residual/model/add: function 'MUL' has no C emitter (supported: ADD)"
 
 
 def test_refuses_a_loop_without_a_test_split() -> None:
@@ -297,6 +363,36 @@ def test_har_build_matches_train_c(tmp_path: Path) -> None:
     )
     generated.write(tmp_path)
     assert {p.name for p in tmp_path.iterdir()} == {"har.h", "har.c"}
+
+
+def test_har_res_build_matches_train_c_residual() -> None:
+    generated = generate(har_res_ir(), "harRes")
+    h, text = generated.h, _one_line(generated.c)
+    assert "#define HARRES_NUM_LAYERS 12u\n" in h
+    assert "#define HARRES_NUM_EDGES 13u\n" in h
+    # examples/har_classifier/train_c_residual.c buildModel: each weight init draws the key
+    # of its node index; the ADD is node 6, so fc draws 10
+    keys = re.findall(r"const rngKey_t (\w+) = trainingRngInitKey\(&h->rng, (\d+)\)", text)
+    assert keys == [("conv1Key", "0"), ("conv2Key", "3"), ("conv3Key", "5"), ("fcKey", "10")]
+    built = re.findall(r"h->layers\[(\d+)\] = (\w+)\(", text)
+    assert [int(i) for i, _ in built] == list(range(12))
+    assert [f for _, f in built] == [
+        "conv1dLayerInit", "reluLayerInit", "maxPool1dLayerInit", "conv1dLayerInit",
+        "reluLayerInit", "conv1dLayerInit", "addLayerInit", "reluLayerInit",
+        "avgPool1dLayerInit", "flattenLayerInit", "linearLayerInit", "softmaxLayerInit",
+    ]
+    # one wiring line per node, after every layer is built; pool1 (buffer 3) is the ADD's
+    # first operand and conv3 (buffer 6) its second: train_c_residual's x + y
+    wiring = re.findall(r"graph(Node|Merge)\(&graph, h->layers\[(\d+)\], ([^;]*)\);", text)
+    assert wiring == [
+        ("Node", "0", "GRAPH_INPUT"), ("Node", "1", "1"), ("Node", "2", "2"),
+        ("Node", "3", "3"), ("Node", "4", "4"), ("Node", "5", "5"), ("Merge", "6", "3, 6"),
+        ("Node", "7", "7"), ("Node", "8", "8"), ("Node", "9", "9"), ("Node", "10", "10"),
+        ("Node", "11", "11"),
+    ]
+    assert text.index("h->layers[11] =") < text.index("graphBegin(") < text.index(
+        "h->model = graphFinish(&graph);") < text.index("sgdMCreateOptim(")
+    assert "freeAddLayer(h->layers[6]);" in text
 
 
 def test_ir2c_does_not_import_torch() -> None:

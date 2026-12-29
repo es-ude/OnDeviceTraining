@@ -2,7 +2,7 @@
 its ODT layer, the call that frees it, and the weights a ``keep`` node starts from.
 
 Emitters read only the IR: the node's ``training`` block, its module graph's
-attributes and the shape of the edge into it.
+attributes and the shape of its first input.
 """
 
 from collections.abc import Callable, Mapping
@@ -24,9 +24,10 @@ class NodeView:
     stem: str  # the prefix of its C symbols: the name, made safe at file scope
     module: str  # its implementation: the PyTorch module path, the weights' prefix
     type: str  # IR node type
-    attrs: Mapping[str, object]  # its module graph's attributes
+    attrs: Mapping[str, object]  # its module graph's attributes; empty for a function
     training: Mapping[str, object]  # the node's training block (frozen, inputs, ...)
-    in_shape: tuple[int, ...]  # shape of its input edge, batch dimension included
+    inputs: tuple[int, ...]  # the buffers it reads: 0 the input, j + 1 node j's output
+    in_shape: tuple[int, ...]  # shape of its first input, batch dimension included
 
 
 @dataclass(frozen=True)
@@ -209,6 +210,20 @@ def _softmax(n: NodeView) -> LayerC:
     return LayerC("SoftmaxApi.h", c.Call("softmaxLayerInit", (LQ,)), "freeSoftmaxLayer")
 
 
+def _function(n: NodeView) -> LayerC:
+    # the tracer admits one function, the ADD of a residual connection (x + y), and
+    # has checked that its operands share one shape: the C ADD does not broadcast
+    odt_type = n.training["odt_type"]
+    if odt_type != "ADD":
+        raise Ir2cError(n.where, f"function {odt_type!r} has no C emitter (supported: ADD)")
+    return LayerC("AddApi.h", c.Call("addLayerInit", (LQ,)), "freeAddLayer")
+
+
+def arity(type_name: str) -> int:
+    """How many buffers a node of this IR type reads: an ADD two, a layer one."""
+    return 2 if type_name == "function" else 1
+
+
 EMITTERS: dict[str, Callable[[NodeView], LayerC]] = {
     "conv1d": _conv1d,
     "relu": _relu,
@@ -217,6 +232,7 @@ EMITTERS: dict[str, Callable[[NodeView], LayerC]] = {
     "flatten": _flatten,
     "linear": _linear,
     "softmax": _softmax,
+    "function": _function,
 }
 
 

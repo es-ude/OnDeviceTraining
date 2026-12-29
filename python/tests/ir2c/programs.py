@@ -1,5 +1,6 @@
-"""The programs the ir2c tests generate: a tiny chain with fixed weights, whose C
-is the golden, and the HAR recipe of examples/har_classifier/train_c.c."""
+"""The programs the ir2c tests generate: a tiny chain and a tiny residual net with
+fixed weights, whose C are the goldens, and the HAR recipes of
+examples/har_classifier/train_c.c and train_c_residual.c."""
 
 import sys
 from pathlib import Path
@@ -34,6 +35,32 @@ class Tiny(nn.Module):
         return self.fc(self.flatten(self.pool(self.relu(self.conv(x)))))
 
 
+class TinyResidual(nn.Module):
+    """One skip around conv2, as in HarResidualModel, with fixed weights."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.conv1 = nn.Conv1d(2, 3, kernel_size=3, padding=1)
+        self.relu1 = nn.ReLU()
+        self.conv2 = nn.Conv1d(3, 3, kernel_size=3, padding=1)
+        self.relu2 = nn.ReLU()
+        self.pool = nn.AvgPool1d(4)
+        self.flatten = nn.Flatten()
+        self.fc = nn.Linear(3, 2)
+        with torch.no_grad():
+            self.conv1.weight.copy_(torch.linspace(-1.0, 1.0, 18).reshape(3, 2, 3))
+            self.conv1.bias.copy_(torch.tensor([-0.5, 0.0, 0.5]))
+            self.conv2.weight.copy_(torch.linspace(1.0, -1.0, 27).reshape(3, 3, 3))
+            self.conv2.bias.copy_(torch.tensor([0.25, 0.0, -0.25]))
+            self.fc.weight.copy_(torch.linspace(-1.0, 1.0, 6).reshape(2, 3))
+            self.fc.bias.copy_(torch.tensor([0.25, -0.25]))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.relu1(self.conv1(x))
+        x = self.relu2(x + self.conv2(x))
+        return self.fc(self.flatten(self.pool(x)))
+
+
 def tiny_ir(
     module: nn.Module,
     weights: str = "keep",
@@ -63,17 +90,29 @@ def tiny_ir(
     return p.finish()
 
 
-def har_ir() -> Ir:
-    """train_c.c's recipe: batch 64, SGD lr 0.01 momentum 0.9, 20 epochs, seed 42;
-    ``init`` weights, so the C draws them from the same keys train_c.c does."""
-    sys.path.insert(0, str(REPO_ROOT))
-    from examples.har_classifier.train_pytorch import HarModel
-
-    p = b.Program("har", seed=42)
-    net = p.model("model", HarModel(), input_shape=(9, 128))
+def _har_recipe(name: str, module: nn.Module) -> Ir:
+    p = b.Program(name, seed=42)
+    net = p.model("model", module, input_shape=(9, 128))
     net.weights("init")
     data = p.data(b.dataset(item_shape=(9, 128), labels=b.class_index(6)), batch=64)
     p.loss(b.cross_entropy(net))
     p.optimizer(b.sgd(net, lr=0.01, momentum=0.9))
     p.loop(b.epoch_loop(epochs=20, train=data.train, eval=data.val, test=data.test))
     return p.finish()
+
+
+def har_ir() -> Ir:
+    """train_c.c's recipe: batch 64, SGD lr 0.01 momentum 0.9, 20 epochs, seed 42;
+    ``init`` weights, so the C draws them from the same keys train_c.c does."""
+    sys.path.insert(0, str(REPO_ROOT))
+    from examples.har_classifier.train_pytorch import HarModel
+
+    return _har_recipe("har", HarModel())
+
+
+def har_res_ir() -> Ir:
+    """The same recipe over HarResidualModel, the model of train_c_residual.c."""
+    sys.path.insert(0, str(REPO_ROOT))
+    from examples.har_classifier.train_pytorch_residual import HarResidualModel
+
+    return _har_recipe("harRes", HarResidualModel())

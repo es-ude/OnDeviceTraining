@@ -8,9 +8,18 @@ from pathlib import Path
 import pytest
 from torch import nn
 
+from odt import builder as b
 from odt.ir2c import generate
 
-from .programs import REPO_ROOT, Tiny, har_ft_ir, har_ir, har_res_ir, tiny_ir
+from .programs import (
+    REPO_ROOT,
+    Tiny,
+    TinyResidual,
+    har_ft_ir,
+    har_ir,
+    har_res_ir,
+    tiny_ir,
+)
 
 GOLDENS = Path(__file__).parent / "goldens"
 INCLUDES = sorted(p for p in (REPO_ROOT / "src").rglob("include") if p.is_dir())
@@ -75,3 +84,9 @@ def test_variants_compile(compiler: str, tmp_path: Path) -> None:
                                nn.Flatten(), nn.Linear(3, 2))
     generate(tiny_ir(sequential), "tiny").write(tmp_path / "sequential")
     _syntax_check(compiler, tmp_path / "sequential" / "tiny.c")
+    # a DAG finetune of three stages: two switches, each re-wiring the graph
+    stages = (b.stage(1), b.stage(1, freeze=("conv1", "conv2")), b.stage(1))
+    generate(tiny_ir(TinyResidual(), name="dagFt", stages=stages), "dagFt").write(
+        tmp_path / "dagFt"
+    )
+    _syntax_check(compiler, tmp_path / "dagFt" / "dagFt.c")

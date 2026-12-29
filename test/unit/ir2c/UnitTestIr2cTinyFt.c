@@ -89,8 +89,9 @@ static void snapshotAfterStage1(epochInfo_t info, epochStats_t evalStats, void *
     }
 }
 
-/* Stage 2 starts from exactly the weights stage 1 trained (the in-memory carry), trains the
- * head and leaves the frozen conv as it was; its optimizer holds the head's two states only. */
+/* The frozen conv leaves stage 2 bit for bit as stage 1 left it, so the in-memory carry put
+ * those weights back unchanged; the head trains on, and stage 2's optimizer holds its two
+ * states only. (The Python golden test pins that fc is carried from the same offsets.) */
 void testStageSwitchCarriesTheWeightsAndTrainsOnlyTheHead(void) {
     static fixture_t f;
     initFixture(&f);

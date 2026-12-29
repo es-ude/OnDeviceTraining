@@ -303,3 +303,41 @@ def test_finetune_refuses_bad_stages(stages, reason: str) -> None:
     p = b.Program("har", seed=42)
     with pytest.raises(IrError, match=f"^har/loop: {reason}$"):
         p.loop(b.finetune_loop(stages=stages, train="har/data:train"))
+
+
+def test_finetune_refuses_a_stage_that_freezes_every_parameter_layer() -> None:
+    # the C optimizer exits on a model with nothing to train, after the stages before it
+    p = _program_with(_finetune(("conv1", "conv2", "conv3", "fc")))
+    with pytest.raises(
+        IrError, match="^har/loop: stage 2 freezes every parameter layer; nothing would train$"
+    ):
+        p.finish()
+
+
+def test_epoch_loop_refuses_a_model_frozen_everywhere() -> None:
+    module = HarModel()
+    module.requires_grad_(False)
+    p = _har(module)
+    with pytest.raises(
+        IrError,
+        match="^har/loop: every parameter layer of har/model is frozen; nothing would train$",
+    ):
+        p.finish()
+
+
+def test_stage_refuses_a_string_freeze() -> None:
+    with pytest.raises(TypeError, match="not the string 'conv1'"):
+        b.stage(epochs=2, freeze="conv1")
+
+
+def test_refuses_a_model_without_parameter_layers() -> None:
+    p = b.Program("har", seed=42)
+    net = p.model("model", nn.Sequential(nn.Flatten()), input_shape=(1, 6))
+    data = p.data(b.dataset(item_shape=(1, 6), labels=b.class_index(6)), batch=2)
+    p.loss(b.cross_entropy(net))
+    p.optimizer(b.sgd(net, lr=0.01))
+    p.loop(b.epoch_loop(epochs=1, train=data.train))
+    with pytest.raises(
+        IrError, match="^har/loop: har/model has no parameter layer; nothing would train$"
+    ):
+        p.finish()

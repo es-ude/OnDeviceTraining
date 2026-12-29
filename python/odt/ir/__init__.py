@@ -125,7 +125,8 @@ def validate(ir: Ir) -> None:
     First the structure of every graph in key order (program names, ownership,
     required attributes, references, model order and modules), then, with every
     reference known good, the keep params, the program's one model and the
-    cross-entropy head. A value of the wrong type is an ``IrError`` too: the file
+    cross-entropy head, last the loop's frozen nodes (every stage must train some
+    parameter layer). A value of the wrong type is an ``IrError`` too: the file
     is external input.
     """
     programs = _check_programs(ir)
@@ -140,14 +141,13 @@ def validate(ir: Ir) -> None:
         elif attributes["type"] == kinds.PROGRAM:
             _check_one_model(ir, attributes)
         elif (
-            attributes["type"] == kinds.LOOP
-            and attributes["kind"] == kinds.FINETUNE_LOOP
-        ):
-            _check_freeze(ir, key)
-        elif (
             attributes["type"] == kinds.LOSS and attributes["fn"] == kinds.CROSS_ENTROPY
         ):
             _check_cross_entropy(ir, key)
+    # last: what trains needs every module's init checked
+    for key in sorted(ir):
+        if ir[key].attributes.get("type") == kinds.LOOP:
+            _check_freeze(ir, key)
 
 
 # --- structure ---------------------------------------------------------------
@@ -438,13 +438,41 @@ def _check_one_model(ir: Ir, program: AttributeMapping) -> None:
             )
 
 
+def _parameter_nodes(ir: Ir, model_key: str) -> dict[str, bool]:
+    """The model's nodes with parameters (their module draws an init key), each with
+    its frozen flag from the model (no PyTorch parameter requires grad)."""
+    model = ir[model_key]
+    nodes = {}
+    for name in model.attributes["order"]:
+        node = model.nodes[name].attributes
+        if node.get("type") in _NO_MODULE:
+            continue
+        module = ir.get(f"{model_key}/{node.get('implementation')}")
+        if module is not None and "init" in module.attributes:
+            training = node.get("training")
+            nodes[name] = isinstance(training, Mapping) and training.get("frozen") is True
+    return nodes
+
+
 def _check_freeze(ir: Ir, key: str) -> None:
     """Every node a finetune stage freezes is a node of the program's model with
-    parameters: freezing is a flag of the parameter layers' factories."""
+    parameters (freezing is a flag of the parameter layers' factories), and every stage,
+    as an epoch loop, leaves one of them trainable: the C optimizer exits on a model
+    with nothing to train, after the stages before it have run."""
     model_key = ir[f"{key.split('/', 1)[0]}/program"].attributes["model"]
-    model = ir[model_key]
-    order = model.attributes["order"]
-    for i, stage in enumerate(ir[key].attributes["stages"], 1):
+    order = ir[model_key].attributes["order"]
+    params = _parameter_nodes(ir, model_key)
+    model_frozen = {name for name, frozen in params.items() if frozen}
+    loop = ir[key].attributes
+    if not params:
+        raise IrError(key, f"{model_key} has no parameter layer; nothing would train")
+    if loop["kind"] != kinds.FINETUNE_LOOP:
+        if model_frozen == params.keys():
+            raise IrError(
+                key, f"every parameter layer of {model_key} is frozen; nothing would train"
+            )
+        return
+    for i, stage in enumerate(loop["stages"], 1):
         seen = set()
         for name in stage["freeze"]:
             if name in seen:
@@ -454,12 +482,10 @@ def _check_freeze(ir: Ir, key: str) -> None:
                 raise IrError(
                     key, f"stage {i} freezes {name!r}, which is no node of {model_key}"
                 )
-            node = model.nodes[name].attributes
-            module = ir.get(f"{model_key}/{node.get('implementation')}")
-            if node.get("type") in _NO_MODULE or module is None or (
-                "init" not in module.attributes
-            ):
+            if name not in params:
                 raise IrError(key, f"stage {i} freezes {name!r}, which has no parameters")
+        if model_frozen | seen == params.keys():
+            raise IrError(key, f"stage {i} freezes every parameter layer; nothing would train")
 
 
 # --- cross-entropy head --------------------------------------------------------

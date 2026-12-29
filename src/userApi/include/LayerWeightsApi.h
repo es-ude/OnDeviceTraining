@@ -28,8 +28,9 @@ void layerLoadWeights(layer_t *layer, float *weightData, float *biasData);
  *  converts nothing.
  *
  *  Errors (PRINT_ERROR + exit), before the first write:
- *   - layerLoadWeights's, with weightOut/biasOut in place of weightData/biasData
- *     (a weight-normed Conv1d too: its pair holds only the derived w)
+ *   - layerLoadWeights's, with weightOut/biasOut in the roles of weightData/biasData
+ *     (the messages keep the loader's names), and a weight-normed Conv1d, whose pair
+ *     holds only the derived w
  *   - a weight or bias not stored as FLOAT32
  *
  *  weightOut and biasOut must hold as many floats as the layer's tensors. */

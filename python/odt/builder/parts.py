@@ -108,6 +108,9 @@ def stage(epochs: int, freeze: tuple[str, ...] = ()) -> StageSpec:
     """One stage of a finetune loop: ``epochs`` over the model with the nodes named in
     ``freeze`` (node names such as ``"conv1"``) built frozen; a node frozen in the
     PyTorch model (no parameter requires grad) stays frozen in every stage."""
+    if isinstance(freeze, str):
+        # tuple("conv1") would freeze the nodes 'c', 'o', ...
+        raise TypeError(f"freeze takes a tuple of node names, not the string {freeze!r}")
     return StageSpec(epochs, tuple(freeze))
 
 

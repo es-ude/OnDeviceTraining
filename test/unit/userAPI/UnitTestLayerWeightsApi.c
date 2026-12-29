@@ -437,6 +437,24 @@ void testReadWeightsReturnsWhatLoadWeightsWrote(void) {
     freeQuantization(q);
 }
 
+/* A bias-free layer reads with biasOut NULL: generated code passes NULL for it. */
+void testReadWeightsOfABiasFreeLayerTakesNoBiasBuffer(void) {
+    quantization_t *q = quantizationInitFloat();
+    layerQuant_t lq;
+    layerQuantInitUniform(&lq, q);
+    layer_t *linear = makeLinear3x2(BIAS_FALSE, &lq);
+    float weight[6] = {0.5f, -1.0f, 2.0f, -0.0f, 3.5f, 1e-40f};
+    layerLoadWeights(linear, weight, NULL);
+
+    float weightOut[6];
+    layerReadWeights(linear, weightOut, NULL);
+
+    TEST_ASSERT_EQUAL_MEMORY(weight, weightOut, sizeof(weight));
+
+    freeLinearLayer(linear);
+    freeQuantization(q);
+}
+
 void testReadWeightsRefusesParameterFreeLayer(void) {
     quantization_t *q = quantizationInitFloat();
     layerQuant_t lq;
@@ -508,6 +526,7 @@ int main(void) {
     RUN_TEST(testLayerLoadWeightsRejectsBuffersThatDoNotFitTheLayer);
     RUN_TEST(testLoadWeightsRefusesAWeightNormConv);
     RUN_TEST(testReadWeightsReturnsWhatLoadWeightsWrote);
+    RUN_TEST(testReadWeightsOfABiasFreeLayerTakesNoBiasBuffer);
     RUN_TEST(testReadWeightsRefusesParameterFreeLayer);
     RUN_TEST(testReadWeightsRejectsBuffersThatDoNotFitTheLayer);
     RUN_TEST(testReadWeightsRefusesANonFloat32Parameter);

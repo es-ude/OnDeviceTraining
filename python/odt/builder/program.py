@@ -3,6 +3,7 @@ Every refusal names the program key it concerns. A value is refused with the pre
 ``validate`` checks it with (``odt.ir.kinds``), as soon as the part holding it is set;
 what needs the whole program is left to ``finish``, which validates."""
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Literal
@@ -30,6 +31,13 @@ _F = cir.DefaultIrFactory()
 # the program's part keys; a model key must not shadow one
 _PART_KEYS = ("program", "quant", "loss", "optimizer", "data", "loop")
 _KEEP_PARAMS = ("weight", "bias")  # what layerLoadWeights writes
+
+
+def _fx_name(path: str) -> str:
+    """The name torch.fx gives the first node of the module at ``path``: its snake_case
+    (a lower letter followed by an upper one gets a ``_``, then lower case) with every run
+    of non-identifier characters as ``_``. Mirrors fx's private naming rule."""
+    return re.sub(r"[^0-9a-zA-Z_]+", "_", re.sub(r"(?<=[a-z])([A-Z])", r"_\1", path).lower())
 
 
 def _refuse(where: str, name: str, value: object, prefix: str = "") -> None:
@@ -130,24 +138,23 @@ class ModelHandle:
 
     def _path_clash(self, name: str) -> str | None:
         """Why the node ``name`` may not be the module the caller means, or None. fx names a
-        node after its module's path (dots to underscores) and numbers a repeat: with
-        self.block.conv next to self.block_conv, the node block_conv is whichever of the two
-        was traced first. So a node name that is another module's path is refused."""
+        node after its module's path (camelCase to snake_case, dots to underscores) and
+        numbers a repeat: with self.block.conv next to self.block_conv or self.blockConv, the
+        node block_conv is whichever of the two was traced first. So a node name fx would
+        give another module is refused."""
         modules = {
             n: self._graph.nodes[n].attributes["implementation"]
             for n in self._order
             if self._graph.nodes[n].type != "function"
         }
         mine = modules.get(name)
-        others = sorted(
-            {m for m in modules.values() if m != mine and m.replace(".", "_") == name}
-        )
+        others = sorted({m for m in modules.values() if m != mine and _fx_name(m) == name})
         if mine is None or not others:
             return None
         nodes = ", ".join(n for n, m in modules.items() if m == others[0])
         return (
-            f"{name!r}, the node of module {mine}, which is also the path of module "
-            f"{others[0]} (node {nodes}); rename one of the two modules"
+            f"{name!r}, the node of module {mine}, which fx also names module {others[0]} "
+            f"(node {nodes}); rename one of the two modules"
         )
 
     def _quant_objects(self) -> dict[str, dict[str, object]]:

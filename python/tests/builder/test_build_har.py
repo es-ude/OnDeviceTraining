@@ -421,30 +421,28 @@ class _Block(nn.Module):
 
 
 class _PathClash(nn.Module):
-    """self.block.conv next to self.block_conv: fx names the first one traced block_conv,
-    the other block_conv_1."""
+    """self.block.conv next to a module fx names block_conv too (self.block_conv or
+    self.blockConv): fx names the first one traced block_conv, the other block_conv_1."""
 
-    def __init__(self, nested_first: bool) -> None:
+    def __init__(self, nested_first: bool, other: str) -> None:
         super().__init__()
-        self.nested_first = nested_first
+        self.nested_first, self.other = nested_first, other
         self.block = _Block()
-        self.block_conv = nn.Conv1d(2, 2, kernel_size=3, padding=1)
+        setattr(self, other, nn.Conv1d(2, 2, kernel_size=3, padding=1))
         self.flatten = nn.Flatten()
         self.fc = nn.Linear(8, 2)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if self.nested_first:
-            x = self.block_conv(self.block.conv(x))
-        else:
-            x = self.block.conv(self.block_conv(x))
+        other = getattr(self, self.other)
+        x = other(self.block.conv(x)) if self.nested_first else self.block.conv(other(x))
         return self.fc(self.flatten(x))
 
 
 def _clash_program(
-    nested_first: bool, freeze: tuple[str, ...] = ()
+    nested_first: bool, other: str, freeze: tuple[str, ...] = ()
 ) -> tuple[b.Program, b.ModelHandle]:
     p = b.Program("har", seed=42)
-    net = p.model("model", _PathClash(nested_first), input_shape=(2, 4))
+    net = p.model("model", _PathClash(nested_first, other), input_shape=(2, 4))
     data = p.data(b.dataset(item_shape=(2, 4), labels=b.class_index(2)), batch=2)
     p.loss(b.cross_entropy(net))
     p.optimizer(b.sgd(net, lr=0.01))
@@ -453,40 +451,47 @@ def _clash_program(
     return p, net
 
 
-# (the module the node block_conv is, the module block_conv_1 is), by trace order
-_CLASH = {True: ("block.conv", "block_conv"), False: ("block_conv", "block.conv")}
+def _clash(nested_first: bool, other: str) -> tuple[str, str]:
+    """(the module the node block_conv is, the module block_conv_1 is), by trace order."""
+    return ("block.conv", other) if nested_first else (other, "block.conv")
 
 
-@pytest.mark.parametrize("nested_first", [True, False])
-def test_quantize_refuses_a_node_name_that_is_another_module_path(nested_first: bool) -> None:
-    # 'block_conv' reads as self.block_conv and as self.block.conv: either may be the node
-    _, net = _clash_program(nested_first)
-    mine, other = _CLASH[nested_first]
+_CLASH_CASES = pytest.mark.parametrize(
+    ("nested_first", "other"),
+    [(n, o) for o in ("block_conv", "blockConv") for n in (True, False)],
+)
+
+
+@_CLASH_CASES
+def test_quantize_refuses_a_node_name_fx_gives_two_modules(nested_first: bool, other: str) -> None:
+    # 'block_conv' reads as either module: whichever was traced first is the node
+    _, net = _clash_program(nested_first, other)
+    mine, theirs = _clash(nested_first, other)
     reason = (
-        f"quantize names 'block_conv', the node of module {mine}, which is also the path "
-        f"of module {other} (node block_conv_1); rename one of the two modules"
+        f"quantize names 'block_conv', the node of module {mine}, which fx also names "
+        f"module {theirs} (node block_conv_1); rename one of the two modules"
     )
     with pytest.raises(IrError) as err:
         net.quantize({"block_conv": b.sym(8)})
     assert str(err.value) == f"har/model/block_conv: {reason}"
 
 
-@pytest.mark.parametrize("nested_first", [True, False])
-def test_freeze_refuses_a_node_name_that_is_another_module_path(nested_first: bool) -> None:
-    mine, other = _CLASH[nested_first]
+@_CLASH_CASES
+def test_freeze_refuses_a_node_name_fx_gives_two_modules(nested_first: bool, other: str) -> None:
+    mine, theirs = _clash(nested_first, other)
     with pytest.raises(IrError) as err:
-        _clash_program(nested_first, freeze=("block_conv",))[0].finish()
+        _clash_program(nested_first, other, freeze=("block_conv",))[0].finish()
     assert str(err.value) == (
-        f"har/loop: stage 2 freezes 'block_conv', the node of module {mine}, which is also "
-        f"the path of module {other} (node block_conv_1); rename one of the two modules"
+        f"har/loop: stage 2 freezes 'block_conv', the node of module {mine}, which fx also "
+        f"names module {theirs} (node block_conv_1); rename one of the two modules"
     )
 
 
-@pytest.mark.parametrize("nested_first", [True, False])
-def test_an_unambiguous_node_name_names_its_module(nested_first: bool) -> None:
-    # block_conv_1 is no module's path: it names one module whichever way it was traced
-    ir = _clash_program(nested_first, freeze=("block_conv_1",))[0].finish()
+@_CLASH_CASES
+def test_an_unambiguous_node_name_names_its_module(nested_first: bool, other: str) -> None:
+    # fx names no module block_conv_1 up front: it names one module whichever was traced first
+    ir = _clash_program(nested_first, other, freeze=("block_conv_1",))[0].finish()
     assert ir["har/model"].nodes["block_conv_1"].attributes["implementation"] == (
-        _CLASH[nested_first][1]
+        _clash(nested_first, other)[1]
     )
 

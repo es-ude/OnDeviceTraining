@@ -64,9 +64,22 @@ class Id(Expr):
         _check_identifier(self.name)
 
 
+_INT_SUFFIXES = ("", "u", "ull")
+
+
 @dataclass(frozen=True)
 class Int(Expr):
+    """An integer constant; ``u`` keeps a count unsigned next to ``size_t``, ``ull``
+    carries a 64-bit value."""
+
     value: int
+    suffix: str = ""
+
+    def __post_init__(self) -> None:
+        if self.suffix not in _INT_SUFFIXES:
+            raise ValueError(f"integer suffix must be one of {_INT_SUFFIXES}: {self.suffix!r}")
+        if self.suffix and self.value < 0:
+            raise ValueError(f"an unsigned literal cannot be negative: {self.value}")
 
 
 @dataclass(frozen=True)
@@ -144,6 +157,11 @@ class Index(Expr):
 class Cast(Expr):
     type: Type
     operand: Expr
+
+
+@dataclass(frozen=True)
+class SizeOf(Expr):
+    type: Type
 
 
 @dataclass(frozen=True)
@@ -226,8 +244,11 @@ class Comment:
 
 @dataclass(frozen=True)
 class Param:
+    """A function parameter or a struct field; ``dims`` make a field an array."""
+
     type: Type
     name: str
+    dims: tuple[Expr, ...] = ()
 
     def __post_init__(self) -> None:
         _check_identifier(self.name)
@@ -347,8 +368,8 @@ def flat(e: Expr | Designated) -> str:
     match e:
         case Id(name):
             return name
-        case Int(value):
-            return str(value)
+        case Int(value, suffix):
+            return f"{value}{suffix}"
         case Float(value):
             return _float(value)
         case Str(value):
@@ -370,6 +391,8 @@ def flat(e: Expr | Designated) -> str:
             return f"{_wrap(base, _POSTFIX)}[{flat(index)}]"
         case Cast(t, operand):
             return f"({_type(t)}){_wrap(operand, _PREFIX)}"
+        case SizeOf(t):
+            return f"sizeof({_type(t)})"
         case Designated(field, value):
             return f".{field} = {flat(value)}"
         case Init(items):
@@ -397,6 +420,8 @@ def _expr(e: Expr | Designated, indent: str, column: int, tail: int) -> str:
                 return f"{func}(\n" + "\n".join(inner + line for line in lines)
             lines = [_expr(a, inner, len(inner), 1) for a in args]
             return f"{func}(\n" + ",\n".join(inner + line for line in lines) + ")"
+        case Binary(op, _, _) if op in ("&&", "||"):
+            return _broken_logical(e, op, inner, column, tail)
         case Unary(op, operand) if _precedence(operand) >= _PREFIX:
             if flat(operand).startswith(op[-1]):  # parenthesized as in flat
                 return f"{op}(" + _expr(operand, indent, column + len(op) + 1, tail + 1) + ")"
@@ -412,6 +437,28 @@ def _expr(e: Expr | Designated, indent: str, column: int, tail: int) -> str:
         case Init():
             return _broken_init(e, indent)
     return one_line  # nothing to break at; the line stays long
+
+
+def _broken_logical(e: Binary, op: str, inner: str, column: int, tail: int) -> str:
+    """A chain ``a op b op c`` filling its lines, each broken after an ``op``."""
+    operands = []
+    while isinstance(e, Binary) and e.op == op:  # left-associative: the chain grows leftwards
+        operands.append(e.right)
+        e = e.left
+    operands.append(e)
+    operands.reverse()
+    p = _BINARY[op]
+    texts = [_wrap(operands[0], p)] + [_wrap(o, p, tighter=True) for o in operands[1:]]
+    pieces = [t + f" {op}" for t in texts[:-1]] + [texts[-1]]
+    lines, start = [pieces[0]], column
+    for i, piece in enumerate(pieces[1:], 1):
+        end = tail if i == len(pieces) - 1 else 0
+        if start + len(lines[-1]) + 1 + len(piece) + end <= COLUMNS:
+            lines[-1] += " " + piece
+        else:
+            lines.append(piece)
+            start = len(inner)
+    return f"\n{inner}".join(lines)
 
 
 def _broken_init(init: Init, indent: str) -> str:
@@ -442,9 +489,12 @@ def _comment(text: str, indent: str) -> list[str]:
     return lines
 
 
+def _dims(dims: tuple[Expr, ...]) -> str:
+    return "".join(f"[{flat(d)}]" for d in dims)
+
+
 def _var(v: Var, indent: str) -> list[str]:
-    head = indent + ("static " if v.static else "") + _declarator(v.type, v.name)
-    head += "".join(f"[{flat(d)}]" for d in v.dims)
+    head = indent + ("static " if v.static else "") + _declarator(v.type, v.name) + _dims(v.dims)
     if v.init is None:
         return [head + ";"]
     one_line, inner = flat(v.init), indent + INDENT
@@ -472,7 +522,8 @@ def _stmt(s: Stmt, indent: str) -> list[str]:
             head = indent + "return "
             return [head + _expr(value, indent, len(head), 1) + ";"]
         case If(cond, then, orelse):
-            lines = [f"{indent}if ({flat(cond)}) {{", *_block(then, inner)]
+            head = f"{indent}if ("
+            lines = [head + _expr(cond, indent, len(head), 3) + ") {", *_block(then, inner)]
             if orelse:
                 lines += [f"{indent}}} else {{", *_block(orelse, inner)]
             return lines + [indent + "}"]
@@ -487,7 +538,7 @@ def _stmt(s: Stmt, indent: str) -> list[str]:
 
 def _signature(f: Function) -> str:
     head = ("static " if f.static else "") + _declarator(f.ret, f.name) + "("
-    params = [_declarator(p.type, p.name) for p in f.params] or ["void"]
+    params = [_declarator(p.type, p.name) + _dims(p.dims) for p in f.params] or ["void"]
     pieces = [p + "," for p in params[:-1]] + [params[-1] + ")"]
     # parameters fill lines aligned after the parenthesis, as clang-format does;
     # 2 columns stay free for the " {" or ";" that follows
@@ -515,7 +566,7 @@ def _item(item: Item) -> list[str]:
         case Function(body=body):
             return [_signature(item) + " {", *_block(body, INDENT), "}"]
         case Struct(name, fields):
-            members = [f"{INDENT}{_declarator(p.type, p.name)};" for p in fields]
+            members = [f"{INDENT}{_declarator(p.type, p.name)}{_dims(p.dims)};" for p in fields]
             return [f"typedef struct {name} {{", *members, f"}} {name}_t;"]
         case Guard(name, items):
             return [f"#ifndef {name}", f"#define {name}", "", *_items(items), "",

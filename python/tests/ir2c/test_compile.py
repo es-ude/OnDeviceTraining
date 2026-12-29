@@ -1,0 +1,68 @@
+"""The generated C compiles against the framework's headers with the repository's
+warnings as errors: the tiny golden, and the HAR program generated into a tmp dir."""
+
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+from torch import nn
+
+from odt.ir2c import generate
+
+from .programs import REPO_ROOT, Tiny, har_ir, tiny_ir
+
+GOLDENS = Path(__file__).parent / "goldens"
+INCLUDES = sorted(p for p in (REPO_ROOT / "src").rglob("include") if p.is_dir())
+FLAGS = [
+    "-std=gnu17",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "-Werror=incompatible-pointer-types",
+    "-fsyntax-only",
+]
+
+
+def _compilers() -> list[str]:
+    """``cc``, plus gcc and clang where they are distinct compilers."""
+    found = {}
+    for name in ("cc", "gcc", "clang"):
+        path = shutil.which(name)
+        if path is None:
+            continue
+        version = subprocess.run([path, "--version"], capture_output=True, text=True).stdout
+        found.setdefault("clang" if "clang" in version else "gcc", name)
+    return sorted(found.values())
+
+
+COMPILERS = _compilers()
+pytestmark = pytest.mark.skipif(not COMPILERS, reason="no C compiler on PATH")
+
+
+def _syntax_check(compiler: str, source: Path) -> None:
+    includes = [f"-I{d}" for d in (source.parent, *INCLUDES)]
+    result = subprocess.run(
+        [compiler, *FLAGS, *includes, str(source)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_goldens_compile(compiler: str) -> None:
+    _syntax_check(compiler, GOLDENS / "tiny.c")
+
+
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_har_program_compiles(compiler: str, tmp_path: Path) -> None:
+    generate(har_ir(), "har").write(tmp_path)
+    _syntax_check(compiler, tmp_path / "har.c")
+
+
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_variants_compile(compiler: str, tmp_path: Path) -> None:
+    # no eval split (a NULL eval loader, one split fewer) and a keep conv without bias
+    module = Tiny()
+    module.conv = nn.Conv1d(2, 3, kernel_size=3, padding=1, bias=False)
+    generate(tiny_ir(module, eval_split=False), "tiny").write(tmp_path)
+    _syntax_check(compiler, tmp_path / "tiny.c")

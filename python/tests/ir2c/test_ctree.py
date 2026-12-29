@@ -230,3 +230,43 @@ def test_prefix_operator_never_fuses_with_its_operand() -> None:
         c.ExprStmt(c.Unary("-", c.Unary("-", call))),
     )),)))
     assert "    -(-someVeryLongFunctionName(\n" in text and text.endswith("argumentNumber7));\n}\n")
+
+
+def test_sized_literals_struct_arrays_and_sizeof() -> None:
+    # recipe constants are unsigned (no sign-compare against size_t), a seed may need 64 bits
+    assert c.flat(c.Int(20, "u")) == "20u"
+    assert c.flat(c.Int(2**40, "ull")) == "1099511627776ull"
+    assert c.flat(c.SizeOf(c.Type("tensor_t", pointers=1))) == "sizeof(tensor_t *)"
+    size = c.Binary("*", c.Id("n"), c.SizeOf(c.Type("float")))
+    assert c.flat(size) == "n * sizeof(float)"
+    layers = c.Param(c.Type("layer_t", pointers=1), "layers", dims=(c.Id("GEN_NUM_LAYERS"),))
+    text = c.render(c.File((c.Struct("gen", (layers,)),)))
+    assert text == "typedef struct gen {\n    layer_t *layers[GEN_NUM_LAYERS];\n} gen_t;\n"
+
+
+@pytest.mark.parametrize(
+    "make",
+    [lambda: c.Int(-1, "u"), lambda: c.Int(1, "U"), lambda: c.Int(1, "f")],
+)
+def test_int_refuses_a_suffix_it_cannot_carry(make) -> None:
+    with pytest.raises(ValueError):
+        make()
+
+
+def test_long_condition_breaks_after_its_logical_operators() -> None:
+    checks = [c.Binary("!=", c.Index(c.Id("dimensions"), c.Int(i)), c.Int(100 + i, "u"))
+              for i in range(6)]
+    cond = checks[0]
+    for check in checks[1:]:
+        cond = c.Binary("||", cond, check)
+    text = c.render(c.File((c.Function(c.Type("void"), "f", (), (
+        c.If(cond, (c.Return(),)),
+    )),)))
+    assert text == """\
+void f(void) {
+    if (dimensions[0] != 100u || dimensions[1] != 101u || dimensions[2] != 102u ||
+        dimensions[3] != 103u || dimensions[4] != 104u || dimensions[5] != 105u) {
+        return;
+    }
+}
+"""

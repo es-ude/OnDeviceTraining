@@ -1,0 +1,554 @@
+"""IR program -> C syntax tree -> ``<p>.h`` and ``<p>.c`` (spec section 7).
+
+The generated pair is a whole FLOAT32 training program on the C framework: one
+caller-owned ``<p>_t`` holds an instance's layers, optimizer, rng, one-hot labels
+and loaders, so the source keeps no mutable file-scope state. ``<p>Init`` makes the
+calls examples/har_classifier/train_c.c makes, in the order that fixes the numbers:
+the rng, the layers in model order with their init keys, then the optimizer.
+"""
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+
+from odt.ir import Ir, kinds, validate
+
+from . import ctree as c
+from .errors import Ir2cError
+from .layers import LayerC, NodeView, Weight, emit
+from .loops import LOOPS, TrainContext
+
+_REDUCTIONS = {"mean": "REDUCTION_MEAN", "sum": "REDUCTION_SUM"}
+_ROLES = ("train", "eval", "test")  # the loop's split references
+
+
+@dataclass(frozen=True)
+class GeneratedC:
+    name: str
+    h: str
+    c: str
+
+    def write(self, directory: Path) -> None:
+        """Write ``<name>.h`` and ``<name>.c`` into ``directory``, creating it."""
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / f"{self.name}.h").write_text(self.h)
+        (directory / f"{self.name}.c").write_text(self.c)
+
+
+def generate(ir: Ir, program: str) -> GeneratedC:
+    """The C of one program of ``ir``. Raises ``odt.ir.IrError`` for an IR that
+    breaks the reference rules, ``Ir2cError`` for one ir2c has no C for."""
+    header, source = program_files(ir, program)
+    return GeneratedC(program, c.render(header), c.render(source))
+
+
+def program_files(ir: Ir, program: str) -> tuple[c.File, c.File]:
+    """The header's and the source's syntax trees, as ``generate`` renders them."""
+    validate(ir)
+    if program not in ir.programs():
+        raise Ir2cError(
+            f"{program}/program",
+            f"the IR has no such program (programs: {', '.join(ir.programs())})",
+        )
+    p = _read(ir, program)
+    return _header(p), _source(p)
+
+
+# --- reading the IR ----------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Split:
+    name: str
+    batch: int
+    shuffle: bool
+    reshuffle: bool
+
+
+@dataclass(frozen=True)
+class _Program:
+    name: str
+    seed: int
+    nodes: tuple[NodeView, ...]
+    layers: tuple[LayerC, ...]
+    classes: int
+    item_shape: tuple[int, ...]
+    splits: tuple[_Split, ...]  # the splits the loop reads, train first, each once
+    roles: Mapping[str, str]  # loop role -> split name
+    loss: Mapping[str, object]
+    optimizer: Mapping[str, object]
+    loop: Mapping[str, object]
+
+    @property
+    def prefix(self) -> str:
+        return self.name.upper()
+
+
+def _expect(key: str, attributes: Mapping[str, object], name: str, expected: object) -> None:
+    value = attributes[name]
+    if value != expected:
+        raise Ir2cError(key, f"{name} {value!r} has no C emitter yet (ir2c emits {expected!r})")
+
+
+def _nodes(ir: Ir, model_key: str) -> tuple[NodeView, ...]:
+    """The model's nodes in C order; each must read the node before it (a chain)."""
+    model = ir[model_key]
+    (source,) = [n for n, node in model.nodes.items() if node.attributes["type"] == "input"]
+    order = model.attributes["order"]
+    producers = (source, *order)  # buffer id -> the node writing it
+    views = []
+    for j, name in enumerate(order):
+        node = model.nodes[name].attributes
+        where = f"{model_key}/{name}"
+        inputs = tuple(node["training"]["inputs"])
+        if inputs != (j,):
+            raise Ir2cError(
+                where,
+                f"reads buffers {list(inputs)}; ir2c emits chains only (node j reads "
+                f"buffer j, the output of the node before it)",
+            )
+        module = node["implementation"]
+        views.append(NodeView(
+            where=where,
+            name=name,
+            module=module,
+            type=node["type"],
+            attrs=ir[f"{model_key}/{module}"].attributes,
+            training=node["training"],
+            in_shape=tuple(model.predecessors[name][producers[j]]["shape"]),
+        ))
+    return tuple(views)
+
+
+def _read(ir: Ir, program: str) -> _Program:
+    """The program's parts, refusing every value v1 has no C for."""
+    prog = ir[f"{program}/program"].attributes
+    quant_key, loss_key = prog["quant"], prog["loss"]
+    opt_key, data_key, loop_key = prog["optimizer"], prog["data"], prog["loop"]
+    quant = ir[quant_key].attributes
+    _expect(quant_key, quant, "default", kinds.FLOAT32)
+    if quant["objects"]:
+        raise Ir2cError(quant_key, f"objects {sorted(quant['objects'])} have no C emitter yet")
+    loss = ir[loss_key].attributes
+    _expect(loss_key, loss, "fn", kinds.CROSS_ENTROPY)
+    if loss["backward_reduction"] not in _REDUCTIONS:
+        raise Ir2cError(loss_key, f"backward_reduction {loss['backward_reduction']!r} is "
+                                  f"not one of {', '.join(_REDUCTIONS)}")
+    optimizer = ir[opt_key].attributes
+    _expect(opt_key, optimizer, "algorithm", kinds.SGD)
+    _expect(opt_key, optimizer, "state_q", kinds.FLOAT32)
+    _expect(opt_key, optimizer, "update_math", kinds.FLOAT32)
+    # SR_HALF_AWAY is the C optimizers' default write-back: nothing to emit
+    _expect(opt_key, optimizer, "write_back_rounding", kinds.SR_HALF_AWAY)
+    data = ir[data_key].attributes
+    _expect(data_key, data["labels"], "given", kinds.CLASS_INDEX)
+    _expect(data_key, data["labels"], "as", kinds.ONE_HOT)
+    loop = ir[loop_key].attributes
+    if loop["kind"] not in LOOPS:
+        raise Ir2cError(loop_key, f"kind {loop['kind']!r} has no C emitter yet "
+                                  f"(supported: {', '.join(sorted(LOOPS))})")
+    if "test" not in loop:
+        raise Ir2cError(loop_key, f"names no test split; {program}Evaluate reports one")
+    roles = {r: loop[r].rpartition(":")[2] for r in _ROLES if r in loop}
+    splits = []
+    for name in dict.fromkeys(roles.values()):  # distinct, in role order
+        split = data["splits"][name]
+        if not split["drop_last"]:
+            raise Ir2cError(data_key, f"split {name!r}: drop_last False has no C loader "
+                                      "(dataLoaderInit requires dropLast)")
+        splits.append(_Split(name, split["batch"], split["shuffle"],
+                             split["reshuffle_per_epoch"]))
+    nodes = _nodes(ir, prog["model"])
+    return _Program(
+        name=program,
+        seed=prog["seed"],
+        nodes=nodes,
+        layers=tuple(emit(n) for n in nodes),
+        classes=data["labels"]["classes"],
+        item_shape=tuple(data["item_shape"]),
+        splits=tuple(splits),
+        roles=roles,
+        loss=loss,
+        optimizer=optimizer,
+        loop=loop,
+    )
+
+
+# --- C pieces ------------------------------------------------------------------------
+
+H = c.Id("h")
+NULL = c.Id("NULL")
+
+
+def _h(field: str) -> c.Expr:
+    return c.Member(H, field, arrow=True)
+
+
+def _ref(e: c.Expr) -> c.Expr:
+    return c.Unary("&", e)
+
+
+def _call(func: str, *args: c.Expr) -> c.ExprStmt:
+    return c.ExprStmt(c.Call(func, args))
+
+
+def _ptr(name: str, const: bool = False) -> c.Type:
+    return c.Type(name, const=const, pointers=1)
+
+
+def _bool(value: bool) -> c.Id:
+    return c.Id("true" if value else "false")
+
+
+def _define(p: _Program, suffix: str) -> c.Id:
+    return c.Id(f"{p.prefix}_{suffix}")
+
+
+def _set(split: str) -> c.Expr:
+    return _h(f"{split}Set")
+
+
+def _loader(split: str) -> c.Expr:
+    return _h(f"{split}Loader")
+
+
+def _api(p: _Program) -> dict[str, tuple[str, c.Function]]:
+    """The public functions with their header comments."""
+    instance = c.Param(_ptr(f"{p.name}_t"), "h")
+    train_doc = (
+        "Runs the training loop on the instance; a second call trains on from the first.\n"
+        "onEpoch(info, evalStats, ctx) runs after every epoch and may be NULL."
+    )
+    entries = [
+        ("Builds the instance over the caller's data. Exits on an item or label that does not fit.",
+         c.Function(c.Type("void"), f"{p.name}Init",
+                    (instance, c.Param(_ptr(f"{p.name}Data_t", const=True), "data")))),
+        (train_doc,
+         c.Function(c.Type("trainingRunResult_t"), f"{p.name}Train",
+                    (instance, c.Param(c.Type("epochCallbackFn_t"), "onEpoch"),
+                     c.Param(_ptr("void"), "ctx")))),
+        ("Loss and metrics over the test split.",
+         c.Function(c.Type("epochStats_t"), f"{p.name}Evaluate", (instance,))),
+        (f"The predicted class of one {_item_text(p)} item: the first maximum, as torch.argmax.",
+         c.Function(c.Type("int32_t"), f"{p.name}Predict",
+                    (instance, c.Param(_ptr("tensor_t", const=True), "item")))),
+        ("Frees everything Init built; the caller's data stays untouched.",
+         c.Function(c.Type("void"), f"{p.name}Free", (instance,))),
+    ]
+    return {f.name.removeprefix(p.name): (doc, f) for doc, f in entries}
+
+
+def _item_text(p: _Program) -> str:
+    return f"FLOAT32 [{', '.join(str(d) for d in p.item_shape)}]"
+
+
+def _header(p: _Program) -> c.File:
+    weight_decay = p.optimizer["weight_decay"]
+    defines = [
+        ("NUM_CLASSES", c.Int(p.classes, "u")),
+        ("NUM_LAYERS", c.Int(len(p.layers), "u")),
+        ("SEED", c.Int(p.seed, "u" if p.seed < 2**32 else "ull")),
+        *_loop(p).defines,
+        ("BATCH", c.Int(p.splits[0].batch, "u")),
+        ("LR", c.Float(p.optimizer["lr"])),
+        ("MOMENTUM", c.Float(p.optimizer["momentum"])),
+        ("WEIGHT_DECAY", c.Float(weight_decay)),
+    ]
+    data = c.Struct(f"{p.name}Data", tuple(
+        c.Param(_ptr("dataset_t", const=True), s.name) for s in p.splits
+    ))
+    instance_fields = [
+        c.Param(c.Type("trainingRng_t"), "rng"),
+        c.Param(_ptr("quantization_t"), "float32Q"),
+        c.Param(c.Type("layerQuant_t"), "lq"),
+        c.Param(_ptr("layer_t"), "layers", dims=(_define(p, "NUM_LAYERS"),)),
+        c.Param(c.Type("model_t"), "model"),
+        *(c.Param(c.Type("dataset_t"), f"{s.name}Set") for s in p.splits),
+        *(c.Param(_ptr("dataLoader_t"), f"{s.name}Loader") for s in p.splits),
+        c.Param(_ptr("optimizer_t"), "optimizer"),
+    ]
+    items: list[c.Item] = [
+        c.Include("stdint.h", system=True),
+        *(c.Include(h) for h in ("DataLoader.h", "Dataset.h", "Layer.h", "LayerQuant.h",
+                                 "Model.h", "Optimizer.h", "Quantization.h", "Tensor.h",
+                                 "TrainingLoopApi.h")),
+        c.Comment(f"Generated by odt.ir2c from the IR program {p.name}. Do not edit."),
+        *(c.Define(f"{p.prefix}_{suffix}", value) for suffix, value in defines),
+        c.Comment(
+            f"The caller's data: items {_item_text(p)}, labels one INT32 class index each,\n"
+            f"as the .npy files hold them. Borrowed until {p.name}Free."
+        ),
+        data,
+        c.Comment(
+            f"One instance of the program, caller-owned. An initialised {p.name}_t stays at "
+            f"one\naddress until {p.name}Free: its model points into it."
+        ),
+        c.Struct(p.name, tuple(instance_fields)),
+    ]
+    for doc, function in _api(p).values():
+        items += [c.Comment(doc), function]
+    return c.File((c.Guard(f"{p.prefix}_H", tuple(items)),))
+
+
+def _weights(p: _Program) -> list[c.Item]:
+    items: list[c.Item] = []
+    for layer in p.layers:
+        for w in (layer.weight, layer.bias):
+            if w is None:
+                continue
+            dims: c.Expr = c.Int(w.shape[0])
+            for d in w.shape[1:]:
+                dims = c.Binary("*", dims, c.Int(d))
+            values = c.Init(tuple(c.Float(v) for v in w.values))
+            items += [
+                c.Comment(f"{w.label}: [{', '.join(str(d) for d in w.shape)}]"),
+                c.Var(c.Type("float", const=True), w.symbol, values, (dims,), static=True),
+            ]
+    return items
+
+
+def _fail(p: _Program, message: str, *args: c.Expr) -> tuple[c.Stmt, ...]:
+    return (
+        _call("PRINT_ERROR", c.Str(f"{p.name}: {message}"), *args),
+        _call("exit", c.Int(1)),
+    )
+
+
+def _one_hot(p: _Program) -> c.Function:
+    """The one-hot rows the C cross-entropy trains on, built from a split's class
+    indices; the split is external input, so every item and label is checked."""
+    split, name, i = c.Id("split"), c.Id("name"), c.Id("i")
+    items, labels, rows = c.Id("items"), c.Id("labels"), c.Id("rows")
+    item, label, cls = c.Id("item"), c.Id("label"), c.Id("cls")
+
+    def arrow(base: c.Expr, field: str) -> c.Expr:
+        return c.Member(base, field, arrow=True)
+
+    size = arrow(labels, "size")
+    dims = arrow(arrow(item, "shape"), "dimensions")
+    bad_item = c.Binary("!=", arrow(arrow(item, "quantization"), "type"), c.Id("FLOAT32"))
+    bad_item = c.Binary("||", bad_item, c.Binary(
+        "!=", arrow(arrow(item, "shape"), "numberOfDimensions"), c.Int(len(p.item_shape), "u")
+    ))
+    for d, extent in enumerate(p.item_shape):
+        bad_item = c.Binary("||", bad_item, c.Binary(
+            "!=", c.Index(dims, c.Int(d)), c.Int(extent, "u")
+        ))
+    bad_label = c.Binary(
+        "||",
+        c.Binary("!=", arrow(arrow(label, "quantization"), "type"), c.Id("INT32")),
+        c.Binary("!=", c.Call("calcNumberOfElementsByTensor", (label,)), c.Int(1, "u")),
+    )
+    out_of_range = c.Binary(
+        "||",
+        c.Binary("<", cls, c.Int(0)),
+        c.Binary(">=", c.Cast(c.Type("size_t"), cls), c.Id("classes")),
+    )
+    row = c.Call("initTensor", (
+        c.Call("buildOwnedShape", (_ref(c.Id("classes")), c.Int(1))),
+        c.Call("quantizationInitFloat"),
+        NULL,
+    ))
+    loop_body = (
+        c.Var(_ptr("tensor_t"), "item", c.Index(arrow(items, "array"), i)),
+        c.If(bad_item, _fail(p, f"item %zu of split %s is not a {_item_text(p)} tensor",
+                             i, name)),
+        c.Var(_ptr("tensor_t"), "label", c.Index(arrow(labels, "array"), i)),
+        c.If(bad_label, _fail(p, "label %zu of split %s is not one INT32 class index",
+                              i, name)),
+        c.Var(c.Type("int32_t", const=True), "cls", c.Index(
+            c.Cast(_ptr("int32_t", const=True), arrow(label, "data")), c.Int(0)
+        )),
+        c.If(out_of_range, _fail(p, "label %zu of split %s is %ld, outside [0, %zu)",
+                                 i, name, c.Cast(c.Type("long"), cls), c.Id("classes"))),
+        c.Comment("initTensor zero-fills the row"),
+        c.Var(_ptr("tensor_t"), "row", row),
+        c.ExprStmt(c.Assign(
+            c.Index(c.Cast(_ptr("float"), arrow(c.Id("row"), "data")), cls), c.Float(1.0)
+        )),
+        c.ExprStmt(c.Assign(c.Index(arrow(rows, "array"), i), c.Id("row"))),
+    )
+    body = (
+        c.Var(_ptr("tensorArray_t", const=True), "items", arrow(split, "items")),
+        c.Var(_ptr("tensorArray_t", const=True), "labels", arrow(split, "labels")),
+        c.If(c.Binary("!=", arrow(items, "size"), size),
+             _fail(p, "split %s has %zu items but %zu labels", name, arrow(items, "size"),
+                   size)),
+        c.Var(c.Type("size_t", const=True), "classes", _define(p, "NUM_CLASSES")),
+        c.Var(_ptr("tensorArray_t"), "rows",
+              c.Call("reserveMemory", (c.SizeOf(c.Type("tensorArray_t")),))),
+        c.ExprStmt(c.Assign(arrow(rows, "array"), c.Call("reserveMemory", (
+            c.Binary("*", size, c.SizeOf(_ptr("tensor_t"))),
+        )))),
+        c.ExprStmt(c.Assign(arrow(rows, "size"), size)),
+        c.For(c.Var(c.Type("size_t"), "i", c.Int(0)), c.Binary("<", i, size),
+              c.Unary("++", i), loop_body),
+        c.Return(rows),
+    )
+    params = (c.Param(_ptr("dataset_t", const=True), "split"),
+              c.Param(_ptr("char", const=True), "name"))
+    return c.Function(_ptr("tensorArray_t"), f"{p.name}OneHotLabels", params, body,
+                      static=True)
+
+
+def _layer_stmts(index: int, node: NodeView, layer: LayerC) -> list[c.Stmt]:
+    slot = c.Index(_h("layers"), c.Int(index))
+    stmts: list[c.Stmt] = [c.Comment(f"{node.name}: {node.type}")]
+    if layer.key is not None:
+        key, key_index = layer.key
+        init_key = c.Call("trainingRngInitKey", (_ref(_h("rng")), c.Int(key_index)))
+        stmts.append(c.Var(c.Type("rngKey_t", const=True), key, init_key))
+    stmts.append(c.ExprStmt(c.Assign(slot, layer.build)))
+    if layer.weight is not None:
+        def data(w: Weight | None) -> c.Expr:
+            # layerLoadWeights only reads, through a non-const pointer
+            return NULL if w is None else c.Cast(_ptr("float"), c.Id(w.symbol))
+        stmts.append(_call("layerLoadWeights", slot, data(layer.weight), data(layer.bias)))
+    return stmts
+
+
+def _init(p: _Program) -> c.Function:
+    data = c.Id("data")
+    body: list[c.Stmt] = [
+        _call("trainingRngInit", _ref(_h("rng")), _define(p, "SEED")),
+        c.ExprStmt(c.Assign(_h("float32Q"), c.Call("quantizationInitFloat"))),
+        _call("layerQuantInitUniform", _ref(_h("lq")), _h("float32Q")),
+    ]
+    for index, (node, layer) in enumerate(zip(p.nodes, p.layers, strict=True)):
+        body += _layer_stmts(index, node, layer)
+    body.append(c.ExprStmt(c.Assign(
+        _h("model"), c.Call("MODEL_CHAIN", (_h("layers"), _define(p, "NUM_LAYERS")))
+    )))
+    for s in p.splits:
+        given = c.Member(data, s.name, arrow=True)
+        one_hot = c.Init((
+            c.Designated("items", c.Member(given, "items", arrow=True)),
+            c.Designated("labels", c.Call(f"{p.name}OneHotLabels", (given, c.Str(s.name)))),
+        ))
+        body.append(c.ExprStmt(c.Assign(_set(s.name), c.CompoundLiteral(
+            c.Type("dataset_t"), one_hot
+        ))))
+    for index, s in enumerate(p.splits):
+        batch = _define(p, "BATCH") if index == 0 else c.Int(s.batch)
+        size = c.Member(c.Member(_set(s.name), "items"), "size", arrow=True)
+        body.append(c.ExprStmt(c.Assign(_loader(s.name), c.Call("dataLoaderInit", (
+            c.Id("npyDatasetSample"), _ref(_set(s.name)), size, batch, NULL, NULL,
+            _bool(s.shuffle), _bool(True),
+        )))))
+    update = c.CompoundLiteral(c.Type("arithmetic_t"), c.Init((
+        c.Designated("type", c.Id("ARITH_FLOAT32")),
+        c.Designated("roundingMode", c.Id("HALF_AWAY")),
+    )))
+    create = c.Call("sgdMCreateOptim", (
+        _define(p, "LR"), _define(p, "MOMENTUM"), _define(p, "WEIGHT_DECAY"),
+        _ref(_h("model")), c.Id("momentumQ"), update,
+    ))
+    body += [
+        c.Comment("the optimizer clones this config per state and does not keep it"),
+        c.Var(_ptr("quantization_t"), "momentumQ", c.Call("quantizationInitFloat")),
+        c.ExprStmt(c.Assign(_h("optimizer"), create)),
+        _call("freeQuantization", c.Id("momentumQ")),
+    ]
+    return _with_body(_api(p)["Init"][1], body)
+
+
+def _loop(p: _Program):
+    eval_split = p.roles.get("eval")
+    loss = c.Init((
+        c.Designated("funcType", c.Id("CROSS_ENTROPY")),
+        c.Designated("backwardReduction", c.Id(_REDUCTIONS[p.loss["backward_reduction"]])),
+        c.Designated("classWeights", NULL),
+    ))
+    context = TrainContext(
+        prefix=p.prefix,
+        loss=loss,
+        train_loader=_loader(p.roles["train"]),
+        eval_loader=NULL if eval_split is None else _loader(eval_split),
+        reshuffle=p.splits[0].reshuffle,
+    )
+    return LOOPS[p.loop["kind"]](p.loop, context)
+
+
+def _evaluate(p: _Program) -> c.Function:
+    stats = c.Call("evaluationEpochWithMetrics", (
+        _ref(_h("model")), c.Id("CROSS_ENTROPY"), _loader(p.roles["test"]),
+        c.Id("inferenceWithLoss"), c.Id("REDUCTION_MEAN"), c.Int(0),
+    ))
+    return _with_body(_api(p)["Evaluate"][1], [c.Return(stats)])
+
+
+def _predict(p: _Program) -> c.Function:
+    scores, best, k = c.Id("scores"), c.Id("best"), c.Id("k")
+    # batchViewOf takes a non-const sample but only reads it
+    view = c.Call("batchViewOf", (_ref(c.Id("view")), c.Cast(_ptr("tensor_t"), c.Id("item"))))
+    body = [
+        c.Var(c.Type("batchView_t"), "view"),
+        c.Var(_ptr("tensor_t"), "output", c.Call("inference", (_ref(_h("model")), view))),
+        c.Var(_ptr("float", const=True), "scores",
+              c.Cast(_ptr("float", const=True), c.Member(c.Id("output"), "data", arrow=True))),
+        c.Var(c.Type("size_t"), "best", c.Int(0)),
+        c.For(
+            c.Var(c.Type("size_t"), "k", c.Int(1)),
+            c.Binary("<", k, _define(p, "NUM_CLASSES")),
+            c.Unary("++", k),
+            (c.If(c.Binary(">", c.Index(scores, k), c.Index(scores, best)),
+                  (c.ExprStmt(c.Assign(best, k)),)),),
+        ),
+        _call("freeTensor", c.Id("output")),
+        c.Return(c.Cast(c.Type("int32_t"), best)),
+    ]
+    return _with_body(_api(p)["Predict"][1], body)
+
+
+def _free(p: _Program) -> c.Function:
+    body: list[c.Stmt] = [
+        c.Comment("the layers own their parameters; the optimizer only borrowed them"),
+        _call("freeOptim", _h("optimizer")),
+    ]
+    for index in reversed(range(len(p.layers))):
+        body.append(_call(p.layers[index].free, c.Index(_h("layers"), c.Int(index))))
+    for s in reversed(p.splits):
+        body.append(_call("freeDataLoader", _loader(s.name)))
+    for s in reversed(p.splits):
+        body.append(_call("freeTensorArray", c.Member(_set(s.name), "labels")))
+    body.append(_call("freeQuantization", _h("float32Q")))
+    return _with_body(_api(p)["Free"][1], body)
+
+
+def _with_body(prototype: c.Function, body: list[c.Stmt]) -> c.Function:
+    return c.Function(prototype.ret, prototype.name, prototype.params, tuple(body))
+
+
+_SOURCE_HEADERS = (
+    "BatchView.h", "CalculateGradsSequential.h", "Common.h", "DataLoaderApi.h",
+    "InferenceApi.h", "NPYLoaderApi.h", "OptimizerApi.h", "QuantizationApi.h", "SgdApi.h",
+    "StorageApi.h", "TensorApi.h",
+)
+
+
+def _source(p: _Program) -> c.File:
+    keeps = any(layer.weight is not None for layer in p.layers)
+    headers = sorted({
+        *_SOURCE_HEADERS,
+        *(layer.header for layer in p.layers),
+        *(("LayerWeightsApi.h",) if keeps else ()),
+    })
+    train = _with_body(_api(p)["Train"][1], list(_loop(p).body))
+    return c.File((
+        c.Define("SOURCE_FILE", c.Str(p.name)),
+        c.Comment(f"Generated by odt.ir2c from the IR program {p.name}. Do not edit."),
+        c.Include(f"{p.name}.h"),  # first: the header must stand on its own
+        c.Include("stdlib.h", system=True),
+        *(c.Include(h) for h in headers),
+        *_weights(p),
+        c.Comment(
+            "The one-hot rows the C cross-entropy trains on, from a split's class indices.\n"
+            "The split is the caller's data, so every item and label is checked here."
+        ),
+        _one_hot(p),
+        _init(p),
+        train,
+        _evaluate(p),
+        _predict(p),
+        _free(p),
+    ))

@@ -252,6 +252,25 @@ def test_refuses_a_wiring_graph_finish_refuses(
         generate(ir, program)
 
 
+def _wiring(text: str) -> list[tuple[int, ...]]:
+    """The buffers each graphNode/graphMerge line wires, in node order."""
+    lines = re.findall(r"graph(?:Node|Merge)\(&graph, h->layers\[\d+\], ([^;]*)\);", text)
+    return [tuple(0 if a == "GRAPH_INPUT" else int(a) for a in args.split(", "))
+            for args in lines]
+
+
+@pytest.mark.parametrize("inputs", [(2, 3), (3, 2)])
+def test_wiring_reads_the_ir_inputs_in_order(inputs: tuple[int, int]) -> None:
+    # the merge's operand order is the IR's (fx argument order: self.conv2(x) + x reads 3, 2),
+    # never sorted: a float ADD may not care, a quantized one and its backward do
+    ir = _with_inputs(_residual_ir(), "residual", "add", inputs)
+    model = ir["residual/model"]
+    expected = [tuple(model.nodes[n].attributes["training"]["inputs"])
+                for n in model.attributes["order"]]
+    assert expected[3] == inputs
+    assert _wiring(c.render(program_files(ir, "residual")[1])) == expected
+
+
 def test_refuses_a_function_other_than_add() -> None:
     model = _residual_ir()["residual/model"]
     add = model.nodes["add"].attributes

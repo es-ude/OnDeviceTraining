@@ -10,7 +10,8 @@ directory as in examples/har_classifier/: ``<HAR_DATA_DIR>/../weights/*.npy`` an
 ``outputs/pytorch_predictions.npy`` (train_pytorch.py), ``weights_residual/*.npy`` and
 ``outputs/pytorch_residual_predictions.npy`` (train_pytorch_residual.py); a check whose outputs
 are missing skips. Every test regenerates the programs it builds under build/ir2c/, so the
-programs left there are the last test's."""
+programs left there are the last test's. The tests share build/ir2c/har/ and the examples build
+tree, so they must not run in parallel."""
 
 import os
 import re

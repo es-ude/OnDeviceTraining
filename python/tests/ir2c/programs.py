@@ -14,6 +14,12 @@ from odt.ir import Ir
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
+def _grid(n: int, offset: int, denominator: int) -> torch.Tensor:
+    """(k - offset) / denominator for k < n: fixture weights exact in float32, so the goldens'
+    bytes do not depend on how a platform computes them (torch.linspace's may fuse)."""
+    return (torch.arange(n, dtype=torch.float32) - offset) / denominator
+
+
 class Tiny(nn.Module):
     """Every HAR layer kind but MaxPool, with fixed weights so the golden does not
     depend on torch's init."""
@@ -26,9 +32,9 @@ class Tiny(nn.Module):
         self.flatten = nn.Flatten()
         self.fc = nn.Linear(3, 2)
         with torch.no_grad():
-            self.conv.weight.copy_(torch.linspace(-1.0, 1.0, 18).reshape(3, 2, 3))
+            self.conv.weight.copy_(_grid(18, 9, 8).reshape(3, 2, 3))
             self.conv.bias.copy_(torch.tensor([-0.5, 0.0, 0.5]))
-            self.fc.weight.copy_(torch.linspace(-1.0, 1.0, 6).reshape(2, 3))
+            self.fc.weight.copy_(_grid(6, 3, 4).reshape(2, 3))
             self.fc.bias.copy_(torch.tensor([0.25, -0.25]))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -48,11 +54,11 @@ class TinyResidual(nn.Module):
         self.flatten = nn.Flatten()
         self.fc = nn.Linear(3, 2)
         with torch.no_grad():
-            self.conv1.weight.copy_(torch.linspace(-1.0, 1.0, 18).reshape(3, 2, 3))
+            self.conv1.weight.copy_(_grid(18, 9, 8).reshape(3, 2, 3))
             self.conv1.bias.copy_(torch.tensor([-0.5, 0.0, 0.5]))
-            self.conv2.weight.copy_(torch.linspace(1.0, -1.0, 27).reshape(3, 3, 3))
+            self.conv2.weight.copy_(_grid(27, 13, 16).flip(0).reshape(3, 3, 3))
             self.conv2.bias.copy_(torch.tensor([0.25, 0.0, -0.25]))
-            self.fc.weight.copy_(torch.linspace(-1.0, 1.0, 6).reshape(2, 3))
+            self.fc.weight.copy_(_grid(6, 3, 4).reshape(2, 3))
             self.fc.bias.copy_(torch.tensor([0.25, -0.25]))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:

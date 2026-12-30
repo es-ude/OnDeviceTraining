@@ -1170,7 +1170,8 @@ rule that builds generated programs: `examples/ir2c/README.md`.
   wired through `ModelGraphApi`'s CSR input table); CrossEntropy over the Softmax the loss
   builder appends; SGD (momentum, weight decay) with FLOAT32 state and update math and
   `SR_HALF_AWAY` write-back; class-index labels, trained as one-hot rows; train and test
-  splits and an optional val split, with batch size, shuffle and per-epoch reshuffle.
+  splits and an optional val split, each with its batch size; only the train split may be
+  shuffled and reshuffled per epoch, val and test are read in order.
   Loop kinds `epoch` and `finetune` (stages, each with its epochs and the nodes it
   freezes on top of the model's frozen ones; between stages the model is rebuilt and the
   trained weights move over in memory). Weights `init` (the framework's init, one key per
@@ -1184,14 +1185,33 @@ rule that builds generated programs: `examples/ir2c/README.md`.
   breaks its rules (a missing or dangling reference, a loop without a test split, a value
   of the wrong type or outside the C type it becomes — a bool for a number, a batch over
   65535, an lr that is no finite float32 > 0 —, an item shape other than the model's
-  input, a program name that would clash with a framework or C library name or with
-  another program's C names, a stage that freezes every parameter layer, a quantized node
-  under a `finetune` loop, ...); the builder refuses with the same rules as early as it
+  input, a stage that freezes every parameter layer, a quantized node under a `finetune`
+  loop, an empty type name, ...); the builder refuses with the same rules as early as it
   can. `odt.ir2c` raises `Ir2cError` for a valid IR it has no C for (another node type or
   function, an attribute such as `padding_mode` other than zeros, string padding or
   `ceil_mode`, another loss, optimizer or state format, another quant kind, an init
   scheme, `drop_last=False`). Both messages start with the IR key at fault
-  (`har/model/conv2: ...`); the CLI prints it, exits 2 and writes no file.
+  (`har/model/conv2: ...`); the CLI validates before it generates, prints the message,
+  exits 2 and writes no file.
+
+  Further refusals: the first three points are `validate`'s `IrError`s (the builder applies
+  them too), the last is the builder's and its provider's alone.
+  - Shapes and wiring: a node or output shape (so also the class count) other than the
+    module attributes and inputs give, conv1d groups that do not divide the in and out
+    channels, a quantized linear on an input of rank other than 2, two nodes sharing one
+    module with parameters.
+  - Names: a program name that clashes with another program's C names, a framework or C
+    library name or a header of theirs (ignoring case); a name that is a macro or constant
+    the generated files see, or a reserved identifier (`__x`, `_X`, and any leading `_`
+    in a program name); a program whose `<P>_*` macros would equal a framework constant
+    (`step` gives `STEP_LR`).
+  - Loop and splits: a loop split of a dataset other than the program's own, an option of
+    another loop kind, a shuffled or reshuffled eval or test split.
+  - Builder only: a partly frozen layer (`UnsupportedLayerError`), parameters other than
+    weight and bias (weight_norm's `weight_g`, `weight_v`) under either weight source, a
+    `freeze` or `quantize` name whose module shares its fx name with another module,
+    `reshuffle_per_epoch=True` without shuffle, the data handle in place of one of its
+    splits, a string as `freeze` (`TypeError`).
 - **Generated C API** — `<p>.h` declares `<p>Data_t` (the caller's train/val/test
   `dataset_t`s, borrowed until Free), `<p>_t` (one instance: layers, DAG wiring, quant
   objects, optimizer, rng, loaders; caller-owned and at one address from Init to Free),

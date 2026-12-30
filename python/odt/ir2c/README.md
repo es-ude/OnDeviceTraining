@@ -26,6 +26,14 @@ p.finish().save("har.ir.json")
 `b.finetune_loop([b.stage(20), b.stage(20, freeze=("conv1", "conv2"))], ...)` trains in
 stages instead. `odt.builder.merge` puts several programs into one IR.
 
+The builder refuses what the C could not carry out as written:
+
+- a layer with only some of its parameters frozen;
+- parameters other than weight and bias (weight_norm's `weight_g`, `weight_v`);
+- a `freeze` or `quantize` name whose module shares its fx name with another module;
+- `reshuffle_per_epoch=True` without shuffle;
+- the data handle in place of one of its splits, or a string as `freeze`.
+
 ## 2. Generate
 
 ```bash
@@ -33,7 +41,15 @@ uv run -m odt.ir2c har.ir.json --out build/ir2c
 ```
 
 writes `build/ir2c/<p>/<p>.{h,c}` for each program of the IR (`--program <p>`: that one
-only), creating the directories. An IR it cannot turn into C (one `odt.ir.validate`
+only; an empty or unknown name is an error), creating the directories. The IR is
+validated before anything is generated, which refuses among others:
+
+- a stated shape that the module attributes and inputs do not give;
+- a name that would clash with a C keyword, macro, reserved identifier, framework or C
+  library name or header;
+- a shuffled eval or test split, or a loop option of another loop kind.
+
+An IR it cannot turn into C (one `odt.ir.validate`
 refuses, or one with something ir2c has no C for, such as a `MaxPool1d(2,
 ceil_mode=True)` as `pool1`) stops it with the IR key at fault, exit code 2 and no file
 written:
@@ -48,7 +64,8 @@ The generated pair compiles against the framework's headers and links the librar
 its layers use. Under `build/ir2c/` the `examples` preset picks it up: a harness
 `examples/ir2c/<p>_main.c` that loads the data, calls `<p>Init`, `<p>Train`,
 `<p>Evaluate` and `<p>Free`, gets the target `ir2c_<p>` (not built by default: name
-it). The HAR harnesses, their
+it). `ir2c_harFt` exits 1 and names the stage when a stage stops on a non-finite
+loss. The HAR harnesses, their
 knobs and the end-to-end check against the hand-written trainers are in
 [`examples/ir2c/README.md`](../../../examples/ir2c/README.md).
 

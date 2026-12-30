@@ -5,6 +5,7 @@ import math
 import re
 import subprocess
 import sys
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -970,11 +971,11 @@ _UNSHUFFLED = "ir2c evaluates on unshuffled splits only (shuffle and reshuffle_p
         # ir2c reads a loop's options by its kind: these stages would freeze nodes of an
         # epoch loop, and an empty tuple of them would stop the generator
         (_with(_graphs(), "har/loop", stages=({"epochs": 1, "freeze": ("fc",)},)),
-         "a 'epoch' loop takes no stages (a 'finetune' loop's option)"),
+         "loop kind 'epoch' takes no stages (an option of loop kind 'finetune')"),
         (_with(_graphs(), "har/loop", stages=()),
-         "a 'epoch' loop takes no stages (a 'finetune' loop's option)"),
+         "loop kind 'epoch' takes no stages (an option of loop kind 'finetune')"),
         (_with(_finetune("har"), "har/loop", epochs=2),
-         "a 'finetune' loop takes no epochs (a 'epoch' loop's option)"),
+         "loop kind 'finetune' takes no epochs (an option of loop kind 'epoch')"),
         (_evaluated_split("test", shuffle=True),
          f"test names split 'test', whose shuffle is True; {_UNSHUFFLED}"),
         (_evaluated_split("val", reshuffle_per_epoch=True),
@@ -1113,8 +1114,8 @@ def test_program_macro_clashing_with_a_framework_constant_is_refused(
 ) -> None:
     # <P>_LR would rewrite the framework's lrSchedulerType_t constant of that spelling
     assert _refused(_graphs(name)) == (
-        f"{name}/program: its C header defines {macro}, which the framework or C library "
-        "headers use already"
+        f"{name}/program: program name {name!r} would make ir2c's {name}.h define {macro}, "
+        "which the framework or C library headers use already"
     )
 
 
@@ -1166,9 +1167,24 @@ def _constant_names(header: str):
 
 
 def _assert_no_drift(found: set[str], table: frozenset[str], name: str) -> None:
-    missing, stale = sorted(found - table), sorted(table - found)
-    assert not missing, f"missing from {name}: {missing}"
-    assert not stale, f"stale in {name}: {stale}"
+    """On drift, fail with the table as the headers give it, laid out as in cnames.py, so
+    whoever added the #define, constant, typedef or header pastes it over the old one."""
+    if found == table:
+        return
+    block = textwrap.fill(
+        " ".join(sorted(found)),
+        width=88,
+        initial_indent="    ",
+        subsequent_indent="    ",
+        break_long_words=False,
+        break_on_hyphens=False,
+    )
+    pytest.fail(
+        f"{name} differs from the headers (missing: {sorted(found - table)}, stale: "
+        f"{sorted(table - found)}); replace it in python/odt/ir/cnames.py with:\n\n"
+        f'{name} = frozenset(\n    """\n{block}\n    """.split()\n)\n',
+        pytrace=False,
+    )
 
 
 @_NO_SOURCES

@@ -17,11 +17,13 @@ from torch import nn
 from elasticai.creator import ir as cir
 
 from odt import builder as b
-from odt.ir import Ir, IrError, header_names, load, validate
+from odt.ir import Ir, IrError, header_names, kinds, load, validate
+from odt.ir.shapes import MODULE_SHAPES
 from odt.ir2c import GeneratedC, Ir2cError, generate
 from odt.ir2c import ctree as c
 from odt.ir2c.__main__ import main
 from odt.ir2c.generate import program_files
+from odt.ir2c.layers import EMITTERS
 
 from .programs import (
     Tiny,
@@ -302,6 +304,13 @@ def test_unknown_node_type_error_lists_supported() -> None:
         "tiny/model/relu: IR type 'x' has no C emitter (supported: avgpool1d, conv1d, "
         "flatten, function, linear, maxpool1d, relu, softmax)"
     )
+
+
+def test_every_module_type_with_c_has_a_shape_rule() -> None:
+    # a type with an emitter but no shape rule would keep its stated shape, which sizes the
+    # C (<p>Predict's class count, a MaxPool's argmax buffer) unchecked
+    modules = EMITTERS.keys() - {"function"}
+    assert MODULE_SHAPES.keys() == kinds.MODULE_ATTRIBUTES.keys() == modules
 
 
 def _with_attribute(ir: Ir, key: str, **changes) -> Ir:

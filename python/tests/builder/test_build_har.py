@@ -244,6 +244,17 @@ def test_refuses_bad_program_name(name: str) -> None:
         b.Program(name, seed=42)
 
 
+def test_refuses_a_program_name_whose_macro_is_a_framework_constant() -> None:
+    # every program's header defines <P>_LR: STEP_LR would rewrite the framework's
+    # lrSchedulerType_t constant; refused here, not after the parts are set
+    with pytest.raises(IrError) as err:
+        b.Program("step", seed=42)
+    assert str(err.value) == (
+        "step/program: program name 'step' would make ir2c's step.h define STEP_LR, which "
+        "the framework or C library headers use already"
+    )
+
+
 def test_finish_refuses_nonfinite_keep_weight() -> None:
     module = HarModel()
     with torch.no_grad():
@@ -291,6 +302,27 @@ def test_key_index_counts_every_node_of_a_shared_module() -> None:
     )
     assert "har/model/relu_1" not in ir
     assert ir["har/model/fc"].attributes["init"]["key_index"] == 5
+
+
+class _Dilated(nn.Module):
+    """A TCN-style front: a stride-2 dilated conv, then a dilated pool whose stride is
+    neither 1 nor its window. [9, 128] -> conv [4, 62] -> pool [4, 29]."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.conv = nn.Conv1d(9, 4, kernel_size=3, stride=2, dilation=2)
+        self.pool = nn.MaxPool1d(kernel_size=3, stride=2, dilation=2)
+        self.flatten = nn.Flatten()
+        self.fc = nn.Linear(4 * 29, 6)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.fc(self.flatten(self.pool(self.conv(x))))
+
+
+def test_finish_accepts_strided_dilated_windows() -> None:
+    # validate derives each window's length with its stride and dilation: a shape rule
+    # dropping either would refuse the lengths creator states here, as for any dilated TCN
+    _har(_Dilated()).finish()
 
 
 def _program_with(loop=None, quantize=None, **data) -> b.Program:
@@ -347,8 +379,8 @@ def test_loop_refuses_the_data_handle_for_a_split(role: str) -> None:
     refs = {"train": data.train, "test": data.test} | {role: data}
     with pytest.raises(
         IrError,
-        match=f"^har/loop: {role} takes a split of har/data \\(its .train, .val, .test or "
-        f"\\.split\\(name\\)\\), not the DataHandle itself$",
+        match=f"^har/loop: {role} takes a split of har/data \\(its \\.train, \\.val, \\.test or "
+        "\\.split\\(name\\)\\), not the DataHandle itself$",
     ):
         p.loop(b.epoch_loop(epochs=1, **refs))
 
@@ -569,8 +601,9 @@ def _clash_reason(nested_first: bool, other: str, name: str) -> str:
     modules = _clash(nested_first, other)
     mine = nodes.index(name)
     return (
-        f"{name!r}, the node of module {modules[mine]}, which fx also names module "
-        f"{modules[1 - mine]} (node {nodes[1 - mine]}); rename one of the two modules"
+        f"{name!r}, the node of module {modules[mine]}, which shares its fx base name with "
+        f"module {modules[1 - mine]} (node {nodes[1 - mine]}), so another call order in "
+        "forward would swap their nodes; rename one of the two modules"
     )
 
 

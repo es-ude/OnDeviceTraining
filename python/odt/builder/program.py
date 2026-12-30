@@ -171,8 +171,9 @@ class ModelHandle:
             return None
         nodes = ", ".join(n for n, m in modules.items() if m == others[0])
         return (
-            f"{name!r}, the node of module {mine}, which fx also names module {others[0]} "
-            f"(node {nodes}); rename one of the two modules"
+            f"{name!r}, the node of module {mine}, which shares its fx base name with "
+            f"module {others[0]} (node {nodes}), so another call order in forward would "
+            "swap their nodes; rename one of the two modules"
         )
 
     def _quant_objects(self) -> dict[str, dict[str, object]]:

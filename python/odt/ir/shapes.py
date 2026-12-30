@@ -4,10 +4,12 @@ buffers it reads, for validate to hold against the shapes the IR states.
 ir2c builds each C layer from its module's attributes and wires it by ``training.inputs``,
 while the stated shapes size the rest of the generated C (the class count ``<p>Predict``
 reads, a MaxPool's argmax buffer): a hand edit of one side alone makes C that reads past a
-buffer or exits at run time. The formulas are creator's, which wrote the builder's shapes.
+buffer or exits at run time. The formulas are creator's, which wrote the builder's shapes,
+but for a linear over more than two dimensions: creator gives [N, out] for any rank, this
+pass [..., out], as the C computes it.
 """
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 
 from elasticai.creator.experimental.ir.shape_inference import (
     shapes_calculation_functions as formulas,
@@ -49,7 +51,8 @@ def check_shapes(ir: Mapping[str, DataGraph], model_key: str) -> None:
                 derived = _add(where, read) if training["odt_type"] == _ADD else None
             elif len(read) == 1:
                 module = ir[f"{model_key}/{node['implementation']}"].attributes
-                derived = _layer(where, module, read[0])
+                rule = MODULE_SHAPES.get(module["type"])  # None: a type ir2c has no C for
+                derived = None if rule is None else rule(where, module, read[0])
         stated = training["out_shape"]
         if derived is not None and derived != stated:
             given_by = "inputs" if node["type"] == "function" else "module's attributes and inputs"
@@ -92,48 +95,74 @@ def _add(where: str, read: list[Shape]) -> Shape:
     return read[0]
 
 
-def _layer(where: str, a: AttributeMapping, shape: Shape) -> Shape | None:
-    """The shape a module writes reading ``shape``, or None for one ir2c has no C for."""
-    kind = a["type"]
-    if kind in ("relu", "softmax"):
-        return shape
-    if kind == "flatten":
-        if (a["start_dim"], a["end_dim"]) != (1, -1):
-            return None
-        return formulas.flatten_output_shape(shape, 1, -1)
-    if kind == "linear":
-        return _linear(where, a, shape)
-    if kind not in ("conv1d", "maxpool1d", "avgpool1d"):
+def _same(where: str, a: AttributeMapping, shape: Shape) -> Shape:
+    return shape
+
+
+def _flatten(where: str, a: AttributeMapping, shape: Shape) -> Shape | None:
+    if (a["start_dim"], a["end_dim"]) != (1, -1):
         return None
+    return formulas.flatten_output_shape(shape, 1, -1)
+
+
+def _reads_ncl(where: str, kind: str, shape: Shape) -> None:
     if len(shape) != 3:
         raise IrError(where, f"reads {_text(shape)}; a {kind} reads [N, C, L]")
-    kernel, stride, padding = _one(a["kernel_size"]), _one(a["stride"]), a["padding"]
-    if kind == "conv1d":
-        if isinstance(padding, str):
-            return None
-        channels = a["in_channels"]
-        if shape[1] != channels:
-            raise IrError(
-                where, f"reads {_text(shape)}; a conv1d with in_channels {channels} reads "
-                       f"[N, {channels}, L]"
-            )
-        derived = formulas.conv1d_output_shape(
-            shape, a["out_channels"], kernel, stride, _one(padding), _one(a["dilation"])
-        )
-    elif kind == "maxpool1d":
-        derived = formulas.maxpool1d_output_shape(
-            shape, kernel, stride, _one(padding), _one(a["dilation"]), a["ceil_mode"]
-        )
-    else:
-        try:
-            derived = formulas.avgpool1d_output_shape(
-                shape, kernel, stride, _one(padding), a["ceil_mode"]
-            )
-        except ValueError:  # creator refuses where the others give a length below 1
-            derived = (*shape[:2], 0)
+
+
+def _windowed(where: str, kind: str, shape: Shape, derived: Shape) -> Shape:
     if derived[2] < 1:
         raise IrError(where, f"reads {_text(shape)}, shorter than its {kind} window")
     return derived
+
+
+def _conv1d(where: str, a: AttributeMapping, shape: Shape) -> Shape | None:
+    _reads_ncl(where, "conv1d", shape)
+    if isinstance(a["padding"], str):
+        return None
+    channels = a["in_channels"]
+    if shape[1] != channels:
+        raise IrError(
+            where, f"reads {_text(shape)}; a conv1d with in_channels {channels} reads "
+                   f"[N, {channels}, L]"
+        )
+    derived = formulas.conv1d_output_shape(
+        shape,
+        a["out_channels"],
+        _one(a["kernel_size"]),
+        _one(a["stride"]),
+        _one(a["padding"]),
+        _one(a["dilation"]),
+    )
+    return _windowed(where, "conv1d", shape, derived)
+
+
+def _maxpool1d(where: str, a: AttributeMapping, shape: Shape) -> Shape:
+    _reads_ncl(where, "maxpool1d", shape)
+    derived = formulas.maxpool1d_output_shape(
+        shape,
+        _one(a["kernel_size"]),
+        _one(a["stride"]),
+        _one(a["padding"]),
+        _one(a["dilation"]),
+        a["ceil_mode"],
+    )
+    return _windowed(where, "maxpool1d", shape, derived)
+
+
+def _avgpool1d(where: str, a: AttributeMapping, shape: Shape) -> Shape:
+    _reads_ncl(where, "avgpool1d", shape)
+    try:
+        derived = formulas.avgpool1d_output_shape(
+            shape,
+            _one(a["kernel_size"]),
+            _one(a["stride"]),
+            _one(a["padding"]),
+            a["ceil_mode"],
+        )
+    except ValueError:  # creator refuses where the others give a length below 1
+        derived = (*shape[:2], 0)
+    return _windowed(where, "avgpool1d", shape, derived)
 
 
 def _linear(where: str, a: AttributeMapping, shape: Shape) -> Shape:
@@ -151,5 +180,22 @@ def _linear(where: str, a: AttributeMapping, shape: Shape) -> Shape:
             f"reads {_text(shape)}; a quantized linear reads [N, {features}] (the C runs a "
             "linear over more dimensions in FLOAT32 only)",
         )
-    # the C's FLOAT32 Linear maps the last dimension of an input of any rank
+    # not creator's [N, out] for every rank: the C's FLOAT32 Linear maps the last dimension
+    # of an input of any rank, and ir2c sizes the C from these shapes; keep it when
+    # aligning with creator
     return (*shape[:-1], a["out_features"])
+
+
+# module type -> the shape its module writes reading a given shape, or None where ir2c
+# refuses the module itself. Every type with C (kinds.MODULE_ATTRIBUTES, ir2c's emitters)
+# needs a rule: without one its stated shape would size the C unchecked.
+# python/tests/ir2c ties the three tables together.
+MODULE_SHAPES: dict[str, Callable[[str, AttributeMapping, Shape], Shape | None]] = {
+    "conv1d": _conv1d,
+    "linear": _linear,
+    "maxpool1d": _maxpool1d,
+    "avgpool1d": _avgpool1d,
+    "flatten": _flatten,
+    "softmax": _same,
+    "relu": _same,
+}

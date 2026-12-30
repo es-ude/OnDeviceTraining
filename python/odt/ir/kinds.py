@@ -282,12 +282,8 @@ MODULE_ATTRIBUTES: dict[str, dict[str, Callable[[str, object], str | None]]] = {
 # framework or C library name (cnames). <p>.c's static functions (<p>OneHotLabels,
 # <p>Stage<k>) are file-local. python/tests/ir2c checks these against generated headers.
 HEADER_FUNCTIONS = ("Init", "Train", "Evaluate", "Predict", "Free")
-# the macro suffixes of every program (NUM_EDGES: a DAG's), then those of its loop kind;
-# a finetune loop adds STAGE<k>_EPOCHS per stage
-HEADER_MACROS = (
-    "NUM_CLASSES", "NUM_LAYERS", "NUM_EDGES", "SEED", "BATCH", "LR", "MOMENTUM",
-    "WEIGHT_DECAY",
-)
+# the macro suffixes of a loop kind, after those of every program (cnames.HEADER_MACROS,
+# which the program name rule checks); a finetune loop adds STAGE<k>_EPOCHS per stage
 LOOP_MACROS: dict[str, tuple[str, ...]] = {
     EPOCH_LOOP: ("EPOCHS",),
     FINETUNE_LOOP: ("NUM_STAGES", "CARRY_FLOATS"),

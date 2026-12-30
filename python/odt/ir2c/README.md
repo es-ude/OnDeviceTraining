@@ -49,7 +49,7 @@ is generated, `odt.ir.validate` checks the IR and refuses, among others:
   header of the framework or the C library;
 - a shuffled eval or test split, or a loop option of another loop kind.
 
-An IR it cannot turn into C (one `odt.ir.validate`
+An IR ir2c cannot turn into C (one `odt.ir.validate`
 refuses, or one with something ir2c has no C for, such as a `MaxPool1d(2,
 ceil_mode=True)` as `pool1`) stops it with the IR key at fault, exit code 2 and no file
 written:

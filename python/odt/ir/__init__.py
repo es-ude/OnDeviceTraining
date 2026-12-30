@@ -204,7 +204,7 @@ def header_names(ir: Ir, p: str) -> tuple[frozenset[str], frozenset[str], frozen
     program whose graphs passed the structure checks; validate refuses the clashes."""
     program = ir[f"{p}/program"].attributes
     loop = ir[program["loop"]].attributes
-    suffixes = [*kinds.HEADER_MACROS, *kinds.LOOP_MACROS.get(loop["kind"], ())]
+    suffixes = list(kinds.LOOP_MACROS.get(loop["kind"], ()))
     if loop["kind"] == kinds.FINETUNE_LOOP:
         suffixes += [f"STAGE{k}_EPOCHS" for k in range(1, len(loop["stages"]) + 1)]
     upper = p.upper()
@@ -213,17 +213,18 @@ def header_names(ir: Ir, p: str) -> tuple[frozenset[str], frozenset[str], frozen
     return (
         frozenset({p, f"{p}Data", f"{p}_t", f"{p}Data_t"})
         | {f"{p}{f}" for f in kinds.HEADER_FUNCTIONS},
-        frozenset({f"{upper}_{s}" for s in suffixes} | {f"ODT_IR2C_{upper}_H"}),
+        cnames.program_macros(p) | {f"{upper}_{s}" for s in suffixes},
         frozenset({f"{s}{f}" for s in splits for f in ("", "Set", "Loader")})
         | {f"{o}Q" for o in objects},
     )
 
 
 def _check_c_names(ir: Ir, programs: frozenset[str]) -> None:
-    """No program's macro is a name the framework or C library headers use, no two
-    programs declare one C name, and no program's macro is a field name of a header (its
-    own or another's): the headers share a translation unit with each other and with the
-    framework's."""
+    """No program's macro is a name the framework or C library headers use (the program
+    name rule has checked the macros every program defines; a loop kind's are checked
+    here), no two programs declare one C name, and no program's macro is a field name of a
+    header (its own or another's): the headers share a translation unit with each other and
+    with the framework's."""
     names = {p: header_names(ir, p) for p in programs}
     seen_by_c = cnames.FRAMEWORK_CONSTANTS | cnames.C_MACROS
     for p in sorted(programs):
@@ -359,8 +360,8 @@ def _check_values(key: str, kind: str, attributes: AttributeMapping) -> None:
             if stray := sorted(others.keys() & attributes.keys()):
                 raise IrError(
                     key,
-                    f"a {loop_kind!r} loop takes no {stray[0]} "
-                    f"(a {others[stray[0]]!r} loop's option)",
+                    f"loop kind {loop_kind!r} takes no {stray[0]} "
+                    f"(an option of loop kind {others[stray[0]]!r})",
                 )
         _check_value(
             key, "stop_on_non_finite_loss", attributes["stop_on_non_finite_loss"]

@@ -5,10 +5,10 @@ files; split and quant object names become struct fields, node names the stems o
 file-scope identifiers. Each must mean in C what ir2c means by it in the translation
 unit the generated files share with the C library and the framework headers: no keyword,
 no reserved identifier, no macro or enum constant those headers define, and for a
-program no framework typedef stem and no framework or C library header's file name.
-validate and the builder refuse a name that breaks one of these; the clashes between
-programs, and between a program's macros and these tables, are validate's
-(``odt.ir.header_names``).
+program no framework typedef stem, no framework or C library header's file name and no
+macro of every program's header that these tables hold. validate and the builder refuse
+a name that breaks one of these; the clashes between programs, and between a loop kind's
+macros and these tables, are validate's (``odt.ir.header_names``).
 """
 
 import re
@@ -30,7 +30,7 @@ _C_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
 # Stems a program name must not take against the framework (the clashes between programs
-# are kinds.HEADER_*): a stem X with a framework typedef X_t (or XData_t) or a
+# are odt.ir.header_names'): a stem X with a framework typedef X_t (or XData_t) or a
 # framework function XInit, XFree, ... (or XOneHotLabels, a static of <p>.c) would clash
 # with ir2c's <p>_t, <p>Data_t and <p>Init/Train/Evaluate/Predict/Free/OneHotLabels. Taken
 # from src/**/include/*.h with:
@@ -302,6 +302,23 @@ C_LIBRARY_HEADERS = frozenset(
 # C11 7.1.3: a name starting with __ or with _ and a capital letter is reserved for any use
 _RESERVED = re.compile(r"_[A-Z_]")
 
+# The suffixes of the macros <P>_<suffix> ir2c's <p>.h defines for every program, P being
+# the name in upper case (NUM_EDGES only for a DAG, counted for every program); a loop
+# kind adds its own (kinds.LOOP_MACROS).
+HEADER_MACROS = (
+    "NUM_CLASSES", "NUM_LAYERS", "NUM_EDGES", "SEED", "BATCH", "LR", "MOMENTUM",
+    "WEIGHT_DECAY",
+)
+
+
+def program_macros(name: str) -> frozenset[str]:
+    """The macros ir2c's ``<name>.h`` defines whatever the program holds: its
+    ``HEADER_MACROS`` and its include guard. ``program_name_problem`` holds them against
+    the framework and C library tables when the name is given, before the parts are;
+    ``odt.ir.header_names`` adds the loop kind's."""
+    upper = name.upper()
+    return frozenset({f"{upper}_{s}" for s in HEADER_MACROS} | {f"ODT_IR2C_{upper}_H"})
+
 
 def program_name_problem(name: str) -> str | None:
     """Why ``name`` cannot name a program (it prefixes every generated C symbol and
@@ -324,6 +341,11 @@ def program_name_problem(name: str) -> str | None:
         return (
             f"{name!r} would make ir2c write {name}.h, the file name of {whose} header "
             "(macOS and Windows file systems ignore case)"
+        )
+    if used := program_macros(name) & (FRAMEWORK_CONSTANTS | C_MACROS):
+        return (
+            f"{name!r} would make ir2c's {name}.h define {', '.join(sorted(used))}, which "
+            "the framework or C library headers use already"
         )
     return None
 

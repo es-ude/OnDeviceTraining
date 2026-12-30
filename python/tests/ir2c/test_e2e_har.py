@@ -268,6 +268,31 @@ def test_finetune_program_prints_the_numbers_of_train_c_finetune(tmp_path: Path)
     np.testing.assert_array_equal(np.load(gen_predictions), ref_predictions)
 
 
+def test_finetune_harness_reports_a_stop_in_stage_1(tmp_path: Path) -> None:
+    # a NaN item makes stage 1's first epoch loss non-finite, so harFtTrain returns before
+    # stage 2: what the model holds then is no stage-2 result to print or predict with
+    _generate(tmp_path, "harFt", "--weights", "init", "--epochs", "2")
+    _build("ir2c_harFt")
+    data = tmp_path / "data"
+    data.mkdir()
+    rng = np.random.default_rng(0)
+    for split, n in {"train": 64, "val": 4, "test": 4}.items():  # one train batch of 64
+        items = rng.standard_normal((n, 9, 128)).astype(np.float32)
+        if split == "train":
+            items[0, 0, 0] = np.nan
+        np.save(data / f"{split}_x.npy", items)
+        np.save(data / f"{split}_y.npy", np.arange(n, dtype=np.int32) % 6)
+    predictions = tmp_path / "predictions.npy"
+    process = _start(BIN_DIR / "ir2c/ir2c_harFt", tmp_path, data, PREDICT_OUT=str(predictions))
+    out, err = process.communicate(timeout=60)
+
+    assert process.returncode == 1, f"{out}\n{err}"
+    assert "harFtTrain stopped in stage 1 on a non-finite loss" in err
+    assert [e[:2] for e in STAGE_EPOCH_LINE.findall(out)] == [("1", "0")]
+    assert STAGE_LINE.findall(out) == []
+    assert not predictions.exists()
+
+
 def test_sym_conv2_program_trains_to_a_finite_loss(tmp_path: Path) -> None:
     # conv2 alone at SYM 8 (no hand-written trainer quantizes one layer)
     _generate(tmp_path, "har", "--weights", "init", "--epochs", "2", "--quantize", "conv2")

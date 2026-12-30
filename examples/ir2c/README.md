@@ -64,7 +64,9 @@ wall time). Knobs:
 `ir2c_harFt` (`harFt_main.c`) trains both stages of `harFt` and prints
 `train_c_finetune.c`'s `stage<k> epoch ...` and `STAGE<k> test_loss=...
 test_acc=...` lines (without the wall time, without its `FREEZE` memory
-figures); `PREDICT_OUT` writes the stage-2 predictions.
+figures); `PREDICT_OUT` writes the stage-2 predictions. A stage stopped on a
+non-finite loss ends the run: the harness names that stage on stderr and exits 1,
+with no later `STAGE<k>` line and no predictions.
 
 A program gets the target `ir2c_<p>` only when both `build/ir2c/<p>/<p>.c` and
 `examples/ir2c/<p>_main.c` exist; without generated code the `examples` preset
@@ -88,6 +90,8 @@ program named `two` or `alt` gets no target of its own (configure warns):
   `train_c_har_classifier_finetune` with `STAGE1_EPOCHS=2 STAGE2_EPOCHS=2`, from
   the same build; their predicted classes of all test items are equal, since
   4-place numbers can hide a difference;
+- `ir2c_harFt` on random splits with one NaN train item stops in stage 1: it
+  exits 1 naming that stage, without a `STAGE<k>` line or predictions;
 - the all-GEMM SYM program (`--quantize conv1 conv2 conv3 fc --no-reshuffle`)
   prints the same lines as `train_c_har_classifier_sym` with `EPOCHS=2 SEED=42
   SYM_BITS=8` (that trainer writes no predictions), and `--quantize conv2` alone

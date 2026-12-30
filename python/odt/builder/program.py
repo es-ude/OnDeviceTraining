@@ -34,9 +34,13 @@ _KEEP_PARAMS = ("weight", "bias")  # what layerLoadWeights writes
 
 
 def _fx_name(path: str) -> str:
-    """The name torch.fx gives the first node of the module at ``path``: its snake_case
-    (a lower letter followed by an upper one gets a ``_``, then lower case) with every run
-    of non-identifier characters as ``_``. Mirrors fx's private naming rule."""
+    """The base name torch.fx derives from the module path ``path``: its snake_case (a
+    lower letter followed by an upper one gets a ``_``, then lower case) with every run of
+    non-identifier characters as ``_``. Fit for telling whether fx gives two modules the
+    same base name, whose nodes then get it and a ``_<n>`` suffix in trace order; not a
+    node's name, which fx also suffixes when the base name is a Python builtin (module
+    ``filter``: node ``filter_1`` or later) and prefixes with ``_`` when it starts with a
+    digit (a root Sequential's child ``0``: node ``_0``)."""
     return re.sub(r"[^0-9a-zA-Z_]+", "_", re.sub(r"(?<=[a-z])([A-Z])", r"_\1", path).lower())
 
 
@@ -147,17 +151,23 @@ class ModelHandle:
     def _path_clash(self, name: str) -> str | None:
         """Why the node ``name`` may not be the module the caller means, or None. fx names a
         node after its module's path (camelCase to snake_case, dots to underscores) and
-        numbers a repeat: with self.block.conv next to self.block_conv or self.blockConv, the
-        node block_conv is whichever of the two was traced first. So a node name fx would
-        give another module is refused."""
+        numbers a repeat: with self.block.conv next to self.block_conv or self.blockConv,
+        the node block_conv is whichever of the two was traced first and block_conv_1 the
+        other. So a node is refused when another module has its name as base name, or the
+        same base name as its own module: reordering forward would hand it to that one.
+        Base names are ``_fx_name``'s, so a module named after a Python builtin (``filter``,
+        whose nodes fx numbers from ``_1``) next to one named ``filter_1`` goes unseen."""
         modules = {
             n: self._graph.nodes[n].attributes["implementation"]
             for n in self._order
             if self._graph.nodes[n].type != "function"
         }
         mine = modules.get(name)
-        others = sorted({m for m in modules.values() if m != mine and _fx_name(m) == name})
-        if mine is None or not others:
+        if mine is None:
+            return None
+        bases = (name, _fx_name(mine))
+        others = sorted({m for m in modules.values() if m != mine and _fx_name(m) in bases})
+        if not others:
             return None
         nodes = ", ".join(n for n, m in modules.items() if m == others[0])
         return (
@@ -290,9 +300,10 @@ class _Data:
 class Program:
     """One training program: a model, its data, loss, optimizer and loop.
 
-    ``name`` prefixes every IR key and every generated C symbol, so it must be a
-    C identifier that is no C keyword. Each part is set once; ``finish`` writes
-    the graphs with every default spelled out and validates them.
+    ``name`` prefixes every IR key and every generated C symbol and names the
+    generated files, so it must pass ``odt.ir.cnames.program_name_problem``. Each
+    part is set once; ``finish`` writes the graphs with every default spelled out
+    and validates them.
     """
 
     def __init__(self, name: str, seed: int) -> None:
@@ -364,11 +375,12 @@ class Program:
         spec: DatasetSpec,
         batch: int,
         shuffle: bool = True,
-        reshuffle_per_epoch: bool = True,
+        reshuffle_per_epoch: bool | None = None,
     ) -> DataHandle:
         """``batch``, ``shuffle`` and the per-epoch reshuffle apply to the split the
         loop trains on; every other split is read one item at a time, in order.
-        Every split drops a short last batch (``dropLast``), as train_c.c does."""
+        Every split drops a short last batch (``dropLast``), as train_c.c does.
+        ``reshuffle_per_epoch`` defaults to ``shuffle``; True needs ``shuffle``."""
         where = self._key("data")
         self._once("data", self._data)
         _refuse(where, "item_shape", spec.item_shape)
@@ -381,11 +393,16 @@ class Program:
                 raise IrError(where, f"split name {problem}")
         _refuse(where, "batch", batch)
         _refuse(where, "shuffle", shuffle)
+        if reshuffle_per_epoch is None:
+            reshuffle_per_epoch = shuffle
         _refuse(where, "reshuffle_per_epoch", reshuffle_per_epoch)
-        # reshuffling an unshuffled loader is meaningless; the default must not
-        # turn a plain shuffle=False into a contradiction
-        reshuffle = shuffle and reshuffle_per_epoch
-        self._data = _Data(spec, batch, shuffle, reshuffle)
+        if reshuffle_per_epoch and not shuffle:
+            raise IrError(
+                where,
+                "reshuffle_per_epoch True needs shuffle True: an unshuffled split keeps its "
+                "order every epoch",
+            )
+        self._data = _Data(spec, batch, shuffle, reshuffle_per_epoch)
         return DataHandle(where, spec.splits)
 
     def _check_model(self, where: str, model: "ModelHandle") -> None:
@@ -426,6 +443,14 @@ class Program:
         model at ``finish``."""
         where = self._key("loop")
         self._once("loop", self._loop)
+        for role in ("train", "eval", "test"):
+            # train=data is the easy slip: the handle names the dataset, a loop its splits
+            if isinstance(ref := getattr(spec, role), DataHandle):
+                raise IrError(
+                    where,
+                    f"{role} takes a split of {ref.key} (its .train, .val, .test or "
+                    ".split(name)), not the DataHandle itself",
+                )
         if isinstance(spec, EpochLoopSpec):
             _refuse(where, "epochs", spec.epochs)
         else:

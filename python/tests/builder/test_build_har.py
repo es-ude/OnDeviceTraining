@@ -324,6 +324,35 @@ def test_no_reshuffle_without_shuffle() -> None:
     assert (train["shuffle"], train["reshuffle_per_epoch"]) == (False, False)
 
 
+def test_data_refuses_an_explicit_reshuffle_without_shuffle() -> None:
+    # the default follows shuffle; an explicit True asks for what the loader cannot do
+    p = b.Program("har", seed=42)
+    with pytest.raises(
+        IrError,
+        match="^har/data: reshuffle_per_epoch True needs shuffle True: an unshuffled split "
+        "keeps its order every epoch$",
+    ):
+        p.data(
+            b.dataset(item_shape=(9, 128), labels=b.class_index(6)),
+            batch=64,
+            shuffle=False,
+            reshuffle_per_epoch=True,
+        )
+
+
+@pytest.mark.parametrize("role", ["train", "eval", "test"])
+def test_loop_refuses_the_data_handle_for_a_split(role: str) -> None:
+    p = b.Program("har", seed=42)
+    data = p.data(b.dataset(item_shape=(9, 128), labels=b.class_index(6)), batch=64)
+    refs = {"train": data.train, "test": data.test} | {role: data}
+    with pytest.raises(
+        IrError,
+        match=f"^har/loop: {role} takes a split of har/data \\(its .train, .val, .test or "
+        f"\\.split\\(name\\)\\), not the DataHandle itself$",
+    ):
+        p.loop(b.epoch_loop(epochs=1, **refs))
+
+
 def _finetune(freeze: tuple[str, ...] = ("conv1", "conv2", "conv3")):
     """train_c_finetune.c's two stages: the whole model, then the head with the convs frozen."""
     return lambda d: b.finetune_loop(
@@ -402,9 +431,10 @@ def test_loops_take_a_test_split() -> None:
         b.finetune_loop([b.stage(epochs=1)], train="har/data:train")
 
 
-def test_stage_refuses_a_string_freeze() -> None:
+@pytest.mark.parametrize("make", [b.stage, b.StageSpec])
+def test_stage_refuses_a_string_freeze(make) -> None:
     with pytest.raises(TypeError, match="not the string 'conv1'"):
-        b.stage(epochs=2, freeze="conv1")
+        make(epochs=2, freeze="conv1")
 
 
 
@@ -523,41 +553,47 @@ def _clash(nested_first: bool, other: str) -> tuple[str, str]:
 
 
 _CLASH_CASES = pytest.mark.parametrize(
-    ("nested_first", "other"),
-    [(n, o) for o in ("block_conv", "blockConv") for n in (True, False)],
+    ("nested_first", "other", "name"),
+    [
+        (n, o, name)
+        for o in ("block_conv", "blockConv")
+        for n in (True, False)
+        for name in ("block_conv", "block_conv_1")
+    ],
 )
 
 
+def _clash_reason(nested_first: bool, other: str, name: str) -> str:
+    """Why ``name`` is refused: in the other trace order it would be the other module's node."""
+    nodes = ("block_conv", "block_conv_1")
+    modules = _clash(nested_first, other)
+    mine = nodes.index(name)
+    return (
+        f"{name!r}, the node of module {modules[mine]}, which fx also names module "
+        f"{modules[1 - mine]} (node {nodes[1 - mine]}); rename one of the two modules"
+    )
+
+
 @_CLASH_CASES
-def test_quantize_refuses_a_node_name_fx_gives_two_modules(nested_first: bool, other: str) -> None:
-    # 'block_conv' reads as either module: whichever was traced first is the node
+def test_quantize_refuses_a_node_name_fx_gives_two_modules(
+    nested_first: bool, other: str, name: str
+) -> None:
+    # either node name reads as either module: which one it is depends on the trace order,
+    # so reordering forward would move the setting to the other module without a word
     _, net = _clash_program(nested_first, other)
-    mine, theirs = _clash(nested_first, other)
-    reason = (
-        f"quantize names 'block_conv', the node of module {mine}, which fx also names "
-        f"module {theirs} (node block_conv_1); rename one of the two modules"
-    )
     with pytest.raises(IrError) as err:
-        net.quantize({"block_conv": b.sym(8)})
-    assert str(err.value) == f"har/model/block_conv: {reason}"
-
-
-@_CLASH_CASES
-def test_freeze_refuses_a_node_name_fx_gives_two_modules(nested_first: bool, other: str) -> None:
-    mine, theirs = _clash(nested_first, other)
-    with pytest.raises(IrError) as err:
-        _clash_program(nested_first, other, freeze=("block_conv",))[0].finish()
+        net.quantize({name: b.sym(8)})
     assert str(err.value) == (
-        f"har/loop: stage 2 freezes 'block_conv', the node of module {mine}, which fx also "
-        f"names module {theirs} (node block_conv_1); rename one of the two modules"
+        f"har/model/{name}: quantize names {_clash_reason(nested_first, other, name)}"
     )
 
 
 @_CLASH_CASES
-def test_an_unambiguous_node_name_names_its_module(nested_first: bool, other: str) -> None:
-    # fx names no module block_conv_1 up front: it names one module whichever was traced first
-    ir = _clash_program(nested_first, other, freeze=("block_conv_1",))[0].finish()
-    assert ir["har/model"].nodes["block_conv_1"].attributes["implementation"] == (
-        _clash(nested_first, other)[1]
+def test_freeze_refuses_a_node_name_fx_gives_two_modules(
+    nested_first: bool, other: str, name: str
+) -> None:
+    with pytest.raises(IrError) as err:
+        _clash_program(nested_first, other, freeze=(name,))[0].finish()
+    assert str(err.value) == (
+        f"har/loop: stage 2 freezes {_clash_reason(nested_first, other, name)}"
     )
-

@@ -1,6 +1,8 @@
-"""The part specs a program is assembled from. The factories only record what the
-user asked for; ``Program`` checks a spec when it is handed over, where the
-program's keys are known for the error message."""
+"""The part specs a program is assembled from. The factories record what the user
+asked for, with every sequence argument turned into a tuple (a non-sequence fails
+there with Python's TypeError); a stage refuses a string ``freeze``, which would
+turn into one node name per letter. Every other check is ``Program``'s, when a
+spec is handed over, where the program's keys are known for the error message."""
 
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -51,6 +53,14 @@ class EpochLoopSpec:
 class StageSpec:
     epochs: int
     freeze: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if isinstance(self.freeze, str):
+            # tuple("conv1") would freeze the nodes 'c', 'o', ...
+            raise TypeError(
+                f"freeze takes a tuple of node names, not the string {self.freeze!r}"
+            )
+        object.__setattr__(self, "freeze", tuple(self.freeze))
 
 
 @dataclass(frozen=True)
@@ -133,10 +143,7 @@ def stage(epochs: int, freeze: tuple[str, ...] = ()) -> StageSpec:
     """One stage of a finetune loop: ``epochs`` over the model with the nodes named in
     ``freeze`` (node names such as ``"conv1"``) built frozen; a node frozen in the
     PyTorch model (no parameter requires grad) stays frozen in every stage."""
-    if isinstance(freeze, str):
-        # tuple("conv1") would freeze the nodes 'c', 'o', ...
-        raise TypeError(f"freeze takes a tuple of node names, not the string {freeze!r}")
-    return StageSpec(epochs, tuple(freeze))
+    return StageSpec(epochs, freeze)
 
 
 def finetune_loop(

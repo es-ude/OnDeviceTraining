@@ -757,8 +757,18 @@ def test_program_named_like_a_framework_header_is_refused(name: str) -> None:
         assert f"{name}.h" in message
 
 
+@pytest.mark.parametrize("name", ["stdio", "Math", "limits"])
+def test_program_named_like_a_c_library_header_is_refused(name: str) -> None:
+    # -I directories come before the system ones for <...> includes too: the generated
+    # stdio.h would stand in for <stdio.h> in every framework header
+    assert _refused(_graphs(name)) == (
+        f"{name}/program: program name {name!r} would make ir2c write {name}.h, the file "
+        "name of a C standard library header (macOS and Windows file systems ignore case)"
+    )
+
+
 @pytest.mark.parametrize("name", ["har", "HAR", "kws", "net1"])
-def test_program_named_unlike_any_framework_header_is_accepted(name: str) -> None:
+def test_program_named_unlike_any_header_is_accepted(name: str) -> None:
     validate(Ir(_graphs(name)))
 
 
@@ -771,6 +781,9 @@ _MACRO = "is a C library or compiler macro; the generated C would expand it"
         # a split is a field of <p>Data_t: UINT32_MAX would become 4294967295U there
         (_split_named("har", "UINT32_MAX"), f"har/data: split name 'UINT32_MAX' {_MACRO}"),
         (_split_named("har", "EOF"), f"har/data: split name 'EOF' {_MACRO}"),
+        # C23 macros: gcc 15 compiles C23 by default
+        (_split_named("har", "UINT32_WIDTH"), f"har/data: split name 'UINT32_WIDTH' {_MACRO}"),
+        (_split_named("har", "BOOL_MAX"), f"har/data: split name 'BOOL_MAX' {_MACRO}"),
         (_quantized(objects={"sym8": _SYM8, "NULL": _SYM8}),
          f"har/quant: object name 'NULL' {_MACRO}"),
         (_renamed_fc("stdin"), f"har/model/stdin: node name 'stdin' {_MACRO}"),
@@ -781,8 +794,8 @@ _MACRO = "is a C library or compiler macro; the generated C would expand it"
          "har/data: split name 'MODEL_MAX_ARITY' is a framework macro or enum constant, "
          "which the generated C sees"),
     ],
-    ids=["split-limit", "split-eof", "object-null", "node-stream", "program-predefined",
-         "split-framework-macro"],
+    ids=["split-limit", "split-eof", "split-c23-width", "split-c23-limit", "object-null",
+         "node-stream", "program-predefined", "split-framework-macro"],
 )
 def test_names_that_are_macros_are_refused(graphs, reason: str) -> None:
     assert _refused(graphs) == reason

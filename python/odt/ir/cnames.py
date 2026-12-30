@@ -5,9 +5,10 @@ files; split and quant object names become struct fields, node names the stems o
 file-scope identifiers. Each must mean in C what ir2c means by it in the translation
 unit the generated files share with the C library and the framework headers: no keyword,
 no reserved identifier, no macro or enum constant those headers define, and for a
-program no framework typedef stem and no framework header's file name. validate and the
-builder refuse a name that breaks one of these; the clashes between programs, and
-between a program's macros and these tables, are validate's (``odt.ir.header_names``).
+program no framework typedef stem and no framework or C library header's file name.
+validate and the builder refuse a name that breaks one of these; the clashes between
+programs, and between a program's macros and these tables, are validate's
+(``odt.ir.header_names``).
 """
 
 import re
@@ -226,10 +227,13 @@ FRAMEWORK_CONSTANTS = frozenset(
     """.split()
 )
 
-# The object-like macros C17 defines in the headers the generated files and the framework
-# headers include, by header: NULL (stddef, string, stdlib, stdio), then stdbool, stdint,
-# stdlib, stdio, math, limits; last linux and unix, which gcc predefines in its GNU
-# modes, its default ones.
+# The object-like macros C17 and C23 define in the headers the generated files and the
+# framework headers include; no C standard is pinned, and gcc 15 defaults to C23. By
+# header: NULL (stddef, string, stdlib, stdio), then C17's stdbool, stdint, stdlib, stdio,
+# math, limits, then C23's additions to stdint, stdlib, math (core 7.12, Annex H's
+# interchange-type names need a feature macro), limits; last linux and unix, which gcc
+# predefines in its GNU modes, its default ones. C23's other additions to these headers
+# are reserved names (__STDC_VERSION_STDIO_H__, _PRINTF_NAN_LEN_MAX).
 # Object-like only: a function-like macro (isnan, offsetof) expands only before a (, and
 # no IR name is followed by one in the generated C.
 C_MACROS = frozenset(
@@ -256,7 +260,42 @@ C_MACROS = frozenset(
     CHAR_BIT SCHAR_MIN SCHAR_MAX UCHAR_MAX CHAR_MIN CHAR_MAX MB_LEN_MAX
     SHRT_MIN SHRT_MAX USHRT_MAX INT_MIN INT_MAX UINT_MAX LONG_MIN LONG_MAX ULONG_MAX
     LLONG_MIN LLONG_MAX ULLONG_MAX
+    INT8_WIDTH INT16_WIDTH INT32_WIDTH INT64_WIDTH
+    UINT8_WIDTH UINT16_WIDTH UINT32_WIDTH UINT64_WIDTH
+    INT_LEAST8_WIDTH INT_LEAST16_WIDTH INT_LEAST32_WIDTH INT_LEAST64_WIDTH
+    UINT_LEAST8_WIDTH UINT_LEAST16_WIDTH UINT_LEAST32_WIDTH UINT_LEAST64_WIDTH
+    INT_FAST8_WIDTH INT_FAST16_WIDTH INT_FAST32_WIDTH INT_FAST64_WIDTH
+    UINT_FAST8_WIDTH UINT_FAST16_WIDTH UINT_FAST32_WIDTH UINT_FAST64_WIDTH
+    INTPTR_WIDTH UINTPTR_WIDTH INTMAX_WIDTH UINTMAX_WIDTH PTRDIFF_WIDTH
+    SIG_ATOMIC_WIDTH SIZE_WIDTH WCHAR_WIDTH WINT_WIDTH
+    ONCE_FLAG_INIT
+    FP_INT_UPWARD FP_INT_DOWNWARD FP_INT_TOWARDZERO FP_INT_TONEARESTFROMZERO
+    FP_INT_TONEAREST FP_LLOGB0 FP_LLOGBNAN
+    DEC_INFINITY DEC_NAN HUGE_VAL_D32 HUGE_VAL_D64 HUGE_VAL_D128
+    FP_FAST_FMAD32 FP_FAST_FMAD64 FP_FAST_FMAD128
+    FP_FAST_FADD FP_FAST_FADDL FP_FAST_DADDL FP_FAST_FSUB FP_FAST_FSUBL FP_FAST_DSUBL
+    FP_FAST_FMUL FP_FAST_FMULL FP_FAST_DMULL FP_FAST_FDIV FP_FAST_FDIVL FP_FAST_DDIVL
+    FP_FAST_FFMA FP_FAST_FFMAL FP_FAST_DFMAL FP_FAST_FSQRT FP_FAST_FSQRTL FP_FAST_DSQRTL
+    FP_FAST_D32ADDD64 FP_FAST_D32ADDD128 FP_FAST_D64ADDD128
+    FP_FAST_D32SUBD64 FP_FAST_D32SUBD128 FP_FAST_D64SUBD128
+    FP_FAST_D32MULD64 FP_FAST_D32MULD128 FP_FAST_D64MULD128
+    FP_FAST_D32DIVD64 FP_FAST_D32DIVD128 FP_FAST_D64DIVD128
+    FP_FAST_D32FMAD64 FP_FAST_D32FMAD128 FP_FAST_D64FMAD128
+    FP_FAST_D32SQRTD64 FP_FAST_D32SQRTD128 FP_FAST_D64SQRTD128
+    BOOL_MAX BOOL_WIDTH CHAR_WIDTH SCHAR_WIDTH UCHAR_WIDTH SHRT_WIDTH USHRT_WIDTH
+    INT_WIDTH UINT_WIDTH LONG_WIDTH ULONG_WIDTH LLONG_WIDTH ULLONG_WIDTH BITINT_MAXWIDTH
     linux unix
+    """.split()
+)
+
+# Every C17 and C23 standard header, without .h, compared like FRAMEWORK_HEADERS: -I
+# directories are searched before the system ones for <...> includes too, so ir2c's
+# <p>.h would stand in for the library header in every file, the framework's included.
+C_LIBRARY_HEADERS = frozenset(
+    """
+    assert complex ctype errno fenv float inttypes iso646 limits locale math setjmp
+    signal stdalign stdarg stdatomic stdbit stdbool stdckdint stddef stdint stdio stdlib
+    stdnoreturn string tgmath threads time uchar wchar wctype
     """.split()
 )
 
@@ -279,9 +318,11 @@ def program_name_problem(name: str) -> str | None:
             f"{name!r} would make ir2c's {name}_t or {name}Init clash with a C framework "
             "or library name"
         )
-    if name.lower() in FRAMEWORK_HEADERS:
+    lower = name.lower()
+    if lower in FRAMEWORK_HEADERS or lower in C_LIBRARY_HEADERS:
+        whose = "a framework" if lower in FRAMEWORK_HEADERS else "a C standard library"
         return (
-            f"{name!r} would make ir2c write {name}.h, the file name of a framework header "
+            f"{name!r} would make ir2c write {name}.h, the file name of {whose} header "
             "(macOS and Windows file systems ignore case)"
         )
     return None
@@ -295,8 +336,8 @@ def c_name_problem(name: str) -> str | None:
         return f"{name!r} is a C keyword"
     if _RESERVED.match(name):
         return (
-            f"{name!r} is a reserved identifier (C reserves names starting with __ or with _ "
-            "and a capital letter)"
+            f"{name!r} is a reserved identifier (C reserves names starting with __ or "
+            "with _ and a capital letter)"
         )
     if name in C_MACROS:
         return f"{name!r} is a C library or compiler macro; the generated C would expand it"

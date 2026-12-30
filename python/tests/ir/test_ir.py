@@ -811,6 +811,25 @@ def _shared_conv() -> dict:
     return graphs | {"har/model": model.add_node("conv2", node)}
 
 
+def _decoy_loss(classes: int) -> dict:
+    """har's loss part moved to har/decoy/loss, the module of the node n, typed 'loss', of
+    an unreferenced model har/decoy; the labels have ``classes`` classes."""
+    graphs = _graphs()
+    graphs["har/decoy"] = _graph(
+        nodes=(
+            ("x", {"type": "input", "training": _training((1, 4))}),
+            ("n", {"type": "loss", "implementation": "loss", "training": _training((1, 4), 0)}),
+        ),
+        edges=(("x", "n", {"shape": (1, 4)}),),
+        type="module",
+        order=("n",),
+    )
+    graphs["har/decoy/loss"] = graphs.pop("har/loss")
+    graphs = _with(graphs, "har/program", loss="har/decoy/loss")
+    labels = {"given": "class_index", "as": "class_index", "classes": classes}
+    return _with(graphs, "har/data", labels=labels)
+
+
 _GIVE = "which its module's attributes and inputs give"
 
 
@@ -855,10 +874,15 @@ _GIVE = "which its module's attributes and inputs give"
         (_shared_conv(),
          "har/model: node 'conv2' names module 'conv1', as node 'conv1' does; a module "
          "with parameters must be called once (weight sharing is not supported)"),
+        # a loss part that is also a module escapes the loss checks: <p>Predict would read
+        # 100 scores from the model's 2
+        (_decoy_loss(100),
+         "har/decoy: node 'n' has type 'loss', which is a part kind; a model's module "
+         "cannot be a program part"),
     ],
     ids=["out-features", "stale-out-shape", "output-edge", "in-features", "in-channels",
          "maxpool-rank", "conv-too-short", "avgpool-too-short", "add-operands",
-         "add-out-shape", "quantized-linear-rank", "shared-module"],
+         "add-out-shape", "quantized-linear-rank", "shared-module", "part-as-module"],
 )
 def test_validate_refuses_a_shape_the_modules_do_not_give(graphs, reason: str) -> None:
     # ir2c builds each layer from its module's attributes and sizes the rest of the C from
@@ -1205,8 +1229,12 @@ _PLATFORM_MACRO = (
          f"har/model/LITTLE_ENDIAN: node name 'LITTLE_ENDIAN' {_PLATFORM_MACRO}"),
         # newlib defines quad as quad_t: the macro rule speaks before the typedef rule
         (_graphs("quad"), f"quad/program: program name 'quad' {_PLATFORM_MACRO}"),
+        # the field <o>Q ir2c names after a quant object: macOS defines SI_MESGQ
+        (_quantized(objects={"sym8": _SYM8, "SI_MESG": _SYM8}),
+         "har/quant: object name 'SI_MESG' would make ir2c's struct field SI_MESGQ, a macro "
+         "or enum constant of the framework or C library headers"),
     ],
-    ids=["split", "node", "program"],
+    ids=["split", "node", "program", "object-field"],
 )
 def test_names_that_are_platform_macros_are_refused(graphs, reason: str) -> None:
     assert _refused(graphs) == reason

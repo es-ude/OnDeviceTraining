@@ -1202,13 +1202,15 @@ rule that builds generated programs: `examples/ir2c/README.md`.
   - Shapes and wiring: a node or output shape (so also the class count) other than the
     module attributes and inputs give, conv1d groups that do not divide the in and out
     channels, a quantized linear on an input of rank other than 2, two nodes sharing one
-    module with parameters.
+    module with parameters, a node typed as a program part (`loss`: its module would double
+    as a loss part the program can name).
   - Names: a program name that clashes with another program's C names, a framework or C
     library name or a header of theirs (ignoring case), counting the typedefs, struct tags
     and headers the C library headers declare in the compilers' default modes on glibc,
     macOS or newlib (`id` gives `id_t`; `timeval`, `features`); a name that is a macro or
-    constant the generated files see, those platform macros included (`M_PI`), or a
-    reserved identifier (`__x`, `_X`, `_` alone, and any leading `_` in a program name); a
+    constant the generated files see, those platform macros included (`M_PI`), or whose
+    struct field is one (the quant object `SI_MESG` gives `SI_MESGQ`), or a reserved
+    identifier (`__x`, `_X`, `_` alone, and any leading `_` in a program name); a
     program whose `<P>_*` macros would equal a framework constant (`step` gives
     `STEP_LR`).
   - Loop and splits: a loop split of a dataset other than the program's own, an option of

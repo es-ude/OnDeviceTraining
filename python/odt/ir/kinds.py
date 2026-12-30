@@ -278,9 +278,10 @@ MODULE_ATTRIBUTES: dict[str, dict[str, Callable[[str, object], str | None]]] = {
 # struct fields named after the data's splits (<s>, <s>Set, <s>Loader) and the quant
 # objects (<o>Q). Programs share a binary, and their headers a translation unit with
 # each other and the framework's, so validate refuses two programs that declare one
-# name, a macro of one program that is a field name in a header, and a macro that is a
-# framework or C library name (cnames). <p>.c's static functions (<p>OneHotLabels,
-# <p>Stage<k>) are file-local. python/tests/ir2c checks these against generated headers.
+# name, a macro of one program that is a field name in a header, and a macro or field
+# name that is a framework or C library name (cnames). <p>.c's static functions
+# (<p>OneHotLabels, <p>Stage<k>) are file-local. python/tests/ir2c checks these against
+# generated headers.
 HEADER_FUNCTIONS = ("Init", "Train", "Evaluate", "Predict", "Free")
 # the macro suffixes of a loop kind, after those of every program (cnames.HEADER_MACROS,
 # which the program name rule checks); a finetune loop adds STAGE<k>_EPOCHS per stage

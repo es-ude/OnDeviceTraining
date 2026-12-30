@@ -208,23 +208,36 @@ def header_names(ir: Ir, p: str) -> tuple[frozenset[str], frozenset[str], frozen
     if loop["kind"] == kinds.FINETUNE_LOOP:
         suffixes += [f"STAGE{k}_EPOCHS" for k in range(1, len(loop["stages"]) + 1)]
     upper = p.upper()
-    splits = ir[program["data"]].attributes["splits"]
-    objects = ir[program["quant"]].attributes["objects"]
     return (
         frozenset({p, f"{p}Data", f"{p}_t", f"{p}Data_t"})
         | {f"{p}{f}" for f in kinds.HEADER_FUNCTIONS},
         cnames.program_macros(p) | {f"{upper}_{s}" for s in suffixes},
-        frozenset({f"{s}{f}" for s in splits for f in ("", "Set", "Loader")})
-        | {f"{o}Q" for o in objects},
+        frozenset(_header_fields(ir, p)),
     )
 
 
+def _header_fields(ir: Ir, p: str) -> dict[str, tuple[str, str]]:
+    """The struct field names of ``<p>.h`` the IR picks (``<s>``, ``<s>Set`` and
+    ``<s>Loader`` per split, ``<o>Q`` per quant object), each with the key of the part that
+    names it and what names it, for a message."""
+    program = ir[f"{p}/program"].attributes
+    data, quant = program["data"], program["quant"]
+    fields = {}
+    for s in sorted(ir[data].attributes["splits"]):
+        for suffix in ("", "Set", "Loader"):
+            fields[f"{s}{suffix}"] = (data, f"split name {s!r}")
+    for o in sorted(ir[quant].attributes["objects"]):
+        fields[f"{o}Q"] = (quant, f"object name {o!r}")
+    return fields
+
+
 def _check_c_names(ir: Ir, programs: frozenset[str]) -> None:
-    """No program's macro is a name the framework or C library headers use (the program
-    name rule has checked the macros every program defines; a loop kind's are checked
-    here), no two programs declare one C name, and no program's macro is a field name of a
-    header (its own or another's): the headers share a translation unit with each other and
-    with the framework's."""
+    """No program's macro or struct field is a name the framework or C library headers use
+    (the program name rule has checked the macros every program defines and the name rule
+    each split and object name; a loop kind's macros and the fields built from those names
+    are checked here), no two programs declare one C name, and no program's macro is a
+    field name of a header (its own or another's): the headers share a translation unit
+    with each other and with the framework's."""
     names = {p: header_names(ir, p) for p in programs}
     for p in sorted(programs):
         if used := names[p][1] & cnames.SEEN_MACROS:
@@ -233,6 +246,13 @@ def _check_c_names(ir: Ir, programs: frozenset[str]) -> None:
                 f"its C header defines {', '.join(sorted(used))}, which the framework or "
                 "C library headers use already",
             )
+        for field, (key, what) in _header_fields(ir, p).items():
+            if field in cnames.SEEN_MACROS:
+                raise IrError(
+                    key,
+                    f"{what} would make ir2c's struct field {field}, a macro or enum "
+                    "constant of the framework or C library headers",
+                )
     for b in sorted(programs):
         idents_b, macros_b, fields_b = names[b]
         for a in sorted(programs):
@@ -438,15 +458,26 @@ def _check_split_reference(
 
 
 def _check_model(ir: Ir, key: str) -> None:
-    """One input node; ``order`` lists every layer node once, each named like a C
-    identifier (it prefixes C symbols); every node's training block holds what ir2c
-    reads; each layer's module graph exists, and no two nodes name one module with
-    parameters (the C would build two layers with weights of their own)."""
+    """No node typed as a program part; one input node; ``order`` lists every layer node
+    once, each named like a C identifier (it prefixes C symbols); every node's training
+    block holds what ir2c reads; each layer's module graph exists, and no two nodes name
+    one module with parameters (the C would build two layers with weights of their own)."""
     g = ir[key]
     order = g.attributes["order"]
     for name, node in g.nodes.items():
-        if problem := kinds.name_problem("type", node.attributes.get("type")):
+        kind = node.attributes.get("type")
+        if problem := kinds.name_problem("type", kind):
             raise IrError(key, f"node {name!r} {problem}")
+        # A node's module has the node's type, so one typed loss would make its module a
+        # loss part the program can name, and validate checks a module key as a module
+        # only: the program's loss checks would never meet it. A node typed module (its
+        # module a nested model) is the exception and keeps the model checks.
+        if kind in kinds.REQUIRED and kind != kinds.MODULE:
+            raise IrError(
+                key,
+                f"node {name!r} has type {kind!r}, which is a part kind; a model's module "
+                "cannot be a program part",
+            )
     inputs = [n for n, node in g.nodes.items() if node.attributes["type"] == "input"]
     if len(inputs) != 1:
         raise IrError(key, f"has {len(inputs)} input nodes; a model reads one")

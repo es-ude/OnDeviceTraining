@@ -52,7 +52,7 @@ def program_files(ir: Ir, program: str) -> tuple[c.File, c.File]:
     if program not in ir.programs():
         raise Ir2cError(
             f"{program}/program",
-            f"the IR has no such program (programs: {', '.join(ir.programs())})",
+            f"the IR has no program {program!r} (programs: {', '.join(ir.programs())})",
         )
     p = _read(ir, program)
     return _header(p), _source(p)
@@ -233,6 +233,7 @@ def _read(ir: Ir, program: str) -> _Program:
     if loop["kind"] not in LOOPS:
         raise Ir2cError(loop_key, f"kind {loop['kind']!r} has no C emitter yet "
                                   f"(supported: {', '.join(sorted(LOOPS))})")
+    # the split name alone: validate holds every reference to the program's data
     roles = {r: loop[r].rpartition(":")[2] for r in _ROLES if r in loop}
     splits = []
     for name in dict.fromkeys(roles.values()):  # distinct, in role order
@@ -243,7 +244,7 @@ def _read(ir: Ir, program: str) -> _Program:
         splits.append(_Split(name, split["batch"], split["shuffle"],
                              split["reshuffle_per_epoch"]))
     nodes = _nodes(ir, prog["model"])
-    stages = loop.get("stages", ({"freeze": ()},))
+    stages = loop["stages"] if loop["kind"] == kinds.FINETUNE_LOOP else ({"freeze": ()},)
     freezes = tuple(frozenset(stage["freeze"]) for stage in stages)
     carry, carry_floats = _carry(nodes)
     return _Program(

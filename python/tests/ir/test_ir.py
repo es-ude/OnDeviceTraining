@@ -65,6 +65,7 @@ def _graphs(p: str = "har") -> dict[str, cir.DataGraph]:
         "reshuffle_per_epoch": True,
         "drop_last": False,
     }
+    evaluated = split | {"shuffle": False, "reshuffle_per_epoch": False}
     return {
         f"{p}/program": _graph(
             type="program",
@@ -115,7 +116,7 @@ def _graphs(p: str = "har") -> dict[str, cir.DataGraph]:
             type="dataset",
             item_shape=(4,),
             labels={"given": "class_index", "as": "class_index", "classes": 2},
-            splits={"train": split, "val": split, "test": split},
+            splits={"train": split, "val": evaluated, "test": evaluated},
         ),
         f"{p}/loop": _graph(
             type="loop",
@@ -892,7 +893,8 @@ def test_merge_keeps_every_program() -> None:
 def _finetune(p: str) -> dict:
     """Program ``p`` with a two-stage finetune loop: its header defines <P>_STAGE<k>_EPOCHS."""
     stages = ({"epochs": 1, "freeze": ()}, {"epochs": 1, "freeze": ()})
-    return _with(_graphs(p), f"{p}/loop", kind="finetune", stages=stages)
+    graphs = _drop(_graphs(p), f"{p}/loop", "epochs")
+    return _with(graphs, f"{p}/loop", kind="finetune", stages=stages)
 
 
 def _split_named(p: str, split: str) -> dict:
@@ -932,6 +934,90 @@ def test_validate_refuses_programs_whose_c_names_clash(graphs, reason: str) -> N
 def test_validate_accepts_programs_whose_names_only_share_a_prefix() -> None:
     # HAR_X_* macros and har_x* names are other tokens than har's
     validate(Ir(_graphs("har") | _graphs("har_x") | _finetune("ft") | _graphs("ft_stage")))
+
+
+# --- the loop as ir2c reads it ----------------------------------------------------------
+
+
+def _second_dataset(role: str, split: str) -> dict:
+    """har with a copy of har/data at har/other, and the loop's ``role`` naming its ``split``."""
+    graphs = _graphs()
+    graphs["har/other"] = graphs["har/data"]
+    return _with(graphs, "har/loop", **{role: f"har/other:{split}"})
+
+
+def _evaluated_split(split: str, **values) -> dict:
+    graphs = _graphs()
+    splits = graphs["har/data"].attributes["splits"]
+    return _with(graphs, "har/data", splits=splits | {split: splits[split] | values})
+
+
+_UNSHUFFLED = "ir2c evaluates on unshuffled splits only (shuffle and reshuffle_per_epoch false)"
+
+
+@pytest.mark.parametrize(
+    ("graphs", "reason"),
+    [
+        # ir2c keeps a reference's split name alone: test would read har/data's train split
+        (_second_dataset("test", "train"),
+         "test names 'har/other:train', a split of har/other, not of the program's data "
+         "har/data"),
+        (_second_dataset("eval", "val"),
+         "eval names 'har/other:val', a split of har/other, not of the program's data har/data"),
+        (_second_dataset("train", "train"),
+         "train names 'har/other:train', a split of har/other, not of the program's data "
+         "har/data"),
+        # ir2c reads a loop's options by its kind: these stages would freeze nodes of an
+        # epoch loop, and an empty tuple of them would stop the generator
+        (_with(_graphs(), "har/loop", stages=({"epochs": 1, "freeze": ("fc",)},)),
+         "a 'epoch' loop takes no stages (a 'finetune' loop's option)"),
+        (_with(_graphs(), "har/loop", stages=()),
+         "a 'epoch' loop takes no stages (a 'finetune' loop's option)"),
+        (_with(_finetune("har"), "har/loop", epochs=2),
+         "a 'finetune' loop takes no epochs (a 'epoch' loop's option)"),
+        (_evaluated_split("test", shuffle=True),
+         f"test names split 'test', whose shuffle is True; {_UNSHUFFLED}"),
+        (_evaluated_split("val", reshuffle_per_epoch=True),
+         f"eval names split 'val', whose reshuffle_per_epoch is True; {_UNSHUFFLED}"),
+    ],
+    ids=["test-other-data", "eval-other-data", "train-other-data", "epoch-stages",
+         "epoch-empty-stages", "finetune-epochs", "test-shuffled", "eval-reshuffled"],
+)
+def test_validate_refuses_a_loop_ir2c_would_read_otherwise(graphs, reason: str) -> None:
+    assert _refused(graphs) == f"har/loop: {reason}"
+
+
+def _add_function(odt_type: str) -> dict:
+    graphs = _residual(3)
+    model = graphs["har/model"]
+    node = model.nodes["add"].attributes
+    training = node["training"] | cir.attribute(odt_type=odt_type)
+    return graphs | {"har/model": model.add_node("add", node | cir.attribute(training=training))}
+
+
+def _typeless_relu() -> dict:
+    """A relu node and module of type '' reading two buffers: ir2c names a node's type in
+    the error for its buffer count, from the type's first letter."""
+    return _model(
+        (2, 4),
+        ("conv", _conv(2, 2), (1, 2, 4), (0,)),
+        ("relu", {"type": ""}, (1, 2, 4), (0, 1)),
+        ("flatten", _FLATTEN, (1, 8), (2,)),
+        ("fc", _lin(8, 2), (1, 2), (3,)),
+    )
+
+
+@pytest.mark.parametrize(
+    ("graphs", "reason"),
+    [
+        (_add_function(""), "har/model: node 'add' training odt_type '' is not a name"),
+        # its module graph's type is '' too, which validate meets first
+        (_typeless_relu(), "har/model/relu: type '' is not a name"),
+    ],
+    ids=["function", "node-type"],
+)
+def test_validate_refuses_an_empty_name(graphs, reason: str) -> None:
+    assert _refused(graphs) == reason
 
 
 # --- C names against what the translation unit sees ------------------------------------

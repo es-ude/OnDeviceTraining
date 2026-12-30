@@ -159,7 +159,7 @@ def bool_problem(what: str, value: object) -> str | None:
 
 
 def name_problem(what: str, value: object) -> str | None:
-    return None if isinstance(value, str) else f"{what} {value!r} is not a name"
+    return None if isinstance(value, str) and value else f"{what} {value!r} is not a name"
 
 
 def shape_problem(what: str, value: object) -> str | None:

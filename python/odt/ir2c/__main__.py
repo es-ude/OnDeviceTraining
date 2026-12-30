@@ -5,7 +5,7 @@ import argparse
 import sys
 from pathlib import Path
 
-from odt.ir import IrError, load
+from odt.ir import IrError, load, validate
 
 from .generate import generate
 from .errors import Ir2cError
@@ -20,7 +20,11 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         ir = load(args.ir)
-        programs = [args.program] if args.program else ir.programs()
+        # here, not only in generate: an IR without programs would generate nothing
+        validate(ir)
+        if not ir.programs():
+            raise IrError(str(args.ir), "holds no program")
+        programs = [args.program] if args.program is not None else ir.programs()
         generated = [generate(ir, name) for name in programs]
     except (IrError, Ir2cError) as err:
         print(f"ir2c: {err}", file=sys.stderr)

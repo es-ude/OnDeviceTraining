@@ -129,6 +129,55 @@ def test_cli_reports_a_hand_edited_value_without_a_traceback(
     assert not (tmp_path / "tiny").exists()
 
 
+def _delete_program(graphs: dict) -> None:
+    del graphs["tiny/program"]
+
+
+def _retype_program(graphs: dict) -> None:
+    graphs["tiny/program"]["attributes"]["type"] = "module"
+
+
+@pytest.mark.parametrize(
+    ("edit", "message"),
+    [
+        (_delete_program, "tiny/data: belongs to no program (there is no tiny/program)"),
+        (_retype_program, "tiny/program: type is 'module', expected 'program'"),
+    ],
+    ids=["deleted", "retyped"],
+)
+def test_cli_validates_an_ir_whose_program_graph_is_gone(
+    edit, message: str, tmp_path: Path, capsys
+) -> None:
+    # with no program graph there is no program to generate: the IR is refused all the same
+    path = tmp_path / "tiny.ir.json"
+    tiny_ir(Tiny()).save(path)
+    document = json.loads(path.read_text())
+    edit(document["graphs"])
+    path.write_text(json.dumps(document))
+    assert main([str(path), "--out", str(tmp_path / "out")]) == 2
+    assert capsys.readouterr().err == f"ir2c: {message}\n"
+    assert not (tmp_path / "out").exists()
+
+
+def test_cli_refuses_an_ir_without_programs(tmp_path: Path, capsys) -> None:
+    path = tmp_path / "empty.ir.json"
+    path.write_text(json.dumps({"format": "odt-ir", "version": 1, "graphs": {}}))
+    assert main([str(path), "--out", str(tmp_path / "out")]) == 2
+    assert capsys.readouterr().err == f"ir2c: {path}: holds no program\n"
+    assert not (tmp_path / "out").exists()
+
+
+def test_cli_takes_an_empty_program_name_as_a_name(tmp_path: Path, capsys) -> None:
+    # an unset shell variable in --program "$P" must not generate every program
+    path = tmp_path / "tiny.ir.json"
+    tiny_ir(Tiny()).save(path)
+    assert main([str(path), "--out", str(tmp_path / "out"), "--program", ""]) == 2
+    assert capsys.readouterr().err == (
+        "ir2c: /program: the IR has no program '' (programs: tiny)\n"
+    )
+    assert not (tmp_path / "out").exists()
+
+
 def _file_scope(items):
     for item in items:
         if isinstance(item, c.Guard):

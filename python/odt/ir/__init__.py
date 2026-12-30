@@ -133,9 +133,9 @@ def validate(ir: Ir) -> None:
     attributes and their values, references, model order, nodes and modules), then, with
     every reference known good, the keep params and quant annotations, the program's one
     model, its input shape and every node's shape from its module and inputs
-    (``shapes``), and the cross-entropy head, last the loop's frozen nodes (every stage
-    must train some parameter layer) and its carried weights (a finetune loop has no
-    quantized node).
+    (``shapes``), and the cross-entropy head, last the loop's splits (the program's data,
+    eval and test unshuffled), its frozen nodes (every stage must train some parameter
+    layer) and its carried weights (a finetune loop has no quantized node).
     """
     programs = _check_programs(ir)
     modules = _module_keys(ir)
@@ -161,6 +161,7 @@ def validate(ir: Ir) -> None:
     # last: what trains needs every module's init checked
     for key in sorted(ir):
         if ir[key].attributes.get("type") == kinds.LOOP:
+            _check_loop_splits(ir, key)
             _check_freeze(ir, key)
             _check_carry(ir, key)
 
@@ -348,6 +349,19 @@ def _check_values(key: str, kind: str, attributes: AttributeMapping) -> None:
             raise IrError(key, problem)
         options = kinds.LOOP_KIND_REQUIRED.get(loop_kind, frozenset())
         _check_mapping(key, f"a {loop_kind!r} loop", attributes, options)
+        if loop_kind in kinds.LOOP_KIND_REQUIRED:  # ir2c names a kind it has no C for
+            # ir2c reads a loop's options by its kind: another kind's would be dropped
+            others = {
+                option: other
+                for other, other_options in kinds.LOOP_KIND_REQUIRED.items()
+                for option in other_options - options
+            }
+            if stray := sorted(others.keys() & attributes.keys()):
+                raise IrError(
+                    key,
+                    f"a {loop_kind!r} loop takes no {stray[0]} "
+                    f"(a {others[stray[0]]!r} loop's option)",
+                )
         _check_value(
             key, "stop_on_non_finite_loss", attributes["stop_on_non_finite_loss"]
         )
@@ -696,6 +710,38 @@ def _parameter_nodes(ir: Ir, model_key: str) -> dict[str, bool]:
             training = node.get("training")
             nodes[name] = isinstance(training, Mapping) and training.get("frozen") is True
     return nodes
+
+
+def _check_loop_splits(ir: Ir, key: str) -> None:
+    """The loop reads splits of the program's data, and evaluates on unshuffled ones.
+
+    Here, after the structure checks: ``<p>/loop`` sorts before ``<p>/program``, whose data
+    reference must be known good. ir2c keeps a reference's split name alone, so a split of
+    another dataset would read the program's split of that name. Nor does the C shuffle an
+    eval or test split as the IR could ask: trainingRun shuffles an eval loader once per
+    run and never per epoch, ``<p>Evaluate`` reads the test loader in its initial order."""
+    loop = ir[key].attributes
+    data_key = ir[f"{key.split('/', 1)[0]}/program"].attributes["data"]
+    splits = ir[data_key].attributes["splits"]
+    for role in kinds.SPLIT_REFERENCES[kinds.LOOP]:
+        if role not in loop:
+            continue
+        data, _, name = loop[role].rpartition(":")
+        if data != data_key:
+            raise IrError(
+                key,
+                f"{role} names {loop[role]!r}, a split of {data}, not of the program's "
+                f"data {data_key}",
+            )
+        if role == "train":
+            continue
+        for flag in ("shuffle", "reshuffle_per_epoch"):
+            if splits[name][flag]:
+                raise IrError(
+                    key,
+                    f"{role} names split {name!r}, whose {flag} is True; ir2c evaluates on "
+                    "unshuffled splits only (shuffle and reshuffle_per_epoch false)",
+                )
 
 
 def _check_freeze(ir: Ir, key: str) -> None:

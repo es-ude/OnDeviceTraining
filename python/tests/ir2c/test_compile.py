@@ -34,8 +34,8 @@ FLAGS = [
 ]
 
 
-def _compilers() -> list[str]:
-    """``cc``, plus gcc and clang where they are distinct compilers."""
+def _compilers() -> dict[str, str]:
+    """Name to family of ``cc``, plus gcc and clang where they are distinct compilers."""
     found = {}
     for name in ("cc", "gcc", "clang"):
         path = shutil.which(name)
@@ -43,17 +43,20 @@ def _compilers() -> list[str]:
             continue
         version = subprocess.run([path, "--version"], capture_output=True, text=True).stdout
         found.setdefault("clang" if "clang" in version else "gcc", name)
-    return sorted(found.values())
+    return dict(sorted((name, family) for family, name in found.items()))
 
 
-COMPILERS = _compilers()
+FAMILIES = _compilers()
+COMPILERS = list(FAMILIES)
 pytestmark = pytest.mark.skipif(not COMPILERS, reason="no C compiler on PATH")
 
 
 def _syntax_check(compiler: str, source: Path) -> None:
     includes = [f"-I{d}" for d in (source.parent, *INCLUDES)]
+    # a wrapping toolchain adds link flags to a compile-only check; clang -Werror rejects them
+    extra = ["-Wno-unused-command-line-argument"] if FAMILIES[compiler] == "clang" else []
     result = subprocess.run(
-        [compiler, *FLAGS, *includes, str(source)], capture_output=True, text=True
+        [compiler, *FLAGS, *extra, *includes, str(source)], capture_output=True, text=True
     )
     assert result.returncode == 0, result.stderr
 

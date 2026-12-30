@@ -1170,8 +1170,9 @@ rule that builds generated programs: `examples/ir2c/README.md`.
   wired through `ModelGraphApi`'s CSR input table); CrossEntropy over the Softmax the loss
   builder appends; SGD (momentum, weight decay) with FLOAT32 state and update math and
   `SR_HALF_AWAY` write-back; class-index labels, trained as one-hot rows; train and test
-  splits and an optional val split, each with its batch size; only the train split may be
-  shuffled and reshuffled per epoch, val and test are read in order.
+  splits and an optional val split; the train split takes the batch size, shuffle and
+  per-epoch reshuffle of `data(...)`, the builder gives val and test batch 1, and those two
+  are never shuffled but read in order.
   Loop kinds `epoch` and `finetune` (stages, each with its epochs and the nodes it
   freezes on top of the model's frozen ones; between stages the model is rebuilt and the
   trained weights move over in memory). Weights `init` (the framework's init, one key per
@@ -1194,8 +1195,10 @@ rule that builds generated programs: `examples/ir2c/README.md`.
   (`har/model/conv2: ...`); the CLI validates before it generates, prints the message,
   exits 2 and writes no file.
 
-  Further refusals: the first three points are `validate`'s `IrError`s (the builder applies
-  them too), the last is the builder's and its provider's alone.
+  Further refusals. Shapes and wiring, names, and loop and splits are `validate`'s
+  `IrError`s; the builder applies them too, except the clashes between two programs' C
+  names, which only `validate` sees. The builder-only group is the builder's and its
+  provider's.
   - Shapes and wiring: a node or output shape (so also the class count) other than the
     module attributes and inputs give, conv1d groups that do not divide the in and out
     channels, a quantized linear on an input of rank other than 2, two nodes sharing one

@@ -41,12 +41,12 @@ uv run -m odt.ir2c har.ir.json --out build/ir2c
 ```
 
 writes `build/ir2c/<p>/<p>.{h,c}` for each program of the IR (`--program <p>`: that one
-only; an empty or unknown name is an error), creating the directories. The IR is
-validated before anything is generated, which refuses among others:
+only; an empty or unknown name is an error), creating the directories. Before anything
+is generated, `odt.ir.validate` checks the IR and refuses, among others:
 
 - a stated shape that the module attributes and inputs do not give;
-- a name that would clash with a C keyword, macro, reserved identifier, framework or C
-  library name or header;
+- a name that C reserves, or that would clash with a C keyword or macro, or with a name or
+  header of the framework or the C library;
 - a shuffled eval or test split, or a loop option of another loop kind.
 
 An IR it cannot turn into C (one `odt.ir.validate`

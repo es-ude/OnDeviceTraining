@@ -1058,6 +1058,25 @@ def test_program_named_like_a_framework_header_is_refused(name: str) -> None:
         assert f"{name}.h" in message
 
 
+@pytest.mark.parametrize("name", ["sparsityConfig", "Entry"])
+def test_program_named_like_a_framework_struct_tag_is_refused(name: str) -> None:
+    # Tensor.h's typedef struct sparsityConfig {...} sparsityConfig and DataStorage.h's
+    # struct Entry have no <X>_t typedef, so no framework stem catches them
+    assert _refused(_graphs(name)) == (
+        f"{name}/program: program name {name!r} would make ir2c's struct {name} clash with "
+        "a struct, union or enum tag the framework headers declare"
+    )
+
+
+def test_program_whose_data_struct_is_a_framework_tag_keeps_the_stem_message() -> None:
+    # ir2c's struct csvData would clash with CSVHelper.h's tag, but csv_t clashes first:
+    # the tag rule comes after every other program name rule
+    assert _refused(_graphs("csv")) == (
+        "csv/program: program name 'csv' would make ir2c's csv_t or csvInit clash with a "
+        "C framework or library name"
+    )
+
+
 @pytest.mark.parametrize("name", ["stdio", "Math", "limits"])
 def test_program_named_like_a_c_library_header_is_refused(name: str) -> None:
     # -I directories come before the system ones for <...> includes too: the generated
@@ -1080,6 +1099,10 @@ def test_program_named_unlike_any_header_or_type_is_accepted(name: str) -> None:
 
 
 _MACRO = "is a C library or compiler macro; the generated C would expand it"
+_BUILD_MACRO = (
+    "is a macro the framework's build defines for every program that links it; the "
+    "generated C would expand it"
+)
 
 
 @pytest.mark.parametrize(
@@ -1100,9 +1123,22 @@ _MACRO = "is a C library or compiler macro; the generated C would expand it"
         (_split_named("har", "MODEL_MAX_ARITY"),
          "har/data: split name 'MODEL_MAX_ARITY' is a framework macro or enum constant, "
          "which the generated C sees"),
+        # Common__hdrs passes DEBUG_MODE_ERROR=true to every consumer: the field would
+        # become `const dataset_t *true`
+        (_split_named("har", "DEBUG_MODE_ERROR"),
+         f"har/data: split name 'DEBUG_MODE_ERROR' {_BUILD_MACRO}"),
+        # defined only when the build option is on; a preset can turn it on
+        (_renamed_fc("ODT_SCALE_STRICT"),
+         f"har/model/ODT_SCALE_STRICT: node name 'ODT_SCALE_STRICT' {_BUILD_MACRO}"),
+        # CMake's Release build type adds -DNDEBUG: the field would become
+        # `const dataset_t *1`
+        (_split_named("har", "NDEBUG"),
+         "har/data: split name 'NDEBUG' is the C standard's assert switch, which CMake's "
+         "release build types define for every source; the generated C would expand it"),
     ],
     ids=["split-limit", "split-eof", "split-c23-width", "split-c23-limit", "object-null",
-         "node-stream", "program-predefined", "split-framework-macro"],
+         "node-stream", "program-predefined", "split-framework-macro",
+         "split-build-definition", "node-optional-build-definition", "split-ndebug"],
 )
 def test_names_that_are_macros_are_refused(graphs, reason: str) -> None:
     assert _refused(graphs) == reason
@@ -1240,9 +1276,9 @@ def test_names_that_are_platform_macros_are_refused(graphs, reason: str) -> None
     assert _refused(graphs) == reason
 
 
-# The framework tables in odt.ir.cnames, re-derived from the headers: a stale table lets a
-# name through whose C clashes with the framework. Each rule is the one in the comment
-# above its table.
+# The framework tables in odt.ir.cnames, re-derived from the headers and the CMakeLists: a
+# stale table lets a name through whose C clashes with the framework. Each rule is the one
+# in the comment above its table.
 SRC = Path(__file__).resolve().parents[3] / "src"
 _C_COMMENT = re.compile(r"/\*.*?\*/|//[^\n]*", re.S)
 _FN_POINTER = re.compile(r"\(\s*\*\s*([A-Za-z_]\w*)\s*\)")
@@ -1252,6 +1288,14 @@ _STEM_FUNCTION = re.compile(
 )
 _DEFINE = re.compile(r"^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)", re.M)
 _ENUM_BODY = re.compile(r"\benum\b[^{;]*\{([^}]*)\}")
+_C_STRING = re.compile(r'"(?:\\.|[^"\\\n])*"')
+_TAG = re.compile(r"\b(?:struct|union|enum)\s+([A-Za-z_]\w*)")
+_CMAKE_COMMENT = re.compile(r"#[^\n]*")
+_DEFINITION_CALL = re.compile(
+    r"\b(target_compile_definitions|add_compile_definitions|add_definitions)\s*\(([^)]*)\)",
+    re.I,
+)
+_IDENTIFIER = re.compile(r"[A-Za-z_]\w*")
 _NO_SOURCES = pytest.mark.skipif(
     not SRC.is_dir(), reason="no framework sources next to the package"
 )
@@ -1287,9 +1331,58 @@ def _constant_names(header: str):
                 yield name
 
 
+def _definition_names(path: Path):
+    """The macro name of every definition the CMakeLists passes on: the INTERFACE and
+    PUBLIC items of ``target_compile_definitions``, every item of
+    ``add_compile_definitions`` and every ``-D`` item of ``add_definitions``."""
+    cmake = _CMAKE_COMMENT.sub(" ", path.read_text())
+    for command, arguments in _DEFINITION_CALL.findall(cmake):
+        command, items = command.lower(), arguments.split()
+        scoped = command == "target_compile_definitions"
+        if scoped:
+            items = items[1:]  # the target
+        exported = not scoped
+        for item in items:
+            if scoped and item in ("INTERFACE", "PUBLIC", "PRIVATE"):
+                exported = item != "PRIVATE"
+            elif command == "add_definitions" and not item.startswith("-D"):
+                continue  # a compiler flag, which add_definitions takes too
+            elif exported:
+                yield _definition_name(path, item)
+
+
+def _definition_name(path: Path, item: str) -> str:
+    """The macro name of ``NAME``, ``-DNAME``, ``NAME=value`` or a generator expression
+    around one (``$<$<BOOL:${OPTION}>:NAME>``; its condition is dropped whole). Any other
+    item fails the test, a ``${...}`` in the name among them, so a new form gets read
+    rather than pasted into the table."""
+    definition = item
+    if item.startswith("$<") and item.endswith(">"):
+        definition = _generator_content(item[2:-1])
+    name = definition.removeprefix("-D").partition("=")[0]
+    if not _IDENTIFIER.fullmatch(name):
+        pytest.fail(f"{path}: no macro name in the definition {item!r}")
+    return name
+
+
+def _generator_content(inner: str) -> str:
+    """What follows the condition of a conditional generator expression's inside: the part
+    after its first ``:`` outside a nested ``$<...>``, or all of it when there is none."""
+    depth = 0
+    for i, c in enumerate(inner):
+        if inner.startswith("$<", i):
+            depth += 1
+        elif c == ">":
+            depth -= 1
+        elif c == ":" and not depth:
+            return inner[i + 1 :]
+    return inner
+
+
 def _assert_no_drift(found: set[str], table: frozenset[str], name: str) -> None:
-    """On drift, fail with the table as the headers give it, laid out as in cnames.py, so
-    whoever added the #define, constant, typedef or header pastes it over the old one."""
+    """On drift, fail with the table as the framework sources give it, laid out as in
+    cnames.py, so whoever added the #define, constant, typedef, tag, header or compile
+    definition pastes it over the old one."""
     if found == table:
         return
     block = textwrap.fill(
@@ -1301,8 +1394,8 @@ def _assert_no_drift(found: set[str], table: frozenset[str], name: str) -> None:
         break_on_hyphens=False,
     )
     pytest.fail(
-        f"{name} differs from the headers (missing: {sorted(found - table)}, stale: "
-        f"{sorted(table - found)}); replace it in python/odt/ir/cnames.py with:\n\n"
+        f"{name} differs from the framework sources (missing: {sorted(found - table)}, "
+        f"stale: {sorted(table - found)}); replace it in python/odt/ir/cnames.py with:\n\n"
         f'{name} = frozenset(\n    """\n{block}\n    """.split()\n)\n',
         pytrace=False,
     )
@@ -1331,6 +1424,52 @@ def test_framework_headers_are_those_of_the_source_tree() -> None:
 def test_framework_constants_are_those_of_the_headers() -> None:
     constants = {n for _, header in _framework_headers() for n in _constant_names(header)}
     _assert_no_drift(constants, cnames.FRAMEWORK_CONSTANTS, "FRAMEWORK_CONSTANTS")
+
+
+@_NO_SOURCES
+def test_framework_tags_are_those_of_the_headers() -> None:
+    # string literals out too: a _Static_assert message's "enum value 0" names no tag
+    tags = {
+        tag
+        for _, header in _framework_headers()
+        for tag in _TAG.findall(_C_STRING.sub(" ", header))
+    }
+    _assert_no_drift(tags, cnames.FRAMEWORK_TAGS, "FRAMEWORK_TAGS")
+
+
+@_NO_SOURCES
+def test_framework_definitions_are_those_of_the_build() -> None:
+    definitions = {
+        n for path in SRC.glob("**/CMakeLists.txt") for n in _definition_names(path)
+    }
+    _assert_no_drift(definitions, cnames.FRAMEWORK_DEFINITIONS, "FRAMEWORK_DEFINITIONS")
+
+
+def test_definition_reader_takes_every_form_the_build_can_export(tmp_path) -> None:
+    # the drift test above is only as good as this reader: each form a CMakeLists can use
+    # to pass a definition on gives its name, and a PRIVATE one or a plain flag gives none
+    cmake = tmp_path / "CMakeLists.txt"
+    cmake.write_text(
+        "target_compile_definitions(A INTERFACE PLAIN=true PRIVATE HIDDEN)\n"
+        "target_compile_definitions(B PUBLIC\n"
+        "        $<$<BOOL:${OPTION}>:GATED>)  # PUBLIC COMMENTED_OUT\n"
+        "add_compile_definitions(DIRECTORY_WIDE $<$<CONFIG:Debug>:DEBUG_ONLY=1>)\n"
+        "add_definitions(-DOLD_STYLE -Wall)\n"
+    )
+    assert sorted(_definition_names(cmake)) == [
+        "DEBUG_ONLY", "DIRECTORY_WIDE", "GATED", "OLD_STYLE", "PLAIN"
+    ]
+
+
+@pytest.mark.parametrize(
+    "item", ["${PREFIX}REMAT_CHECK", "$<$<BOOL:${OPTION}>:${PREFIX}REMAT_CHECK>"]
+)
+def test_definition_reader_refuses_a_variable_in_a_macro_name(tmp_path, item) -> None:
+    # read with the variable dropped, ${PREFIX}REMAT_CHECK would pass as REMAT_CHECK
+    cmake = tmp_path / "CMakeLists.txt"
+    cmake.write_text(f"target_compile_definitions(X INTERFACE {item})\n")
+    with pytest.raises(pytest.fail.Exception, match="no macro name in the definition"):
+        list(_definition_names(cmake))
 
 
 def test_odt_ir_does_not_import_torch() -> None:

@@ -45,9 +45,11 @@ only; an empty or unknown name is an error), creating the directories. Before an
 is generated, `odt.ir.validate` checks the IR and refuses, among others:
 
 - a stated shape that the module attributes and inputs do not give;
-- a name that C reserves, or that would clash with a C keyword or macro, or with a name or
-  header of the framework or the C library, counting what the C library headers declare
-  in the compilers' default modes on glibc, macOS or newlib (`M_PI`, `id_t`, `features.h`);
+- a name that C reserves, or that would clash with a C keyword or macro (the framework
+  build's compile definitions and the `NDEBUG` of release builds included), or with a
+  name or header of the framework or the C library, counting what the C library headers
+  declare in the compilers' default modes on glibc, macOS or newlib (`M_PI`, `id_t`,
+  `features.h`);
 - a shuffled eval or test split, or a loop option of another loop kind.
 
 An IR ir2c cannot turn into C (one `odt.ir.validate`

@@ -4,14 +4,14 @@ A program name prefixes every symbol of ir2c's ``<p>.h`` and ``<p>.c`` and names
 files; split and quant object names become struct fields, node names the stems of
 file-scope identifiers. Each must mean in C what ir2c means by it in the translation
 unit the generated files share with the C library and the framework headers: no keyword,
-no reserved identifier, no macro or enum constant those headers define, and for a
-program no framework typedef stem, no framework or C library header's file name and no
-macro of every program's header that these tables hold. The C library part comes twice:
-ISO C's names in the tables here, and what the headers declare beyond them in the
-compilers' default modes on the supported platforms in ``odt.ir.sysnames``, checked
-after them. validate and the builder refuse a name that breaks one of these; the clashes
-between programs, and between a loop kind's macros and these tables, are validate's
-(``odt.ir.header_names``).
+no reserved identifier, no macro or enum constant those headers or the framework's build
+define, and for a program no framework typedef stem or tag, no framework or C library
+header's file name and no macro of every program's header that these tables hold. The C
+library part comes twice: ISO C's names in the tables here, and what the headers declare
+beyond them in the compilers' default modes on the supported platforms in
+``odt.ir.sysnames``, checked after them. validate and the builder refuse a name that
+breaks one of these; the clashes between programs, and between a loop kind's macros and
+these tables, are validate's (``odt.ir.header_names``).
 """
 
 import re
@@ -234,6 +234,58 @@ FRAMEWORK_CONSTANTS = frozenset(
     """.split()
 )
 
+# The macros the framework's CMake build passes on, so a generated program built against
+# the framework sees them too: the preprocessor would rewrite a generated name equal to one
+# (a split DEBUG_MODE_ERROR gives the field `const dataset_t *true`). Taken from
+# src/**/CMakeLists.txt: the INTERFACE and PUBLIC items of target_compile_definitions,
+# which reach every target that links theirs, and the items of add_compile_definitions and
+# add_definitions' -D items, which reach every target below their directory. Those behind
+# an option or a generator expression count, as a preset can turn each on; PRIVATE ones
+# reach only the framework's own sources. python/tests/ir/test_ir.py re-derives the list
+# and fails when it drifts.
+FRAMEWORK_DEFINITIONS = frozenset(
+    """
+    BUILDING_FOR_REMOTE DEBUG_MODE_DEBUG DEBUG_MODE_ERROR DEBUG_MODE_INFO
+    ODT_MEM_PROFILE ODT_REMAT_CHECK ODT_REMAT_VERIFY ODT_SCALE_STRICT TRACK_INSTRUCTIONS
+    """.split()
+)
+
+# Every struct, union and enum tag the framework headers declare: ir2c declares struct <p>
+# and struct <p>Data, and C gives the three kinds of tag one namespace. FRAMEWORK_STEMS
+# holds the tags whose typedef is <X>_t; this table holds the others too (Tensor.h's
+# typedef struct sparsityConfig {...} sparsityConfig). Taken from src/**/include/*.h
+# without comments and string literals as every identifier after struct, union or enum
+# (definitions, forward declarations and uses alike); python/tests/ir/test_ir.py
+# re-derives the list and fails when it drifts.
+FRAMEWORK_TAGS = frozenset(
+    """
+    DataStorage Entry adamW adaptiveAvgPool1dConfig adaptiveAvgPool1dInit
+    adaptiveWindow1d addConfig arithmetic arithmeticType asymQConfig avgPool1dConfig
+    avgPool1dInit batch batchNorm1dConfig batchNorm1dInit batchView bfpQConfig bfpQr
+    bfpRawContract bfpRawQConfig bfpRowCursor bfpScalar bfpShiftRounding bsScheduler
+    classificationReport clsPosEmbedConfig clsPosEmbedInit conv1dConfig conv1dInit
+    conv1dTransposedConfig conv1dTransposedInit conv1dWeightNorm conv2dConfig conv2dInit
+    convTransposeTap csvData dataLoader dataset dropoutConfig epochInfo epochStats
+    geluConfig gemmOperand globalAvgPool2dConfig graphBuilder groupNormConfig
+    groupNormInit inferenceStats initScheme kernel kernel2d lastStepConfig layer
+    layerConfig layerExec layerFunctions layerNormConfig layerNormInit layerQuant
+    layerType linearConfig linearInit lossConfig lossFuncType lossFunctions lrScheduler
+    lrSchedulerFunctions maxPool1dConfig maxPool1dInit mhaConfig mhaInit model
+    odtScratch opArm opBind opDesc opFunctions opMode opReads opSpec opStageKind
+    optimImpl optimizer optimizerFunctions paramRef parameter qtype quantization
+    quantizationConfig reduction reluConfig rematBfpGroups rematCheck rematMode
+    rematNodeOps rematOperand rematOperands rematPlan rematPlanPolicy rematPlanSpec
+    rematProgram rematRange rematReport rematScheduler rematSchedulerFunctions
+    rematSchedulerType rematStep rematStepKind rematWalk rematWire rematWireFact
+    rematWireKind rematWireTable rngKey rngStream roundingMode sample selectTokenConfig
+    sgd shape softmaxConfig sparsity sparsityConfig stateDictBuffers stateDictEntry
+    states symAccumSite symCodeDomain symGridBounds symGroupFold symGroupedWeight
+    symInt32QConfig symQConfig tensor tensorArray trainingCall trainingRng
+    trainingRunOptions trainingRunResult trainingStats weightInit windowGeometry1d
+    windowGeometry2d windowSlice1d windowSlice2d
+    """.split()
+)
+
 # The object-like macros C17 and C23 define in the headers the generated files and the
 # framework headers include; no C standard is pinned, and gcc 15 defaults to C23. By
 # header: NULL (stddef, string, stdlib, stdio), then C17's stdbool, stdint, stdlib, stdio,
@@ -295,6 +347,12 @@ C_MACROS = frozenset(
     """.split()
 )
 
+# The macros CMake's build types define for every source they compile, the generated files
+# included: Release, RelWithDebInfo and MinSizeRel add -DNDEBUG, the C standard's switch
+# that turns assert off, and presets build Release. CMake defines them, not src/, so no
+# drift test derives them.
+BUILD_TYPE_MACROS = frozenset({"NDEBUG"})
+
 # Every C17 and C23 standard header, without .h, compared like FRAMEWORK_HEADERS: -I
 # directories are searched before the system ones for <...> includes too, so ir2c's
 # <p>.h would stand in for the library header in every file, the framework's included.
@@ -310,7 +368,10 @@ C_LIBRARY_HEADERS = frozenset(
 _PLATFORM_HEADERS = frozenset(h.lower() for h in sysnames.HEADERS)
 
 # Every macro the generated files see besides their own: no macro ir2c defines may be one
-SEEN_MACROS = FRAMEWORK_CONSTANTS | C_MACROS | sysnames.MACROS
+SEEN_MACROS = (
+    FRAMEWORK_CONSTANTS | FRAMEWORK_DEFINITIONS | C_MACROS | BUILD_TYPE_MACROS
+    | sysnames.MACROS
+)
 
 _ON_PLATFORMS = "on glibc, macOS or newlib"
 
@@ -379,6 +440,12 @@ def program_name_problem(name: str) -> str | None:
             f"library headers include {_ON_PLATFORMS} (macOS and Windows file systems "
             "ignore case)"
         )
+    for stem in (name, f"{name}Data"):
+        if stem in FRAMEWORK_TAGS:
+            return (
+                f"{name!r} would make ir2c's struct {stem} clash with a struct, union or "
+                "enum tag the framework headers declare"
+            )
     return None
 
 
@@ -402,6 +469,16 @@ def c_name_problem(name: str) -> str | None:
         return f"{name!r} is a C library or compiler macro; the generated C would expand it"
     if name in FRAMEWORK_CONSTANTS:
         return f"{name!r} is a framework macro or enum constant, which the generated C sees"
+    if name in FRAMEWORK_DEFINITIONS:
+        return (
+            f"{name!r} is a macro the framework's build defines for every program that "
+            "links it; the generated C would expand it"
+        )
+    if name in BUILD_TYPE_MACROS:
+        return (
+            f"{name!r} is the C standard's assert switch, which CMake's release build "
+            "types define for every source; the generated C would expand it"
+        )
     if name in sysnames.MACROS:
         return (
             f"{name!r} is a macro the C library headers define {_ON_PLATFORMS}; the "

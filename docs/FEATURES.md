@@ -1205,14 +1205,15 @@ rule that builds generated programs: `examples/ir2c/README.md`.
     module with parameters, a node typed as a program part (`loss`: its module would double
     as a loss part the program can name).
   - Names: a program name that clashes with another program's C names, a framework or C
-    library name or a header of theirs (ignoring case), counting the typedefs, struct tags
-    and headers the C library headers declare in the compilers' default modes on glibc,
-    macOS or newlib (`id` gives `id_t`; `timeval`, `features`); a name that is a macro or
-    constant the generated files see, those platform macros included (`M_PI`), or whose
-    struct field is one (the quant object `SI_MESG` gives `SI_MESGQ`), or a reserved
-    identifier (`__x`, `_X`, `_` alone, and any leading `_` in a program name); a
-    program whose `<P>_*` macros would equal a framework constant (`step` gives
-    `STEP_LR`).
+    library name or a header of theirs (ignoring case), counting every framework struct,
+    union and enum tag (`sparsityConfig`) and the typedefs, struct tags and headers the C
+    library headers declare in the compilers' default modes on glibc, macOS or newlib (`id`
+    gives `id_t`; `timeval`, `features`); a name that is a macro or constant the generated
+    files see, those platform macros, the framework build's compile definitions and the
+    `NDEBUG` of release builds included (`M_PI`, `DEBUG_MODE_ERROR`), or whose struct field
+    is one (the quant object `SI_MESG` gives `SI_MESGQ`), or a reserved identifier (`__x`,
+    `_X`, `_` alone, and any leading `_` in a program name); a program whose `<P>_*`
+    macros would equal a framework constant (`step` gives `STEP_LR`).
   - Loop and splits: a loop split of a dataset other than the program's own, an option of
     another loop kind, a shuffled or reshuffled eval or test split.
   - Builder only: a partly frozen layer (`UnsupportedLayerError`), parameters other than

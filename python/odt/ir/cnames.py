@@ -6,17 +6,23 @@ file-scope identifiers. Each must mean in C what ir2c means by it in the transla
 unit the generated files share with the C library and the framework headers: no keyword,
 no reserved identifier, no macro or enum constant those headers define, and for a
 program no framework typedef stem, no framework or C library header's file name and no
-macro of every program's header that these tables hold. validate and the builder refuse
-a name that breaks one of these; the clashes between programs, and between a loop kind's
-macros and these tables, are validate's (``odt.ir.header_names``).
+macro of every program's header that these tables hold. The C library part comes twice:
+ISO C's names in the tables here, and what the headers declare beyond them in the
+compilers' default modes on the supported platforms in ``odt.ir.sysnames``, checked
+after them. validate and the builder refuse a name that breaks one of these; the clashes
+between programs, and between a loop kind's macros and these tables, are validate's
+(``odt.ir.header_names``).
 """
 
 import re
 
-# C17 and C23 keywords; no C standard is pinned, and gcc 15 defaults to C23
+from . import sysnames
+
+# C17 and C23 keywords, and asm, which gcc and clang take as one in their GNU modes, the
+# default ones; no C standard is pinned, and gcc 15 defaults to C23
 C_KEYWORDS = frozenset(
     """
-    auto break case char const continue default do double else enum extern float
+    asm auto break case char const continue default do double else enum extern float
     for goto if inline int long register restrict return short signed sizeof
     static struct switch typedef union unsigned void volatile while _Alignas
     _Alignof _Atomic _Bool _Complex _Generic _Imaginary _Noreturn _Static_assert
@@ -87,7 +93,8 @@ FRAMEWORK_STEMS = frozenset(
 )
 
 # the C library's <X>_t typedefs the generated files can see (stddef, stdint, stdlib,
-# stdio, time)
+# stdio); time_t and clock_t come through <sys/types.h> in the compilers' default modes,
+# <time.h> itself is not included (sysnames holds sys/types.h's others)
 C_LIBRARY_STEMS = frozenset(
     """
     size ssize ptrdiff wchar max_align div ldiv lldiv fpos time clock off mbstate
@@ -298,6 +305,14 @@ C_LIBRARY_HEADERS = frozenset(
     stdnoreturn string tgmath threads time uchar wchar wctype
     """.split()
 )
+# sysnames.HEADERS in lower case, compared like FRAMEWORK_HEADERS (the macOS SDK's
+# Availability.h is availability.h on its file system)
+_PLATFORM_HEADERS = frozenset(h.lower() for h in sysnames.HEADERS)
+
+# Every macro the generated files see besides their own: no macro ir2c defines may be one
+SEEN_MACROS = FRAMEWORK_CONSTANTS | C_MACROS | sysnames.MACROS
+
+_ON_PLATFORMS = "on glibc, macOS or newlib"
 
 # C11 7.1.3: a name starting with __ or with _ and a capital letter is reserved for any use
 _RESERVED = re.compile(r"_[A-Z_]")
@@ -314,8 +329,8 @@ HEADER_MACROS = (
 def program_macros(name: str) -> frozenset[str]:
     """The macros ir2c's ``<name>.h`` defines whatever the program holds: its
     ``HEADER_MACROS`` and its include guard. ``program_name_problem`` holds them against
-    the framework and C library tables when the name is given, before the parts are;
-    ``odt.ir.header_names`` adds the loop kind's."""
+    ``SEEN_MACROS`` when the name is given, before the parts are; ``odt.ir.header_names``
+    adds the loop kind's."""
     upper = name.upper()
     return frozenset({f"{upper}_{s}" for s in HEADER_MACROS} | {f"ODT_IR2C_{upper}_H"})
 
@@ -342,10 +357,27 @@ def program_name_problem(name: str) -> str | None:
             f"{name!r} would make ir2c write {name}.h, the file name of {whose} header "
             "(macOS and Windows file systems ignore case)"
         )
-    if used := program_macros(name) & (FRAMEWORK_CONSTANTS | C_MACROS):
+    if used := program_macros(name) & SEEN_MACROS:
         return (
             f"{name!r} would make ir2c's {name}.h define {', '.join(sorted(used))}, which "
             "the framework or C library headers use already"
+        )
+    for stem in (name, f"{name}Data"):
+        if stem in sysnames.TYPEDEF_STEMS:
+            return (
+                f"{name!r} would make ir2c's {stem}_t clash with a typedef the C library "
+                f"headers declare {_ON_PLATFORMS}"
+            )
+        if stem in sysnames.TAGS:
+            return (
+                f"{name!r} would make ir2c's struct {stem} clash with a struct, union or "
+                f"enum tag the C library headers declare {_ON_PLATFORMS}"
+            )
+    if lower in _PLATFORM_HEADERS:
+        return (
+            f"{name!r} would make ir2c write {name}.h, the file name of a header the C "
+            f"library headers include {_ON_PLATFORMS} (macOS and Windows file systems "
+            "ignore case)"
         )
     return None
 
@@ -361,8 +393,18 @@ def c_name_problem(name: str) -> str | None:
             f"{name!r} is a reserved identifier (C reserves names starting with __ or "
             "with _ and a capital letter)"
         )
+    if name == "_":
+        return (
+            f"{name!r} is a lone underscore; the names ir2c builds from it (_Set, _Loader, "
+            "_Q) start with _ and a capital letter, which C reserves"
+        )
     if name in C_MACROS:
         return f"{name!r} is a C library or compiler macro; the generated C would expand it"
     if name in FRAMEWORK_CONSTANTS:
         return f"{name!r} is a framework macro or enum constant, which the generated C sees"
+    if name in sysnames.MACROS:
+        return (
+            f"{name!r} is a macro the C library headers define {_ON_PLATFORMS}; the "
+            "generated C would expand it"
+        )
     return None

@@ -1044,8 +1044,14 @@ def test_program_named_like_a_c_library_header_is_refused(name: str) -> None:
     )
 
 
-@pytest.mark.parametrize("name", ["har", "HAR", "kws", "net1"])
-def test_program_named_unlike_any_header_is_accepted(name: str) -> None:
+@pytest.mark.parametrize(
+    "name",
+    # the last five sit next to refused platform names: key_t, mode_t, timer_t, id_t and
+    # glibc's features.h
+    ["har", "HAR", "kws", "net1", "tcn", "mnist", "ecgAe", "keys", "modes", "timer1", "ids",
+     "feature"],
+)
+def test_program_named_unlike_any_header_or_type_is_accepted(name: str) -> None:
     validate(Ir(_graphs(name)))
 
 
@@ -1117,6 +1123,93 @@ def test_program_macro_clashing_with_a_framework_constant_is_refused(
         f"{name}/program: program name {name!r} would make ir2c's {name}.h define {macro}, "
         "which the framework or C library headers use already"
     )
+
+
+# --- names the C library headers declare beyond ISO C ------------------------------------
+# In the compilers' default (GNU) modes the C library headers declare more than ISO C
+# says; each case breaks the generated C on at least one of glibc, macOS and newlib.
+
+_PLATFORMS = "the C library headers {} on glibc, macOS or newlib"
+
+
+@pytest.mark.parametrize(
+    ("graphs", "reason"),
+    [
+        (_graphs("asm"), "asm/program: program name 'asm' is a C keyword"),
+        (_renamed_fc("asm"), "har/model/asm: node name 'asm' is a C keyword"),
+    ],
+    ids=["program", "node"],
+)
+def test_gnu_keyword_asm_is_refused(graphs, reason: str) -> None:
+    # asm is a keyword in gcc's and clang's default modes
+    assert _refused(graphs) == reason
+
+
+_LONE_UNDERSCORE = (
+    "is a lone underscore; the names ir2c builds from it (_Set, _Loader, _Q) start with _ "
+    "and a capital letter, which C reserves"
+)
+
+
+@pytest.mark.parametrize(
+    ("graphs", "reason"),
+    [
+        (_split_named("har", "_"), f"har/data: split name '_' {_LONE_UNDERSCORE}"),
+        (_quantized(objects={"sym8": _SYM8, "_": _SYM8}),
+         f"har/quant: object name '_' {_LONE_UNDERSCORE}"),
+    ],
+    ids=["split", "object"],
+)
+def test_a_lone_underscore_is_refused(graphs, reason: str) -> None:
+    assert _refused(graphs) == reason
+
+
+@pytest.mark.parametrize("name", ["id", "key", "mode", "timer", "dev"])
+def test_program_named_like_a_platform_typedef_is_refused(name: str) -> None:
+    # sys/types.h, which stdlib.h includes in the default modes, declares id_t, key_t, ...
+    assert _refused(_graphs(name)) == (
+        f"{name}/program: program name {name!r} would make ir2c's {name}_t clash with a "
+        f"typedef {_PLATFORMS.format('declare')}"
+    )
+
+
+@pytest.mark.parametrize("name", ["timeval", "timespec"])
+def test_program_named_like_a_platform_struct_tag_is_refused(name: str) -> None:
+    assert _refused(_graphs(name)) == (
+        f"{name}/program: program name {name!r} would make ir2c's struct {name} clash with "
+        f"a struct, union or enum tag {_PLATFORMS.format('declare')}"
+    )
+
+
+@pytest.mark.parametrize("name", ["features", "Availability", "availability", "endian"])
+def test_program_named_like_a_platform_header_is_refused(name: str) -> None:
+    # the generated features.h would stand in for glibc's in every system header; the
+    # macOS SDK's is Availability.h, which availability.h is on its file system
+    assert _refused(_graphs(name)) == (
+        f"{name}/program: program name {name!r} would make ir2c write {name}.h, the file "
+        f"name of a header {_PLATFORMS.format('include')} (macOS and Windows file systems "
+        "ignore case)"
+    )
+
+
+_PLATFORM_MACRO = (
+    f"is a macro {_PLATFORMS.format('define')}; the generated C would expand it"
+)
+
+
+@pytest.mark.parametrize(
+    ("graphs", "reason"),
+    [
+        (_split_named("har", "M_PI"), f"har/data: split name 'M_PI' {_PLATFORM_MACRO}"),
+        (_renamed_fc("LITTLE_ENDIAN"),
+         f"har/model/LITTLE_ENDIAN: node name 'LITTLE_ENDIAN' {_PLATFORM_MACRO}"),
+        # newlib defines quad as quad_t: the macro rule speaks before the typedef rule
+        (_graphs("quad"), f"quad/program: program name 'quad' {_PLATFORM_MACRO}"),
+    ],
+    ids=["split", "node", "program"],
+)
+def test_names_that_are_platform_macros_are_refused(graphs, reason: str) -> None:
+    assert _refused(graphs) == reason
 
 
 # The framework tables in odt.ir.cnames, re-derived from the headers: a stale table lets a

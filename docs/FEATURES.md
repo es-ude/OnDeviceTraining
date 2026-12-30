@@ -1204,10 +1204,13 @@ rule that builds generated programs: `examples/ir2c/README.md`.
     channels, a quantized linear on an input of rank other than 2, two nodes sharing one
     module with parameters.
   - Names: a program name that clashes with another program's C names, a framework or C
-    library name or a header of theirs (ignoring case); a name that is a macro or constant
-    the generated files see, or a reserved identifier (`__x`, `_X`, and any leading `_`
-    in a program name); a program whose `<P>_*` macros would equal a framework constant
-    (`step` gives `STEP_LR`).
+    library name or a header of theirs (ignoring case), counting the typedefs, struct tags
+    and headers the C library headers declare in the compilers' default modes on glibc,
+    macOS or newlib (`id` gives `id_t`; `timeval`, `features`); a name that is a macro or
+    constant the generated files see, those platform macros included (`M_PI`), or a
+    reserved identifier (`__x`, `_X`, `_` alone, and any leading `_` in a program name); a
+    program whose `<P>_*` macros would equal a framework constant (`step` gives
+    `STEP_LR`).
   - Loop and splits: a loop split of a dataset other than the program's own, an option of
     another loop kind, a shuffled or reshuffled eval or test split.
   - Builder only: a partly frozen layer (`UnsupportedLayerError`), parameters other than

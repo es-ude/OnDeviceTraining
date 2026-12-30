@@ -226,9 +226,8 @@ def _check_c_names(ir: Ir, programs: frozenset[str]) -> None:
     header (its own or another's): the headers share a translation unit with each other and
     with the framework's."""
     names = {p: header_names(ir, p) for p in programs}
-    seen_by_c = cnames.FRAMEWORK_CONSTANTS | cnames.C_MACROS
     for p in sorted(programs):
-        if used := names[p][1] & seen_by_c:
+        if used := names[p][1] & cnames.SEEN_MACROS:
             raise IrError(
                 f"{p}/program",
                 f"its C header defines {', '.join(sorted(used))}, which the framework or "

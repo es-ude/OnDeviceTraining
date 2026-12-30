@@ -479,6 +479,9 @@ def test_validate_refuses_a_value_the_c_cannot_take(graphs, where: str, reason: 
          f"padding (-1,) is not an int, or a list of one int, in [0, {2**32 - 1}]"),
         ({"stride": 1.5}, f"stride 1.5 is not an int, or a list of one int, in {_SIZE}"),
         ({"padding_mode": 0}, "padding_mode 0 is not a name"),
+        # torch refuses both; the C exits on the first, and the weight shape floors
+        ({"groups": 3}, "in_channels 4 is not divisible by groups 3"),
+        ({"groups": 4}, "out_channels 2 is not divisible by groups 4"),
     ],
 )
 def test_validate_refuses_a_conv1d_attribute_the_c_cannot_take(attributes, reason) -> None:
@@ -516,6 +519,85 @@ def test_validate_refuses_label_width_other_than_model_output() -> None:
     assert "3" in message
 
 
+_INIT = {"source": "init", "key_index": 0}
+_FLATTEN = {"type": "flatten", "start_dim": 1, "end_dim": -1}
+
+
+def _conv(in_channels: int, out_channels: int, **attributes) -> dict:
+    """A Conv1d module's attributes as torch2ir writes them: kernel 1 unless ``attributes``
+    say otherwise, its weights drawn in C."""
+    return {
+        "type": "conv1d",
+        "in_channels": in_channels,
+        "out_channels": out_channels,
+        "kernel_size": (1,),
+        "stride": (1,),
+        "padding": (0,),
+        "dilation": (1,),
+        "groups": 1,
+        "bias": True,
+        "padding_mode": "zeros",
+        "init": _INIT,
+    } | attributes
+
+
+def _lin(in_features: int, out_features: int, **attributes) -> dict:
+    return {
+        "type": "linear",
+        "in_features": in_features,
+        "out_features": out_features,
+        "bias": True,
+        "init": _INIT,
+    } | attributes
+
+
+def _pool(kind: str, size: int) -> dict:
+    """A MaxPool1d or AvgPool1d module's attributes, window and stride ``size``."""
+    pool = {
+        "type": kind,
+        "kernel_size": (size,),
+        "stride": (size,),
+        "padding": (0,),
+        "ceil_mode": False,
+    }
+    return pool | ({"dilation": (1,), "return_indices": False} if kind == "maxpool1d" else {})
+
+
+def _model(item_shape: tuple[int, ...], *layers: tuple) -> dict:
+    """har's program around another model: the input x of [1, *item_shape], then ``layers``
+    in order, each (name, module attributes, out_shape, inputs) with its module graph at
+    har/model/<name> (None for the attributes: an ADD), then loss_softmax over the last.
+    The edges follow the inputs and carry the shapes."""
+    graphs = _with(_graphs(), "har/data", item_shape=item_shape)
+    del graphs["har/model/fc"]
+    names = ("x", *(name for name, *_ in layers))
+    shapes = ((1, *item_shape), *(out_shape for _, _, out_shape, _ in layers))
+    nodes = [("x", {"type": "input", "training": _training(shapes[0])})]
+    edges = []
+    for name, module, out_shape, inputs in layers:
+        training = _training(out_shape, *inputs)
+        if module is None:
+            node = {"type": "function", "implementation": name,
+                    "training": training | {"odt_type": "ADD"}}
+        else:
+            node = {"type": module["type"], "implementation": name, "training": training}
+            graphs[f"har/model/{name}"] = _graph(**module)
+        nodes.append((name, node))
+        edges += [(names[b], name, {"shape": shapes[b]}) for b in inputs]
+    softmax = {
+        "type": "softmax",
+        "implementation": "loss_softmax",
+        "training": _training(shapes[-1], len(layers)),
+    }
+    nodes += [("loss_softmax", softmax), ("output", {"type": "output"})]
+    edges += [
+        (names[-1], "loss_softmax", {"shape": shapes[-1]}),
+        ("loss_softmax", "output", {"shape": shapes[-1]}),
+    ]
+    model = _graph(nodes=nodes, edges=edges, type="module", order=(*names[1:], "loss_softmax"))
+    return graphs | {"har/model": model}
+
+
 def _weight(*shape: int) -> dict:
     return {"shape": shape, "values": (0.0,) * math.prod(shape)}
 
@@ -529,23 +611,17 @@ def _linear(weight: dict) -> dict:
 
 
 def _conv1d(weight: dict) -> dict:
-    """har/model's fc as a grouped Conv1d(4, 2, kernel_size=3, groups=2)."""
-    graphs = _fc_node(type="conv1d", implementation="fc")
-    conv = _graph(
-        type="conv1d",
-        in_channels=4,
-        out_channels=2,
+    """A grouped Conv1d(4, 2, kernel_size=3, groups=2) at the node fc, with kept weights,
+    reading [1, 4, 3], then a flatten."""
+    conv = _conv(
+        4,
+        2,
         kernel_size=(3,),
-        stride=(1,),
-        padding=(0,),
-        dilation=(1,),
         groups=2,
-        bias=True,
-        padding_mode="zeros",
         init={"source": "keep", "key_index": 0},
         params=_keep(weight),
     )
-    return graphs | {"har/model/fc": conv}
+    return _model((4, 3), ("fc", conv, (1, 2, 1), (0,)), ("flatten", _FLATTEN, (1, 2), (1,)))
 
 
 def test_validate_accepts_conv1d_keep_shape() -> None:
@@ -681,6 +757,120 @@ def test_validate_refuses_a_bias_quant_on_a_node_without_bias() -> None:
     assert _refused(graphs) == "har/model/fc: quant names a bias object, the module has no bias"
     quant = {k: v for k, v in _FC_QUANT.items() if k != "bias"}
     validate(Ir(_with(graphs, "har/model/fc", quant=quant)))
+
+
+# --- shapes derived from the modules ---------------------------------------------------
+
+
+def _init_fc(**attributes) -> dict:
+    """har with fc's weights drawn in C, so no kept params pin its attributes."""
+    graphs = _drop(_graphs(), "har/model/fc", "params")
+    return _with(graphs, "har/model/fc", init=_INIT, **attributes)
+
+
+def _output_edge(shape: tuple[int, ...], classes: int) -> dict:
+    """har whose output edge carries ``shape`` and whose labels have ``classes`` classes."""
+    labels = {"given": "class_index", "as": "class_index", "classes": classes}
+    graphs = _with(_graphs(), "har/data", labels=labels)
+    model = graphs["har/model"].add_edges(("loss_softmax", "output", cir.attribute(shape=shape)))
+    return graphs | {"har/model": model}
+
+
+def _residual(out_channels: int) -> dict:
+    """x + conv(x) over [1, 3, 4], the conv writing ``out_channels`` channels."""
+    return _model(
+        (3, 4),
+        ("conv", _conv(3, out_channels), (1, out_channels, 4), (0,)),
+        ("add", None, (1, 3, 4), (0, 1)),
+        ("flatten", _FLATTEN, (1, 12), (2,)),
+        ("fc", _lin(12, 2), (1, 2), (3,)),
+    )
+
+
+def _rows(quantized: bool) -> dict:
+    """fc over [1, 1, 4] (one row of 4 features per item), then a flatten."""
+    fc = _lin(4, 2) | ({"quant": _FC_QUANT} if quantized else {})
+    graphs = _model((1, 4), ("fc", fc, (1, 1, 2), (0,)), ("flatten", _FLATTEN, (1, 2), (1,)))
+    return _with(graphs, "har/quant", objects={"sym8": _SYM8}) if quantized else graphs
+
+
+def _shared_conv() -> dict:
+    """conv1 and conv2 calling one module, conv1's, which the builder refuses to write."""
+    graphs = _model(
+        (2, 4),
+        ("conv1", _conv(2, 2), (1, 2, 4), (0,)),
+        ("conv2", _conv(2, 2), (1, 2, 4), (1,)),
+        ("flatten", _FLATTEN, (1, 8), (2,)),
+        ("fc", _lin(8, 2), (1, 2), (3,)),
+    )
+    del graphs["har/model/conv2"]
+    model = graphs["har/model"]
+    node = model.nodes["conv2"].attributes | cir.attribute(implementation="conv1")
+    return graphs | {"har/model": model.add_node("conv2", node)}
+
+
+_GIVE = "which its module's attributes and inputs give"
+
+
+@pytest.mark.parametrize(
+    ("graphs", "reason"),
+    [
+        # the C classifier writes one score per item, <p>Predict reads NUM_CLASSES = 2
+        (_init_fc(out_features=1),
+         f"har/model/fc: out_shape [1, 2] differs from [1, 1], {_GIVE}"),
+        (_with_node("fc", training={"out_shape": (1, 3)}),
+         f"har/model/fc: out_shape [1, 3] differs from [1, 2], {_GIVE}"),
+        # the labels' 3 classes match the edge, not the 2 scores the C writes
+        (_output_edge((1, 3), classes=3),
+         "har/model/output: the edge into it carries [1, 3], the model's last node "
+         "'loss_softmax' writes [1, 2]"),
+        (_init_fc(in_features=3),
+         "har/model/fc: reads [1, 4]; a linear with in_features 3 reads [..., 3]"),
+        (_model((3, 4), ("conv", _conv(2, 2), (1, 2, 4), (0,)),
+                ("flatten", _FLATTEN, (1, 8), (1,)), ("fc", _lin(8, 2), (1, 2), (2,))),
+         "har/model/conv: reads [1, 3, 4]; a conv1d with in_channels 2 reads [N, 2, L]"),
+        # the C MaxPool1d sizes its argmax buffer from the [N, C, L] it reads
+        (_model((12,), ("pool", _pool("maxpool1d", 2), (1, 6), (0,)),
+                ("fc", _lin(6, 2), (1, 2), (1,))),
+         "har/model/pool: reads [1, 12]; a maxpool1d reads [N, C, L]"),
+        (_model((2, 2), ("conv", _conv(2, 2, kernel_size=(3,)), (1, 2, 1), (0,)),
+                ("flatten", _FLATTEN, (1, 2), (1,))),
+         "har/model/conv: reads [1, 2, 2], shorter than its conv1d window"),
+        (_model((2, 2), ("pool", _pool("avgpool1d", 4), (1, 2, 1), (0,)),
+                ("flatten", _FLATTEN, (1, 2), (1,))),
+         "har/model/pool: reads [1, 2, 2], shorter than its avgpool1d window"),
+        # the C ADD does not broadcast
+        (_residual(2),
+         "har/model/add: reads [1, 3, 4] and [1, 2, 4]; an ADD adds inputs of one shape"),
+        (_model((3, 4), ("conv", _conv(3, 3), (1, 3, 4), (0,)), ("add", None, (1, 12), (0, 1)),
+                ("fc", _lin(12, 2), (1, 2), (2,))),
+         "har/model/add: out_shape [1, 12] differs from [1, 3, 4], which its inputs give"),
+        # the C's SYM_INT32 Linear exits on rank > 2 at the first forward
+        (_rows(quantized=True),
+         "har/model/fc: reads [1, 1, 4]; a quantized linear reads [N, 4] (the C runs a "
+         "linear over more dimensions in FLOAT32 only)"),
+        # the C would build two layers with weights of their own, from one init key
+        (_shared_conv(),
+         "har/model: node 'conv2' names module 'conv1', as node 'conv1' does; a module "
+         "with parameters must be called once (weight sharing is not supported)"),
+    ],
+    ids=["out-features", "stale-out-shape", "output-edge", "in-features", "in-channels",
+         "maxpool-rank", "conv-too-short", "avgpool-too-short", "add-operands",
+         "add-out-shape", "quantized-linear-rank", "shared-module"],
+)
+def test_validate_refuses_a_shape_the_modules_do_not_give(graphs, reason: str) -> None:
+    # ir2c builds each layer from its module's attributes and sizes the rest of the C from
+    # the stated shapes: a hand edit of one side alone makes C that reads past a buffer
+    # or exits at run time
+    assert _refused(graphs) == reason
+
+
+@pytest.mark.parametrize(
+    "graphs", [_residual(3), _rows(quantized=False)], ids=["add", "float32-linear-over-rows"]
+)
+def test_validate_accepts_shapes_the_modules_give(graphs) -> None:
+    # the C's FLOAT32 Linear maps the last dimension of an input of any rank
+    validate(Ir(graphs))
 
 
 def test_merge_refuses_shared_key() -> None:

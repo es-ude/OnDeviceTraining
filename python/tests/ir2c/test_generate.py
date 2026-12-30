@@ -17,7 +17,7 @@ from torch import nn
 from elasticai.creator import ir as cir
 
 from odt import builder as b
-from odt.ir import Ir, IrError, header_names
+from odt.ir import Ir, IrError, header_names, load, validate
 from odt.ir2c import GeneratedC, Ir2cError, generate
 from odt.ir2c import ctree as c
 from odt.ir2c.__main__ import main
@@ -88,6 +88,22 @@ def test_cli_reads_a_saved_ir_into_the_golden(name: str, tmp_path: Path) -> None
     for suffix in ("h", "c"):
         written = (tmp_path / "out" / name / f"{name}.{suffix}").read_text()
         assert written == (GOLDENS / f"{name}.{suffix}").read_text()
+
+
+_BUILDER_IRS = _GOLDEN_IRS | {
+    "har": har_ir,
+    "harSym": har_sym_ir,
+    "harFt": har_ft_ir,
+    "harRes": har_res_ir,
+}
+
+
+@pytest.mark.parametrize("name", sorted(_BUILDER_IRS))
+def test_every_builder_program_validates_as_saved(name: str, tmp_path: Path) -> None:
+    # validate derives every node's shape from its module's attributes, creator's shape
+    # inference wrote the builder's: the two agree on every program, as ir2c's CLI reads it
+    _BUILDER_IRS[name]().save(tmp_path / f"{name}.ir.json")
+    validate(load(tmp_path / f"{name}.ir.json"))
 
 
 @pytest.mark.parametrize(
@@ -305,8 +321,9 @@ def _with_inputs(ir: Ir, program: str, node: str, inputs: tuple[int, ...]) -> Ir
 @pytest.mark.parametrize(
     ("program", "node", "inputs", "message"),
     [
-        # graphFinish exits on each of these at run time; ir2c names the node instead
-        ("tiny", "fc", (3,), r"tiny/model/flatten: its output \(buffer 4\) is read by no node"),
+        # graphFinish exits on each of these at run time; ir2c names the node instead. The
+        # pool reads the conv's [1, 3, 4] where it read the relu's, of the same shape
+        ("tiny", "pool", (1,), r"tiny/model/relu: its output \(buffer 2\) is read by no node"),
         ("tiny", "relu", (2,), r"tiny/model/relu: reads buffer 2, which is not produced "
                                r"before it \(node j reads buffers 0 to j\)"),
         ("tiny", "relu", (0, 1), r"tiny/model/relu: reads 2 buffers; a relu node reads 1"),
@@ -363,31 +380,6 @@ def test_refuses_a_function_other_than_add_before_counting_its_buffers() -> None
     with pytest.raises(Ir2cError) as err:
         generate(Ir(graphs), "residual")
     assert str(err.value) == "residual/model/add: function 'MUL' has no C emitter (supported: ADD)"
-
-
-class _Pooled(nn.Module):
-    def __init__(self) -> None:
-        super().__init__()
-        self.conv = nn.Conv1d(2, 3, kernel_size=3, padding=1)
-        self.pool = nn.MaxPool1d(2)
-        self.flatten = nn.Flatten()
-        self.fc = nn.Linear(6, 2)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.fc(self.flatten(self.pool(self.conv(x))))
-
-
-def test_refuses_a_maxpool_over_an_input_of_another_rank() -> None:
-    # the C MaxPool1d sizes its argmax buffer from the [N, C, L] its producer writes
-    ir = tiny_ir(_Pooled())
-    model = ir["tiny/model"]
-    conv = model.nodes["conv"].attributes
-    training = conv["training"] | cir.attribute(out_shape=(1, 12))
-    graphs = dict(ir)
-    graphs["tiny/model"] = model.add_node("conv", conv | cir.attribute(training=training))
-    with pytest.raises(Ir2cError) as err:
-        generate(Ir(graphs), "tiny")
-    assert str(err.value) == "tiny/model/pool: reads [1, 12]; a maxpool1d reads [N, C, L]"
 
 
 def test_loop_without_eval_trains_without_evaluation() -> None:

@@ -238,10 +238,8 @@ def _maxpool1d(n: NodeView) -> LayerC:
     _require(n, "ceil_mode", not a["ceil_mode"])
     _require(n, "return_indices", not a["return_indices"])
     _require(n, "padding", _one(a["padding"]) == 0)
-    if len(n.in_shape) != 3:
-        shape = ", ".join(str(d) for d in n.in_shape)
-        raise Ir2cError(n.where, f"reads [{shape}]; a maxpool1d reads [N, C, L]")
-    _, channels, length = n.in_shape  # the factory sizes its argmax buffer from these
+    # the factory sizes its argmax buffer from these; validate derived them
+    _, channels, length = n.in_shape
     fields: list[tuple[str, int | c.Expr]] = [
         ("kernelSize", _one(a["kernel_size"])),
         ("stride", _one(a["stride"])),
@@ -281,7 +279,7 @@ def _softmax(n: NodeView) -> LayerC:
 
 def _function(n: NodeView) -> LayerC:
     # arity has refused every function but the ADD of a residual connection (x + y), whose
-    # operands the tracer has checked share one shape: the C ADD does not broadcast
+    # operands validate has checked share one shape: the C ADD does not broadcast
     return LayerC("AddApi.h", c.Call("addLayerInit", (LQ,)), "freeAddLayer")
 
 

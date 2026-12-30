@@ -19,6 +19,7 @@ from elasticai.creator.ir import (
 
 from . import cnames, kinds
 from .errors import IrError
+from .shapes import check_shapes
 
 __all__ = [
     "FORMAT",
@@ -131,9 +132,10 @@ def validate(ir: Ir) -> None:
     First the structure of every graph in key order (program names, ownership, required
     attributes and their values, references, model order, nodes and modules), then, with
     every reference known good, the keep params and quant annotations, the program's one
-    model and its input shape, and the cross-entropy head, last the loop's frozen nodes
-    (every stage must train some parameter layer) and its carried weights (a finetune
-    loop has no quantized node).
+    model, its input shape and every node's shape from its module and inputs
+    (``shapes``), and the cross-entropy head, last the loop's frozen nodes (every stage
+    must train some parameter layer) and its carried weights (a finetune loop has no
+    quantized node).
     """
     programs = _check_programs(ir)
     modules = _module_keys(ir)
@@ -149,6 +151,9 @@ def validate(ir: Ir) -> None:
         elif attributes["type"] == kinds.PROGRAM:
             _check_one_model(ir, attributes)
             _check_item_shape(ir, attributes)
+            # here, not in _check_model: it needs every module's attributes checked, and
+            # the structure loop meets <p>/model before <p>/model/<module>
+            check_shapes(ir, attributes["model"])
         elif (
             attributes["type"] == kinds.LOSS and attributes["fn"] == kinds.CROSS_ENTROPY
         ):
@@ -421,7 +426,8 @@ def _check_split_reference(
 def _check_model(ir: Ir, key: str) -> None:
     """One input node; ``order`` lists every layer node once, each named like a C
     identifier (it prefixes C symbols); every node's training block holds what ir2c
-    reads; each layer's module graph exists."""
+    reads; each layer's module graph exists, and no two nodes name one module with
+    parameters (the C would build two layers with weights of their own)."""
     g = ir[key]
     order = g.attributes["order"]
     for name, node in g.nodes.items():
@@ -448,6 +454,7 @@ def _check_model(ir: Ir, key: str) -> None:
             raise IrError(f"{key}/{name}", f"node name {problem}")
     source = inputs[0]
     _check_training(key, source, g.nodes[source].attributes, kinds.INPUT_TRAINING_REQUIRED)
+    callers: dict[str, str] = {}
     for name in order:
         node = g.nodes[name].attributes
         function = node["type"] == "function"
@@ -472,6 +479,12 @@ def _check_model(ir: Ir, key: str) -> None:
             raise IrError(
                 key,
                 f"node {name!r} has type {node.get('type')!r}, its module {found!r}",
+            )
+        if found in _WEIGHT_SHAPES and (first := callers.setdefault(impl, name)) != name:
+            raise IrError(
+                key,
+                f"node {name!r} names module {impl!r}, as node {first!r} does; a module "
+                "with parameters must be called once (weight sharing is not supported)",
             )
 
 
@@ -502,6 +515,11 @@ def _check_module(key: str, a: AttributeMapping) -> None:
     for attr, rule in rules.items():
         if problem := rule(attr, a[attr]):
             raise IrError(key, problem)
+    if a["type"] == "conv1d":
+        # torch refuses both; the C exits on in_channels, and the weight shape would floor
+        for attr in ("in_channels", "out_channels"):
+            if a[attr] % a["groups"]:
+                raise IrError(key, f"{attr} {a[attr]} is not divisible by groups {a['groups']}")
 
 
 # --- keep params -------------------------------------------------------------

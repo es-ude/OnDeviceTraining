@@ -123,5 +123,6 @@ cannot be planned. Details: [`conventions/arithmetic-sym.md`](conventions/arithm
   bumping `REF_CACHE_EPOCH`; full runs (manual button, `full-ci` label, nightly); when
   the gate skips a run; the cache-warm job.
 - [`conventions/toolchain-parity.md`](conventions/toolchain-parity.md) — gold
-  tests are toolchain-sensitive (FMA contraction, libm); the `-ffp-contract=fast`
-  pin and the CI gcc-major-13 assert; host/CI parity gap tracked as open.
+  tests are toolchain-sensitive (FMA contraction, libm); the `host` pins
+  (`-ffp-contract=fast`, `-O0`), the ASan preset's `-ffp-contract=off` and the CI
+  gcc-major-13 assert; host/CI parity gap tracked as open.

@@ -57,9 +57,9 @@ run_asan_tests
 ```
 
 Sanitizer flags (`-fsanitize=address,undefined -fno-sanitize=function
--fno-omit-frame-pointer -fno-sanitize-recover=all -g -O1`) propagate to every
-target in the link graph via the configure preset — there is no opt-in per
-target.
+-fno-omit-frame-pointer -fno-sanitize-recover=all -g -O1 -ffp-contract=off`)
+propagate to every target in the link graph via the configure preset — there
+is no opt-in per target.
 
 Runtime options the test preset sets:
 

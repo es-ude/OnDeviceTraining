@@ -832,7 +832,7 @@ carries per-category analytic bytes, instrumented heap/stack/RSS peaks, and the 
 gap** (`heap_peak − mcu_total`, ≈ the host-resident dataset the MCU would
 stream — recorded, never massaged).
 
-`examples_memprofile` sets no optimization flag (empty `CMAKE_BUILD_TYPE`, i.e. -O0).
+`examples_memprofile` builds at `-O0`, pinned by the `host` preset (empty `CMAKE_BUILD_TYPE`).
 `examples_release_memprofile` is the same with `CMAKE_BUILD_TYPE=Release`, which also
 defines `NDEBUG`. To optimize without `NDEBUG`, configure with
 `cmake --preset examples_memprofile -DCMAKE_C_FLAGS="-O2 -ffp-contract=fast"`:

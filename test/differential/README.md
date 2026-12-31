@@ -61,8 +61,8 @@ vs weight dim 2, `Cin == groups * weightDim1`, `Cout % groups == 0`, bias
 `[Cout]`; Linear input `[B, inF]`, weight `[outF, inF]`, bias `[outF]`, loss
 `[B, outF]`, per-tier storage dtypes; and every SYM_INT32 / packed-SYM code
 within its declared grid. The `differential` preset carries no sanitizer and
-no optimisation level (host default), so a library fail-fast is exit 1 and
-signed-overflow behaviour is that of a plain wrapping build.
+builds at `-O0`, pinned by the `host` preset, so a library fail-fast is exit 1
+and signed-overflow behaviour is that of a plain wrapping build.
 
 ## Result taxonomy (per row = cell x tier x output)
 

@@ -25,6 +25,11 @@ in
       pkgs.zlib
     ];
 
+  # fortify makes the nix compiler wrapper inject -O2 and -D_FORTIFY_SOURCE into every compile. CI's
+  # host builds have neither, gold bits and stack peaks are pinned at -O0, and at -O0 glibc warns
+  # about the define.
+  hardeningDisable = [ "fortify" "fortify3" ];
+
   languages.c.enable = true;
   #languages.c.compiler = gcc13;
   languages.python = {

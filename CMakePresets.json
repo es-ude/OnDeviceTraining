@@ -17,7 +17,7 @@
       "hidden": true,
       "inherits": "gen_ninja",
       "cacheVariables": {
-        "CMAKE_C_FLAGS": "-ffp-contract=fast"
+        "CMAKE_C_FLAGS": "-ffp-contract=fast -O0"
       }
     },
     {
@@ -65,7 +65,7 @@
       "displayName": "Unit-Test-ASan",
       "inherits": "host",
       "cacheVariables": {
-        "CMAKE_C_FLAGS": "-fsanitize=address,undefined -fno-sanitize=function -fno-omit-frame-pointer -fno-sanitize-recover=all -g -O1",
+        "CMAKE_C_FLAGS": "-fsanitize=address,undefined -fno-sanitize=function -fno-omit-frame-pointer -fno-sanitize-recover=all -g -O1 -ffp-contract=off",
         "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=address,undefined",
         "ODT_MEM_PROFILE": "ON",
         "ODT_TRACK_INSTRUCTIONS": "ON",

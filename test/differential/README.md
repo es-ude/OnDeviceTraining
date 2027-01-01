@@ -61,8 +61,10 @@ vs weight dim 2, `Cin == groups * weightDim1`, `Cout % groups == 0`, bias
 `[Cout]`; Linear input `[B, inF]`, weight `[outF, inF]`, bias `[outF]`, loss
 `[B, outF]`, per-tier storage dtypes; and every SYM_INT32 / packed-SYM code
 within its declared grid. The `differential` preset carries no sanitizer and
-builds at `-O0`, pinned by the `host` preset, so a library fail-fast is exit 1
-and signed-overflow behaviour is that of a plain wrapping build.
+builds at `-O0`, pinned by the `host` preset, so a library fail-fast is exit 1.
+Signed overflow stays undefined behaviour (the preset has no `-fwrapv`); at
+`-O0` gcc and clang in practice compile it to wrapping adds, which is what a
+`WRAP` row describes, but no flag guarantees it.
 
 ## Result taxonomy (per row = cell x tier x output)
 

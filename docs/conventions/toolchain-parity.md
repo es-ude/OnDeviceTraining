@@ -26,10 +26,12 @@ their association is part of the value contract, not the compiler's choice.
   build type adds `-O3` after `-O0`, and the last `-O` wins.
 - devenv turns off the nix compiler wrapper's `fortify` hardening
   (`hardeningDisable` in `devenv.nix`). It would otherwise inject `-O2`,
-  which changes FLOAT32 bits on arm64, and `-D_FORTIFY_SOURCE`, which glibc
-  warns about at `-O0`, so the `-Werror` targets fail on Linux. A
-  `_FORTIFY_SOURCE requires compiling with optimization` error means the
-  shell still has fortify on.
+  which changes FLOAT32 bits on arm64, and `-D_FORTIFY_SOURCE`, which
+  upstream glibc warns about at `-O0`, so the `-Werror` targets fail on a
+  Linux devenv. Ubuntu patches that warning out, so CI never sees it. In
+  devenv, a `_FORTIFY_SOURCE requires compiling with optimization` error
+  usually means the shell still has fortify on (check
+  `NIX_HARDENING_ENABLE`).
 - Sanitizer presets (`unit_test_asan`, `unit_test_ubsan`) set their own
   `CMAKE_C_FLAGS`, which under CMake-preset semantics fully replaces the
   inherited value rather than appending to it, so neither gets the `host`
@@ -66,10 +68,10 @@ open decision, not resolved by this doc.
 
 1. Run the full gold suite under the old **and** new toolchain.
 2. Run the `-ffp-contract=off` sensitivity probe to (re-)establish whether
-   the suite is contraction-sensitive at the new version:
+   the suite is contraction-sensitive at the new version. It is
+   `unit_test_debug` with only the contraction flag changed:
    ```bash
-   cmake -S . -B build/fpoff -G Ninja -DDEBUG_MODE_DEBUG=ON \
-     -DODT_MEM_PROFILE=ON "-DCMAKE_C_FLAGS=-ffp-contract=off -O0"
+   cmake --preset unit_test_debug -B build/fpoff "-DCMAKE_C_FLAGS=-ffp-contract=off -O0"
    cmake --build build/fpoff --target all_unit_tests -j4
    ctest --test-dir build/fpoff -L unit --output-on-failure
    ```

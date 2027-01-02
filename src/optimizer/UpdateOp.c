@@ -24,6 +24,8 @@
 /* Codes unpacked per call when an operand is read from an element offset. */
 #define UPDATE_OP_DECODE 64
 
+/* The group count of a SYM or ASYM operand, 1 for any other dtype: a grouped BFP operand is legal
+ * at any position (executeOp accepts it there, decodeRange reads it per group). */
 static size_t numGroupsOf(const tensor_t *t) {
     switch (t->quantization->type) {
     case SYM:
@@ -37,19 +39,24 @@ static size_t numGroupsOf(const tensor_t *t) {
 
 static bool chunkable(const opSpec_t *spec, tensor_t *target) {
     qtype_t targetType = target->quantization->type;
-    if (targetType != FLOAT32 && targetType != SYM) {
+    if (targetType != FLOAT32 && targetType != SYM && targetType != ASYM && targetType != BFP) {
+        return false;
+    }
+    /* The chunked path runs the kernel with no aux view: an op with an auxOut needs executeOp. */
+    if (spec->auxOut != NULL) {
         return false;
     }
     if (calcNumberOfElementsByTensor(target) == 0) {
         return false;
     }
-    bool packed = targetType == SYM;
+    bool packed = targetType != FLOAT32;
     for (size_t i = 0; i < spec->nInputs; i++) {
         qtype_t type = spec->inputs[i]->quantization->type;
-        if (type != FLOAT32 && type != SYM && type != ASYM) {
+        if (type != FLOAT32 && type != SYM && type != ASYM && type != BFP) {
             return false;
         }
-        /* executeOp fails fast on it: leave it to executeOp. */
+        /* A grouped SYM or ASYM operand where the op declares none: executeOp fails fast on it,
+         * leave it to executeOp. */
         if (numGroupsOf(spec->inputs[i]) > 1 && spec->groupedSymOperandPos != i + 1) {
             return false;
         }
@@ -73,10 +80,39 @@ static int32_t operandGroupZeroPoint(const tensor_t *t, size_t g) {
     return (int32_t)((const asymQConfig_t *)t->quantization->qConfig)->zeroPoints[g];
 }
 
-/* Elements [off, off + count) of a SYM or ASYM operand as floats, each under its group's grid:
- * the expressions of convertSymTensorToFloat32Tensor and convertAsymTensorToFloatTensor, which
- * the funnel stages with. Read from bit off * qBits, so a range may start mid-byte. */
+/* Elements [off, off + count) of a SYM, ASYM or BFP operand as floats, each under its group's grid
+ * as its config holds it now: the expressions of convertSymTensorToFloat32Tensor,
+ * convertAsymTensorToFloatTensor and dequantChunkToFloat's BFP arm, which the funnel stages with.
+ * Read from bit off * bits, so a range may start mid-byte. */
 static void decodeRange(const tensor_t *t, size_t off, size_t count, float *out) {
+    int32_t codes[UPDATE_OP_DECODE];
+    if (t->quantization->type == BFP) {
+        const bfpQConfig_t *qc = t->quantization->qConfig;
+        const size_t bits = qc->mantissaBits;
+        size_t g = qc->numGroups == 1 ? 0 : off / qc->groupSize;
+        size_t groupEnd = qc->numGroups == 1 ? SIZE_MAX : (g + 1) * qc->groupSize;
+        float scale = bfpGroupScale(qc, g);
+        for (size_t done = 0; done < count;) {
+            size_t piece = count - done < UPDATE_OP_DECODE ? count - done : UPDATE_OP_DECODE;
+            size_t first = off + done;
+            size_t bit = first * bits;
+            unpackSignExtend(t->data + bit / 8, bits, bit % 8, codes, piece);
+            size_t i = 0;
+            while (i < piece) {
+                if (first + i == groupEnd) {
+                    g++;
+                    groupEnd += qc->groupSize;
+                    scale = bfpGroupScale(qc, g);
+                }
+                size_t runEnd = groupEnd - first < piece ? groupEnd - first : piece;
+                for (; i < runEnd; i++) {
+                    out[done + i] = (float)codes[i] * scale;
+                }
+            }
+            done += piece;
+        }
+        return;
+    }
     const bool sym = t->quantization->type == SYM;
     const symQConfig_t *symQC = t->quantization->qConfig;
     const asymQConfig_t *asymQC = t->quantization->qConfig;
@@ -88,7 +124,6 @@ static void decodeRange(const tensor_t *t, size_t off, size_t count, float *out)
     size_t groupEnd = numGroups == 1 ? SIZE_MAX : (g + 1) * groupSize;
     float scale = operandGroupScale(t, g);
     int32_t zp = operandGroupZeroPoint(t, g);
-    int32_t codes[UPDATE_OP_DECODE];
     for (size_t done = 0; done < count;) {
         size_t piece = count - done < UPDATE_OP_DECODE ? count - done : UPDATE_OP_DECODE;
         size_t first = off + done;
@@ -165,14 +200,21 @@ static void computeRaw(const opSpec_t *spec, chunkViews_t *v,
 
 /* The absmax of the raw over [start, end), recomputed chunk by chunk: findAbsMaxFloat's rule
  * (seeded with the first element, then every strictly larger |v|), so NaNs land as they do there.
+ * requireFinite, for a BFP target, first checks every element as packFloatBufferAsBfp's absmax
+ * pass does: a non-finite raw value exits with the funnel's message before its group is written.
  */
 static float rawAbsMax(const opSpec_t *spec, chunkViews_t *v,
                        float rows[EXECUTE_OP_MAX_INPUTS][UPDATE_OP_CHUNK], float *raw, size_t start,
-                       size_t end) {
+                       size_t end, bool requireFinite) {
     float absMax = 0.f;
     for (size_t off = start; off < end; off += UPDATE_OP_CHUNK) {
         size_t count = end - off < UPDATE_OP_CHUNK ? end - off : UPDATE_OP_CHUNK;
         computeRaw(spec, v, rows, off, count, raw);
+        if (requireFinite) {
+            for (size_t i = 0; i < count; i++) {
+                requireFiniteBfpSource(raw[i], off + i, "executeUpdateOp", "raw");
+            }
+        }
         size_t i = 0;
         if (off == start) {
             absMax = fabsf(raw[0]);
@@ -187,6 +229,36 @@ static float rawAbsMax(const opSpec_t *spec, chunkViews_t *v,
     return absMax;
 }
 
+/* The min and max of the raw over [start, end), recomputed chunk by chunk: findMinFloat's and
+ * findMaxFloat's rule (both seeded with the first element, then every strictly smaller or larger
+ * value), so NaNs land as they do there. */
+static void rawMinMax(const opSpec_t *spec, chunkViews_t *v,
+                      float rows[EXECUTE_OP_MAX_INPUTS][UPDATE_OP_CHUNK], float *raw, size_t start,
+                      size_t end, float *mnOut, float *mxOut) {
+    float mn = 0.f;
+    float mx = 0.f;
+    for (size_t off = start; off < end; off += UPDATE_OP_CHUNK) {
+        size_t count = end - off < UPDATE_OP_CHUNK ? end - off : UPDATE_OP_CHUNK;
+        computeRaw(spec, v, rows, off, count, raw);
+        size_t i = 0;
+        if (off == start) {
+            mn = raw[0];
+            mx = raw[0];
+            i = 1;
+        }
+        for (; i < count; i++) {
+            if (raw[i] < mn) {
+                mn = raw[i];
+            }
+            if (raw[i] > mx) {
+                mx = raw[i];
+            }
+        }
+    }
+    *mnOut = mn;
+    *mxOut = mx;
+}
+
 /* Out of line: the chunk buffers live only on this path, never under executeOp's own staging. */
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((noinline))
@@ -195,6 +267,7 @@ static void executeUpdateOpChunked(const opSpec_t *spec, tensor_t *target) {
     const size_t n = calcNumberOfElementsByTensor(target);
     float rows[EXECUTE_OP_MAX_INPUTS][UPDATE_OP_CHUNK];
     float raw[UPDATE_OP_CHUNK];
+    int32_t codes[UPDATE_OP_CHUNK];
     chunkViews_t v;
     initChunkViews(spec, &v);
 
@@ -207,12 +280,11 @@ static void executeUpdateOpChunked(const opSpec_t *spec, tensor_t *target) {
         return;
     }
 
-    /* packFloatBufferAsSym under the op's rounding (the funnel swaps it into the target's slot):
-     * per target group the scale fitted to the raw absmax, then one rounding per element in
-     * element order from the OUT stream. A group's new scale is stored once its last element is
-     * read, so every element is read under its old scale. */
-    symQConfig_t *qc = target->quantization->qConfig;
-    const symGridBounds_t grid = symGridBoundsOrExit(qc->qBits, "executeUpdateOp");
+    /* A packed target is packed as the funnel's OUT_WRITE pack packs it, under the op's rounding
+     * (the funnel swaps it into the target's slot): per target group a first pass fits the grid
+     * to the raw, then one rounding per element in element order from the OUT stream. A group's
+     * new scale is stored once its last element is read, so every element is read under its old
+     * scale; the same holds for an ASYM group's scale and zero point and a BFP group's exponent. */
     const roundingMode_t rm = spec->arithmetic.roundingMode;
     rngStream_t outStorage;
     rngStream_t *rs = NULL;
@@ -220,19 +292,126 @@ static void executeUpdateOpChunked(const opSpec_t *spec, tensor_t *target) {
         outStorage = rngOpen(rngFold(*spec->key, RNG_TAG_OUT, 0u));
         rs = &outStorage;
     }
+
+    if (target->quantization->type == BFP) {
+        /* packFloatBufferAsBfp: the exponent from the raw absmax, codes clamped in the float
+         * domain before the round. The shape check guards the exponents[g] writes against a
+         * field-assigned config, as in every funnel BFP pack. */
+        bfpQConfig_t *qc = target->quantization->qConfig;
+        validateBfpQConfigShape(qc, n);
+        const float qMax = (float)((1u << (qc->mantissaBits - 1u)) - 1u);
+        const float qMin = -(float)(1u << (qc->mantissaBits - 1u));
+        const int32_t bias = bfpExponentBias(qc);
+        const uint8_t maxStored = (uint8_t)((1u << qc->exponentBits) - 1u);
+        const size_t groupLen = qc->numGroups == 1 ? n : qc->groupSize;
+        size_t g = 0;
+        size_t groupStart = 0;
+        size_t groupEnd = groupLen;
+        uint8_t exponent = 0;
+        float scale = 1.f;
+        for (size_t off = 0; off < n; off += UPDATE_OP_CHUNK) {
+            const size_t count = n - off < UPDATE_OP_CHUNK ? n - off : UPDATE_OP_CHUNK;
+            const size_t chunkEnd = off + count;
+            size_t idx = off;
+            while (idx < chunkEnd) {
+                if (idx == groupStart) {
+                    deriveBfpStoredExponent(
+                        rawAbsMax(spec, &v, rows, raw, groupStart, groupEnd, true), qMax, bias,
+                        maxStored, &exponent);
+                    /* bfpGroupScale of the exponent the group will store */
+                    scale = ldexpf(1.f, (int)exponent - bias);
+                }
+                const size_t runEnd = groupEnd < chunkEnd ? groupEnd : chunkEnd;
+                computeRaw(spec, &v, rows, idx, runEnd - idx, raw);
+                for (size_t i = 0; i < runEnd - idx; i++) {
+                    const float q = clamp(raw[i] / scale, qMin, qMax);
+                    codes[idx - off + i] =
+                        clampInt32(roundByMode(q, rm, rs), (int32_t)qMin, (int32_t)qMax);
+                }
+                if (runEnd == groupEnd) {
+                    qc->exponents[g] = exponent;
+                    g++;
+                    groupStart = groupEnd;
+                    groupEnd += groupLen;
+                }
+                idx = runEnd;
+            }
+            byteConversion((uint8_t *)codes, 32, target->data + off * qc->mantissaBits / 8,
+                           qc->mantissaBits, count);
+        }
+        return;
+    }
+
+    if (target->quantization->type == ASYM) {
+        /* quantizeFloatToAsym: the grid from the raw min and max (asymGroupGrid), code =
+         * round(raw / scale) + zero point, clamped to [0, qMax]. */
+        asymQConfig_t *qc = target->quantization->qConfig;
+        const int32_t qMax = (int32_t)((1u << qc->qBits) - 1u);
+        /* The funnel fits every group's grid, zero point draws included, before it rounds any
+         * code. Under SR each round draws once, so the zero points take the stream's first
+         * numGroups draws from a copy and the codes start after them, as there. */
+        rngStream_t zpStorage;
+        rngStream_t *zpStream = rs;
+        if (rs != NULL && rm == SR_HALF_AWAY) {
+            zpStorage = *rs;
+            zpStream = &zpStorage;
+            for (size_t k = 0; k < qc->numGroups; k++) {
+                (void)rngNextU32(rs);
+            }
+        }
+        const size_t groupLen = qc->numGroups == 1 ? n : qc->groupSize;
+        size_t g = 0;
+        size_t groupStart = 0;
+        size_t groupEnd = groupLen;
+        float scale = 1.f;
+        uint16_t zeroPoint = 0;
+        for (size_t off = 0; off < n; off += UPDATE_OP_CHUNK) {
+            const size_t count = n - off < UPDATE_OP_CHUNK ? n - off : UPDATE_OP_CHUNK;
+            const size_t chunkEnd = off + count;
+            size_t idx = off;
+            while (idx < chunkEnd) {
+                if (idx == groupStart) {
+                    float mn;
+                    float mx;
+                    rawMinMax(spec, &v, rows, raw, groupStart, groupEnd, &mn, &mx);
+                    asymGroupGrid(mn, mx, qc->qBits, rm, zpStream, &scale, &zeroPoint);
+                }
+                const size_t runEnd = groupEnd < chunkEnd ? groupEnd : chunkEnd;
+                computeRaw(spec, &v, rows, idx, runEnd - idx, raw);
+                for (size_t i = 0; i < runEnd - idx; i++) {
+                    codes[idx - off + i] = clampInt32(
+                        roundByMode(raw[i] / scale, rm, rs) + (int32_t)zeroPoint, 0, qMax);
+                }
+                if (runEnd == groupEnd) {
+                    storeCanonScale(&qc->scales[g], scale);
+                    qc->zeroPoints[g] = zeroPoint;
+                    g++;
+                    groupStart = groupEnd;
+                    groupEnd += groupLen;
+                }
+                idx = runEnd;
+            }
+            byteConversion((uint8_t *)codes, 32, target->data + off * qc->qBits / 8, qc->qBits,
+                           count);
+        }
+        return;
+    }
+
+    /* packFloatBufferAsSym: the scale fitted to the raw absmax. */
+    symQConfig_t *qc = target->quantization->qConfig;
+    const symGridBounds_t grid = symGridBoundsOrExit(qc->qBits, "executeUpdateOp");
     const size_t groupLen = qc->numGroups == 1 ? n : qc->groupSize;
     size_t g = 0;
     size_t groupStart = 0;
     size_t groupEnd = groupLen;
     float scale = 1.f;
-    int32_t codes[UPDATE_OP_CHUNK];
     for (size_t off = 0; off < n; off += UPDATE_OP_CHUNK) {
         const size_t count = n - off < UPDATE_OP_CHUNK ? n - off : UPDATE_OP_CHUNK;
         const size_t chunkEnd = off + count;
         size_t idx = off;
         while (idx < chunkEnd) {
             if (idx == groupStart) {
-                scale = canonFitScale(rawAbsMax(spec, &v, rows, raw, groupStart, groupEnd),
+                scale = canonFitScale(rawAbsMax(spec, &v, rows, raw, groupStart, groupEnd, false),
                                       (float)grid.hi);
             }
             const size_t runEnd = groupEnd < chunkEnd ? groupEnd : chunkEnd;

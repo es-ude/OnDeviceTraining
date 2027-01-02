@@ -53,8 +53,8 @@ static void packChunkGuarded(const int32_t *codes, size_t count, uint8_t *dstBas
 /* Draws one roundByMode for the zeroPoint; must run BEFORE any per-element
  * round so SR draws stay in a fixed order (one per element, element order). */
 static void deriveAsymGridFromMinMax(float mn, float mx, asymQConfig_t *outQC, rngStream_t *rs);
-/* Writes group g's grid (scales[g]/zeroPoints[g]); deriveAsymGridFromMinMax
- * is the per-tensor wrapper (g = 0). */
+/* Writes group g's grid (scales[g]/zeroPoints[g]) as asymGroupGrid fits it;
+ * deriveAsymGridFromMinMax is the per-tensor wrapper (g = 0). */
 static void deriveAsymGridForGroup(float mn, float mx, asymQConfig_t *outQC, size_t g,
                                    rngStream_t *rs);
 static void emitAsymChunk(const float *vals, size_t count, const asymQConfig_t *qc,
@@ -62,7 +62,6 @@ static void emitAsymChunk(const float *vals, size_t count, const asymQConfig_t *
 /* The scalar ASYM cells read scales[0]/zeroPoints[0] only; FLOAT32<->ASYM and
  * ASYM->BFP are group-aware. */
 static void requirePerTensorAsym(const asymQConfig_t *qc, const char *what);
-static void requireFiniteBfpSource(float value, size_t index, const char *what, const char *role);
 
 void convertInt32TensorToFloatTensor(tensor_t *inputTensor, tensor_t *outputTensor,
                                      rngStream_t *rs) {
@@ -245,7 +244,16 @@ static void deriveAsymGridFromMinMax(float mn, float mx, asymQConfig_t *outQC, r
 
 static void deriveAsymGridForGroup(float mn, float mx, asymQConfig_t *outQC, size_t g,
                                    rngStream_t *rs) {
-    const float qMax = powf(2, (float)outQC->qBits) - 1;
+    float scale;
+    uint16_t zeroPoint;
+    asymGroupGrid(mn, mx, outQC->qBits, outQC->roundingMode, rs, &scale, &zeroPoint);
+    storeCanonScale(&outQC->scales[g], scale);
+    outQC->zeroPoints[g] = zeroPoint;
+}
+
+void asymGroupGrid(float mn, float mx, uint8_t qBits, roundingMode_t rm, rngStream_t *rs,
+                   float *scaleOut, uint16_t *zeroPointOut) {
+    const float qMax = powf(2, (float)qBits) - 1;
     /* Zero-inclusion nudge (TFLite-standard): extend the band to contain
      * 0 so (a) 0.0 is exactly representable (code == zp decodes to exactly
      * 0.0f) and (b) zpReal = -mn/scale is bounded into [0, qMax] BY
@@ -267,9 +275,8 @@ static void deriveAsymGridForGroup(float mn, float mx, asymQConfig_t *outQC, siz
     float zpReal = -mn / scale;
     /* The nudge bounds zpReal into [0, qMax], so this clamp only trims
      * rounding at the band edges (e.g. an exact .5 tie at qMax rounding up). */
-    storeCanonScale(&outQC->scales[g], scale);
-    outQC->zeroPoints[g] =
-        (uint16_t)clampInt32(roundByMode(zpReal, outQC->roundingMode, rs), 0, (int32_t)qMax);
+    *scaleOut = scale;
+    *zeroPointOut = (uint16_t)clampInt32(roundByMode(zpReal, rm, rs), 0, (int32_t)qMax);
 }
 
 static void emitAsymChunk(const float *vals, size_t count, const asymQConfig_t *qc,
@@ -1865,17 +1872,10 @@ static void resetBfpGridToZeroState(bfpQConfig_t *qc) {
     }
 }
 
-/* Fail-fast on a non-finite value fed into a BFP pack or accumulate. A BFP
- * grid has no NaN/inf code: mapping the value to 0 would drop the caller's
- * data, saturating it to +-qMax would invent data. Unguarded it is not even
- * defined -- `v > absMax` is false for NaN and the float clamp cannot map it,
- * so (int32_t)round(NaN) is reached (C17 6.3.1.4). FLOAT32 grad storage keeps
- * propagating NaN because it can represent it. Non-finite INTERMEDIATES from
- * finite inputs (a grid at the exponent cap) are not checked; they saturate.
- * Called in the pass that first reads each element, so a violation in the
- * first chunk aborts before any write; a later one aborts after earlier chunks
- * are written, like packChunkGuarded's mid-walk exit(1). */
-static void requireFiniteBfpSource(float value, size_t index, const char *what, const char *role) {
+/* Unguarded a non-finite value is not even defined -- `v > absMax` is false
+ * for NaN and the float clamp cannot map it, so (int32_t)round(NaN) is reached
+ * (C17 6.3.1.4). */
+void requireFiniteBfpSource(float value, size_t index, const char *what, const char *role) {
     if (!isfinite(value)) {
         PRINT_ERROR("%s: non-finite %s value %f at element %zu -- BFP cannot represent "
                     "non-finite values (no NaN/inf code to propagate into); refusing to drop "

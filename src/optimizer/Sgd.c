@@ -100,8 +100,8 @@ typedef struct {
  * decoded once per step instead of twice. A quantized state keeps the two
  * ops: the param op must read the state from its re-quantized codes.
  * The stateless op and the two momentum ops run through executeUpdateOp:
- * the funnel's result, chunk by chunk, so packed SYM targets and operands
- * cost a fixed stack instead of full-tensor copies (UpdateOp.h). */
+ * the funnel's result, chunk by chunk, so packed SYM, ASYM and BFP targets
+ * and operands cost a fixed stack instead of full-tensor copies (UpdateOp.h). */
 
 /* operands {param, grad} -> rawOut = param - lr*(grad + wd*param) */
 static void sgdUpdateKernel(tensor_t **op, size_t n, tensor_t *rawOut, tensor_t *aux,

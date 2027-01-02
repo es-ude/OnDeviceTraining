@@ -405,10 +405,10 @@ Notes on the qualified cells:
   BFP grads take the integer momentum scalar on the parameter's SCALE stream; every
   quantized grad's layer must accumulate with `OUT_ACC_DYNAMIC_RESCALE`. The folded step is
   always the FLOAT32 param op, never the integer BFP parameter update. It keeps
-  `executeUpdateOp`'s fixed-stack chunked path only for a FLOAT32 or SYM param with a
-  FLOAT32, SYM or ASYM grad, at least one of them packed (all-FLOAT32 stages nothing); any
-  other pair (SYM_INT32 or BFP grads, SYM_INT32/ASYM/BFP params) stages full-tensor FLOAT32
-  copies on the stack. The factory still allocates the state before the setter frees it.
+  `executeUpdateOp`'s fixed-stack chunked path for a FLOAT32, SYM, ASYM or BFP param with a
+  FLOAT32, SYM, ASYM or BFP grad, at least one of them packed (all-FLOAT32 stages nothing);
+  only a pair with a SYM_INT32 grad or param stages full-tensor FLOAT32 copies on the stack.
+  The factory still allocates the state before the setter frees it.
   AdamW, momentum 0, weight decay, a BFP grad with `μ` outside (0, 1], a BFP param on a BFP
   grad with a BFP state (the integer update), a group added after folding and a changing N
   fail fast.
@@ -1029,11 +1029,11 @@ checkpointing, limitations, literature).
   own frame, which does grow with the parameter, 4 B × (staged operands + raw output) × the
   elements of its largest parameter update, at most 16 B per element (AdamW), while the
   scheduler's block stays resident and idle; the integer BFP update paths, and Sgd's update ops
-  on FLOAT32 or SYM targets with SYM or ASYM operands (`executeUpdateOp`, 256-element chunks),
-  use fixed-size chunks instead. Sgd still stages in the frame, per element, its fused
-  FLOAT32-state op on a packed param (8 B) and any op that falls back to `executeOp` (an ASYM,
-  SYM_INT32 or BFP target or operand): 4 B per staged operand plus the raw row, up to 16 B for
-  the momentum state op. Not in `scratchBytes`: the host FLOAT32 GEMM's packing
+  on FLOAT32, SYM, ASYM or BFP targets (`executeUpdateOp`, 256-element chunks), use fixed-size
+  chunks instead. Sgd still stages in the frame, per element, its fused FLOAT32-state op on a
+  packed param (8 B) and any op with a SYM_INT32 target or operand, which falls back to
+  `executeOp`: 4 B per staged operand plus the raw row, up to 16 B for the momentum state op.
+  Not in `scratchBytes`: the host FLOAT32 GEMM's packing
   buffer (64-bit hosts only, one `reserveMemory` per call) and MULTI_HEAD_ATTENTION's
   factory-owned saved state (its backward buffers and recompute mode's probabilities are in
   the block, one set for all attention layers); a merge never mixes the

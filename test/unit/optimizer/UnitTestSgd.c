@@ -3724,8 +3724,9 @@ static void refSgdStep(parameter_t *p, tensor_t *state, float lr, float momentum
               p->param);
 }
 
-/* A tensor's storage: FLOAT32, or packed SYM / ASYM, per tensor (groupSize 0)
- * or in groups of groupSize elements. */
+/* A tensor's storage: FLOAT32, or packed SYM / ASYM / BFP (bits = the BFP
+ * mantissa width, 8 exponent bits), per tensor (groupSize 0) or in groups of
+ * groupSize elements. */
 typedef struct {
     qtype_t type;
     uint8_t bits;
@@ -3735,6 +3736,7 @@ typedef struct {
 #define CHUNK_F32 ((chunkStorage_t){.type = FLOAT32})
 #define CHUNK_SYM(b, gs) ((chunkStorage_t){.type = SYM, .bits = (b), .groupSize = (gs)})
 #define CHUNK_ASYM(b, gs) ((chunkStorage_t){.type = ASYM, .bits = (b), .groupSize = (gs)})
+#define CHUNK_BFP(b, gs) ((chunkStorage_t){.type = BFP, .bits = (b), .groupSize = (gs)})
 
 /* Deterministic values in [-0.5, 0.5), times a slowly varying factor so that
  * groups get different scales. */
@@ -3762,38 +3764,56 @@ static tensor_t *chunkTensor(chunkStorage_t s, size_t n, uint32_t seed, float am
     }
     size_t groups = s.groupSize == 0 ? 1 : n / s.groupSize;
     size_t groupSize = s.groupSize;
-    quantization_t *q = s.type == SYM
-                            ? quantizationInitSymGrouped(s.bits, HALF_AWAY, groups, groupSize)
-                            : quantizationInitAsymGrouped(s.bits, HALF_AWAY, groups, groupSize);
+    quantization_t *q =
+        s.type == SYM    ? quantizationInitSymGrouped(s.bits, HALF_AWAY, groups, groupSize)
+        : s.type == ASYM ? quantizationInitAsymGrouped(s.bits, HALF_AWAY, groups, groupSize)
+        : groupSize == 0 ? quantizationInitBfp(s.bits, 8, HALF_AWAY)
+                         : quantizationInitBfpGrouped(s.bits, 8, HALF_AWAY, groups, groupSize);
     requantizeTensorInPlace(t, q);
     freeQuantization(q);
     if (s.type == SYM) {
         ((symQConfig_t *)t->quantization->qConfig)->roundingMode = storageRm;
-    } else {
+    } else if (s.type == ASYM) {
         ((asymQConfig_t *)t->quantization->qConfig)->roundingMode = storageRm;
+    } else {
+        ((bfpQConfig_t *)t->quantization->qConfig)->roundingMode = storageRm;
     }
     return t;
 }
 
-/* Gives every SYM group of t inside [zeroBegin, zeroEnd) the stored scale
- * `scale`: an all-zero group keeps the scale of an earlier step, which the
- * next write-back must replace, not carry. */
+/* Gives every SYM or ASYM group of t inside [zeroBegin, zeroEnd) the stored
+ * scale `scale`: an all-zero group keeps the scale of an earlier step, which
+ * the next write-back must replace, not carry. An all-zero ASYM group's zero
+ * point is 0 already, so its codes still decode to 0. */
 static void setZeroGroupScales(tensor_t *t, size_t zeroBegin, size_t zeroEnd, float scale) {
-    if (t->quantization->type != SYM) {
+    size_t numGroups;
+    size_t groupSize;
+    odtScale_t *scales;
+    if (t->quantization->type == SYM) {
+        symQConfig_t *qc = t->quantization->qConfig;
+        numGroups = qc->numGroups;
+        groupSize = qc->groupSize;
+        scales = qc->scales;
+    } else if (t->quantization->type == ASYM) {
+        asymQConfig_t *qc = t->quantization->qConfig;
+        numGroups = qc->numGroups;
+        groupSize = qc->groupSize;
+        scales = qc->scales;
+    } else {
         return;
     }
-    symQConfig_t *qc = t->quantization->qConfig;
     size_t n = calcNumberOfElementsByTensor(t);
-    size_t groupLen = qc->numGroups == 1 ? n : qc->groupSize;
-    for (size_t g = 0; g < qc->numGroups; g++) {
+    size_t groupLen = numGroups == 1 ? n : groupSize;
+    for (size_t g = 0; g < numGroups; g++) {
         if (g * groupLen >= zeroBegin && (g + 1) * groupLen <= zeroEnd) {
-            qc->scales[g] = odtTestScale(scale);
+            scales[g] = odtTestScale(scale);
         }
     }
 }
 
-/* Payload bytes, every group's {m, e} (and ASYM zero point) and the stored
- * rounding mode of two tensors of one storage; the first difference into why. */
+/* Payload bytes, every group's {m, e} (and ASYM zero point) or BFP exponent,
+ * and the stored rounding mode of two tensors of one storage; the first
+ * difference into why. */
 static bool sameStorage(const tensor_t *expected, const tensor_t *actual, char *why,
                         size_t whySize) {
     size_t n = calcNumberOfElementsByTensor((tensor_t *)expected);
@@ -3832,6 +3852,21 @@ static bool sameStorage(const tensor_t *expected, const tensor_t *actual, char *
                 return false;
             }
         }
+    } else if (expected->quantization->type == BFP) {
+        const bfpQConfig_t *e = expected->quantization->qConfig;
+        const bfpQConfig_t *a = actual->quantization->qConfig;
+        for (size_t g = 0; g < e->numGroups; g++) {
+            if (e->exponents[g] != a->exponents[g]) {
+                snprintf(why, whySize, "group %zu exponent %u vs %u", g, (unsigned)e->exponents[g],
+                         (unsigned)a->exponents[g]);
+                return false;
+            }
+        }
+        if (e->roundingMode != a->roundingMode) {
+            snprintf(why, whySize, "stored rounding mode %d vs %d", (int)e->roundingMode,
+                     (int)a->roundingMode);
+            return false;
+        }
     }
     for (size_t g = 0; g < groups; g++) {
         if (es[g].m != as[g].m || es[g].e != as[g].e) {
@@ -3852,7 +3887,7 @@ typedef struct {
     size_t zeroGradState; /* grad and state elements that are 0 (last ones if zerosTrail) */
     size_t zeroParam;     /* param elements that are 0 (last ones if zerosTrail) */
     bool zerosTrail;      /* the zero elements trail instead of lead */
-    float zeroGroupScale; /* not 0: the stored scale of all-zero SYM groups */
+    float zeroGroupScale; /* not 0: the stored scale of all-zero SYM and ASYM groups */
 } chunkCase_t;
 
 /* Two SGD steps of one parameter through sgdStepM and through the reference,
@@ -4019,7 +4054,8 @@ void testSgdPackedSymStepMatchesTheFullTensorOpsAtChunkEdges(void) {
 
 /* Widths whose groups end mid-byte (5-bit groups of 3: 15 bits), narrow and
  * 16-bit codes, ASYM params read by the state op, FLOAT32 targets fed by
- * packed operands. */
+ * packed operands, ASYM targets per tensor and grouped (their zero points
+ * drawn before any code under SR), an all-zero ASYM state. */
 void testSgdPackedStepMatchesTheFullTensorOpsAcrossWidthsAndDtypes(void) {
     static const chunkCase_t cases[] = {
         {.name = "sym5 groups of 3, sym3 grad, sym4 state",
@@ -4055,8 +4091,126 @@ void testSgdPackedStepMatchesTheFullTensorOpsAcrossWidthsAndDtypes(void) {
          .param = CHUNK_SYM(8, 100),
          .grad = CHUNK_SYM(8, 0),
          .state = CHUNK_F32},
+        {.name = "asym8 param, asym8 grad, asym8 state",
+         .n = 1000,
+         .param = CHUNK_ASYM(8, 0),
+         .grad = CHUNK_ASYM(8, 0),
+         .state = CHUNK_ASYM(8, 0),
+         .weightDecay = 0.0625f},
+        {.name = "grouped asym8 param, asym8 grad and state",
+         .n = 1000,
+         .param = CHUNK_ASYM(8, 50),
+         .grad = CHUNK_ASYM(8, 0),
+         .state = CHUNK_ASYM(8, 0),
+         .weightDecay = 0.0625f},
+        {.name = "asym5 groups of 3, asym3 grad, asym4 state",
+         .n = 999,
+         .param = CHUNK_ASYM(5, 3),
+         .grad = CHUNK_ASYM(3, 0),
+         .state = CHUNK_ASYM(4, 0)},
+        {.name = "asym16 param, sym8 grad, asym8 state",
+         .n = 600,
+         .param = CHUNK_ASYM(16, 200),
+         .grad = CHUNK_SYM(8, 0),
+         .state = CHUNK_ASYM(8, 0)},
+        {.name = "zero asym8 grad and state",
+         .n = 600,
+         .param = CHUNK_ASYM(8, 120),
+         .grad = CHUNK_ASYM(8, 0),
+         .state = CHUNK_ASYM(8, 0),
+         .zeroGradState = 600,
+         .zeroGroupScale = 0.25f},
     };
     assertChunkCasesMatchReference(cases, sizeof cases / sizeof cases[0]);
+}
+
+/* BFP targets per tensor and grouped (groups of 40 cross the 256-element chunk
+ * edge), BFP operands at any position (a grouped BFP state where the op
+ * declares none), and the FLOAT32-grad, FLOAT32-state pairs, which fuse. */
+void testSgdPackedBfpStepMatchesTheFullTensorOps(void) {
+    static const chunkCase_t cases[] = {
+        {.name = "bfp8 param, f32 grad, f32 state",
+         .n = 1000,
+         .param = CHUNK_BFP(8, 0),
+         .grad = CHUNK_F32,
+         .state = CHUNK_F32},
+        {.name = "bfp8 param, sym8 grad, f32 state, wd",
+         .n = 1000,
+         .param = CHUNK_BFP(8, 0),
+         .grad = CHUNK_SYM(8, 0),
+         .state = CHUNK_F32,
+         .weightDecay = 0.0625f},
+        {.name = "bfp6 param, f32 grad, stateless",
+         .n = 999,
+         .param = CHUNK_BFP(6, 0),
+         .grad = CHUNK_F32,
+         .stateless = true},
+        {.name = "f32 param, f32 grad, bfp8 state",
+         .n = 1000,
+         .param = CHUNK_F32,
+         .grad = CHUNK_F32,
+         .state = CHUNK_BFP(8, 0)},
+        {.name = "sym8 param, f32 grad, grouped bfp8 state",
+         .n = 1024,
+         .param = CHUNK_SYM(8, 0),
+         .grad = CHUNK_F32,
+         .state = CHUNK_BFP(8, 16)},
+        {.name = "bfp8 param, bfp8 grad, f32 state, wd",
+         .n = 1000,
+         .param = CHUNK_BFP(8, 0),
+         .grad = CHUNK_BFP(8, 0),
+         .state = CHUNK_F32,
+         .weightDecay = 0.0625f},
+        {.name = "asym8 param, f32 grad, f32 state",
+         .n = 1000,
+         .param = CHUNK_ASYM(8, 0),
+         .grad = CHUNK_F32,
+         .state = CHUNK_F32},
+        {.name = "bfp8 param, zero f32 grad and state",
+         .n = 600,
+         .param = CHUNK_BFP(8, 0),
+         .grad = CHUNK_F32,
+         .state = CHUNK_F32,
+         .zeroGradState = 600},
+        {.name = "grouped bfp8 param, sym8 grad, f32 state",
+         .n = 1000,
+         .param = CHUNK_BFP(8, 40),
+         .grad = CHUNK_SYM(8, 0),
+         .state = CHUNK_F32},
+        {.name = "bfp8 param, f32 grad, stateless, wd",
+         .n = 999,
+         .param = CHUNK_BFP(8, 0),
+         .grad = CHUNK_F32,
+         .stateless = true,
+         .weightDecay = 0.0625f},
+    };
+    assertChunkCasesMatchReference(cases, sizeof cases / sizeof cases[0]);
+}
+
+/* A grouped BFP param whose raw turns NaN past the first chunk: the chunked
+ * write-back exits with the funnel's non-finite message from its absmax pass.
+ * HALF_AWAY needs no key, so only that check can stop the step. */
+static void stepGroupedBfpParamOnANanGrad(void) {
+    const size_t n = 1024;
+    tensor_t *grad = chunkTensor(CHUNK_F32, n, 2u, 0.5f, 0, 0, HALF_AWAY);
+    ((float *)grad->data)[600] = NAN;
+    parameter_t *params[1] = {
+        parameterInit(chunkTensor(CHUNK_BFP(8, 16), n, 1u, 1.0f, 0, 0, HALF_AWAY), grad)};
+    sgd_t sgd;
+    sgdInit(&sgd, 0.125f, 0.f, 0.f,
+            (arithmetic_t){.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY});
+    optimImpl_t impl = {.sgd = &sgd};
+    optimizer_t optim = {.type = SGD_M,
+                         .impl = &impl,
+                         .parameter = params,
+                         .states = NULL,
+                         .sizeStates = 1,
+                         .writeBackRounding = HALF_AWAY};
+    sgdStepM(&optim, NULL);
+}
+
+void testSgdBfpChunkedStepExitsOnANonFiniteRaw(void) {
+    ASSERT_EXITS_WITH_OUTPUT(1, "non-finite", stepGroupedBfpParamOnANanGrad());
 }
 
 /* An all-zero gradient and state make the state op's raw all zero (absmax 0:
@@ -4107,13 +4261,14 @@ static void sgdStackRun(void *arg) {
     sgdStepM(run->optim, run->updateKey);
 }
 
-/* Peak stack of one SR step of a grouped SYM8 param (groups of 64) on a SYM8
- * grad, with a SYM8 momentum state unless stateless. */
-static size_t sgdPackedStepPeakStack(size_t n, bool stateless) {
-    parameter_t *param = parameterInit(chunkTensor(CHUNK_SYM(8, 64), n, 1u, 1.0f, 0, 0, HALF_AWAY),
-                                       chunkTensor(CHUNK_SYM(8, 0), n, 2u, 0.5f, 0, 0, HALF_AWAY));
-    tensor_t *state =
-        stateless ? NULL : chunkTensor(CHUNK_SYM(8, 0), n, 3u, 0.25f, 0, 0, HALF_AWAY);
+/* Peak stack of one SR step of an n-element param in storage paramS on a grad
+ * in storage gradS, with a momentum state in storage stateS unless stateless
+ * (stateS is then ignored). */
+static size_t sgdPackedStepPeakStack(size_t n, chunkStorage_t paramS, chunkStorage_t gradS,
+                                     chunkStorage_t stateS, bool stateless) {
+    parameter_t *param = parameterInit(chunkTensor(paramS, n, 1u, 1.0f, 0, 0, HALF_AWAY),
+                                       chunkTensor(gradS, n, 2u, 0.5f, 0, 0, HALF_AWAY));
+    tensor_t *state = stateless ? NULL : chunkTensor(stateS, n, 3u, 0.25f, 0, 0, HALF_AWAY);
     sgd_t sgd;
     sgdInit(&sgd, 0.125f, stateless ? 0.f : 0.5f, 0.0625f,
             (arithmetic_t){.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY});
@@ -4140,13 +4295,39 @@ static size_t sgdPackedStepPeakStack(size_t n, bool stateless) {
 
 /* The step's stack is a fixed chunk, not a full-tensor copy per operand. */
 void testSgdPackedSymStepStackDoesNotGrowWithLength(void) {
-    size_t shortMomentum = sgdPackedStepPeakStack(128, false);
-    size_t longMomentum = sgdPackedStepPeakStack(SGD_STACK_LONG, false);
-    size_t shortStateless = sgdPackedStepPeakStack(128, true);
-    size_t longStateless = sgdPackedStepPeakStack(SGD_STACK_LONG, true);
+    const chunkStorage_t param = CHUNK_SYM(8, 64);
+    const chunkStorage_t grad = CHUNK_SYM(8, 0);
+    const chunkStorage_t state = CHUNK_SYM(8, 0);
+    size_t shortMomentum = sgdPackedStepPeakStack(128, param, grad, state, false);
+    size_t longMomentum = sgdPackedStepPeakStack(SGD_STACK_LONG, param, grad, state, false);
+    size_t shortStateless = sgdPackedStepPeakStack(128, param, grad, state, true);
+    size_t longStateless = sgdPackedStepPeakStack(SGD_STACK_LONG, param, grad, state, true);
     ODT_SKIP_STACK_GROWTH_UNDER_ASAN();
     TEST_ASSERT_INT_WITHIN(64, 0, (int)longMomentum - (int)shortMomentum);
     TEST_ASSERT_INT_WITHIN(64, 0, (int)longStateless - (int)shortStateless);
+}
+
+/* ASYM targets: the state op and the grouped param op both write ASYM. */
+void testSgdPackedAsymStepStackDoesNotGrowWithLength(void) {
+    const chunkStorage_t param = CHUNK_ASYM(8, 64);
+    const chunkStorage_t grad = CHUNK_ASYM(8, 0);
+    const chunkStorage_t state = CHUNK_ASYM(8, 0);
+    size_t shortMomentum = sgdPackedStepPeakStack(128, param, grad, state, false);
+    size_t longMomentum = sgdPackedStepPeakStack(SGD_STACK_LONG, param, grad, state, false);
+    ODT_SKIP_STACK_GROWTH_UNDER_ASAN();
+    TEST_ASSERT_INT_WITHIN(64, 0, (int)longMomentum - (int)shortMomentum);
+}
+
+/* A FLOAT32 state op with BFP operands, then a grouped BFP param op: the
+ * BFP grad keeps the two ops, the FLOAT32 state keeps the integer store out. */
+void testSgdPackedBfpStepStackDoesNotGrowWithLength(void) {
+    const chunkStorage_t param = CHUNK_BFP(8, 16);
+    const chunkStorage_t grad = CHUNK_BFP(8, 0);
+    const chunkStorage_t state = CHUNK_F32;
+    size_t shortMomentum = sgdPackedStepPeakStack(128, param, grad, state, false);
+    size_t longMomentum = sgdPackedStepPeakStack(SGD_STACK_LONG, param, grad, state, false);
+    ODT_SKIP_STACK_GROWTH_UNDER_ASAN();
+    TEST_ASSERT_INT_WITHIN(64, 0, (int)longMomentum - (int)shortMomentum);
 }
 
 int main() {
@@ -4227,6 +4408,10 @@ int main() {
     RUN_TEST(testSgdPackedSymStepMatchesTheFullTensorOpsAtChunkEdges);
     RUN_TEST(testSgdPackedStepMatchesTheFullTensorOpsAcrossWidthsAndDtypes);
     RUN_TEST(testSgdPackedSymStepMatchesTheFullTensorOpsOnZeroData);
+    RUN_TEST(testSgdPackedBfpStepMatchesTheFullTensorOps);
+    RUN_TEST(testSgdBfpChunkedStepExitsOnANonFiniteRaw);
     RUN_TEST(testSgdPackedSymStepStackDoesNotGrowWithLength);
+    RUN_TEST(testSgdPackedAsymStepStackDoesNotGrowWithLength);
+    RUN_TEST(testSgdPackedBfpStepStackDoesNotGrowWithLength);
     return UNITY_END();
 }

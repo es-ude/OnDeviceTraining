@@ -250,11 +250,11 @@ exclude SelectToken.c       selectTokenBackward                     SelectToken:
 exclude SelectToken.c       selectTokenCalcOutputShape              SelectToken: not a HAR layer (its layerFunctions[] entry and kernels)
 exclude SelectToken.c       selectTokenForward                      SelectToken: not a HAR layer (its layerFunctions[] entry and kernels)
 exclude Sgd.c               sgdGetLr                                LR get / set: trainingRun per epoch (logging, schedule) and the per-optimizer-step schedule the HAR trainer never sets: outside the step
-exclude Sgd.c               sgdMFusedKernel                         SGD executeOp kernel of the non-BFP storage arms: BFP state + param run the in-place engines (rooted)
-exclude Sgd.c               sgdMParamKernel                         SGD executeOp kernel of the non-BFP storage arms: BFP state + param run the in-place engines (rooted)
-exclude Sgd.c               sgdMStateKernel                         SGD executeOp kernel of the non-BFP storage arms: BFP state + param run the in-place engines (rooted)
+exclude Sgd.c               sgdMFusedKernel                         SGD update-op kernel (executeUpdateOp) of every arm but the integer BFP engines: BFP state + param run the in-place engines (rooted)
+exclude Sgd.c               sgdMParamKernel                         SGD update-op kernel (executeUpdateOp) of every arm but the integer BFP engines: BFP state + param run the in-place engines (rooted)
+exclude Sgd.c               sgdMStateKernel                         SGD update-op kernel (executeUpdateOp) of every arm but the integer BFP engines: BFP state + param run the in-place engines (rooted)
 exclude Sgd.c               sgdSetLr                                LR get / set: trainingRun per epoch (logging, schedule) and the per-optimizer-step schedule the HAR trainer never sets: outside the step
-exclude Sgd.c               sgdUpdateKernel                         SGD executeOp kernel of the non-BFP storage arms: BFP state + param run the in-place engines (rooted)
+exclude Sgd.c               sgdUpdateKernel                         SGD update-op kernel (executeUpdateOp) of every arm but the integer BFP engines: BFP state + param run the in-place engines (rooted)
 exclude TensorConversion.c  convertAsymTensorToBfpTensor            conversionMatrix cell ASYM -> BFP: the step converts only FLOAT32 -> BFP, BFP -> FLOAT32 and BFP_RAW -> BFP
 exclude TensorConversion.c  convertAsymTensorToFloatTensor          conversionMatrix cell ASYM -> FLOAT32: the step converts only FLOAT32 -> BFP, BFP -> FLOAT32 and BFP_RAW -> BFP
 exclude TensorConversion.c  convertAsymTensorToInt32Tensor          conversionMatrix cell ASYM -> INT32: the step converts only FLOAT32 -> BFP, BFP -> FLOAT32 and BFP_RAW -> BFP
@@ -323,7 +323,7 @@ boundary QuantizationLayer.c    quantizationForward          QuantizationLayer.c
 boundary Relu.c                 reluFamilyBackward           Relu.c              reluBackwardGeneral                    other dtype pairs and ReLU6: x and dy are BFP and the HAR activation is ReLU
 boundary Relu.c                 reluForward                  Comparison.c        gteFloatValue                          FLOAT32 arm of the ReLU mask: the wire is BFP
 boundary Relu.c                 reluForward                  Relu.c              reluForwardCodes                       SYM_INT32 arm of the ReLU forward: the wire is BFP
-boundary Sgd.c                  sgdStepM                     UpdateOp.c          executeUpdateOp                        update op of the non-BFP storage arms (FLOAT32 / SYM / ASYM param or state): bfp8full's params, grads and momentum states are BFP, so every parameter takes sgdMomentumStoreBfp then sgdParamUpdateBfp (roots); not in the step trace
+boundary Sgd.c                  sgdStepM                     UpdateOp.c          executeUpdateOp                        update op of every arm but the integer BFP engines (the stateless, state, param and fused FLOAT32-state ops): bfp8full's params, grads and momentum states are BFP, so every parameter takes sgdMomentumStoreBfp then sgdParamUpdateBfp (roots); not in the step trace
 boundary Sgd.c                  sgdStepM                     Sgd.c               sgdRejectIntegerWeightDecay            cold reject of integer weight decay (exits): bfp8full has none (FULL gate optimizer check)
 boundary Sgd.c                  sgdStepM                     Sgd.c               sgdStepFolded                          momentum folding (MFOLD_B): bfp8full never folds (its configs set BFP_STATE=1 on BFP params and grads, which optimizerSetMomentumFold rejects)
 boundary Softmax.c              softmaxBackward              Softmax.c           bfpRequireNoBfpWire                    standalone Softmax backward: HAR never runs it (CrossEntropy's combined p - y replaces it)

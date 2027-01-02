@@ -371,9 +371,10 @@ wrapped in ANSI color codes, with stderr empty, and leave `LOG_PATH` an incomple
 unparseable JSON: key on the exit code, not on stderr or the log. `EPOCHS=0` trains
 no step, so it prints no `WIRE` line.
 
-The SGD update runs chunk by chunk on a bounded stack, SYM or ASYM alike, unless
-both the grads and the momentum are FLOAT32 (`PACK_G=0 PACK_S=0`): that pair takes
-the fused full-tensor path, whose stack grows with the largest parameter tensor.
+The SGD update runs chunk by chunk on a bounded stack, SYM or ASYM alike, with
+packed or FLOAT32 grads and momentum. With both FLOAT32 (`PACK_G=0 PACK_S=0`) and
+without `MFOLD=b` it is one fused op that also writes the momentum; under `MFOLD=b`
+it is the folded parameter update (see above).
 The memory report (`examples_memprofile`) has the `train_c_sym` fields plus
 `grad_overhead_b` and `optstate_overhead_b` (packed grad and momentum scales and
 zero points) and `wire_overhead_b`.

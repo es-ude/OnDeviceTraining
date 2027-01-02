@@ -97,11 +97,12 @@ typedef struct {
  * tensors' own qConfig roundingMode stays untouched (storage/serialization).
  * Momentum runs a state op and then a param op; with a FLOAT32 state and grad
  * the two collapse into one op (sgdMFusedKernel) so a quantized param is
- * decoded once per step instead of twice. A quantized state keeps the two
+ * read by one op per step instead of two. A quantized state keeps the two
  * ops: the param op must read the state from its re-quantized codes.
- * The stateless op and the two momentum ops run through executeUpdateOp:
- * the funnel's result, chunk by chunk, so packed SYM, ASYM and BFP targets
- * and operands cost a fixed stack instead of full-tensor copies (UpdateOp.h). */
+ * The stateless op, the two momentum ops and the fused op run through
+ * executeUpdateOp: the funnel's result, chunk by chunk, so packed SYM, ASYM
+ * and BFP targets and operands cost a fixed stack instead of full-tensor
+ * copies (UpdateOp.h). */
 
 /* operands {param, grad} -> rawOut = param - lr*(grad + wd*param) */
 static void sgdUpdateKernel(tensor_t **op, size_t n, tensor_t *rawOut, tensor_t *aux,
@@ -352,17 +353,17 @@ void sgdStepM(optimizer_t *optim, const rngKey_t *updateKey) {
         const sgd_t *sgd = sgdGroupOf(optim, i);
         tensor_t *state = optim->states[i]->stateBuffers[0];
 
-        /* FLOAT32 state and grad: one op under the PARAM op's key. The state
-         * write never rounds (auxOut is not converted), so the param write-back
-         * draws from the same OUT stream as in the two-op path below. A
-         * quantized grad keeps the two ops: the fused op would hold param
-         * scratch, grad scratch and rawData at once, above the old peak stack. */
+        /* FLOAT32 state and grad: one op under the PARAM op's key, the new
+         * state written as its auxOut. The state write never rounds (auxOut
+         * is not converted), so the param write-back draws from the same OUT
+         * stream as in the two-op path below. A quantized grad keeps the two
+         * ops. */
         if (state->quantization->type == FLOAT32 && p->grad->quantization->type == FLOAT32) {
             sgdMFusedCtx_t fc = {.momentum = sgd->momentumFactor,
                                  .weightDecay = sgd->weightDecay,
                                  .lr = sgd->learningRate};
             rngKey_t fusedKey;
-            executeOp(
+            executeUpdateOp(
                 &(opSpec_t){
                     .kernel = sgdMFusedKernel,
                     .ctx = &fc,

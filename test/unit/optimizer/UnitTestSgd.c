@@ -2941,8 +2941,7 @@ static size_t symInt32DecodesOfOneMomentumStep(bool quantizedGrad) {
 }
 
 /* With a FLOAT32 state and grad the step is one op: the param decodes once.
- * A quantized grad keeps the two ops (one op would hold param scratch, grad
- * scratch and rawData at once): param + grad in the state op, the param
+ * A quantized grad keeps the two ops: param + grad in the state op, the param
  * again in the param op. */
 void testSgdMomentumFusesOnlyWhenStateAndGradAreFloat32(void) {
     TEST_ASSERT_EQUAL_UINT32(1u, (uint32_t)symInt32DecodesOfOneMomentumStep(false));
@@ -4138,7 +4137,8 @@ void testSgdPackedStepMatchesTheFullTensorOpsAcrossWidthsAndDtypes(void) {
  * edge, 5-bit groups of 3 end mid-byte), BFP operands decoded per group at any
  * position (a grouped BFP state where the op declares none), an all-zero BFP
  * param group whose stored exponent the write-back must replace, and the
- * FLOAT32-grad, FLOAT32-state pairs, which fuse. */
+ * FLOAT32-grad, FLOAT32-state pairs, whose fused op writes the momentum as
+ * its auxOut in the chunked writing pass. */
 void testSgdPackedBfpStepMatchesTheFullTensorOps(void) {
     static const chunkCase_t cases[] = {
         {.name = "bfp8 param, f32 grad, f32 state",
@@ -4367,6 +4367,27 @@ void testSgdPackedBfpStepStackDoesNotGrowWithLength(void) {
     TEST_ASSERT_INT_WITHIN(64, 0, (int)longGroupedState - (int)shortGroupedState);
 }
 
+/* A FLOAT32 grad and a FLOAT32 momentum make the step one fused op, which
+ * writes the new momentum as its auxOut and the packed param as its target. */
+static void assertFusedMomentumStackDoesNotGrowWithLength(chunkStorage_t param) {
+    size_t shortStep = sgdPackedStepPeakStack(128, param, CHUNK_F32, CHUNK_F32, false);
+    size_t longStep = sgdPackedStepPeakStack(SGD_STACK_LONG, param, CHUNK_F32, CHUNK_F32, false);
+    ODT_SKIP_STACK_GROWTH_UNDER_ASAN();
+    TEST_ASSERT_INT_WITHIN(64, 0, (int)longStep - (int)shortStep);
+}
+
+void testSgdFusedMomentumSymParamStackDoesNotGrowWithLength(void) {
+    assertFusedMomentumStackDoesNotGrowWithLength(CHUNK_SYM(8, 64));
+}
+
+void testSgdFusedMomentumAsymParamStackDoesNotGrowWithLength(void) {
+    assertFusedMomentumStackDoesNotGrowWithLength(CHUNK_ASYM(8, 64));
+}
+
+void testSgdFusedMomentumBfpParamStackDoesNotGrowWithLength(void) {
+    assertFusedMomentumStackDoesNotGrowWithLength(CHUNK_BFP(8, 16));
+}
+
 int main() {
     UNITY_BEGIN();
     RUN_TEST(testOptimizerSkipsFrozenLayerInCountAndCollection);
@@ -4450,5 +4471,8 @@ int main() {
     RUN_TEST(testSgdPackedSymStepStackDoesNotGrowWithLength);
     RUN_TEST(testSgdPackedAsymStepStackDoesNotGrowWithLength);
     RUN_TEST(testSgdPackedBfpStepStackDoesNotGrowWithLength);
+    RUN_TEST(testSgdFusedMomentumSymParamStackDoesNotGrowWithLength);
+    RUN_TEST(testSgdFusedMomentumAsymParamStackDoesNotGrowWithLength);
+    RUN_TEST(testSgdFusedMomentumBfpParamStackDoesNotGrowWithLength);
     return UNITY_END();
 }

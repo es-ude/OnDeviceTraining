@@ -207,8 +207,9 @@ figures are bytes, measured on the host:
 - The image of a quantized arm is counted at 8 bit: 49,152 B, for bfp plus its exponents. This program
   itself reads a FLOAT32 image and converts it in the first layer. A port that keeps this unchanged holds
   196,608 B for the image, not 49,152 B.
-- `stack_peak_b` holds the call frames. In the quantized arms it also holds the float copies of a
-  parameter that the optimizer step stages on the stack. The kernels' scratch memory is in the heap figure.
+- `stack_peak_b` holds the call frames. In `sym8` and `asym8a` it also holds the float copies of a conv
+  bias (SYM_INT32) that the optimizer step stages on the stack; the step updates every other quantized
+  parameter chunk by chunk on a fixed stack. The kernels' scratch memory is in the heap figure.
 - Two parts of `ram_total_b` would not be on a microcontroller. `host_pack_b`: the FLOAT32 matrix product,
   which the head uses in every arm, packs its operands into a buffer that exists only on 64-bit hosts.
   `io_arena_overlap_b`: the arena of a quantized arm can hold the converted input image at its peak, and

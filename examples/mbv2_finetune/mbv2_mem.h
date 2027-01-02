@@ -33,10 +33,10 @@ typedef struct mbv2MemReport {
      * training step, and only 64-bit hosts reserve it. 0 in a build without it. */
     size_t hostPack;
     /* Call frames and what the meter's thread needs by itself. A training call takes its kernel
-     * temporaries from the scratch region instead. The optimizer step has no such region: with
-     * FLOAT32 momentum and grads its update runs as one executeOp, which stages a quantized
-     * parameter and its new values as float copies on the stack, so in the quantized arms this
-     * peak grows with the largest trained weight. */
+     * temporaries from the scratch region instead. The optimizer step has no such region: it
+     * updates a SYM or BFP parameter chunk by chunk on a fixed stack, but stages a SYM_INT32 conv
+     * bias (sym8, asym8a) and its new values as float copies on the stack, so in those arms the
+     * step's share of this peak grows with the largest trained conv bias. */
     size_t stackPeak;
     size_t stackRegion;
     size_t rssPeakKb; /* of the whole process, the painted stack region included */

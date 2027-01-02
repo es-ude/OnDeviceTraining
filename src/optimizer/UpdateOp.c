@@ -16,9 +16,10 @@
 #include "TensorConversion.h"
 #include "UpdateOp.h"
 
-/* Elements per chunk. The funnel's OUT_WRITE pack (packFloatBufferAsSym) packs in chunks of this
- * size from offset 0, so the chunked pack makes the same byteConversion calls; a multiple of 8, so
- * every chunk starts on a byte and no chunk's write touches another chunk's codes. */
+/* Elements per chunk. The funnel's OUT_WRITE packs (packFloatBufferAsSym, quantizeFloatToAsym,
+ * packFloatBufferAsBfp) pack in chunks of this size from offset 0, so the chunked packs make the
+ * same byteConversion calls; a multiple of 8, so every chunk starts on a byte and no chunk's write
+ * touches another chunk's codes. */
 #define UPDATE_OP_CHUNK ODT_CONVERSION_CHUNK_ELEMS
 
 /* Codes unpacked per call when an operand is read from an element offset. */
@@ -65,16 +66,21 @@ static bool chunkable(const opSpec_t *spec, tensor_t *target) {
     return packed;
 }
 
-/* The scale and zero point of group g of a SYM or ASYM operand, as its config holds them now. */
+/* The scale of group g of a SYM, ASYM or BFP operand, as its config holds it now. */
 static float operandGroupScale(const tensor_t *t, size_t g) {
-    if (t->quantization->type == SYM) {
+    switch (t->quantization->type) {
+    case SYM:
         return loadCanonScale(&((const symQConfig_t *)t->quantization->qConfig)->scales[g]);
+    case ASYM:
+        return loadCanonScale(&((const asymQConfig_t *)t->quantization->qConfig)->scales[g]);
+    default:
+        return bfpGroupScale(t->quantization->qConfig, g);
     }
-    return loadCanonScale(&((const asymQConfig_t *)t->quantization->qConfig)->scales[g]);
 }
 
+/* The zero point of group g: an ASYM operand's, 0 for SYM and BFP. */
 static int32_t operandGroupZeroPoint(const tensor_t *t, size_t g) {
-    if (t->quantization->type == SYM) {
+    if (t->quantization->type != ASYM) {
         return 0;
     }
     return (int32_t)((const asymQConfig_t *)t->quantization->qConfig)->zeroPoints[g];
@@ -85,53 +91,48 @@ static int32_t operandGroupZeroPoint(const tensor_t *t, size_t g) {
  * convertAsymTensorToFloatTensor and dequantChunkToFloat's BFP arm, which the funnel stages with.
  * Read from bit off * bits, so a range may start mid-byte. */
 static void decodeRange(const tensor_t *t, size_t off, size_t count, float *out) {
-    int32_t codes[UPDATE_OP_DECODE];
-    if (t->quantization->type == BFP) {
-        const bfpQConfig_t *qc = t->quantization->qConfig;
-        const size_t bits = qc->mantissaBits;
-        size_t g = qc->numGroups == 1 ? 0 : off / qc->groupSize;
-        size_t groupEnd = qc->numGroups == 1 ? SIZE_MAX : (g + 1) * qc->groupSize;
-        float scale = bfpGroupScale(qc, g);
-        for (size_t done = 0; done < count;) {
-            size_t piece = count - done < UPDATE_OP_DECODE ? count - done : UPDATE_OP_DECODE;
-            size_t first = off + done;
-            size_t bit = first * bits;
-            unpackSignExtend(t->data + bit / 8, bits, bit % 8, codes, piece);
-            size_t i = 0;
-            while (i < piece) {
-                if (first + i == groupEnd) {
-                    g++;
-                    groupEnd += qc->groupSize;
-                    scale = bfpGroupScale(qc, g);
-                }
-                size_t runEnd = groupEnd - first < piece ? groupEnd - first : piece;
-                for (; i < runEnd; i++) {
-                    out[done + i] = (float)codes[i] * scale;
-                }
-            }
-            done += piece;
-        }
-        return;
+    size_t bits;
+    size_t numGroups;
+    size_t groupSize;
+    switch (t->quantization->type) {
+    case SYM: {
+        const symQConfig_t *qc = t->quantization->qConfig;
+        bits = qc->qBits;
+        numGroups = qc->numGroups;
+        groupSize = qc->groupSize;
+        break;
     }
-    const bool sym = t->quantization->type == SYM;
-    const symQConfig_t *symQC = t->quantization->qConfig;
-    const asymQConfig_t *asymQC = t->quantization->qConfig;
-    const size_t bits = sym ? symQC->qBits : asymQC->qBits;
-    const size_t numGroups = sym ? symQC->numGroups : asymQC->numGroups;
-    const size_t groupSize = sym ? symQC->groupSize : asymQC->groupSize;
+    case ASYM: {
+        const asymQConfig_t *qc = t->quantization->qConfig;
+        bits = qc->qBits;
+        numGroups = qc->numGroups;
+        groupSize = qc->groupSize;
+        break;
+    }
+    default: {
+        const bfpQConfig_t *qc = t->quantization->qConfig;
+        bits = qc->mantissaBits;
+        numGroups = qc->numGroups;
+        groupSize = qc->groupSize;
+        break;
+    }
+    }
+    /* ASYM codes are unsigned and offset by the zero point; SYM and BFP codes are signed. */
+    const bool asym = t->quantization->type == ASYM;
 
     size_t g = numGroups == 1 ? 0 : off / groupSize;
     size_t groupEnd = numGroups == 1 ? SIZE_MAX : (g + 1) * groupSize;
     float scale = operandGroupScale(t, g);
     int32_t zp = operandGroupZeroPoint(t, g);
+    int32_t codes[UPDATE_OP_DECODE];
     for (size_t done = 0; done < count;) {
         size_t piece = count - done < UPDATE_OP_DECODE ? count - done : UPDATE_OP_DECODE;
         size_t first = off + done;
         size_t bit = first * bits;
-        if (sym) {
-            unpackSignExtend(t->data + bit / 8, bits, bit % 8, codes, piece);
-        } else {
+        if (asym) {
             unpackZeroExtend(t->data + bit / 8, bits, bit % 8, codes, piece);
+        } else {
+            unpackSignExtend(t->data + bit / 8, bits, bit % 8, codes, piece);
         }
         size_t i = 0;
         while (i < piece) {
@@ -142,13 +143,13 @@ static void decodeRange(const tensor_t *t, size_t off, size_t count, float *out)
                 zp = operandGroupZeroPoint(t, g);
             }
             size_t runEnd = groupEnd - first < piece ? groupEnd - first : piece;
-            if (sym) {
+            if (asym) {
                 for (; i < runEnd; i++) {
-                    out[done + i] = (float)codes[i] * scale;
+                    out[done + i] = (float)(codes[i] - zp) * scale;
                 }
             } else {
                 for (; i < runEnd; i++) {
-                    out[done + i] = (float)(codes[i] - zp) * scale;
+                    out[done + i] = (float)codes[i] * scale;
                 }
             }
         }
@@ -201,8 +202,8 @@ static void computeRaw(const opSpec_t *spec, chunkViews_t *v,
 /* The absmax of the raw over [start, end), recomputed chunk by chunk: findAbsMaxFloat's rule
  * (seeded with the first element, then every strictly larger |v|), so NaNs land as they do there.
  * requireFinite, for a BFP target, first checks every element as packFloatBufferAsBfp's absmax
- * pass does: a non-finite raw value exits with the funnel's message before its group is written.
- */
+ * pass does: a non-finite raw value exits with requireFiniteBfpSource's message before its group
+ * is written. */
 static float rawAbsMax(const opSpec_t *spec, chunkViews_t *v,
                        float rows[EXECUTE_OP_MAX_INPUTS][UPDATE_OP_CHUNK], float *raw, size_t start,
                        size_t end, bool requireFinite) {

@@ -3781,14 +3781,16 @@ static tensor_t *chunkTensor(chunkStorage_t s, size_t n, uint32_t seed, float am
     return t;
 }
 
-/* Gives every SYM or ASYM group of t inside [zeroBegin, zeroEnd) the stored
- * scale `scale`: an all-zero group keeps the scale of an earlier step, which
- * the next write-back must replace, not carry. An all-zero ASYM group's zero
- * point is 0 already, so its codes still decode to 0. */
+/* Gives every SYM, ASYM or BFP group of t inside [zeroBegin, zeroEnd) the
+ * stored scale `scale` (a power of two for BFP, stored as its exponent): an
+ * all-zero group keeps the grid of an earlier step, which the next write-back
+ * must replace, not carry. An all-zero group's codes decode to 0 under any
+ * scale (its ASYM zero point is 0 already). */
 static void setZeroGroupScales(tensor_t *t, size_t zeroBegin, size_t zeroEnd, float scale) {
     size_t numGroups;
     size_t groupSize;
-    odtScale_t *scales;
+    odtScale_t *scales = NULL;
+    bfpQConfig_t *bfp = NULL;
     if (t->quantization->type == SYM) {
         symQConfig_t *qc = t->quantization->qConfig;
         numGroups = qc->numGroups;
@@ -3799,6 +3801,10 @@ static void setZeroGroupScales(tensor_t *t, size_t zeroBegin, size_t zeroEnd, fl
         numGroups = qc->numGroups;
         groupSize = qc->groupSize;
         scales = qc->scales;
+    } else if (t->quantization->type == BFP) {
+        bfp = t->quantization->qConfig;
+        numGroups = bfp->numGroups;
+        groupSize = bfp->groupSize;
     } else {
         return;
     }
@@ -3806,7 +3812,11 @@ static void setZeroGroupScales(tensor_t *t, size_t zeroBegin, size_t zeroEnd, fl
     size_t groupLen = numGroups == 1 ? n : groupSize;
     for (size_t g = 0; g < numGroups; g++) {
         if (g * groupLen >= zeroBegin && (g + 1) * groupLen <= zeroEnd) {
-            scales[g] = odtTestScale(scale);
+            if (bfp != NULL) {
+                bfp->exponents[g] = (uint8_t)(bfpExponentBias(bfp) + ilogbf(scale));
+            } else {
+                scales[g] = odtTestScale(scale);
+            }
         }
     }
 }
@@ -3887,7 +3897,7 @@ typedef struct {
     size_t zeroGradState; /* grad and state elements that are 0 (last ones if zerosTrail) */
     size_t zeroParam;     /* param elements that are 0 (last ones if zerosTrail) */
     bool zerosTrail;      /* the zero elements trail instead of lead */
-    float zeroGroupScale; /* not 0: the stored scale of all-zero SYM and ASYM groups */
+    float zeroGroupScale; /* not 0: the stored scale of all-zero packed groups */
 } chunkCase_t;
 
 /* Two SGD steps of one parameter through sgdStepM and through the reference,
@@ -4125,8 +4135,10 @@ void testSgdPackedStepMatchesTheFullTensorOpsAcrossWidthsAndDtypes(void) {
 }
 
 /* BFP targets per tensor and grouped (groups of 40 cross the 256-element chunk
- * edge), BFP operands at any position (a grouped BFP state where the op
- * declares none), and the FLOAT32-grad, FLOAT32-state pairs, which fuse. */
+ * edge, 5-bit groups of 3 end mid-byte), BFP operands decoded per group at any
+ * position (a grouped BFP state where the op declares none), an all-zero BFP
+ * param group whose stored exponent the write-back must replace, and the
+ * FLOAT32-grad, FLOAT32-state pairs, which fuse. */
 void testSgdPackedBfpStepMatchesTheFullTensorOps(void) {
     static const chunkCase_t cases[] = {
         {.name = "bfp8 param, f32 grad, f32 state",
@@ -4183,12 +4195,25 @@ void testSgdPackedBfpStepMatchesTheFullTensorOps(void) {
          .grad = CHUNK_F32,
          .stateless = true,
          .weightDecay = 0.0625f},
+        {.name = "zero first bfp8 param group, zero bfp8 grad, f32 state",
+         .n = 600,
+         .param = CHUNK_BFP(8, 120),
+         .grad = CHUNK_BFP(8, 0),
+         .state = CHUNK_F32,
+         .zeroGradState = 600,
+         .zeroParam = 120,
+         .zeroGroupScale = 0.25f},
+        {.name = "bfp5 groups of 3, sym3 grad, f32 state",
+         .n = 999,
+         .param = CHUNK_BFP(5, 3),
+         .grad = CHUNK_SYM(3, 0),
+         .state = CHUNK_F32},
     };
     assertChunkCasesMatchReference(cases, sizeof cases / sizeof cases[0]);
 }
 
 /* A grouped BFP param whose raw turns NaN past the first chunk: the chunked
- * write-back exits with the funnel's non-finite message from its absmax pass.
+ * write-back exits from its absmax pass with requireFiniteBfpSource's message.
  * HALF_AWAY needs no key, so only that check can stop the step. */
 static void stepGroupedBfpParamOnANanGrad(void) {
     const size_t n = 1024;
@@ -4210,7 +4235,8 @@ static void stepGroupedBfpParamOnANanGrad(void) {
 }
 
 void testSgdBfpChunkedStepExitsOnANonFiniteRaw(void) {
-    ASSERT_EXITS_WITH_OUTPUT(1, "non-finite", stepGroupedBfpParamOnANanGrad());
+    ASSERT_EXITS_WITH_OUTPUT(1, "executeUpdateOp: non-finite raw value",
+                             stepGroupedBfpParamOnANanGrad());
 }
 
 /* An all-zero gradient and state make the state op's raw all zero (absmax 0:
@@ -4318,16 +4344,27 @@ void testSgdPackedAsymStepStackDoesNotGrowWithLength(void) {
     TEST_ASSERT_INT_WITHIN(64, 0, (int)longMomentum - (int)shortMomentum);
 }
 
-/* A FLOAT32 state op with BFP operands, then a grouped BFP param op: the
- * BFP grad keeps the two ops, the FLOAT32 state keeps the integer store out. */
+/* Two BFP steps. A FLOAT32 state op with BFP operands, then a grouped BFP
+ * param op: the BFP grad keeps the two ops, the FLOAT32 state keeps the
+ * integer store out. And a grouped BFP state, which the state op reads at
+ * position 1 and the param op at position 2, where neither declares a grouped
+ * operand: a grouped BFP operand stays chunked at any position. */
 void testSgdPackedBfpStepStackDoesNotGrowWithLength(void) {
     const chunkStorage_t param = CHUNK_BFP(8, 16);
     const chunkStorage_t grad = CHUNK_BFP(8, 0);
     const chunkStorage_t state = CHUNK_F32;
     size_t shortMomentum = sgdPackedStepPeakStack(128, param, grad, state, false);
     size_t longMomentum = sgdPackedStepPeakStack(SGD_STACK_LONG, param, grad, state, false);
+    const chunkStorage_t symParam = CHUNK_SYM(8, 0);
+    const chunkStorage_t floatGrad = CHUNK_F32;
+    const chunkStorage_t groupedState = CHUNK_BFP(8, 16);
+    size_t shortGroupedState =
+        sgdPackedStepPeakStack(128, symParam, floatGrad, groupedState, false);
+    size_t longGroupedState =
+        sgdPackedStepPeakStack(SGD_STACK_LONG, symParam, floatGrad, groupedState, false);
     ODT_SKIP_STACK_GROWTH_UNDER_ASAN();
     TEST_ASSERT_INT_WITHIN(64, 0, (int)longMomentum - (int)shortMomentum);
+    TEST_ASSERT_INT_WITHIN(64, 0, (int)longGroupedState - (int)shortGroupedState);
 }
 
 int main() {

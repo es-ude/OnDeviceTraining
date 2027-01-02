@@ -5,9 +5,9 @@
 #include "Tensor.h"
 
 /* An optimizer update op, written into its target in place: executeOp(spec, target)'s result, bit
- * for bit (payload, every group scale, the RNG draws), on a stack that does not grow with the
- * tensor. Use it for the SGD update ops; it exists because the funnel stages every packed operand
- * and the raw as full FLOAT32 copies on the stack (4 B per element each).
+ * for bit (payload, every group's scale, zero point or exponent, the RNG draws), on a stack that
+ * does not grow with the tensor. Use it for the SGD update ops; it exists because the funnel stages
+ * every packed operand and the raw as full FLOAT32 copies on the stack (4 B per element each).
  *
  * The chunked path takes FLOAT32, SYM, ASYM and BFP targets, per tensor or grouped, with FLOAT32,
  * SYM, ASYM and BFP operands, at least one of them packed, of a nonzero element count. A packed

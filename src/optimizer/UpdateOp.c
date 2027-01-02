@@ -38,13 +38,24 @@ static size_t numGroupsOf(const tensor_t *t) {
     }
 }
 
+/* The index of the op's first FLOAT32 operand, nInputs if it has none. */
+static size_t firstFloatOperand(const opSpec_t *spec) {
+    size_t i = 0;
+    while (i < spec->nInputs && spec->inputs[i]->quantization->type != FLOAT32) {
+        i++;
+    }
+    return i;
+}
+
 static bool chunkable(const opSpec_t *spec, tensor_t *target) {
     qtype_t targetType = target->quantization->type;
     if (targetType != FLOAT32 && targetType != SYM && targetType != ASYM && targetType != BFP) {
         return false;
     }
-    /* The chunked path hands the kernel a FLOAT32 view of the auxOut. */
-    if (spec->auxOut != NULL && spec->auxOut->quantization->type != FLOAT32) {
+    /* The chunked path hands the kernel a FLOAT32 view of the auxOut, and a measuring pass sinks
+     * it into a FLOAT32 operand's idle row (initChunkViews). */
+    if (spec->auxOut != NULL &&
+        (spec->auxOut->quantization->type != FLOAT32 || firstFloatOperand(spec) == spec->nInputs)) {
         return false;
     }
     if (calcNumberOfElementsByTensor(target) == 0) {
@@ -167,9 +178,16 @@ typedef struct {
     tensor_t *ops[EXECUTE_OP_MAX_INPUTS];
     tensor_t raw;
     tensor_t aux;
+    float *auxSink;
 } chunkViews_t;
 
-static void initChunkViews(const opSpec_t *spec, chunkViews_t *v) {
+/* auxSink, for an op with an auxOut, is the row of its first FLOAT32 operand (chunkable
+ * guarantees one). computeRaw reads a FLOAT32 operand in place and decodes only packed operands
+ * into their rows, so that row is never one the kernel reads in the same call. A decoded
+ * operand's row would be: a kernel that writes aux[i] before it reads its operands at i would
+ * then read its own aux output in a measuring pass. */
+static void initChunkViews(const opSpec_t *spec, float rows[EXECUTE_OP_MAX_INPUTS][UPDATE_OP_CHUNK],
+                           chunkViews_t *v) {
     v->dims[0] = 0;
     v->order[0] = 0;
     setShape(&v->shape, v->dims, 1, v->order);
@@ -180,17 +198,18 @@ static void initChunkViews(const opSpec_t *spec, chunkViews_t *v) {
     }
     setTensorValues(&v->raw, NULL, &v->shape, &v->floatQ, NULL);
     setTensorValues(&v->aux, NULL, &v->shape, &v->floatQ, NULL);
+    v->auxSink = spec->auxOut != NULL ? rows[firstFloatOperand(spec)] : NULL;
 }
 
 /* The op's raw values of elements [off, off + count) (count <= UPDATE_OP_CHUNK) into rawOut:
  * FLOAT32 operands are read in place, packed ones decoded into their row. The kernel's auxOut
- * goes to the op's auxOut when writeAux, else to auxScratch. A measuring pass must not write
- * the real auxOut: the writing pass recomputes the raw from the same operands, and an auxOut
- * may be one of them (the fused momentum op reads the old state and writes the new one there),
- * so an early write would feed the new value into the raw that is stored. */
+ * goes to the op's auxOut when writeAux, else to auxSink. A measuring pass must not write the
+ * real auxOut: the writing pass recomputes the raw from the same operands, and an auxOut may be
+ * one of them (the fused momentum op reads the old state and writes the new one there), so an
+ * early write would feed the new value into the raw that is stored. */
 static void computeRaw(const opSpec_t *spec, chunkViews_t *v,
                        float rows[EXECUTE_OP_MAX_INPUTS][UPDATE_OP_CHUNK], size_t off, size_t count,
-                       float *rawOut, float *auxScratch, bool writeAux) {
+                       float *rawOut, bool writeAux) {
     v->dims[0] = count;
     for (size_t i = 0; i < spec->nInputs; i++) {
         const tensor_t *in = spec->inputs[i];
@@ -205,7 +224,7 @@ static void computeRaw(const opSpec_t *spec, chunkViews_t *v,
     tensor_t *aux = NULL;
     if (spec->auxOut != NULL) {
         v->aux.data =
-            writeAux ? (uint8_t *)((float *)spec->auxOut->data + off) : (uint8_t *)auxScratch;
+            writeAux ? (uint8_t *)((float *)spec->auxOut->data + off) : (uint8_t *)v->auxSink;
         aux = &v->aux;
     }
     spec->kernel(v->ops, spec->nInputs, &v->raw, aux, spec->ctx, NULL);
@@ -217,12 +236,12 @@ static void computeRaw(const opSpec_t *spec, chunkViews_t *v,
  * pass does: a non-finite raw value exits with requireFiniteBfpSource's message before its group
  * is written. */
 static float rawAbsMax(const opSpec_t *spec, chunkViews_t *v,
-                       float rows[EXECUTE_OP_MAX_INPUTS][UPDATE_OP_CHUNK], float *raw,
-                       float *auxScratch, size_t start, size_t end, bool requireFinite) {
+                       float rows[EXECUTE_OP_MAX_INPUTS][UPDATE_OP_CHUNK], float *raw, size_t start,
+                       size_t end, bool requireFinite) {
     float absMax = 0.f;
     for (size_t off = start; off < end; off += UPDATE_OP_CHUNK) {
         size_t count = end - off < UPDATE_OP_CHUNK ? end - off : UPDATE_OP_CHUNK;
-        computeRaw(spec, v, rows, off, count, raw, auxScratch, false);
+        computeRaw(spec, v, rows, off, count, raw, false);
         if (requireFinite) {
             for (size_t i = 0; i < count; i++) {
                 requireFiniteBfpSource(raw[i], off + i, "executeUpdateOp", "raw");
@@ -246,13 +265,13 @@ static float rawAbsMax(const opSpec_t *spec, chunkViews_t *v,
  * findMaxFloat's rule (both seeded with the first element, then every strictly smaller or larger
  * value), so NaNs land as they do there. */
 static void rawMinMax(const opSpec_t *spec, chunkViews_t *v,
-                      float rows[EXECUTE_OP_MAX_INPUTS][UPDATE_OP_CHUNK], float *raw,
-                      float *auxScratch, size_t start, size_t end, float *mnOut, float *mxOut) {
+                      float rows[EXECUTE_OP_MAX_INPUTS][UPDATE_OP_CHUNK], float *raw, size_t start,
+                      size_t end, float *mnOut, float *mxOut) {
     float mn = 0.f;
     float mx = 0.f;
     for (size_t off = start; off < end; off += UPDATE_OP_CHUNK) {
         size_t count = end - off < UPDATE_OP_CHUNK ? end - off : UPDATE_OP_CHUNK;
-        computeRaw(spec, v, rows, off, count, raw, auxScratch, false);
+        computeRaw(spec, v, rows, off, count, raw, false);
         size_t i = 0;
         if (off == start) {
             mn = raw[0];
@@ -280,16 +299,15 @@ static void executeUpdateOpChunked(const opSpec_t *spec, tensor_t *target) {
     const size_t n = calcNumberOfElementsByTensor(target);
     float rows[EXECUTE_OP_MAX_INPUTS][UPDATE_OP_CHUNK];
     float raw[UPDATE_OP_CHUNK];
-    float auxScratch[UPDATE_OP_CHUNK];
     int32_t codes[UPDATE_OP_CHUNK];
     chunkViews_t v;
-    initChunkViews(spec, &v);
+    initChunkViews(spec, rows, &v);
 
     if (target->quantization->type == FLOAT32) {
         /* The funnel's aliased raw: the kernel writes the target itself, elementwise. */
         for (size_t off = 0; off < n; off += UPDATE_OP_CHUNK) {
             size_t count = n - off < UPDATE_OP_CHUNK ? n - off : UPDATE_OP_CHUNK;
-            computeRaw(spec, &v, rows, off, count, (float *)target->data + off, auxScratch, true);
+            computeRaw(spec, &v, rows, off, count, (float *)target->data + off, true);
         }
         return;
     }
@@ -330,13 +348,13 @@ static void executeUpdateOpChunked(const opSpec_t *spec, tensor_t *target) {
             while (idx < chunkEnd) {
                 if (idx == groupStart) {
                     deriveBfpStoredExponent(
-                        rawAbsMax(spec, &v, rows, raw, auxScratch, groupStart, groupEnd, true),
-                        qMax, bias, maxStored, &exponent);
+                        rawAbsMax(spec, &v, rows, raw, groupStart, groupEnd, true), qMax, bias,
+                        maxStored, &exponent);
                     /* bfpGroupScale of the exponent the group will store */
                     scale = ldexpf(1.f, (int)exponent - bias);
                 }
                 const size_t runEnd = groupEnd < chunkEnd ? groupEnd : chunkEnd;
-                computeRaw(spec, &v, rows, idx, runEnd - idx, raw, auxScratch, true);
+                computeRaw(spec, &v, rows, idx, runEnd - idx, raw, true);
                 for (size_t i = 0; i < runEnd - idx; i++) {
                     const float q = clamp(raw[i] / scale, qMin, qMax);
                     codes[idx - off + i] =
@@ -387,11 +405,11 @@ static void executeUpdateOpChunked(const opSpec_t *spec, tensor_t *target) {
                 if (idx == groupStart) {
                     float mn;
                     float mx;
-                    rawMinMax(spec, &v, rows, raw, auxScratch, groupStart, groupEnd, &mn, &mx);
+                    rawMinMax(spec, &v, rows, raw, groupStart, groupEnd, &mn, &mx);
                     asymGroupGrid(mn, mx, qc->qBits, rm, zpStream, &scale, &zeroPoint);
                 }
                 const size_t runEnd = groupEnd < chunkEnd ? groupEnd : chunkEnd;
-                computeRaw(spec, &v, rows, idx, runEnd - idx, raw, auxScratch, true);
+                computeRaw(spec, &v, rows, idx, runEnd - idx, raw, true);
                 for (size_t i = 0; i < runEnd - idx; i++) {
                     codes[idx - off + i] = clampInt32(
                         roundByMode(raw[i] / scale, rm, rs) + (int32_t)zeroPoint, 0, qMax);
@@ -425,12 +443,11 @@ static void executeUpdateOpChunked(const opSpec_t *spec, tensor_t *target) {
         size_t idx = off;
         while (idx < chunkEnd) {
             if (idx == groupStart) {
-                scale = canonFitScale(
-                    rawAbsMax(spec, &v, rows, raw, auxScratch, groupStart, groupEnd, false),
-                    (float)grid.hi);
+                scale = canonFitScale(rawAbsMax(spec, &v, rows, raw, groupStart, groupEnd, false),
+                                      (float)grid.hi);
             }
             const size_t runEnd = groupEnd < chunkEnd ? groupEnd : chunkEnd;
-            computeRaw(spec, &v, rows, idx, runEnd - idx, raw, auxScratch, true);
+            computeRaw(spec, &v, rows, idx, runEnd - idx, raw, true);
             for (size_t i = 0; i < runEnd - idx; i++) {
                 codes[idx - off + i] =
                     clampInt32(roundByMode(raw[i] / scale, rm, rs), grid.lo, grid.hi);

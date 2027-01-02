@@ -1467,14 +1467,15 @@ int main(int argc, char **argv) {
         return 2;
     }
 
-    /* SGD-M routes through executeOp (#284): per-target dtype dispatch is a
-     * funnel property, so the BFP weights round-trip BFP<->FLOAT32 each step,
-     * write-back rounding OPTIMIZER-owned (BFP_ROUNDING -> setter below, #279),
-     * while grad and momentum state are read/written in their own storage
-     * dtype (BFP_GRADS / BFP_STATE). Update arithmetic itself is FLOAT32 via
-     * updateMath -- except with BFP_GRADS=1 BFP_STATE=1, where both update ops
-     * (momentum store, parameter update) are the integer engines on BFP
-     * storage (docs/conventions/arithmetic-bfp.md §15.7). */
+    /* SGD-M runs through executeUpdateOp, the funnel's result chunk by chunk:
+     * per-target dtype dispatch is a funnel property, so the BFP weights
+     * round-trip BFP<->FLOAT32 each step, write-back rounding OPTIMIZER-owned
+     * (BFP_ROUNDING -> setter below), while grad and momentum state are
+     * read/written in their own storage dtype (BFP_GRADS / BFP_STATE).
+     * Update arithmetic itself is FLOAT32 via updateMath -- except with
+     * BFP_GRADS=1 BFP_STATE=1, where both update ops (momentum store,
+     * parameter update) are the integer engines on BFP storage
+     * (docs/conventions/arithmetic-bfp.md §15.7). */
 #ifdef ODT_MEM_PROFILE
     size_t markBeforeOpt = memProfileMark();
 #endif

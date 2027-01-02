@@ -357,7 +357,8 @@ void sgdStepM(optimizer_t *optim, const rngKey_t *updateKey) {
          * state written as its auxOut. The state write never rounds (auxOut
          * is not converted), so the param write-back draws from the same OUT
          * stream as in the two-op path below. A quantized grad keeps the two
-         * ops. */
+         * ops: on executeOp's fallback (a SYM_INT32 grad or param) one op
+         * would stage param, grad and raw at once. */
         if (state->quantization->type == FLOAT32 && p->grad->quantization->type == FLOAT32) {
             sgdMFusedCtx_t fc = {.momentum = sgd->momentumFactor,
                                  .weightDecay = sgd->weightDecay,

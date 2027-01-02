@@ -30,6 +30,7 @@
 #include "TensorApi.h"
 #include "TensorConversion.h"
 #include "TestScale.h"
+#include "UpdateOp.h"
 #include "unity.h"
 
 #include <ReluApi.h>
@@ -2273,13 +2274,12 @@ void testSgdStepGroupedSymParamMatchesGold(void) {
 }
 
 void testSgdStepGroupedSymParamMomentumMatchesGold(void) {
-    /* momentumFactor > 0 -- the TWO-op path: exercises the pos-3 declaration
-     * on sgdMStateKernel's opSpec ({state, grad, param} -> param at
-     * inputs[2]) AND the pos-1 declaration on sgdMParamKernel's opSpec
-     * ({param, state} -> param at inputs[0]). The momentum-state carrier
-     * gate (PR2) holds: state stays per-tensor FLOAT32, no grouping. The
-     * exact op sequence the gold emulates is disclosed in
-     * generate_expected_sgd_grouped.py's module docstring. */
+    /* momentumFactor > 0 on a FLOAT32 state and grad: sgdStepM runs the fused
+     * op ({param, state, grad}, the param declared at position 1, the new
+     * state written as its auxOut). The gold emulates the two-op sequence
+     * (state op, then param op; generate_expected_sgd_grouped.py's module
+     * docstring), whose bits the fused op gives: the FLOAT32 state write never
+     * rounds. The state stays per-tensor FLOAT32. */
     tensor_t *p = buildGroupedSymParam1D(
         sgdGroupedMomentumParamMantissas, sgdGroupedMomentumParamScales, 6,
         (size_t)sgdGroupedGroupSize, (size_t)sgdGroupedNumGroups, (uint8_t)sgdGroupedQBits);
@@ -2941,7 +2941,8 @@ static size_t symInt32DecodesOfOneMomentumStep(bool quantizedGrad) {
 }
 
 /* With a FLOAT32 state and grad the step is one op: the param decodes once.
- * A quantized grad keeps the two ops: param + grad in the state op, the param
+ * A quantized grad keeps the two ops (on this executeOp fallback one op would
+ * stage param, grad and raw at once): param + grad in the state op, the param
  * again in the param op. */
 void testSgdMomentumFusesOnlyWhenStateAndGradAreFloat32(void) {
     TEST_ASSERT_EQUAL_UINT32(1u, (uint32_t)symInt32DecodesOfOneMomentumStep(false));
@@ -3975,7 +3976,9 @@ static void assertChunkCasesMatchReference(const chunkCase_t *cases, size_t coun
 }
 
 /* Grouped SYM8 param, packed SYM8 grad and momentum: the HAR sym8 storage
- * ladder, with and without weight decay, groups straddling chunk ends. */
+ * ladder, with and without weight decay, groups straddling chunk ends. And
+ * the train_c_sym shape, a grouped SYM8 param whose groups span several
+ * chunks on a FLOAT32 grad and momentum: the fused op. */
 void testSgdPackedSymMomentumStepMatchesTheFullTensorOps(void) {
     static const chunkCase_t cases[] = {
         {.name = "sym8 grouped, wd 0",
@@ -3988,6 +3991,12 @@ void testSgdPackedSymMomentumStepMatchesTheFullTensorOps(void) {
          .param = CHUNK_SYM(8, 120),
          .grad = CHUNK_SYM(8, 0),
          .state = CHUNK_SYM(8, 0),
+         .weightDecay = 0.0625f},
+        {.name = "sym8 groups over chunks, f32 grad and state, wd",
+         .n = 1800,
+         .param = CHUNK_SYM(8, 600),
+         .grad = CHUNK_F32,
+         .state = CHUNK_F32,
          .weightDecay = 0.0625f},
     };
     assertChunkCasesMatchReference(cases, sizeof cases / sizeof cases[0]);
@@ -4275,6 +4284,60 @@ void testSgdPackedSymStepMatchesTheFullTensorOpsOnZeroData(void) {
     assertChunkCasesMatchReference(cases, sizeof cases / sizeof cases[0]);
 }
 
+/* {x, y} -> aux = 64 y, raw = x + y, with aux[i] written before the operands
+ * at i are read: legal while the auxOut is not an operand. */
+static void auxFirstKernel(tensor_t **op, size_t n, tensor_t *rawOut, tensor_t *aux,
+                           const void *ctxv, rngStream_t *rs) {
+    (void)n;
+    (void)ctxv;
+    (void)rs;
+    size_t count = calcNumberOfElementsByTensor(rawOut);
+    float *x = (float *)op[0]->data;
+    float *y = (float *)op[1]->data;
+    float *a = (float *)aux->data;
+    float *out = (float *)rawOut->data;
+    for (size_t i = 0; i < count; i++) {
+        a[i] = 64.f * y[i];
+        out[i] = x[i] + y[i];
+    }
+}
+
+/* A measuring pass sends the kernel's aux output to a row no operand is read
+ * from, so a kernel that writes aux[i] first still sees its decoded x. */
+void testSgdUpdateOpAuxWrittenBeforeItsOperandsMatchesExecuteOp(void) {
+    const size_t n = 600;
+    tensor_t *x[2];
+    tensor_t *y[2];
+    tensor_t *z[2];
+    for (size_t k = 0; k < 2; k++) {
+        x[k] = chunkTensor(CHUNK_SYM(8, 0), n, 1u, 1.0f, 0, 0, HALF_AWAY);
+        y[k] = chunkTensor(CHUNK_F32, n, 2u, 0.5f, 0, 0, HALF_AWAY);
+        z[k] = chunkTensor(CHUNK_F32, n, 3u, 0.25f, 0, 0, HALF_AWAY);
+    }
+    opSpec_t spec = {.kernel = auxFirstKernel,
+                     .inputs = (tensor_t *[]){x[0], y[0]},
+                     .nInputs = 2,
+                     .arithmetic = {.type = ARITH_FLOAT32, .roundingMode = HALF_AWAY},
+                     .mode = OUT_WRITE,
+                     .auxOut = z[0],
+                     .writesInPlaceSafe = true};
+    executeOp(&spec, x[0]);
+    spec.inputs = (tensor_t *[]){x[1], y[1]};
+    spec.auxOut = z[1];
+    executeUpdateOp(&spec, x[1]);
+
+    char why[160] = "";
+    bool same = sameStorage(x[0], x[1], why, sizeof why);
+    bool sameAux = memcmp(z[0]->data, z[1]->data, n * sizeof(float)) == 0;
+    for (size_t k = 0; k < 2; k++) {
+        freeTensor(x[k]);
+        freeTensor(y[k]);
+        freeTensor(z[k]);
+    }
+    TEST_ASSERT_TRUE_MESSAGE(same, why);
+    TEST_ASSERT_TRUE_MESSAGE(sameAux, "auxOut differs");
+}
+
 #define SGD_STACK_LONG 16384u
 
 typedef struct {
@@ -4470,6 +4533,7 @@ int main() {
     RUN_TEST(testSgdBfpChunkedStepExitsOnANonFiniteRaw);
     RUN_TEST(testSgdPackedSymStepStackDoesNotGrowWithLength);
     RUN_TEST(testSgdPackedAsymStepStackDoesNotGrowWithLength);
+    RUN_TEST(testSgdUpdateOpAuxWrittenBeforeItsOperandsMatchesExecuteOp);
     RUN_TEST(testSgdPackedBfpStepStackDoesNotGrowWithLength);
     RUN_TEST(testSgdFusedMomentumSymParamStackDoesNotGrowWithLength);
     RUN_TEST(testSgdFusedMomentumAsymParamStackDoesNotGrowWithLength);

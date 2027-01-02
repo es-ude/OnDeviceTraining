@@ -12,16 +12,17 @@
  *
  * The chunked path takes FLOAT32, SYM, ASYM and BFP targets, per tensor or grouped, with FLOAT32,
  * SYM, ASYM and BFP operands, at least one of them packed, of a nonzero element count, and a
- * FLOAT32 auxOut if the op has one (the fused SGD-M op writes the new momentum there). A packed
- * target is written in two passes per target group, chunk by chunk: the first recomputes the
- * group's raw values without writing (the kernel's auxOut goes to a chunk of scratch) and derives
- * its grid as the funnel's OUT_WRITE pack does (a SYM scale, an ASYM scale and zero point, a BFP
- * exponent; a non-finite raw value on a BFP target exits there, as in the funnel's BFP pack); the
- * second recomputes them, writes the real auxOut, rounds them in element order from the op's OUT
- * stream and packs them. Every operand element is read under its old grid before its bytes, its
- * group's grid or its auxOut element are written. Any other op (SYM_INT32 targets, SYM_INT32 and
- * INT32 operands, all-FLOAT32 ops, empty tensors, a grouped SYM or ASYM operand where the op
- * declares none, a non-FLOAT32 auxOut) runs through executeOp unchanged.
+ * FLOAT32 auxOut on an op that also has a FLOAT32 operand (the fused SGD-M op writes the new
+ * momentum there). A packed target is written in two passes per target group, chunk by chunk: the
+ * first recomputes the group's raw values without writing (the kernel's auxOut goes to the idle
+ * chunk row of a FLOAT32 operand, which is read in place) and derives its grid as the funnel's
+ * OUT_WRITE pack does (a SYM scale, an ASYM scale and zero point, a BFP exponent; a non-finite raw
+ * value on a BFP target exits there, as in the funnel's BFP pack); the second recomputes them,
+ * writes the real auxOut, rounds them in element order from the op's OUT stream and packs them.
+ * Every operand element is read under its old grid before its bytes, its group's grid or its auxOut
+ * element are written. Any other op (SYM_INT32 targets, SYM_INT32 and INT32 operands, all-FLOAT32
+ * ops, empty tensors, a grouped SYM or ASYM operand where the op declares none, a non-FLOAT32
+ * auxOut, an auxOut on an op with no FLOAT32 operand) runs through executeOp unchanged.
  *
  * The caller guarantees an ARITH_FLOAT32 OUT_WRITE op with writesInPlaceSafe, no scratch region and
  * no bfpRawOut, every operand and the auxOut, if any, of the target's element count, and an

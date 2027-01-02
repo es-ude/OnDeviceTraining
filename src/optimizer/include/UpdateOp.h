@@ -25,7 +25,9 @@
  * auxOut, an auxOut on an op with no FLOAT32 operand) runs through executeOp unchanged.
  *
  * The caller guarantees an ARITH_FLOAT32 OUT_WRITE op with writesInPlaceSafe, no scratch region and
- * no bfpRawOut, every operand and the auxOut, if any, of the target's element count, and an
+ * no bfpRawOut, every operand and the auxOut, if any, of the target's element count, every operand
+ * other than the target sharing no storage with the target's payload or its scales, zeroPoints or
+ * exponents array (the chunked path writes them while it still reads the operands), and an
  * elementwise kernel that does not draw and writes nothing but its raw output and its auxOut,
  * raw[i] and aux[i] from the operands at element i only (the auxOut may be a FLOAT32 operand, read
  * at i before aux[i] is written): the chunked path runs it on chunk-sized FLOAT32 views, twice per

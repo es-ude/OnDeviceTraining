@@ -25,7 +25,7 @@ Who reserves:
 
 The owner ends a region with `odtScratchDeinit` before it frees the block or uses the bytes for anything else, a test's static buffer included. Under ASan `odtScratchInit` and every release poison the block, and only the deinit hands it back unpoisoned; without ASan it does nothing.
 
-A region serves one training stream; never make one static or global (an MCU may run several streams). Its base must be `ODT_SCRATCH_ALIGN`-aligned. A call with no region (`NULL`: `optimizerStep`, PPCA, a layer called directly) stages on the stack, and that stack grows with the tensor, so use it only where the tensors are known to be small or the stack is sized for them.
+A region serves one training stream; never make one static or global (an MCU may run several streams). Its base must be `ODT_SCRATCH_ALIGN`-aligned. A call with no region (`NULL`: PPCA, a layer called directly, and `optimizerStep` with AdamW or with an SGD op that has a SYM_INT32 target or operand) stages on the stack, and that stack grows with the tensor, so use it only where the tensors are known to be small or the stack is sized for them. Every other SGD update op keeps a stack that does not grow with the tensor (fixed-size chunks, or in place when all-FLOAT32): see the `optimizerStep` exception in `docs/FEATURES.md`'s Tensor rematerialization entry.
 
 ## Checked size math
 

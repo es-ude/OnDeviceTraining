@@ -4073,7 +4073,8 @@ void testSgdPackedSymStepMatchesTheFullTensorOpsAtChunkEdges(void) {
 /* Widths whose groups end mid-byte (5-bit groups of 3: 15 bits), narrow and
  * 16-bit codes, ASYM params read by the state op, FLOAT32 targets fed by
  * packed operands, ASYM targets per tensor and grouped (their zero points
- * drawn before any code under SR), an all-zero ASYM state. */
+ * drawn before any code under SR), an all-zero ASYM state, and the fused op
+ * on a grouped ASYM param whose groups span several chunks. */
 void testSgdPackedStepMatchesTheFullTensorOpsAcrossWidthsAndDtypes(void) {
     static const chunkCase_t cases[] = {
         {.name = "sym5 groups of 3, sym3 grad, sym4 state",
@@ -4138,6 +4139,11 @@ void testSgdPackedStepMatchesTheFullTensorOpsAcrossWidthsAndDtypes(void) {
          .state = CHUNK_ASYM(8, 0),
          .zeroGradState = 600,
          .zeroGroupScale = 0.25f},
+        {.name = "grouped asym8 param over chunks, f32 grad and state",
+         .n = 1800,
+         .param = CHUNK_ASYM(8, 600),
+         .grad = CHUNK_F32,
+         .state = CHUNK_F32},
     };
     assertChunkCasesMatchReference(cases, sizeof cases / sizeof cases[0]);
 }
@@ -4147,7 +4153,8 @@ void testSgdPackedStepMatchesTheFullTensorOpsAcrossWidthsAndDtypes(void) {
  * position (a grouped BFP state where the op declares none), an all-zero BFP
  * param group whose stored exponent the write-back must replace, and the
  * FLOAT32-grad, FLOAT32-state pairs, whose fused op writes the momentum as
- * its auxOut in the chunked writing pass. */
+ * its auxOut in the chunked writing pass (a grouped param's groups spanning
+ * several chunks among them). */
 void testSgdPackedBfpStepMatchesTheFullTensorOps(void) {
     static const chunkCase_t cases[] = {
         {.name = "bfp8 param, f32 grad, f32 state",
@@ -4217,6 +4224,12 @@ void testSgdPackedBfpStepMatchesTheFullTensorOps(void) {
          .param = CHUNK_BFP(5, 3),
          .grad = CHUNK_SYM(3, 0),
          .state = CHUNK_F32},
+        {.name = "grouped bfp8 param over chunks, f32 grad and state, wd",
+         .n = 1800,
+         .param = CHUNK_BFP(8, 600),
+         .grad = CHUNK_F32,
+         .state = CHUNK_F32,
+         .weightDecay = 0.0625f},
     };
     assertChunkCasesMatchReference(cases, sizeof cases / sizeof cases[0]);
 }

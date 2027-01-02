@@ -125,6 +125,21 @@ uint8_t deriveBfpRawStoredExponent(uint32_t absMax, int rawE, uint8_t mantissaBi
    arrives here through the funnel's FLOAT32-operand staging. */
 void quantizeFloatBufferToBfpCodes(const float *values, size_t n, bfpQConfig_t *outQC,
                                    int32_t *codesOut, rngStream_t *rs);
+/* Exits 1 on a non-finite value fed into a BFP pack or accumulate, naming the caller (what), the
+   value's role and its element index. A BFP grid has no NaN/inf code: mapping the value to 0
+   would drop the caller's data, saturating it to +-qMax would invent data. FLOAT32 storage keeps
+   propagating NaN because it can represent it. Non-finite INTERMEDIATES from finite inputs (a
+   grid at the exponent cap) are not checked; they saturate. Call it in the pass that first reads
+   each element, so a violation in the first chunk aborts before any write; a later one aborts
+   after earlier chunks are written, like packChunkGuarded's mid-walk exit(1). */
+void requireFiniteBfpSource(float value, size_t index, const char *what, const char *role);
+/* The funnel's ASYM grid for one group, fitted to the group's min mn and max mx and returned, not
+   stored: the band nudged to include 0, the canonical CEIL scale (mx - mn) / (2^qBits - 1) (1 for
+   the all-zero band), and the zero point -mn / scale rounded under rm from rs (one draw under SR)
+   and clamped to [0, 2^qBits - 1]. For callers that must store the grid later than they fit it;
+   quantizeFloatToAsym fits through it and stores at once. */
+void asymGroupGrid(float mn, float mx, uint8_t qBits, roundingMode_t rm, rngStream_t *rs,
+                   float *scaleOut, uint16_t *zeroPointOut);
 char *quantTypeToString(qtype_t t);
 /*! SYM_INT32 -> SYM with NO rescale: carry the input scale, pack mantissas
  *  verbatim. Exits if any mantissa exceeds the target qBits. The no-rescale

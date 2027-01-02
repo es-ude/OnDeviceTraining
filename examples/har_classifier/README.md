@@ -289,12 +289,11 @@ Two consequences of keeping the momentum in a quantized gradient buffer:
   (`det`, `half_even`) can absorb small increments.
 - Stack: the folded step is always the FLOAT32 parameter update with the gradient
   buffer as its operand (never the integer BFP parameter update). It stays on the
-  fixed-stack chunked update (`executeUpdateOp`) only for a FLOAT32 or SYM parameter with
-  a FLOAT32, SYM or ASYM gradient, at least one of them packed (`train_c_sym_packed`
-  with `PACK_DTYPE=sym`); `train_c`'s all-FLOAT32 step stages nothing. Every other pair
-  stages full-tensor FLOAT32 copies on the stack: SYM_INT32 or BFP gradients, and
-  SYM_INT32, ASYM or BFP parameters, so `train_c_bfp` (BFP parameters, either
-  `BFP_GRADS`) and `train_c_sym_packed` with `PACK_DTYPE=asym`. There `stack_peak_b`
+  fixed-stack chunked update (`executeUpdateOp`) for a FLOAT32, SYM, ASYM or BFP
+  parameter with a FLOAT32, SYM, ASYM or BFP gradient, at least one of them packed
+  (`train_c_sym_packed` with either `PACK_DTYPE`, `train_c_bfp` with either
+  `BFP_GRADS`); `train_c`'s all-FLOAT32 step stages nothing. Only a SYM_INT32 gradient
+  or parameter stages full-tensor FLOAT32 copies on the stack; there `stack_peak_b`
   grows with the largest parameter tensor and can exceed the unfolded run's.
 
 ## Packed-SYM weight trainer
@@ -372,12 +371,13 @@ wrapped in ANSI color codes, with stderr empty, and leave `LOG_PATH` an incomple
 unparseable JSON: key on the exit code, not on stderr or the log. `EPOCHS=0` trains
 no step, so it prints no `WIRE` line.
 
-With packed SYM grads and momentum the SGD update runs chunk by chunk on a bounded
-stack; ASYM targets and FLOAT32 grads with FLOAT32 momentum take the full-tensor
-path, whose stack grows with the largest parameter tensor. The memory report
-(`examples_memprofile`) has the `train_c_sym` fields plus `grad_overhead_b` and
-`optstate_overhead_b` (packed grad and momentum scales and zero points) and
-`wire_overhead_b`.
+The SGD update runs chunk by chunk on a bounded stack, SYM or ASYM alike, with
+packed or FLOAT32 grads and momentum. With both FLOAT32 (`PACK_G=0 PACK_S=0`) and
+without `MFOLD=b` it is one fused op that also writes the momentum; under `MFOLD=b`
+it is the folded parameter update (see above).
+The memory report (`examples_memprofile`) has the `train_c_sym` fields plus
+`grad_overhead_b` and `optstate_overhead_b` (packed grad and momentum scales and
+zero points) and `wire_overhead_b`.
 
 ```bash
 cmake --preset examples && cmake --build --preset examples --target train_c_sym_packed
